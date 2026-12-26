@@ -81,6 +81,8 @@ type Worker struct {
 	llmCaller              llm.Caller
 	llmRetryPolicy         *llm.RetryPolicy
 	llmRetryInlineMaxDelay *time.Duration
+	firstTokenTimeout      time.Duration
+	requestTimeout         time.Duration
 	streamIdleTimeout      time.Duration
 	turnContinuation       TurnContinuationHandler
 	clock                  func() time.Time
@@ -220,8 +222,8 @@ func (w *Worker) effectiveLLMCaller() llm.Caller {
 	})
 }
 
-func (w *Worker) WithStreamIdleTimeout(timeout time.Duration) *Worker {
-	w.streamIdleTimeout = timeout
+func (w *Worker) WithModelTimeouts(first, idle, total time.Duration) *Worker {
+	w.firstTokenTimeout, w.streamIdleTimeout, w.requestTimeout = first, idle, total
 	return w
 }
 
@@ -264,6 +266,7 @@ func (w *Worker) SetStatusTracker(tracker *StatusTracker) {
 
 func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool, error) {
 	if w.leaseTracker != nil {
+
 		runCtx, cancel := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() {
@@ -283,7 +286,7 @@ func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool
 }
 
 func (w *Worker) executeDelivery(ctx context.Context, message jetstream.Msg, timeout time.Duration, loop *deliveryLoop) error {
-	execute, cancel := context.WithTimeout(ctx, timeout)
+	execute, cancel := newDeliveryBudget(ctx, timeout)
 	defer cancel()
 	delivery, err := decodeDelivery(message.Data())
 	if err != nil {
@@ -294,7 +297,7 @@ func (w *Worker) executeDelivery(ctx context.Context, message jetstream.Msg, tim
 }
 
 func (w *Worker) executeDirectDelivery(ctx context.Context, payload []byte, timeout time.Duration, loop *deliveryLoop) error {
-	execute, cancel := context.WithTimeout(ctx, timeout)
+	execute, cancel := newDeliveryBudget(ctx, timeout)
 	defer cancel()
 	delivery, err := decodeDelivery(payload)
 	if err != nil {
@@ -303,7 +306,24 @@ func (w *Worker) executeDirectDelivery(ctx context.Context, payload []byte, time
 	return w.runDelivery(execute, delivery, nil, loop)
 }
 
-func (w *Worker) runDelivery(ctx context.Context, delivery deliveryEnvelope, message jetstream.Msg, loop *deliveryLoop) error {
+type deliveryBudget struct {
+	context.Context
+	owner context.Context
+}
+
+func newDeliveryBudget(parent context.Context, timeout time.Duration) (deliveryBudget, context.CancelFunc) {
+	scheduler, cancel := context.WithTimeout(parent, timeout)
+	return deliveryBudget{Context: scheduler, owner: parent}, cancel
+}
+
+func (b deliveryBudget) execution(kind string) context.Context {
+	if kind == db.HarnessToolTask {
+		return b.Context
+	}
+	return b.owner
+}
+
+func (w *Worker) runDelivery(ctx deliveryBudget, delivery deliveryEnvelope, message jetstream.Msg, loop *deliveryLoop) error {
 	ref, work := delivery.Turn, delivery.claim(message != nil)
 	if kind := delivery.resumeKind(); kind != "" {
 		task, found, err := w.database.HarnessResumeWork(ctx, ref, kind)
@@ -321,6 +341,12 @@ func (w *Worker) runDelivery(ctx context.Context, delivery deliveryEnvelope, mes
 		if err != nil || next == nil {
 			return err
 		}
+		if ctx.Err() != nil && next.WakePending && next.InputUUID != "" && next.InputUUID != delivery.Turn.UUID {
+			settle, cancel := context.WithTimeout(ctx.owner, settleTimeout)
+			defer cancel()
+			w.logger.InfoContext(settle, "harness delivery budget yielded", "turn_id", ref.UUID, "task_id", next.UUID)
+			return ackMessage(settle, message)
+		}
 		work = nextWork(work, *next)
 	}
 	return w.redeliverDelivery(ctx, message, ref, retryDelay, ctx.Err())
@@ -335,7 +361,8 @@ func nextWork(delivery db.HarnessTurnDelivery, task db.HarnessTask) db.HarnessTu
 	return delivery
 }
 
-func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.HarnessTurnRef, work db.HarnessTurnDelivery, input deliveryEnvelope, loop *deliveryLoop) (*db.HarnessTask, error) {
+func (w *Worker) runWork(budget deliveryBudget, message jetstream.Msg, ref db.HarnessTurnRef, work db.HarnessTurnDelivery, input deliveryEnvelope, loop *deliveryLoop) (*db.HarnessTask, error) {
+	ctx := budget.Context
 	token, err := codesessions.NewModelAccessToken()
 	if err != nil {
 		return nil, redeliver(message, err)
@@ -401,6 +428,7 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		slog.String("task_id", cmp.Or(claim.Task.UUID, claim.Lease.Ref.UUID)),
 		slog.String("task_kind", cmp.Or(claim.Task.Kind, db.HarnessModelTask)),
 		slog.String("turn_id", claim.Lease.Ref.UUID), slog.String("session_id", claim.CodeSession.SessionExternalID))
+	ctx = budget.execution(claim.Task.Kind)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	target := controlTarget{
@@ -524,13 +552,17 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	if !shutdown && runErr == nil && terminal(result.settledState) {
 		return nil, w.acknowledgeTerminal(ctx, claim, message, result.settledState)
 	}
-	release := func(ctx context.Context) error {
-		return w.database.ReleaseHarnessTurn(ctx, lease)
+	release := w.database.ReleaseHarnessTurn
+	if shutdown {
+		release = w.database.HandoffHarnessTurn
+	}
+	releaseStep := func(ctx context.Context) error {
+		return release(ctx, lease)
 	}
 	prepare := func(ctx context.Context) (db.HarnessTask, string, error) {
 		task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
 		if shutdown && err == nil && state == "running" && task.SameIdentity(claim.Task) {
-			err = release(ctx)
+			err = releaseStep(ctx)
 		}
 		return task, state, err
 	}
@@ -548,6 +580,9 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	}
 	if task.UUID != claim.Task.UUID {
 		return &task, nil
+	}
+	if hasNewRecoveryWake(claim.Task, task, state) {
+		return nil, w.acknowledgeRecovery(ctx, message, claim, runErr)
 	}
 	if state == "running" && !shutdown {
 		if errors.Is(runErr, db.ErrSessionBudgetReached) {
@@ -568,14 +603,30 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 			}
 		}
 		if result.canReleaseTurn(runErr) {
-			err = release(ctx)
+			if shouldFailStep(claim, runErr) {
+				return nil, w.failRunningStep(ctx, claim, message, runErr)
+			}
+			err = releaseStep(ctx)
+			if err == nil {
+				return nil, w.acknowledgeRecovery(ctx, message, claim, runErr)
+			}
 		}
 	}
+	handoff := shutdown && task.SameIdentity(claim.Task) && (state == "pending" || state == "running")
+	return w.retryUnsettled(ctx, claim, message, handoff, errors.Join(runErr, err))
+}
+
+func hasNewRecoveryWake(previous, current db.HarnessTask, state string) bool {
+	return state == "pending" && current.WakePending && current.InputUUID != "" && current.InputUUID != previous.InputUUID
+}
+
+func (w *Worker) retryUnsettled(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, handoff bool, runErr error) (*db.HarnessTask, error) {
+	lease := claim.Lease
 	var deferred *llmretry.DeferredRetryError
 	if errors.As(runErr, &deferred) && deferred.Delay > 0 {
-		return nil, w.redeliverDelivery(ctx, message, lease.Ref, deferred.Delay, runErr, err)
+		return nil, w.redeliverDelivery(ctx, message, lease.Ref, deferred.Delay, runErr)
 	}
-	if shutdown && task.SameIdentity(claim.Task) && (state == "pending" || state == "running") {
+	if handoff {
 		released, checkErr := w.database.HarnessModelReleased(ctx, lease, claim.Task)
 		if checkErr != nil {
 			return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, checkErr)
@@ -584,7 +635,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 			return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)
 		}
 	}
-	return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, err)
+	return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr)
 }
 
 func (w *Worker) settleRejectedRunning(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, runErr error) (bool, error) {
@@ -644,6 +695,9 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 		}
 		return w.executeTool(ctx, claim, tool)
 	}
+	if isModelStep(claim.Task.Kind) && claim.Attempts > db.HarnessModelAttempts {
+		return "", errStepAttemptsExhausted
+	}
 	return "", w.executeTextTurn(ctx, claim, token, delivery)
 }
 
@@ -685,4 +739,12 @@ func redeliverWithDelay(message jetstream.Msg, delay time.Duration, errs ...erro
 		return errors.Join(errNeedsRedelivery, errors.Join(errs...))
 	}
 	return errors.Join(errNeedsRedelivery, errors.Join(errs...), message.NakWithDelay(delay))
+}
+
+func (w *Worker) acknowledgeRecovery(ctx context.Context, message jetstream.Msg, claim db.HarnessTurnClaim, cause error) error {
+	if err := w.acknowledge(ctx, message, claim.Lease.Ref, "pending"); err != nil {
+		return err
+	}
+	w.logger.InfoContext(ctx, "harness recovery scheduled", "turn_id", claim.Lease.Ref.UUID, "task_id", claim.Task.UUID, "worker_epoch", claim.Lease.Epoch, "direct_delivery", claim.Lease.DirectDelivery, "deadline_exceeded", errors.Is(cause, context.DeadlineExceeded))
+	return nil
 }

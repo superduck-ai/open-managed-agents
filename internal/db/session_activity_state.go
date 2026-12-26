@@ -7,15 +7,22 @@ import (
 )
 
 type SessionActivityState struct {
-	ActiveThreads int
-	UnionMicros   int64
-	SumMicros     int64
-	LastAt        *time.Time
+	ActiveThreads int        `json:"active_threads"`
+	UnionMicros   int64      `json:"union_micros"`
+	SumMicros     int64      `json:"sum_micros"`
+	LastAt        *time.Time `json:"last_at"`
 }
 
 type ThreadActivityState struct {
 	RunningSince *time.Time
 	ClosedMicros int64
+}
+
+func activityLastAtLogValue(t *time.Time) string {
+	if t == nil {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 func copyTimePtr(t time.Time) *time.Time {

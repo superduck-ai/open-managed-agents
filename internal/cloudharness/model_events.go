@@ -1,14 +1,38 @@
 package cloudharness
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+)
+
+const EntryKindToolCall EntryKind = "tool/call"
+
+type ToolCallEvent struct {
+	Turn      int        `json:"turn"`
+	Step      int        `json:"step"`
+	CallID    ToolCallID `json:"callId"`
+	Name      string     `json:"name"`
+	Arguments string     `json:"arguments"`
+}
 
 type EventFacts struct {
-	Turn   int             `json:"turn"`
-	Step   int             `json:"step"`
-	Usage  *SummaryUsage   `json:"usage,omitempty"`
-	Stream []StreamRecord  `json:"stream,omitempty"`
-	Error  *ToolFailure    `json:"error,omitempty"`
-	Meta   json.RawMessage `json:"meta,omitempty"`
+	Turn            int             `json:"turn"`
+	Step            int             `json:"step"`
+	SourceEventSeqs []int64         `json:"sourceEventSeqs,omitempty"`
+	Usage           *SummaryUsage   `json:"usage,omitempty"`
+	Stream          []StreamRecord  `json:"stream,omitempty"`
+	Error           *ToolFailure    `json:"error,omitempty"`
+	Meta            json.RawMessage `json:"meta,omitempty"`
+}
+
+func SameToolFacts(a, b EventFacts) bool {
+	if a.Turn != b.Turn || a.Step != b.Step || !bytes.Equal(a.Meta, b.Meta) {
+		return false
+	}
+	if (a.Error == nil) != (b.Error == nil) {
+		return false
+	}
+	return a.Error == nil || *a.Error == *b.Error
 }
 
 type ToolFailure struct {

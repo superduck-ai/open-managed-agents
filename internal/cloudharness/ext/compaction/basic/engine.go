@@ -466,7 +466,7 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 		}
 		attemptReq := req
 		attemptReq.History = history
-		blocked, remember := e.checkPressureCooldown(ctx, attemptReq, rng)
+		blocked, remember := e.checkPressureRange(ctx, attemptReq, rng)
 		if blocked {
 			return finish(nil)
 		}
@@ -698,10 +698,15 @@ func (e *Engine) measureHistory(ctx context.Context, req CompactRequest, history
 	return e.meter.MeasureHistory(req.Prompt, history), nil
 }
 
-func (e *Engine) checkPressureCooldown(ctx context.Context, req CompactRequest, rng *CompactableRange) (bool, func()) {
+func (e *Engine) checkPressureRange(ctx context.Context, req CompactRequest, rng *CompactableRange) (bool, func()) {
+	req.History = req.History[rng.Start : rng.End+1]
+	if len(req.History) == 1 {
+		if user, ok := req.History[0].(harness.UserMessage); ok && user.IsCompactionCheckpoint() {
+			return true, nil
+		}
+	}
 	if e.pressureCooldown == nil {
 		return false, nil
 	}
-	req.History = req.History[rng.Start : rng.End+1]
 	return e.pressureCooldown(ctx, req)
 }

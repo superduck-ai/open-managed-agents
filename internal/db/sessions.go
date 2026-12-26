@@ -18,38 +18,38 @@ import (
 )
 
 type Session struct {
-	UUID                string
-	ExternalID          string
-	OrganizationUUID    string
-	WorkspaceUUID       string
-	CreatedByAPIKeyUUID string
+	UUID                string `json:"uuid"`
+	ExternalID          string `json:"external_id"`
+	OrganizationUUID    string `json:"organization_uuid"`
+	WorkspaceUUID       string `json:"workspace_uuid"`
+	CreatedByAPIKeyUUID string `json:"created_by_api_key_uuid"`
 	// RuntimeUserUUID is server-owned execution identity, not resource ownership.
-	RuntimeUserUUID       string
-	ExecutionRuntime      string
-	EnvironmentUUID       string
-	EnvironmentExternalID string
-	AgentUUID             string
-	AgentExternalID       string
-	AgentVersion          int
-	AgentSnapshot         json.RawMessage
-	DeploymentUUID        *string
-	DeploymentID          *string
-	Title                 *string
-	Metadata              json.RawMessage
-	VaultIDs              []string
-	Status                string
-	Budget                json.RawMessage
-	BudgetReachedAt       *time.Time
-	BudgetRemovedAt       *time.Time
-	Usage                 json.RawMessage
-	Stats                 json.RawMessage
-	Activity              SessionActivityState
-	RuntimeRunningSince   *time.Time
-	OutcomeEvaluations    json.RawMessage
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
-	ArchivedAt            *time.Time
-	DeletedAt             *time.Time
+	RuntimeUserUUID       string               `json:"runtime_user_uuid"`
+	ExecutionRuntime      string               `json:"execution_runtime"`
+	EnvironmentUUID       string               `json:"environment_uuid"`
+	EnvironmentExternalID string               `json:"environment_external_id"`
+	AgentUUID             string               `json:"agent_uuid"`
+	AgentExternalID       string               `json:"agent_external_id"`
+	AgentVersion          int                  `json:"agent_version"`
+	AgentSnapshot         json.RawMessage      `json:"agent_snapshot"`
+	DeploymentUUID        *string              `json:"deployment_uuid"`
+	DeploymentID          *string              `json:"deployment_id"`
+	Title                 *string              `json:"title"`
+	Metadata              json.RawMessage      `json:"metadata"`
+	VaultIDs              []string             `json:"vault_ids"`
+	Status                string               `json:"status"`
+	Budget                json.RawMessage      `json:"budget"`
+	BudgetReachedAt       *time.Time           `json:"budget_reached_at"`
+	BudgetRemovedAt       *time.Time           `json:"budget_removed_at"`
+	Usage                 json.RawMessage      `json:"usage"`
+	Stats                 json.RawMessage      `json:"stats"`
+	Activity              SessionActivityState `json:"activity"`
+	RuntimeRunningSince   *time.Time           `json:"runtime_running_since"`
+	OutcomeEvaluations    json.RawMessage      `json:"outcome_evaluations"`
+	CreatedAt             time.Time            `json:"created_at"`
+	UpdatedAt             time.Time            `json:"updated_at"`
+	ArchivedAt            *time.Time           `json:"archived_at"`
+	DeletedAt             *time.Time           `json:"deleted_at"`
 }
 
 type SessionThread struct {

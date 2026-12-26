@@ -29,11 +29,12 @@ const (
 )
 
 type HarnessTask struct {
-	Ref       HarnessTurnRef
-	UUID      string
-	ToolUUID  string
-	Kind      string
-	InputUUID string
+	WakePending bool
+	Ref         HarnessTurnRef
+	UUID        string
+	ToolUUID    string
+	Kind        string
+	InputUUID   string
 }
 
 func (t HarnessTask) SameIdentity(other HarnessTask) bool {
@@ -127,7 +128,7 @@ func (r harnessToolRow) isAsyncExecute() bool {
 }
 
 func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
-	task := HarnessTask{Ref: r.reference(scope), Kind: r.TaskKind}
+	task := HarnessTask{Ref: r.reference(scope), Kind: r.TaskKind, WakePending: r.WakePending}
 	if r.TaskUUID != nil {
 		task.UUID = *r.TaskUUID
 	}

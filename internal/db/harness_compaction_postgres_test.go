@@ -182,7 +182,7 @@ func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
 		t.Fatalf("turn state after continuation = %q, %v", state, err)
 	}
 	postHistory, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
-	if err != nil || cutoff == nil || *cutoff != 3 || len(postHistory) != 3 {
+	if err != nil || cutoff == nil || *cutoff != 4 || len(postHistory) != 3 {
 		t.Fatalf("post-continuation history = %#v cutoff=%v err=%v", postHistory, cutoff, err)
 	}
 	contUser, ok := postHistory[1].(harness.UserMessage)

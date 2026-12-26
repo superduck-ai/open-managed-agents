@@ -410,6 +410,14 @@ func modelMessagePayload(request *ModelRequest, message ModelRequestMessage, pro
 	}{ModelRequestMessage: message, OwnerThreadID: request.ThreadID, StartID: request.StartID, ProcessedAt: processedAt})
 }
 
+func (s *Service) FailHarnessStep(ctx context.Context, claim db.HarnessTurnClaim) error {
+	sink, ok := s.sink.(harnessModelEventSink)
+	if !ok {
+		return db.ErrInvalidState
+	}
+	return sink.PublishHarnessModelEvents(ctx, claim.CodeSession, claim.Lease, db.HarnessModelStepFailure, nil, &db.HarnessModelCompletion{ErrorType: "api_error"})
+}
+
 func (s *Service) RejectHarnessStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error {
 	sink, ok := s.sink.(harnessModelEventSink)
 	if !ok {
@@ -638,7 +646,7 @@ func validateHarnessRequestHeader(record *harness.MessageWithID) error {
 
 func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 	for _, entry := range messages {
-		if err := validateHarnessInjectedMessage(entry); err != nil {
+		if err := ValidateHarnessInjectedMessage(entry); err != nil {
 			return err
 		}
 	}
@@ -658,7 +666,14 @@ func validateHarnessContinueMessages(messages []harness.MessageWithID) error {
 	return nil
 }
 
-func validateHarnessInjectedMessage(entry harness.MessageWithID) error {
+func ValidateHarnessInjectedMessage(entry harness.MessageWithID) error {
+	if err := validateHarnessInjection(entry); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidHarnessInjection, err)
+	}
+	return nil
+}
+
+func validateHarnessInjection(entry harness.MessageWithID) error {
 	if entry.ID == "" {
 		return fmt.Errorf("%w: injected message requires an id", ErrProtocol)
 	}
@@ -689,6 +704,8 @@ func validateHarnessInjectedMessage(entry harness.MessageWithID) error {
 			return fmt.Errorf("%w: invalid injected time context metadata", ErrProtocol)
 		}
 		return validateHarnessContextSections(user.Source.Sections, "time context")
+	case harness.MessageSourceRepeatGuard:
+		return validateRepeatNotice(user.Source)
 	case harness.MessageSourceRuntimeContext:
 		if user.Source.Form != "snapshot" || (len(user.Source.Sections) == 0 && !user.Source.Update) {
 			return fmt.Errorf("%w: invalid injected runtime context metadata", ErrProtocol)
@@ -696,6 +713,13 @@ func validateHarnessInjectedMessage(entry harness.MessageWithID) error {
 		return validateHarnessContextSections(user.Source.Sections, "runtime context")
 	default:
 		return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
+	}
+	return nil
+}
+
+func validateRepeatNotice(source *harness.UserMessageSource) error {
+	if source.Form != harness.ContextFormNotice || source.Name == "" || source.RepeatLevel > harness.RepeatSummarize || source.Update || len(source.Sections) != 0 {
+		return fmt.Errorf("%w: invalid repeat guard notice metadata", ErrProtocol)
 	}
 	return nil
 }

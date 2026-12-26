@@ -39,6 +39,7 @@ import { ArrowUp, Loader2, Search, Timer, X } from 'lucide-react';
 import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { SessionDetailDeltaFramesContext } from './sessionDetailData';
 import { formatSessionDuration, sessionEventThreadId } from './sessionDetailModel';
+import { useRunningToolElapsedMs } from './useRunningToolElapsedMs';
 import { ApprovalChip, OutcomeStatusChip, SynchronizedShimmerText } from './sessionTimeline';
 import {
   compactSessionEventId,
@@ -46,6 +47,7 @@ import {
   sessionEventDebugJson,
   sessionEventErrorMessage,
   sessionEventIsThinking,
+  sessionEventProcessedTimestamp,
   sessionEventStructuredContentText,
   sessionEventTranscriptText,
   sessionEventType,
@@ -609,21 +611,27 @@ export function BatchDetailPanel({ entry }: { entry: ToolBatchEntry }) {
       <dl className="space-y-2">
         <PropertyRow label={msg('managedAgents.sessions.trace.tool', 'Tool')} value={summary} />
       </dl>
-      {entry.calls.map((call, index) => (
-        <CallSection
-          key={call.id}
-          title={`${index + 1}. ${call.inputPreview || call.name}`}
-          lifecycle={call.lifecycle}
-          executionMs={call.executionMs}
-        >
-          <ToolUseJsonSection
-            title={msg('managedAgents.sessions.trace.toolUse', 'Tool use')}
-            value={sessionToolUseInput(call.event)}
-          />
-          {call.confirmationEvent ? <ToolConfirmationSection event={call.confirmationEvent} /> : null}
-          {call.resultEvent ? <ToolResultSection event={call.resultEvent} lifecycle={call.lifecycle} /> : null}
-        </CallSection>
-      ))}
+      {entry.calls.map((call, index) => {
+        const startedAtMs = call.confirmationEvent
+          ? sessionEventProcessedTimestamp(call.confirmationEvent) || call.processedAtMs || call.createdAtMs
+          : call.processedAtMs || call.createdAtMs;
+        return (
+          <CallSection
+            key={call.id}
+            title={`${index + 1}. ${call.inputPreview || call.name}`}
+            lifecycle={call.lifecycle}
+            executionMs={call.executionMs}
+            startedAtMs={startedAtMs}
+          >
+            <ToolUseJsonSection
+              title={msg('managedAgents.sessions.trace.toolUse', 'Tool use')}
+              value={sessionToolUseInput(call.event)}
+            />
+            {call.confirmationEvent ? <ToolConfirmationSection event={call.confirmationEvent} /> : null}
+            {call.resultEvent ? <ToolResultSection event={call.resultEvent} lifecycle={call.lifecycle} /> : null}
+          </CallSection>
+        );
+      })}
     </div>
   );
 }
@@ -733,9 +741,23 @@ export function ThinkingEventDetail({ entry }: { entry: DisplayEventEntry }) {
 
 export function ToolCallDetailContent({ entry }: { entry: ToolCallEntry }) {
   const { msg } = useI18n();
+  const formatters = useFormatters();
+  const running = entry.lifecycle === 'running';
+  const startedAtMs = entry.confirmationEvent
+    ? sessionEventProcessedTimestamp(entry.confirmationEvent) || entry.processedAtMs || entry.createdAtMs
+    : entry.processedAtMs || entry.createdAtMs;
+  const liveElapsedMs = useRunningToolElapsedMs(startedAtMs, running);
   return (
     <div className="space-y-6 px-5 py-4">
-      <ApprovalChip lifecycle={entry.lifecycle} />
+      <div className="flex flex-wrap items-center gap-2">
+        <ApprovalChip lifecycle={entry.lifecycle} />
+        {running && liveElapsedMs !== undefined ? (
+          <span className="inline-flex items-center gap-1 font-mono text-xs tabular-nums text-muted-foreground">
+            <Timer className="size-3.5" aria-hidden />
+            {formatSessionDuration(liveElapsedMs, formatters, msg)}
+          </span>
+        ) : null}
+      </div>
       <ToolUseJsonSection
         title={msg('managedAgents.sessions.trace.toolUse', 'Tool use')}
         value={sessionToolUseInput(entry.event)}
@@ -785,25 +807,30 @@ export function CallSection({
   title,
   lifecycle,
   executionMs,
+  startedAtMs,
   children,
 }: {
   title: string;
   lifecycle?: ToolLifecycle;
   executionMs?: number;
+  startedAtMs?: number;
   children: ReactNode;
 }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
+  const running = lifecycle === 'running';
+  const liveDurationMs = useRunningToolElapsedMs(startedAtMs, running);
+  const displayedMs = running ? liveDurationMs : executionMs;
   return (
     <section className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <SectionHeader title={title} />
         <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
           <ApprovalChip lifecycle={lifecycle} />
-          {executionMs !== undefined ? (
-            <span className="inline-flex items-center gap-1 font-mono">
+          {displayedMs !== undefined ? (
+            <span className="inline-flex items-center gap-1 font-mono tabular-nums">
               <Timer className="size-3.5" aria-hidden />
-              {formatSessionDuration(executionMs, formatters, msg)}
+              {formatSessionDuration(displayedMs, formatters, msg)}
             </span>
           ) : null}
         </div>

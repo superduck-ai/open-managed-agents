@@ -471,6 +471,7 @@ func (w *Worker) handleInStepCompacted(ctx context.Context, exec *stepExecution,
 		return false
 	}
 	exec.historySeqs.advanceCompaction(event.OriginalEnd, event.Result.CompactionID)
+	exec.compactedInStep = true
 	exec.resetImageOffload(event.ThreadID)
 	exec.resetToolPrune(event.ThreadID)
 	if exec.compaction != nil && exec.compaction.tokenMeter != nil {

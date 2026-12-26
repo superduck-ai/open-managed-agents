@@ -222,6 +222,7 @@
                 resume_input_uuid = CAST(#{params.InputUUID} AS text),
                 resume_input_kind = #{params.ResumeKind},
                 llm_retry = NULL,
+                attempts = 0,
                 step_number = hts.step_number + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END
             WHERE hts.session_uuid = #{params.Ref.SessionUUID} AND hts.thread_uuid = #{params.Ref.ThreadUUID}
               AND hts.execution_input_uuid = #{params.Ref.UUID}
@@ -592,6 +593,45 @@
           AND (w.fallback_at IS NULL OR w.fallback_at &lt;= NOW())
     </update>
 
+    <select id="RepairPendingWakes" result="scalar" resultType="int64">
+        WITH candidates AS MATERIALIZED (
+            SELECT t.session_uuid, t.thread_uuid, t.execution_input_uuid, t.recovery_check_at IS NOT NULL AS due
+            FROM harness_thread_state t
+            JOIN sessions s ON s.uuid = t.session_uuid
+            WHERE t.execution_state = 'pending' AND t.execution_input_uuid IS NOT NULL
+              AND (t.recovery_check_at IS NULL OR t.recovery_check_at &lt;= NOW())
+              AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
+              AND NOT EXISTS (
+                  SELECT 1 FROM harness_thread_leases l
+                  WHERE l.session_uuid = t.session_uuid AND l.thread_uuid = t.thread_uuid
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM harness_thread_wakes w
+                  WHERE w.session_uuid = t.session_uuid AND w.thread_uuid = t.thread_uuid
+              )
+              AND (t.llm_retry->>'next_dispatch_at' IS NULL OR CAST(t.llm_retry->>'next_dispatch_at' AS timestamptz) &lt;= NOW())
+            ORDER BY t.recovery_check_at NULLS FIRST, t.session_uuid, t.thread_uuid
+            LIMIT #{limit}
+            FOR UPDATE OF t SKIP LOCKED
+        ), repaired AS (
+            UPDATE harness_thread_state t
+            SET recovery_check_at = CASE WHEN c.due THEN NOW() + interval '1 minute' ELSE NOW() + interval '10 seconds' END,
+                resume_input_uuid = CASE WHEN c.due THEN CAST(gen_random_uuid() AS text) ELSE t.resume_input_uuid END,
+                resume_input_kind = CASE WHEN c.due THEN 'turn_recovery' ELSE t.resume_input_kind END
+            FROM candidates c
+            WHERE t.session_uuid = c.session_uuid AND t.thread_uuid = c.thread_uuid
+              AND t.execution_input_uuid = c.execution_input_uuid AND t.execution_state = 'pending'
+            RETURNING t.session_uuid, t.thread_uuid, t.execution_input_uuid, t.resume_input_uuid, t.resume_input_kind, c.due
+        ), queued AS (
+            INSERT INTO harness_thread_wakes (session_uuid, thread_uuid, turn_uuid, input_uuid, input_kind, fallback_at)
+            SELECT session_uuid, thread_uuid, execution_input_uuid, resume_input_uuid, resume_input_kind, NOW()
+            FROM repaired WHERE due
+            ON CONFLICT (session_uuid, thread_uuid) DO NOTHING
+            RETURNING thread_uuid
+        )
+        SELECT COUNT(*) FROM queued
+    </select>
+
     <select id="ListExpiredRunningTurns" resultType="harnessExpiredRunningRow">
         SELECT s.workspace_uuid, l.session_uuid, l.thread_uuid, l.turn_uuid
         FROM harness_thread_leases l
@@ -822,6 +862,7 @@
             ON CONFLICT (session_uuid, thread_uuid) DO UPDATE SET
                 execution_input_uuid = EXCLUDED.execution_input_uuid,
                 execution_state = 'running',
+                recovery_check_at = NULL,
                 worker_epoch = hts.worker_epoch + 1,
                 attempts = 1,
                 turn_number = hts.turn_number + 1,
@@ -950,6 +991,7 @@
             UPDATE harness_thread_state hts
             SET worker_epoch = hts.worker_epoch + 1,
                 execution_state = 'running',
+                recovery_check_at = NULL,
                 model_started_at = NULL,
                 attempts = hts.attempts + 1
             WHERE hts.session_uuid = #{params.Ref.SessionUUID}
@@ -1105,6 +1147,9 @@
         WITH updated AS (
             UPDATE harness_thread_state hts
             SET execution_state = 'pending',
+                <if test="handoff">
+                    attempts = GREATEST(0, hts.attempts - 1),
+                </if>
                 resume_input_uuid = CAST(gen_random_uuid() AS text),
                 resume_input_kind = 'turn_recovery'
             WHERE <include refid="scopedLease"/>
@@ -1210,6 +1255,7 @@
             SET execution_state = 'pending',
                 resume_input_uuid = CAST(gen_random_uuid() AS text),
                 resume_input_kind = 'turn_recovery',
+                attempts = GREATEST(0, hts.attempts - 1),
                 llm_retry = CAST(#{params.RetryJSON} AS jsonb)
             WHERE <include refid="paramsLease"/>
             RETURNING hts.session_uuid, hts.thread_uuid, hts.execution_input_uuid, hts.resume_input_uuid, hts.resume_input_kind
@@ -1238,7 +1284,7 @@
     <select id="Finish" result="scalar" resultType="int64">
         WITH updated AS (
             UPDATE harness_thread_state hts
-            SET <if test="params.Lease.DirectDelivery &amp;&amp; params.State == 'pending'">
+            SET <if test="params.State == 'pending'">
                     resume_input_uuid = CAST(gen_random_uuid() AS text),
                     resume_input_kind = 'turn_recovery',
                 </if>
@@ -1256,14 +1302,14 @@
                 </choose>
                 execution_state = #{params.State}
             WHERE <include refid="paramsLease"/>
-              AND (#{params.Rejected} OR hts.model_started_at IS NOT NULL)
+              AND (#{params.AllowUnstarted} OR hts.model_started_at IS NOT NULL)
             RETURNING hts.session_uuid, hts.thread_uuid, hts.execution_input_uuid, hts.resume_input_uuid, hts.resume_input_kind
         ), deleted_lease AS (
             DELETE FROM harness_thread_leases l
             USING updated u
             WHERE l.session_uuid = u.session_uuid AND l.thread_uuid = u.thread_uuid
         ), <choose>
-            <when test="params.Lease.DirectDelivery &amp;&amp; params.State == 'pending'">
+            <when test="params.State == 'pending'">
                 upserted_wake AS (
                     INSERT INTO harness_thread_wakes (session_uuid, thread_uuid, turn_uuid, input_uuid, input_kind, next_dispatch_at, fallback_at)
                     SELECT u.session_uuid, u.thread_uuid, u.execution_input_uuid, u.resume_input_uuid, u.resume_input_kind, NULL, NOW() + interval '2 seconds'
@@ -1297,7 +1343,7 @@
                 continuation_state = CASE WHEN hts.continuation_state IS NULL THEN NULL ELSE NULLIF(hts.continuation_state - 'continue_messages', CAST('{}' AS jsonb)) END,
                 execution_state = #{params.State}
             WHERE <include refid="paramsLease"/>
-              AND (#{params.Rejected} OR hts.model_started_at IS NOT NULL)
+              AND (#{params.AllowUnstarted} OR hts.model_started_at IS NOT NULL)
             RETURNING hts.session_uuid, hts.thread_uuid, hts.execution_input_uuid
         ), deleted_lease AS (
             DELETE FROM harness_thread_leases l

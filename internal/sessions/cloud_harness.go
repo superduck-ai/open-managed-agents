@@ -141,7 +141,7 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		committed.NeedsBudgetCheck = &needsBudgetCheck
 	} else if phase == db.HarnessModelThinking && completion != nil && completion.StepSummary != nil {
 		committed = completion
-	} else if (phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError || phase == db.HarnessModelRejected) && completion != nil {
+	} else if phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError || phase == db.HarnessModelStepFailure || phase == db.HarnessModelRejected {
 		committed = completion
 	}
 	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)

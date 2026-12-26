@@ -374,6 +374,33 @@ NATS Work）、`lazy_mcp`（首次工具调用触发沙箱创建）、`prewarm`�
 `budget_reached` 是会话预算已达上限的预期拒绝（HTTP 402），与 `begin_model_request` 的 DB 故障分开统计。
 上游未返回状态（代理前失败或传输错误）时不设置 `http.response.status_code`，不再记录伪状态码 `0`。
 
+#### CloudHarness Prompt Cache
+
+将 [Prompt Cache Overview](../../../deploy/openobserve-prompt-cache-overview.json) 和 [Session Prompt Cache Diagnostics](../../../deploy/openobserve-prompt-cache-session.json) 导入同一 OpenObserve 组织的 `default` 文件夹，保留看板和标签页名称。两份看板均使用内部 `oma_server` traces 流，独立于公开的 `oma_agent_spans`。本地环境使用该环境 OpenObserve 的实际端口、组织和 ingestion 凭证，变更配置后重启 Harness Worker。可在仓库根目录使用 `ruby -ryaml -e 'puts YAML.load_file(".run/generated/config.yaml").dig("observability","openobserve","base_url")'` 查询本地地址。
+
+总览默认用星号匹配所有模型、环境和版本。在会话排行或压缩结果中点击会话并选择「打开会话诊断」，时间范围及会话 ID 随之传递。诊断卡片统计整个筛选窗口，时间线按 UTC 展示最早 500 条。总览中的检查点后命中率只纳入同会话同线程中紧接压缩且带检查点的主请求，窗口须覆盖两次调用。结合压缩结果表的停止原因、输出和后续检查点判读，`max_tokens` 仅表示达到上游输出上限。节省金额使用缓存读取量乘用户填入的每百万 Token 价差，适用于同一费率且不含写入费用，不能当作实际账单。
+
+验收时在模型请求完成并等到 OTLP 导出后，对照上游 usage、会话 `span.model_request_end` 和诊断时间线逐条检查阶段、输入、缓存读和输出。总览基于逐次请求计算，避免把累计指标的重复采样相加。使用新建的专用模型别名核对指标时，可对每条累计序列取最后值再汇总，常驻模型应按窗口取增量并处理实例重启。OpenObserve 的 trace 资源字段使用 `service_service_version` 和 `service_service_instance_id`，指标字段使用 `service_version` 和 `service_instance_id`。
+
+使用第 7 节的服务端 `telemetry.enabled` 和 OTLP 配置。逐请求诊断需要 `telemetry.traces.enabled`，汇总需要 `telemetry.metrics.enabled`。只开启 `observability.enabled` 不会导出这些数据。当 span 不记录且两个计数器均未启用时跳过指纹计算。
+
+CloudHarness 的 DirectExecutor 在模型请求组装完成后只读分析即将发送的 JSON，在响应结束时将本地前缀比较与上游 usage 关联。仅覆盖带会话和线程身份、进入上游发送阶段的请求。内部 `chat <model>` span 使用 `oma.prompt_cache.` 前缀，下表省略该前缀。
+
+| 字段 | 排查用途 |
+| --- | --- |
+| `phase`、`thread_uuid`、`turn_uuid`、`attempt_uuid`、`previous_attempt_uuid` | 按 `oma.session.id` 和线程定位，再分别查看主任务 `main` 和压缩 `compaction`。启用 token ledger 时可按 attempt 关联上一次可比较的成功请求 |
+| `checkpoint`、`transcript_hint`、`visible_references` | 主任务投影时是否存在压缩检查点、是否注入归档检索提示、是否追加可见引用提醒。为 true 只表示存在，不能据此判定提示发生变化 |
+| `change` | 按模型及后端 `model`、`prompt_cache_key` 对应的 `cache_key`、工具 `tools`、系统提示 `system`、消息内容 `message` 的顺序报告首个不同项。消息尾部增加为 `append`，尾部删除为 `truncate`，仅原始消息表示变化为 `metadata`，全部比较项相同为 `same` |
+| `messages`、`previous_messages`、`shared_messages`、`wire_shared_messages` | 当前和上次消息数、忽略消息及第一层内容块的 `cache_control` 后连续相同的消息数、原始 JSON 连续相同的消息数。前置比较项改变时两个共同前缀计数为 0。工具参数内的同名字段仍参与比较 |
+| `first_changed_index`、`previous_role`、`current_role` | 仅 `message` 时给出从 0 开始的首条差异位置和前后角色。未知角色统一为 `other` |
+| `read`、`total_input_tokens`、`hit_ratio` | 上游明确报告读取量大于 0 为 `hit`，明确为 0 为 `miss`。缺少输入或读取量、总量为 0 或数值无效时为 `unknown`，省略总量和比率。总量等于未缓存输入、缓存读取和已报告的缓存写入之和，命中率等于缓存读取量除以总量 |
+
+两个 Int64Counter 共用 `gen_ai.request.model`、`oma.prompt_cache.phase` 和 `oma.prompt_cache.success`（2xx 且无观测错误）。`oma.prompt_cache.requests` 按 `oma.prompt_cache.change`、`oma.prompt_cache.read` 统计次数。`oma.prompt_cache.input_tokens` 只纳入可计算命中率的请求，按 `gen_ai.token.type` 分为 `input`、`cache_read`、`cache_creation`。按同一时间窗、模型、阶段和成功状态，取 `cache_read` 增量除以三类增量之和计算加权命中率。结合 `unknown` 请求占比判断数据覆盖面。
+
+排查时先按时间找出 `gen_ai.usage.input_tokens` 上升的请求，沿 `previous_attempt_uuid` 检查前缀。如果 `change=append` 且 `wire_shared_messages < shared_messages`，检查缓存标记移动或 JSON 表示变化。如果 `change=message`，结合差异位置和检查点标志区分历史重写与普通追加。Chat Completions 的 system 消息参与消息序列比较。比较只覆盖列出的字段，无法还原供应商的分词、路由、过期和实际缓存边界。
+
+每个执行器在内存按组织、工作区、会话、线程和阶段保留最多 256 组成功快照，按最近更新淘汰。失败或较早开始且晚返回的请求不会覆盖更新的成功快照。首次请求、切换进程、淘汰或没有更早基线时为 `no_baseline`。超过 4 MiB 或 2048 条消息标为 `oversize`，无法提取消息时标为 `unavailable`，两者仍记录 usage 且不更新快照。快照只保留进程内随机种子的指纹、角色枚举及关联元数据。正文、缓存键和指纹不进入新增的遥测字段，标识符不作为指标标签。
+
 ### 6.5 后台任务（P5）
 
 | 名称 | 类型 | 分桶 | 属性与取值 |

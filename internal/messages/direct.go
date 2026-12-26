@@ -39,6 +39,7 @@ type DirectScope struct {
 }
 
 type DirectExecutor struct {
+	prompts     *promptHistory
 	ledger      TokenLedger
 	calculator  *billing.Calculator
 	fileObjects storage.ObjectStore
@@ -51,6 +52,7 @@ type DirectExecutor struct {
 
 func NewDirectExecutor(database *db.DB, secretService *secrets.Service, logger *slog.Logger) *DirectExecutor {
 	return &DirectExecutor{
+		prompts:  newPromptHistory(),
 		database: database,
 		secrets:  secretService,
 		client:   llmproviders.NewHTTPClient(0),
@@ -190,6 +192,7 @@ func (t *directRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		telemetryCall.end()
 		return nil, err
 	}
+	t.observePrompt(telemetryCall, body, backend, upstream.QualifiedModelID, attempt)
 	return t.sendUpstream(ctx, upstreamReq, backend, attempt, modelReq, telemetryCall)
 }
 

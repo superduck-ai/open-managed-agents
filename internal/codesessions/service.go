@@ -19,6 +19,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesstranscript"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -38,6 +39,7 @@ type HarnessMaintenanceLeader interface {
 }
 
 type Service struct {
+	transcripts                 *harnesstranscript.View
 	toolCallNotifications       *nats.Conn
 	skillReader                 SessionSkillReader
 	sandboxProvisioner          SandboxProvisioner

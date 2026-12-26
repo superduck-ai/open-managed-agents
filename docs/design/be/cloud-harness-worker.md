@@ -44,12 +44,12 @@ Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目�
   - `StepPipeline.PrepareStep` 统一执行 `AssemblePrompt -> RunPreStep -> EnforceInvariants`（`PreStepMiddleware` 按 `(priority, seq)` 形成 waterfall，可改写提示词/历史、通过 `PreStepRequest.RefreshContexts` 刷新上下文、返回 `InjectedMessages`，或以 `Reject: true` 短路返回包装 `ErrStepRejected` 的 `*StepRejectedError`；在 `oma-harness-worker` 中由 `settle` 执行 `HarnessModelRejected`，仅在结算成功后 `DoubleAck`，不发起模型请求，根线程收敛为 `completed`/`end_turn`。子线程将拒绝写成父批次中的失败结果，由最后一个完成的任务推进父回合，详见[子代理与异步工具重放](cloud-harness-trace-conformance.md#p3-子代理与异步工具重放)）。根线程和子线程共用的 `Finish` 仅对 `HarnessModelRejected` 允许缺少 `model_started_at`，仍校验会话、线程、回合、运行状态、epoch 和租约有效期。若拒绝结算返回 `ErrWorkerEpochMismatch`，旧 Worker 不得推断回合已中断，不发送 Ack 或 Nak，保留新持有者的投递或等待 AckWait 重投。
   - `StepPipeline.ExecuteModel` 统一执行模型尝试、失败时的 `ModelErrorMiddleware`（决定 `ModelErrorPropagate` 或携带改写后历史/提示词的 `ModelErrorRetry`，外层熔断默认上限 `DefaultMaxModelErrorRetries = 16`，由各恢复扩展独立管理自身重试预算）与成功后的 `PostModelMiddleware`；每次步内重试前依次执行 `RefreshPromptContexts -> RunRetryContext -> EnforceInvariants -> InjectedMessages 去重与合并 -> ProjectHistory`，确保溢出压缩或错误恢复改写历史后自动补录被裁掉的 `runtime-context` / `time-context` 快照并重跑历史投影（且不重复执行 `PreStepMiddleware`）。
   - `StepPipeline.RunModelStep` 与纯函数 `ComputeModelTransition` 作为唯一单步模型编排真源，统一串联 `PrepareStep -> InjectedMessages 去重 -> ProjectHistory -> OnModelStart -> ExecuteModel -> ComputeModelTransition -> Commit -> CheckTurnStopping`；已移除仅用于内存单测的 `AgentSystem` / `MemoryInputQueue` / `DeferQueue` 驱动壳，由分布式 `oma-harness-worker`（`runModelStep`）按步构造 `stepExecution`（通过显式 `stepParams` 与 `stepHistorySeqs` 绑定 `session`/`claim`/`model`/持久化 store 与序列边界，不再通过 `context.WithValue` 传递或共享跨步可变压缩状态）直接驱动；`ext/llm/fantasy.FantasyModel.CompletePrompt` 实现 `PromptModel` 接口，直接消费每步及重试后的 `AssembledPrompt`。
-- **通用内置扩展（Capability Seam 注入，位于 `internal/cloudharness/ext/*`）**：`ext/systemprompt` 对齐 DeepSeek Harness `dsh-system-prompt` 的高收益云端能力（中心化稀疏槽位常量 `OrderPlatform`/`OrderEnvironment`/`OrderPolicy`/`OrderToolGuidance`/`OrderAgentInstructions`/`OrderSessionContext` 等、工具排序配置 `DefaultSandboxToolOrder` 与 `<unlisted-tools>`、可选 `PersonaPrefix`/`PersonaSuffix` 与 `IncludeRuntimeContext` 抑制、opt-in 严格 `{{name}}` 变量插值，以及基于 `MessageSourceRuntimeContext` + 压缩边界无状态去重的持久化 runtime-context 快照）；`ext/promptctx` 提供 `NewBasePromptExtension`、`NewTimeContextExtension`、`NewPreStepInjectorExtension` 与 `NewHistoryProjectorExtension`；`ext/timecontext` 提供对齐 `oma-brain-dsh` 的 `New`、`NewOMAWrapper` 与 `NewOMAExtension`（内置 Go 标准库 `_ "time/tzdata"`，默认使用 `Asia/Shanghai`，在 `PreStepMiddleware` 中按 10 分钟刷新间隔生成带 `source.kind=time-context` / `form=snapshot` / `sampled_at_ms` / `sections` 的持久化时间快照，支持耗时计算及外层 `<system-reminder>` 边界包装，压缩任务不经 `PreStepMiddleware` 自动不注入）；`ext/tokenmeter` 提供对齐 DeepSeek Harness `dsh-token-meter` 的独立 token 计量扩展（保留 Go UTF-8 字节密度 + `ROLE_OVERHEAD`/`BLOCK_OVERHEAD` 启发式、规范请求信封摘要 `EnvelopeDigest`、Tools Schema 计价、按路由动态图片/文件定价 `RoutePricing` 与 `ErrImagePricingMismatch` 校验、以及基于最近一次成功请求真实用量的 **Provider Usage 锚点 + 带符号 Surface Delta** 计量，不引入单机日志全量重放或客户端投影）；`ext/compaction` 提供共享压缩契约（`ToolPairingCache`、`CheckpointMessage`、`HistoryPruner`、`SummaryErrorRecoverer`、`TokenMeter` / `ContextualTokenMeter`）与 OMA 默认兼容的 `NewAutoCompactionExtension`，并在三个独立子包中分别承载对齐 DeepSeek Harness 的插件 `ext/compaction/basic`（上下文溢出识别复用 `ext/llm`）、`ext/compaction/pruner` 与 `ext/compaction/imageoffload`（三者彼此零互相 import，由 `boundary_test.go` 静态守卫）；`ext/toolpolicy` 提供纯算法输出截断（`TruncateToolOutput`）与落盘预览格式化（`SpillStore` / `FormatSpilledText`）。`oma-harness-worker` 仅作为薄宿主适配层向这组通用扩展注入 OMA Provider（默认装配 `system-prompt`——注册 `DefaultSandboxToolOrder()` 并将 L0/L1/L3/L4 拆分为具名有序段 `oma:platform`/`oma:environment`/`oma:instructions`/`oma:session`、保持渲染结果逐字节兼容——以及 `oma-time-context`、`tool-skill`、`mcp-instructions`、`token-meter`、`compaction-image-offload`、`compaction-basic` 与 `llm-retry`——内置 `pruner` 与 `imageoffload` 摘要恢复并完全对齐 `dsh-compaction-basic` 的单轨自动压缩模型（`PostModelAutoCompact: false`，仅在 `PreStep` 步前压力检查与 `ModelError` 溢出恢复中同步执行压缩，并在表面替换后通过 `ResettableTokenMeter` 立即清零过期 `TokenAnchor`，消除回合末尾无效压缩及与 `TurnStoppingHook` 续跑的状态机互斥），并通过 `llm.Caller` 默认接入 `ext/llm/fantasy.Client`；同一次 `directModelRun` 内步内重试复用已开启的 `span.model_request_start`；媒体懒加载在图片预算校验与卸载通过后再按需从 S3/LRU 拉取）。调用方可通过 `Worker.WithCompactionConfig`、`Worker.WithLLMCaller`、`Worker.WithLLMRetryPolicy`、`Worker.WithLLMRetryInlineMaxDelay`、`Worker.WithStreamIdleTimeout`、`Worker.WithExtensions` 或 `Worker.WithStepPipeline` 静态配置或叠加扩展。
+- **通用内置扩展（Capability Seam 注入，位于 `internal/cloudharness/ext/*`）**：`ext/systemprompt` 对齐 DeepSeek Harness `dsh-system-prompt` 的高收益云端能力（中心化稀疏槽位常量 `OrderPlatform`/`OrderEnvironment`/`OrderPolicy`/`OrderToolGuidance`/`OrderAgentInstructions`/`OrderSessionContext` 等、工具排序配置 `DefaultSandboxToolOrder` 与 `<unlisted-tools>`、可选 `PersonaPrefix`/`PersonaSuffix` 与 `IncludeRuntimeContext` 抑制、opt-in 严格 `{{name}}` 变量插值，以及基于 `MessageSourceRuntimeContext` + 压缩边界无状态去重的持久化 runtime-context 快照）；`ext/promptctx` 提供 `NewBasePromptExtension`、`NewTimeContextExtension`、`NewPreStepInjectorExtension` 与 `NewHistoryProjectorExtension`；`ext/timecontext` 提供对齐 `oma-brain-dsh` 的 `New`、`NewOMAWrapper` 与 `NewOMAExtension`（内置 Go 标准库 `_ "time/tzdata"`，默认使用 `Asia/Shanghai`，在 `PreStepMiddleware` 中按 10 分钟刷新间隔生成带 `source.kind=time-context` / `form=snapshot` / `sampled_at_ms` / `sections` 的持久化时间快照，支持耗时计算及外层 `<system-reminder>` 边界包装，压缩任务不经 `PreStepMiddleware` 自动不注入）；`ext/tokenmeter` 提供对齐 DeepSeek Harness `dsh-token-meter` 的独立 token 计量扩展（保留 Go UTF-8 字节密度 + `ROLE_OVERHEAD`/`BLOCK_OVERHEAD` 启发式、规范请求信封摘要 `EnvelopeDigest`、Tools Schema 计价、按路由动态图片/文件定价 `RoutePricing` 与 `ErrImagePricingMismatch` 校验、以及基于最近一次成功请求真实用量的 **Provider Usage 锚点 + 带符号 Surface Delta** 计量，不引入单机日志全量重放或客户端投影）；`ext/compaction` 提供共享压缩契约（`ToolPairingCache`、`CheckpointMessage`、`HistoryPruner`、`SummaryErrorRecoverer`、`TokenMeter` / `ContextualTokenMeter`）与 OMA 默认兼容的 `NewAutoCompactionExtension`，并在三个独立子包中分别承载对齐 DeepSeek Harness 的插件 `ext/compaction/basic`（上下文溢出识别复用 `ext/llm`）、`ext/compaction/pruner` 与 `ext/compaction/imageoffload`（三者彼此零互相 import，由 `boundary_test.go` 静态守卫）；`ext/toolpolicy` 提供纯算法输出截断（`TruncateToolOutput`）与落盘预览格式化（`SpillStore` / `FormatSpilledText`）。`oma-harness-worker` 仅作为薄宿主适配层向这组通用扩展注入 OMA Provider（默认装配 `system-prompt`——注册 `DefaultSandboxToolOrder()` 并将 L0/L1/L3/L4 拆分为具名有序段 `oma:platform`/`oma:environment`/`oma:instructions`/`oma:session`、保持渲染结果逐字节兼容——以及 `oma-time-context`、`tool-skill`、`repeat-guard`、`mcp-instructions`、`token-meter`、`compaction-image-offload`、`compaction-basic` 与 `llm-retry`——内置 `pruner` 与 `imageoffload` 摘要恢复并完全对齐 `dsh-compaction-basic` 的单轨自动压缩模型（`PostModelAutoCompact: false`，仅在 `PreStep` 步前压力检查与 `ModelError` 溢出恢复中同步执行压缩，并在表面替换后通过 `ResettableTokenMeter` 立即清零过期 `TokenAnchor`，消除回合末尾无效压缩及与 `TurnStoppingHook` 续跑的状态机互斥），并通过 `llm.Caller` 默认接入 `ext/llm/fantasy.Client`；同一次 `directModelRun` 内步内重试复用已开启的 `span.model_request_start`；媒体懒加载在图片预算校验与卸载通过后再按需从 S3/LRU 拉取）。调用方可通过 `Worker.WithCompactionConfig`、`Worker.WithLLMCaller`、`Worker.WithLLMRetryPolicy`、`Worker.WithLLMRetryInlineMaxDelay`、`Worker.WithStreamIdleTimeout`、`Worker.WithExtensions` 或 `Worker.WithStepPipeline` 静态配置或叠加扩展。
 - **两级 LLM 重试与跨 Worker 重调度（`ext/llm` / `ext/llm/fantasy` / `ext/llm/retry`）**：`ext/llm` 提供对齐 DeepSeek Harness `dsh-llm` 的纯标准库模型契约（统一 provider-neutral `Failure`/`Code` 错误分类、上下文溢出/配额文本分类器、`Retry-After` 解析、`RetryPolicy` 解析与 `ResolveDelay`、`ComputePrefixDigest` 与 `Caller`/`CallRequest`/`StreamCallbacks`），独立子插件 `ext/llm/fantasy` 实现 `llm.Caller` 并收拢 Fantasy provider 构造、工具投影、错误归一化、流空闲超时看门狗与跨模型/签名回放隔离，独立子包 `ext/llm/retry` 对齐 `dsh-llm-retry` 在 `ModelErrorMiddleware`（优先级 300，位于 `imageoffload` 50 与 `compaction-basic` 200 之后）提供两级重试恢复：默认 `!req.Streamed` 保护 SSE 实时预览、`normal` 模式当服务端 `Retry-After > maxDelay` 时快速放弃交回下游（`always` 模式回退本地退避且提供 `OnDownstreamError` 告警回调）、为同一 `(provider, policyKey)` 连续退避链生成并复用稳定 `RetryID`、在 `ctx.Deadline()` 剩余时间不足本次等待时提前停止等待；并支持 `InlineMaxDelay`（`harnessworker` 默认 `DefaultLLMRetryInlineMaxDelay = 5s`）：无已观测费用或用量的短退避（`<= 5s`）先通过 `SaveState` 在原地退避前将 `(turn_uuid, task_uuid, step_number, retry_id, provider, policy_key, retry)` 写入 `harness_thread_state.execution.llm_retry` 并在同一租约内重试，长退避（`> 5s`）或已观测到供应商金额、非零 token 或缓存写入明细的可重试失败返回 `*llmretry.DeferredRetryError`，经 `HarnessModelDeferRetry` 原子落库 `execution.llm_retry`、重置 turn 状态为 `pending` 并释放租约，再由 `Worker.settle` 调用 NATS `message.NakWithDelay(delay)` 交由任意空闲 worker 在到期后从 `ClaimHarnessTurn.LLMRetry` 接续同一轮 `RetryID` 与剩余重试预算；新 turn、step/tool 推进或中断时自动清理 `execution.llm_retry` 且 `row.llmRetry(task)` 按 `(turn_uuid, task_uuid, step_number)` 校验防止跨步串扰；不可恢复错误或预算耗尽走 `HarnessModelTerminalError` 立即落库终态（不触发 3 次 NATS 重投放大）并顺序写入 `span.model_request_end -> session.error (retry_status=exhausted) -> session.usage -> session.status_idle (retries_exhausted)`。`Worker` 还提供 `WithLLMRetryPolicy` 与 `WithLLMRetryInlineMaxDelay` 等静态装配方法。独立压缩（`runCompactionStream`）与步内压缩（`summarizeCompactionRegion`）共用 `executeCompactionModelCall`，复用轻量 `llm-retry` 管线在未观测到用量/费用且 `delay <= InlineMaxDelay` 时执行原地短退避重试（每次重发前经 `CheckRetry` 复检预算与租约）；一旦已观测到用量/费用或退避超出 `InlineMaxDelay`，立即结算当前尝试且不写入 `execution.llm_retry`（独立压缩透传 `*llmretry.DeferredRetryError` 供外层按延迟重投，步内压缩解包为底层错误交回外层压缩引擎处理）。
 
 ```mermaid
 flowchart LR
-    A["AssemblePrompt (PromptSection + ToolGuidance + PromptContext)"] --> B["RunPreStep (compaction-basic -> time-context -> skills -> mcp-instructions -> custom)"]
+    A["AssemblePrompt (PromptSection + ToolGuidance + PromptContext)"] --> B["RunPreStep (compaction-basic -> repeat-guard -> time-context -> skills -> mcp-instructions -> custom)"]
     B -- "Reject" --> R["HarnessModelRejected"]
     R -- "提交成功" --> RA["DoubleAck"]
     R -- "租约失效" --> RL["保留现有投递，等待接管或重投"]
@@ -65,16 +65,39 @@ flowchart LR
     T -- "Pending == nil" --> S["CheckTurnStopping"]
 ```
 
+### 重复工具调用提醒
+
+Worker 默认注册 `ext/repeatguard`。它在 `PreStep` 优先级 20 读取工具裁剪和自动压缩之后的当前线程 History。只有最后一条是工具结果才检测，按调用 ID 配对完整的 assistant 批次，同一批次的相同调用计一次。用户输入和外部 Agent 消息划分轮次，运行时注入不划分轮次。
+
+工具名、参数、结果文本和失败标志全部相同才计数。参数原文不同时比较去除多余空白、重排对象键后的 JSON，保留数组顺序和数字精度。按同一调用的重复次数和最近 5 轮的工具结果变化选择提醒。
+
+| 级别 | 触发条件 | 提醒内容 |
+| --- | --- | --- |
+| L1 | 同一调用在本轮第 3 个批次或最近 5 轮中第 3 个不同轮次返回相同结果 | 尽量复用已有结果，允许合理轮询 |
+| L2 | 同一调用已有 L1 且本轮达到 5 个批次或最近 5 轮均有重复，或整体检测发现最近 10 个批次中至少 8 个没有新结果 | 列出重复工具，要求先用一句话说明选择和依据，再从新方向验证、询问缺失输入、给出结论或按规则转人工三类行动中选一 |
+| L3 | 本轮已经发出 L2 且最近 10 个批次均未产生新结果，或前两轮任一轮发出过 L3 且本轮最近 3 批连续没有新结果 | 要求立即纯文本回复，不再调用工具，说明阻塞原因、各项尝试得到的结论及所需的具体信息或决定 |
+
+整体窗口可跨轮，但本轮至少要有 3 个完整批次，复发时无需凑满 10 批。一个批次中每个调用都在最近 5 轮内更早的完整批次返回过相同结果，才视为没有新结果。对照范围包括 10 批窗口以前的保留历史。并行调用互不作为同批证据，含新结果或无法可靠比较的批次不会计入。最新批次必须全部为已知结果才触发整体提醒。相同结果不能证明业务没有进展，所以各级均只建议，不拦截或重试工具，不强制终止，不缓存结果，不替代写操作的幂等保护。
+
+每步至多注入一条 `repeat-guard/notice`。注入 ID 优先取最后一个输入的去重 ID 加前缀，缺失时使用工具调用 ID。用消息来源的调用 ID 和 `repeatLevel` 在 History 中恢复级别，缺失或为零的旧提醒按 L1 读取。同一轮的可见历史内只允许向更高级别升级。跨轮恢复历史证据和最近两轮的 L3 记录，复发提醒优先于单个调用的提醒。L1、L2 引用工具名，L3 使用固定文案。各级均不插入参数或结果。
+
+最多回看 128 条消息、64 个结果。单次参数上限 8 KiB，结果上限 64 KiB，候选对比较预算 256 KiB。跳过已知轮询工具、空文本、媒体、裁剪和外置结果。遇到压缩检查点或不完整批次停止回溯，只计保留的完整后缀。窗口淘汰或压缩后可能重新提醒，也可能漏检。无需新增会话状态、数据库字段或摘要协议。
+
+用 `go test ./internal/cloudharness/ext/repeatguard -bench . -benchmem` 检查检测规则和性能，Worker 默认装配由 `TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions` 校验。
+
+注入消息的来源与形式共同决定协议。`repeat-guard` 只接受带有工具调用 ID 的 `notice`，级别允许 0 至 3，不接受上下文区段或快照更新标记。`runtime-context` 保持原有快照约束。Worker 在准备初始请求以及追加重试上下文时调用 `codesessions.ValidateHarnessInjectedMessage`，提交阶段复用相同校验。非法注入通过 `ErrInvalidHarnessInjection` 单独识别，保留原有 `ErrProtocol` 错误链，其他协议错误不因此直接判为终态。
+
 ## 工具目录组合与跨进程异步工具调度（阶段 2）
 
 由于工具执行横跨 `oma-harness-worker`（同步/策略预检）、`oma-tool-worker`（异步派发与 MCP 执行）与 `oma-server`（沙箱结果结算），进程内同步工具管道已移除，`internal/cloudharness` 定位为无状态纯算法与单步模型管线内核：
 
 - **工具目录纯函数组装（`internal/cloudharness`）**：
+  - 模型出站请求须保留工具输入 Schema 的完整语义，包括顶层 `required`、`additionalProperties`、`$defs` 和嵌套 `$ref`。Messages 使用 `github.com/superduck-ai/fantasy` 的修复版，避免重建 Schema 时丢失约束。升级或移除 `go.mod` 中的替换前，运行 `go test ./internal/cloudharness/ext/llm/fantasy -run TestOutboundToolSchema -count=1`，在本地 HTTP 接收端核对 Messages、Chat Completions 和 Responses 三种请求。
   - 核心包保留 `ToolPool`（`sandbox`/`builtin`/`host`/`control`/`mcp`）、`ToolDefinition`、`ToolExecution`、`ToolRegistry`、`ToolStep`、`MergeToolDefinitions`、`OrderToolDefinitions` 与 `NewToolStep`。
   - `MergeToolDefinitions(layers ...[]ToolDefinition)` 统一校验定义（非空名、保留名 `<unlisted-tools>`、合法 JSON Schema 与池枚举），强制同层重名报错并允许后层覆盖前层；`NewToolStep` 按 `DefaultSandboxToolOrder()` + `<unlisted-tools>` 稳定排序（未列项按 `sandbox -> builtin -> host -> control -> mcp` 与名称排序），保证 KV Cache 前缀稳定。`ToolDefinition.Guidance` 随 `ToolStep` 可见性自动并入 `PromptAssembler`；`ext/llm/fantasy.ProjectToolStep` 仅向模型投影 `{Name, Description, InputSchema}`。
 - **OMA 宿主显式编排与 NATS 异步派发边界**：
   - `oma-harness-worker` 在 `composeToolStep` 中直接收集核心工具、执行工具（`HarnessExecutionToolDefinitions`）与按需 MCP 工具目录（无 MCP 配置时不触发查询/发现），经 `MergeToolDefinitions` + `NewToolStep` 冻结本步 `ToolStep`。
-  - `internal/codesessions` 直接以强类型函数处理策略判断（`harnessToolAsks` / `harnessPermissionAllowsExecution`）、同步工具分池路由（`completeHarnessTool` / `executeHarnessToolCompletion`：`ToolPoolControl` 路由 `skill` 与 `subagent` 委派、`ToolPoolHost` 路由 Web 工具、`ToolPoolSandbox` 路由沙箱结果结算）、协议结果归一化（`harness_tools.go` 的 `normalizeSandboxToolResult` 与 `harness_mcp_calls.go` 的 `normalizeMCPToolResult`）以及共享的 64 KiB 输出上限与落盘（`harness_tool_spill.go` 的 `applyHarnessToolOutputLimit`：超限时优先经 `FilestoreToolSpillStore` 落盘至 Session Filestore `/tool_results/` 并返回 ≤ 16 KiB 头尾预览与 `/mnt/user-data/tool_results/...` 路径提示，`Read` 工具、无沙箱读取能力的 MCP-only 线程或落盘失败自动降级为 64 KiB 硬截断；Control 池不经输出截断）。
+  - `internal/codesessions` 直接以强类型函数处理策略判断（`harnessToolAsks` / `harnessPermissionAllowsExecution`）、同步工具分池路由（`completeHarnessTool` / `executeHarnessToolCompletion`：`ToolPoolControl` 路由 `skill` 与 `subagent` 委派、`ToolPoolHost` 路由 Web 工具、`ToolPoolSandbox` 路由沙箱结果结算）、协议结果归一化（`harness_tools.go` 的 `normalizeSandboxToolResult` 对 Bash 剥离与 `structuredContent` 深度相等的冗余 JSON 摘要块并按需补齐 `[execution error: ...]`，兼容旧沙箱镜像且不重复注入 `stdout`；`harness_mcp_calls.go` 的 `normalizeMCPToolResult`）以及共享的 64 KiB 输出上限与落盘（`harness_tool_spill.go` 的 `applyHarnessToolOutputLimit`：超限时优先经 `FilestoreToolSpillStore` 落盘至 Session Filestore `/tool_results/` 并返回 ≤ 16 KiB 头尾预览与 `/mnt/user-data/tool_results/...` 路径提示，`Read` 工具、无沙箱读取能力的 MCP-only 线程或落盘失败自动降级为 64 KiB 硬截断；Control 池不经输出截断）。
   - PG 与 NATS JetStream 负责异步工具并发池/排他屏障、派发与回传结算（`OMA_HARNESS_TOOL_EXECUTE`、`OMA_HARNESS_TOOL_EVENTS`、PG Outbox `publishDispatchableHarnessToolExecutions`、`handleSandboxToolExecution` 与 `internal/mcpworker` 执行循环）。
 
 ```mermaid
@@ -99,6 +122,8 @@ flowchart LR
 
 - **可组合历史投影链（`HistoryProjector`）与图片 S3 懒加载**：在持久化历史送入模型请求前，按 `(priority, seq)` 依次执行无副作用投影（`StepPipeline.ProjectHistory` 自动浅拷贝历史切片，绝不原地修改持久化真相源）。`ext/promptctx.NewHistoryProjectorExtension` 与 `ext/compaction/imageoffload` 提供通用能力；`oma-harness-worker` 先完成 `compaction-image-offload` 投影与基于元数据的请求预算判定，再在发送前仅对保留且未卸载的图片执行 `resolveHistoryMedia` 懒加载（命中进程内 64 MiB 字节 LRU 或回源 S3），避免为已卸载图片产生任何对象存储读取。
 - **串行回合结束检查点（`TurnStoppingHook`）**：仅在模型自然结束（无待执行工具或挂起动作）时、**事务提交前**按 `(priority, seq)` **串行执行全部注册钩子**（无 `next()` 短路，“数据决定结果”——汇集所有钩子返回的 `ContinueMessages` 并带入 `ModelStepCommit`）。在 `oma-harness-worker` 中，`EndModelRequest` 在同一个 PG 事务内提交本次助手回复并将 `ContinueMessages` 原子推进为当前回合的下一个 `HarnessTurnContinueTask`（`task_kind = "turn_continue"`，递增 `step_number` 与 `turn_continuations`，上限 `HarnessMaxTurnContinuations = 8`，并保留粘性 `hit_max_tokens`），不提前发布 `session.status_idle`、不被后续排队用户输入插队，由 `Worker.settle` 直接衔接同投递续跑或崩溃后由 NATS 重投恢复（可选 `Worker.WithTurnContinuationHandler` 仍保留用于提交后观测或自定义回调）。
+- **完成前约束复查**。稳定平台提示要求在首次声明完成前，分别核验功能、路径、字面格式、数量及禁止项。已有证据充分时直接复用。提示不拼接用户内容，不增加每步动态消息，适用主任务和子任务。
+  - 默认 Worker 不根据用户关键词或工具成败自动追加复查。模型在正常执行过程中利用已有证据自行核验，工具失败仍如实出现在历史中。仅显式注册的 `TurnStoppingHook` 可以在此检查点返回续写消息，沿用原有持久化、上限与恢复机制。回归用例 `TestDefaultTurnStopDoesNotReviewToolResults` 和 `TestTurnStopUsesOnlyExplicitReview` 分别验证默认行为与扩展隔离。
 
 ```mermaid
 flowchart LR
@@ -129,6 +154,36 @@ Session API 在同一个事务中写入公开用户事件和内部 `harness_turn
 Claim 按 Session、最新 Code Session、线程执行状态的顺序加锁。Session 锁串行化同一会话的输入、终止和回合推进。Code Session 通过工作区和会话 UUID 定位，直接复用锁定行构造领取结果。仅线程队首可由 queued 转为 claimed。领取在同一事务内递增线程的 `worker_epoch`，写入 `harness_thread_leases` 并清理对应唤醒。读取历史水位时，只有根线程尚无记录才创建根节点并重新读取。子线程的层级由委派事务创建。
 
 排队、缺少 Code Session、租约占用和授予失败通过 `HarnessClaimConflict` 区分，保留 `errors.Is(err, ErrWorkerEpochMismatch)`。PG 租约剩余时长来自 `LockCurrentTurn`，仅用于诊断。恢复投递必须带上持久化的 `resume_input_uuid`，原队列消息迟到时不能顶替恢复消息。
+
+### 模型超时与恢复投递
+
+单次 Delivery 的 `-timeout` 默认 120 秒，限制领取新步骤、工具执行和连续调度。已领取的模型与压缩步骤保留 Worker 生命周期、控制取消和租约保护，可以跨过调度期限。到期后不再领取下一步。若已持久化不同输入标识的待调度 Wake，可确认旧消息，否则保留重投路径。
+
+Worker 对每次模型调用独立计时，从调用供应商开始，包含等待连接与响应头的时间。`-model-first-token-timeout` 默认 120 秒，首个有效输出后切换为 `-model-stream-idle-timeout`（默认 120 秒）。非空正文、推理、工具名和参数增量算进展，纯心跳和空增量不续期。`-model-request-timeout` 默认 600 秒，持续输出也不延长。以上三个参数均须为正。三类失败沿用 TIMEOUT 与现有恢复策略，错误原因分别标记 first token、stream idle 和 request total。
+
+一次投递可以顺序执行多个模型和工具步骤，原始消息携带的输入标识可能已过期。模型请求异常后若状态机决定继续尝试，直投与 JetStream 都在 Finish 事务中将当前步骤置为 pending、释放租约、分配新的 turn_recovery 标识并写入两秒后可调度的 Wake。任务 UUID 与步骤号不变。单独的延迟重试路径保留 next_dispatch_at，达到重试上限则按原规则结束。
+
+模型步骤的无进展恢复复用 `harness_thread_state.attempts`。首次领取算第 1 次，普通失败释放后重新领取继续计数。模型步骤仍为 running 且本次领取达到 `HarnessModelAttempts`（含首次共 3 次）时，不再释放重跑。超过上限的领取只处理失败结算，不再请求模型。工具结果推进到新模型步骤时计数归零，主动停机交接、正常退避、排空及预算暂停不消耗这份额度。工具调度和压缩任务遵循各自的重试策略。
+
+Worker 先核对数据库中的任务和状态，已推进的任务、已提交的终态与新 Wake 沿用原处理。非法注入或耗尽恢复额度走 `HarnessModelStepFailure`，持有有效租约时允许在模型未启动的情况下原子结算失败，闭合未提交的工具结果。只有结算成功才确认投递。普通 `HarnessModelTerminalError` 仍要求已经开始模型请求。该路径与策略拒绝的正常结束分开。回归覆盖 `TestInvalidInjectionFailsBeforeModelStart`、`TestRepeatGuardCommitContract`、`TestHarnessStepFailureRecoveryPostgres` 和 `TestHarnessLLMRetryPersistenceAndResetPostgres`。
+
+Worker 读取到同一任务已经提交新恢复标识和 Wake，或成功调用 ReleaseTurn 提交恢复时，确认旧消息，记录 harness recovery scheduled。任务已经推进时沿用下一步执行路径。无法确认恢复已持久化时保留重投路径。迟到的旧消息仍必须通过恢复标识、租约与 epoch 校验。
+
+Resume Outbox 的维护 Leader 每轮最多检查 64 个没有租约、没有 Wake 且已到退避时间的 pending 线程。迁移 00234 为这些候选线程提供部分索引。首次发现只写 recovery_check_at，给已发布但尚未领取的消息保留 10 秒。再次检查时仍满足条件才旋转恢复标识并写入 Wake，避免 JetStream 在一小时去重窗口内吞掉同 ID 的补发。行锁使用 SKIP LOCKED，领取时清空检查时间。同一未领取步骤后续修复间隔至少一分钟。中断、终态、等待工具或预算的线程不参与。
+
+```mermaid
+flowchart TD
+    A[模型超时] --> B{状态机允许重试}
+    B -->|是| C[同一事务写入 pending 和新 Wake 并释放租约]
+    B -->|否| D[结束回合]
+    C --> E[确认旧消息并等待恢复投递]
+    E --> F[领取当前步骤并递增 epoch]
+    G[发现无租约无 Wake 的 pending] --> H[等待 10 秒后重新检查]
+    H -->|仍未领取且退避已结束| I[新恢复标识和 Wake]
+    I --> F
+```
+
+隔离 PostgreSQL 测试使用 TestHarnessDeadlineRecoveryPostgres 注入已过期的上下文，TestHarnessModelTimeoutWakePostgres 验证工具后异常时同一步恢复，TestHarnessOrphanWakePostgres 模拟丢失 Wake、退避、重复领取与中断。测试直接推进检查时间，无需等待生产超时。
 
 Claim 提交后，Worker 才加载历史、准备工具、解析供应商并构造请求。准备期间不持有会话锁。此时工作进程退出仍可按未启动领取回收，不能提前写入模型启动标记。正常模型步骤的持久化边界如下。
 
@@ -185,7 +240,7 @@ Worker 在每个物理连接的 BeforeConnect 中独立包装拨号函数。只�
 
 提交结果未知时，若已经拿到本轮 running 的初始模型领取信息，使用脱离停机取消、受结算超时限制的上下文开启独立事务。先按原领取的锁顺序获取相同会话行锁，等待旧事务提交或回滚，再在下一条语句中按 PostgreSQL READ COMMITTED 的新快照执行条件 UPDATE。单独 UPDATE 可能在旧事务尚未提交时看不到新建的回合行，导致错误地认为无租约。要求同租户和活跃代码会话、会话与线程、输入回合、本次随机访问令牌的哈希、两个 epoch 和两个有效租约均匹配；模型尚未启动，未进入后续任务、工具、重试或恢复输入。匹配后同一条 UPDATE 清除租约、将执行状态改为 pending，并从 attempts 中扣除本次尚未启动的领取，最低为零。同一事务登记新的 turn_recovery 唤醒身份，原 user_input 副本不能再领取该回合。保留 epoch 和此前真实的失败次数。重复补偿不再匹配，已经启动的模型请求也不退次数。见[提交结果未知的重放](cloud-harness-trace-conformance.md#p4-提交结果未知)。只在确认恰好更新一行时立即重投。若原事务回滚，下一位领取者可能复用相同数字的 epoch，令牌核验阻止旧进程误释放。正常领取路径不增加数据库往返。
 
-若停机时模型执行仅因服务上下文取消而中断，且无控制取消、心跳错误或模型退避，允许快速交接。仍在 running 的回合必须先成功释放，流中断结算也可能已将回合转为 pending。仅在此路径多读一次 PostgreSQL，核对同一回合、任务和 epoch，状态为 pending、模型租约已失效、无待唤醒或重试记录后调用一次 JetStream Nak。读取失败或状态不符沿用延迟重投。Nak 失败不再二次发送，依赖 JetStream 未确认消息重投。新的领取仍需通过原有租约和 epoch 校验。单次运行、超时、工具和压缩任务不走快速交接。
+若停机时模型执行仅因服务上下文取消而中断，且无控制取消、心跳错误或模型退避，允许快速交接。仍在 running 的回合必须先成功释放，流中断结算也可能已将回合转为 pending。已确认新 Wake 的 pending 任务按上文确认旧投递。其余停机快速交接路径多读一次 PostgreSQL，核对同一回合、任务和 epoch，状态为 pending、模型租约已失效、无待唤醒或重试记录后调用一次 JetStream Nak。读取失败或状态不符沿用延迟重投。Nak 失败不再二次发送，依赖 JetStream 未确认消息重投。新的领取仍需通过原有租约和 epoch 校验。单次运行、超时、工具和压缩任务不走快速交接。
 
 上述快速交接在读取任务或释放 running 租约时，若 5 秒结算期限耗尽且操作返回期限超时，允许用独立的 5 秒上下文复查一次。复查重新读取任务，仅对同一任务且仍在 running 的记录按原租约执行带 epoch 条件的释放。若首次提交成功但回执丢失，复查到 pending 后直接核验释放状态。旧 epoch 冲突不重试。二次超时、最终核验失败或任务不匹配时不触发即时交接。正常请求不增加数据库往返。
 
@@ -289,6 +344,16 @@ Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将
 四次写入均明确回滚且上下文有效时，用原租约单独尝试一次 `HarnessModelTerminalError`。成功后回合为 `failed`，发布 `session.error` 和原有的 `retries_exhausted` 空闲原因，不写入未提交的助手回复。Worker 回读失败终态后 ACK。若失败终态也写不进去，仍按原有规则核对状态并可能重投。结果仅保存在进程内，进程退出或重新领取后仍可能再次调用模型。
 
 ## 工具执行
+
+### 沙箱终态结果的持久化和恢复
+
+原生沙箱输出在生成模型文本后、写入长输出附件或截断之前，统一将非法 UTF-8 和 NUL 转换为 U+FFFD。工具结果快照在构造时执行相同约束，确保公开事件与数据库文本一致。校验过的原始沙箱对象和摘要保持不变。
+
+沙箱终态事件和未结算补偿事件都先核对线程、工具和调用身份。取回对象、转换和提交共用一次 5 秒尝试。对象摘要不匹配或 SQLSTATE 22 类数据错误直接改用固定的失败回执。其他故障以沙箱完成时间为起点按 2、4、8 秒退避，最多等待 30 秒后在下一次失败时降级。有效的迟到结果仍正常提交。补偿和 Worker 切换不会重置期限。
+
+降级结果使用原工具身份和原结算事务，设置 Failed 和 TOOL_RESULT_UNAVAILABLE，提示先核对副作用。已完成的工具不重新执行。重复事件仍由现有事务判定是否忽略或补发唤醒。上下文取消时交还队列。数据库连续不可用时无法保证按时提交降级回执，保留待处理状态并延迟 30 秒重投，不把失败确认成成功。回归覆盖二进制文本、溢出附件、损坏对象、重试期限、重复投递和中断。
+
+### 工具派发与结算
 
 Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工具定义及沙箱执行队列。根线程向模型提供已启用的沙箱工具。单条助手消息可以包含多个 `tool_use`（工具调用 ID 在同条消息内必须唯一）。如果批次内存在评估为 `ask` 的结构化调用或 `AskUserQuestion`，网关在同一事务内保存全部工具记录、为所有阻塞项登记待确认的公开事件，并发出包含全部阻塞 `event_ids` 的 `requires_action`。用户可分次或同批提交对应的 `user.tool_confirmation` 与 `user.custom_tool_result`；每个确认分别记录在对应工具行上，`allow` 只授权该次调用并在提交沙箱前再次检查当前策略，`deny` 返回明确拒绝说明（附带可选的 `deny_message`）作为失败工具结果交给模型。仅当批次内所有阻塞项都已处理后，对应线程才转回 `running` 并按调用顺序执行剩余未完成的工具（若全部阻塞项均已取得结果则直接续跑模型）。子线程同样支持 `always_ask` 审批：预定义子 Agent 独立使用自身快照中的工具与权限策略（`inline` 子 Agent 继承父线程快照中的 `model`、`tools`、`mcp_servers` 与 `skills`），子线程触发 `always_ask` 时将 `agent.tool_use` 与带 `requires_action` 的 `session.thread_status_idle` cross-post 到主线程事件流，客户端无需填写 `session_thread_id`、直接提交 `user.tool_confirmation(tool_use_id)` 即可按 `tool_use_id` 路由回对应子线程恢复执行，同时在主线程和目标子线程各持久化一条相同 `tool_use_id`、不同事件 `id` 的响应副本（`POST /v1/sessions/{id}/events` 仅返回主副本，不重复回传派生副本）。沙箱按需创建，并通过迁移 `00196` 在 `environment_sandboxes` 直接保存 `session_uuid` 与 `code_session_uuid`（无外键，兼容历史 `work_uuid`）；新建 Cloud Harness 会话不再插入 `environment_work` 行，直接同步初始化 `code_sessions` 与 `sessions.metadata`。沙箱身份要求 Session 运行时和 Code Session 的 transport 都为 `cloud_harness`，不再依赖 `environment_work` 是否存在。沙箱 Manager 需要支持工具领取协议。本地镜像仍带 `0.1.0` 时，可通过 `environment_runner.manager_artifact` 安装与沙箱架构匹配的 `0.1.1` 或更新构件。宿主工具尚未接入；沙箱 `Read` 与外部 MCP 工具返回的有效图片结果（PNG/JPEG/GIF/WebP，单张上限 5 MiB 且魔数与声明 MIME 匹配）会持久化到 `harness_tool_calls` 与模型历史并作为 `agent.tool_result` 的 `image` 块回传，同时通过 `ext/llm/fantasy` 透传给 Anthropic `messages` 与 OpenAI `chat_completions` 模型后端，其他非文本块（如 `audio`、`resource`、`resource_link`）继续按错误拒绝。外部 MCP（`pool = 'mcp'` 独立 Worker、多阶段协议/SSE 流处理与 CMA 鉴权重连契约）的完整设计见 [云端 Harness 外部 MCP 异步执行与独立 MCP Worker](cloud-harness-mcp-worker.md)。
 
@@ -659,3 +724,7 @@ flowchart LR
 - **`harness_thread_wakes`**：仅存在待发布唤醒行（调度时 `UPSERT` 且 `ON CONFLICT ... DO UPDATE SET id = DEFAULT` 推进游标避免 `HarnessDispatchScan` 漏扫，发布确认或 `Claim` 后 `DELETE`），独占 `idx_harness_thread_wakes_id` 与 `idx_harness_thread_wakes_ready`（`(fallback_at, next_dispatch_at, id)`）。
 - **并发与锁顺序不变式**：多表 CTE 写入统一先更新 `harness_thread_state` 再操作 `harness_thread_leases` / `harness_thread_wakes`；`LockModelLease`、`LockModelRetry` 与 `HarnessLLMMapper.LockRecovery` 通过 `FOR UPDATE OF hts, l`（`h, l`）在严格 `state -> lease` 顺序下与只更新 `harness_thread_leases` 的 `RenewTurn` 串行化，防止过期回收或用量结算抢占正在续租的租约。
 - **回滚与存量迁移**：`-- +goose Up` 将 `execution_input_uuid IS NULL` 的纯上下文行迁至 `harness_thread_context` 并从 `harness_thread_state` 清理；`-- +goose Down` 完整恢复全部列、约束、4 个二级索引与纯上下文行并删除 3 张新表。
+
+## 长耗时工具超时诊断
+
+- **沙箱 `cancelled(deadline)` 保留部分输出与超时指引**：`harnessSandboxResultWithSpill` 区分 `CancelReason == "deadline"` 与用户中断。用户/空原因中断保持 `"Tool call interrupted."`；deadline 取消先从 `call.Result` 提取已产出的部分输出并按 64 KiB 上限执行截断/落盘，再在末尾追加 `[Tool call timed out after <elapsed> (limit <limit>s)...]`（`bash` 额外提示增大 `timeout` 至 600s 或传 `on_timeout="background"`），防止超时诊断尾注被截断；`structuredContent.timed_out == true` 时同样补充超时提示。

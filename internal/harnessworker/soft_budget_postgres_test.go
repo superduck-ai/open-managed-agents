@@ -537,3 +537,47 @@ func (r *softBudgetReplay) expireLease() error {
 	_, err := r.pg.Exec(r.ctx, `UPDATE harness_thread_leases l SET expires_at=statement_timestamp() FROM harness_thread_state hts WHERE l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid AND l.turn_uuid=$1 AND hts.execution_state='running'`, r.ref.UUID)
 	return err
 }
+
+type recoveryAckMessage struct {
+	shutdownMessage
+	acks int
+}
+
+func (m *recoveryAckMessage) DoubleAck(ctx context.Context) error {
+	m.acks++
+	return ctx.Err()
+}
+
+func TestHarnessDeadlineRecoveryPostgres(t *testing.T) {
+	raw := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if raw == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := newSoftBudgetReplay(t, raw, true)
+	if err := r.seed(); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.send(r.active); err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithDeadline(r.ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	r.cancelSend()
+	r.active.closeIfUnfinished(expired)
+	msg := &recoveryAckMessage{}
+	next, err := r.worker.settle(expired, r.claim, msg, workResult{serving: true, runErr: expired.Err()})
+	if err != nil || next != nil || msg.acks != 1 || len(msg.delays) != 0 || msg.immediate != 0 {
+		t.Fatalf("expected recovery ACK: %+v %v %v", msg, next, err)
+	}
+	task, state, err := r.store.HarnessTurnTask(r.ctx, r.ref)
+	if err != nil || state != "pending" || !task.WakePending || task.InputUUID == "" {
+		t.Fatalf("recovery missing %+v %s %v", task, state, err)
+	}
+	if _, err = r.store.ClaimHarnessTurn(r.ctx, r.ref, db.HarnessTurnDelivery{InputUUID: r.ref.UUID}, uuid.NewString(), time.Now().Add(time.Minute)); !errors.Is(err, db.ErrInvalidState) {
+		t.Fatalf("old delivery accepted: %v", err)
+	}
+	c, err := r.store.ClaimHarnessTurn(r.ctx, r.ref, db.HarnessTurnDelivery{InputUUID: task.InputUUID}, uuid.NewString(), time.Now().Add(time.Minute))
+	if err != nil || c.Lease.Epoch <= r.claim.Lease.Epoch || c.StepNumber != r.claim.StepNumber {
+		t.Fatalf("recovery claim failed: %v", err)
+	}
+}

@@ -180,7 +180,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("load vault secrets service: %w", err)
 	}
-	filestoreService := filestore.NewService(cfg, database, database, objectStore)
+	transcriptView := harnesstranscript.NewView(database, objectStore)
+	filestoreService := filestore.NewService(cfg, database, database, objectStore).WithTranscripts(transcriptView)
 	cleanup.NewWorker(database, storageClient, 30*time.Second, logger.With("component", "cleanup")).Start(ctx)
 	// 常规资源共享默认 bucket；清理任务通过 client 按各自持久化的 bucket 选择对象存储。
 	filestore.NewCleanupWorker(database, storageClient, logger.With("component", "filestore_cleanup")).Start(ctx)
@@ -206,6 +207,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithWorkerEventBroker(workerEventBroker).
 		WithHarnessInputSender(harnessWiring.inputSender).
 		WithWorkerEventState(workerEventAcks, objectStore).
+		WithTranscripts(transcriptView).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
 		WithSessionPorts(sessionPortSettings).
 		WithAgentSpans(agentSpans)

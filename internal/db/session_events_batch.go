@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
@@ -125,7 +126,7 @@ func insertSimpleEventBatchTx(ctx context.Context, executor yourbatis.Executor, 
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(rows))}
 	for _, row := range rows {
 		source := byExternalID[row.ExternalID]
-		terminated, err := applySessionEventWriteTx(ctx, executor, session, owner, source, usdPerHour)
+		terminated, err := (*eventThreadChecks)(nil).applySessionEventWriteTx(ctx, executor, session, &owner, source, usdPerHour)
 		if err != nil {
 			return sessionEventBatchResult{}, err
 		}
@@ -177,14 +178,29 @@ func tryInsertIdleSettlementBatchTx(ctx context.Context, executor yourbatis.Exec
 	if err != nil || activeOther {
 		return nil, false, err
 	}
-	if err := closeSessionRunningInterval(ctx, executor, session, batch[1].ProcessedAt, usdPerHour); err != nil {
-		return nil, false, err
+	nextSessionActivity, nextPrimaryActivity, clamped := session.Activity.ApplyThreadTransition(primary.Activity, primary.Status, "idle", batch[0].ProcessedAt)
+	if clamped {
+		logging.LoggerOrDefault(nil).WarnContext(ctx, "session activity timestamp regressed during idle batch settlement",
+			"workspace_uuid", session.WorkspaceUUID,
+			"session_id", session.ExternalID,
+			"thread_id", primary.ExternalID,
+			"processed_at", batch[0].ProcessedAt,
+			"last_at", activityLastAtLogValue(session.Activity.LastAt),
+		)
+	}
+	if session.Status == "running" {
+		updated, runtimeErr := settleSessionRuntimeUsage(session.Usage, session.RuntimeRunningSince, batch[1].ProcessedAt, usdPerHour)
+		if runtimeErr != nil {
+			return nil, false, runtimeErr
+		}
+		session.Usage = updated
 	}
 	usage, err := usageListCostWithRuntime(ctx, executor, *session)
 	if err != nil {
 		return nil, false, err
 	}
-	usagePayload, err := sessionUsagePayload(batch[1], usage, session.Budget)
+	persistedUsage := stripDerivedUsageFields(usage)
+	usagePayload, err := sessionUsagePayload(batch[1], persistedUsage, nextSessionActivity.UnionSeconds(batch[1].ProcessedAt), session.Budget)
 	if err != nil {
 		return nil, false, err
 	}
@@ -201,12 +217,23 @@ func tryInsertIdleSettlementBatchTx(ctx context.Context, executor yourbatis.Exec
 	if err != nil {
 		return nil, false, err
 	}
-	if err := NewSessionThreadMapper(executor).SettleIdleState(ctx, session.WorkspaceUUID, session.ExternalID, primary.ExternalID, usage); err != nil {
+	if err := NewSessionThreadMapper(executor).SettleIdleState(ctx, sessionIdleSettleParams{
+		WorkspaceUUID:       session.WorkspaceUUID,
+		SessionExternalID:   session.ExternalID,
+		ThreadExternalID:    primary.ExternalID,
+		Usage:               persistedUsage,
+		SessionActivity:     nextSessionActivity,
+		ThreadActivity:      nextPrimaryActivity,
+		RuntimeRunningSince: nil,
+	}); err != nil {
 		return nil, false, err
 	}
-	session.Usage = usage
+	session.Usage = persistedUsage
 	session.Status = "idle"
+	session.Activity = nextSessionActivity
+	session.RuntimeRunningSince = nil
 	primary.Status = "idle"
+	primary.Activity = nextPrimaryActivity
 	*checks = eventThreadChecks{}
 	out := make([]SessionEvent, 0, len(rows))
 	for _, row := range rows {
@@ -269,14 +296,43 @@ func tryInsertRunningStartBatchTx(
 	if len(rows) != len(prepared) {
 		return nil, false, ErrInvalidState
 	}
-	if _, err := NewSessionMapper(executor).SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, "running"); err != nil {
+	nextSessionActivity, nextPrimaryActivity, clamped := session.Activity.ApplyThreadTransition(primary.Activity, primary.Status, "running", batch[1].ProcessedAt)
+	if clamped {
+		logging.LoggerOrDefault(nil).WarnContext(ctx, "session activity timestamp regressed during running start batch",
+			"workspace_uuid", session.WorkspaceUUID,
+			"session_id", session.ExternalID,
+			"thread_id", primary.ExternalID,
+			"processed_at", batch[1].ProcessedAt,
+			"last_at", activityLastAtLogValue(session.Activity.LastAt),
+		)
+	}
+	nextRuntime := cloneTimePtr(session.RuntimeRunningSince)
+	if session.Status != "running" && nextRuntime == nil && !batch[0].ProcessedAt.IsZero() {
+		nextRuntime = copyTimePtr(batch[0].ProcessedAt)
+	}
+	if _, err := NewSessionMapper(executor).SetStatusAndActivity(ctx, sessionStatusActivityParams{
+		WorkspaceUUID:       session.WorkspaceUUID,
+		SessionExternalID:   session.ExternalID,
+		Status:              "running",
+		Activity:            nextSessionActivity,
+		RuntimeRunningSince: nextRuntime,
+	}); err != nil {
 		return nil, false, err
 	}
-	if _, err := NewSessionThreadMapper(executor).SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, primary.ExternalID, "running"); err != nil {
+	if _, err := NewSessionThreadMapper(executor).SetStatusAndActivity(ctx, threadStatusActivityParams{
+		WorkspaceUUID:     session.WorkspaceUUID,
+		SessionExternalID: session.ExternalID,
+		ThreadExternalID:  primary.ExternalID,
+		Status:            "running",
+		Activity:          nextPrimaryActivity,
+	}); err != nil {
 		return nil, false, err
 	}
 	session.Status = "running"
+	session.Activity = nextSessionActivity
+	session.RuntimeRunningSince = nextRuntime
 	primary.Status = "running"
+	primary.Activity = nextPrimaryActivity
 	out := make([]SessionEvent, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, row.event())

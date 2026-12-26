@@ -8,6 +8,7 @@ import (
 )
 
 type userSource struct {
+	RepeatLevel     harness.RepeatLevel           `json:"repeatLevel,omitempty"`
 	SenderSessionID string                        `json:"senderSessionId,omitempty"`
 	Kind            string                        `json:"kind"`
 	Name            string                        `json:"name,omitempty"`

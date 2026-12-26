@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +18,8 @@ import (
 )
 
 const (
-	HarnessMCPDeniedToolText = "Tool call is no longer allowed by the session policy."
+	HarnessMCPDeniedToolText     = "Tool call is no longer allowed by the session policy."
+	defaultHarnessMCPCallTimeout = 185 * time.Second
 )
 
 type HarnessMCPExecutionTarget struct {
@@ -103,7 +105,23 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 		}
 		threadExternalID = thread.ExternalID
 	}
-	result := FormatHarnessMCPResult(call.State, nil, "")
+	mcpEnd := time.Time{}
+	if call.FinishedAt != nil {
+		mcpEnd = *call.FinishedAt
+	}
+	var mcpElapsed time.Duration
+	mcpStart := inspection.Tool.CreatedAt
+	if inspection.Tool.DispatchedAt != nil && !inspection.Tool.DispatchedAt.IsZero() {
+		mcpStart = *inspection.Tool.DispatchedAt
+	}
+	effectiveEnd := mcpEnd
+	if effectiveEnd.IsZero() {
+		effectiveEnd = time.Now().UTC()
+	}
+	if !mcpStart.IsZero() && !effectiveEnd.Before(mcpStart) {
+		mcpElapsed = effectiveEnd.Sub(mcpStart)
+	}
+	result := FormatHarnessMCPResultWithTiming(context.Background(), call.State, nil, "", "", "", nil, "", mcpElapsed, defaultHarnessMCPCallTimeout)
 	if call.ResultText != "" || len(call.ResultMedia) > 0 || call.State == db.HarnessMCPCallStateSucceeded || call.State == db.HarnessMCPCallStateFailed {
 		result = sessioncontract.HarnessToolResult{Text: call.ResultText, Media: call.ResultMedia, Failed: call.ResultFailed}
 	}
@@ -115,10 +133,6 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 	if err != nil {
 		h.logger.WarnContext(ctx, "settle waiting mcp tool failed", "session_uuid", event.SessionUUID, "tool_uuid", event.ToolUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	mcpEnd := time.Time{}
-	if call.FinishedAt != nil {
-		mcpEnd = *call.FinishedAt
 	}
 	mcpErrType := ""
 	switch call.State {
@@ -145,20 +159,35 @@ func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string
 }
 
 func FormatHarnessMCPResultWithSpill(ctx context.Context, state string, rawJSON json.RawMessage, errMsg, toolName, callID string, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
+	return FormatHarnessMCPResultWithTiming(ctx, state, rawJSON, errMsg, toolName, callID, spillStore, sessionExternalID, 0, 0)
+}
+
+func FormatHarnessMCPResultWithTiming(ctx context.Context, state string, rawJSON json.RawMessage, errMsg, toolName, callID string, spillStore toolpolicy.SpillStore, sessionExternalID string, elapsed, limit time.Duration) sessioncontract.HarnessToolResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	result, shouldTruncate := normalizeMCPToolResult(state, rawJSON, errMsg)
+	result, shouldTruncate := normalizeMCPToolResult(state, rawJSON, errMsg, elapsed, limit)
 	if shouldTruncate {
 		result.Text = applyHarnessToolOutputLimit(ctx, toolName, callID, result.Text, spillStore, sessionExternalID)
 	}
 	return result
 }
 
-func normalizeMCPToolResult(state string, rawJSON json.RawMessage, errMsg string) (sessioncontract.HarnessToolResult, bool) {
+func formatMCPExpiredMessage(elapsed, limit time.Duration) string {
+	switch {
+	case elapsed > 0 && limit > 0:
+		return fmt.Sprintf("Tool call expired before completion after %s (limit %ds). Remote tool outcome is unknown; verify external state before repeating operations with side effects.", formatElapsedDuration(elapsed), int64(limit/time.Second))
+	case elapsed > 0:
+		return fmt.Sprintf("Tool call expired before completion after %s. Remote tool outcome is unknown; verify external state before repeating operations with side effects.", formatElapsedDuration(elapsed))
+	default:
+		return "Tool call expired before completion. Remote tool outcome is unknown; verify external state before repeating operations with side effects."
+	}
+}
+
+func normalizeMCPToolResult(state string, rawJSON json.RawMessage, errMsg string, elapsed, limit time.Duration) (sessioncontract.HarnessToolResult, bool) {
 	switch state {
 	case db.HarnessMCPCallStateExpired:
-		return sessioncontract.HarnessToolResult{Text: "Tool call expired before completion. Remote tool outcome is unknown; verify external state before repeating operations with side effects.", Failed: true}, false
+		return sessioncontract.HarnessToolResult{Text: formatMCPExpiredMessage(elapsed, limit), Failed: true}, false
 	case db.HarnessMCPCallStateCancelled:
 		return sessioncontract.HarnessToolResult{Text: "Tool call interrupted.", Failed: true}, false
 	case db.HarnessMCPCallStateLost:

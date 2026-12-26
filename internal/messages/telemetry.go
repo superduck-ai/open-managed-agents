@@ -51,6 +51,7 @@ type modelCallMeasurement struct {
 }
 
 type modelCall struct {
+	prompt         *promptObservation
 	ctx            context.Context
 	span           trace.Span
 	endSpan        func()
@@ -114,6 +115,9 @@ func (c *modelCall) end() {
 		measurement.TimeToFirstToken = c.observation.timeToFirstToken(c.startedAt)
 		measurement.Usage = modelTokenUsage(c.observation.result.Usage)
 		c.span.SetAttributes(modelResponseAttributes(c.observation, measurement)...)
+	}
+	if c.prompt != nil {
+		c.recordPromptCache(measurement)
 	}
 	recordModelCall(c.ctx, measurement)
 	if c.status != 0 {

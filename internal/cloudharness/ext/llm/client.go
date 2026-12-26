@@ -48,6 +48,8 @@ type CallRequest struct {
 	DisableToolCalls  bool
 	DisableReasoning  bool
 	PrefixBinding     *bool
+	FirstTokenTimeout time.Duration
+	RequestTimeout    time.Duration
 	StreamIdleTimeout time.Duration
 }
 

@@ -16,7 +16,7 @@ func TestEventThreadIdentity(t *testing.T) {
 		{UUID: primary.UUID, ExternalID: primary.ExternalID, WorkspaceUUID: "foreign", SessionUUID: "session"},
 		{UUID: primary.UUID, ExternalID: primary.ExternalID, WorkspaceUUID: "workspace", SessionUUID: "foreign"},
 	} {
-		executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"uuid", "external_id", "status", "agent_snapshot"}})
+		executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"uuid", "external_id", "status", "agent_snapshot", "activity_running_since", "activity_closed_micros"}})
 		if _, _, err := new(eventThreadChecks).prepareSessionEventTx(t.Context(), executor, &session, thread, SessionEvent{EventType: "agent.message"}, nil); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("foreign identity reused: %v", err)
 		}
@@ -33,7 +33,7 @@ func TestEventThreadIdentity(t *testing.T) {
 func TestEventThreadBindings(t *testing.T) {
 	const scope = "workspace_uuid = $1 AND session_uuid = $2 AND deleted_at IS NULL"
 	args := []any{"workspace", "session"}
-	response := mapperTestResponse{columns: []string{"uuid", "external_id", "status", "agent_snapshot"}, rows: [][]driver.Value{{"uuid", "thread", "running", []byte(`{"name":"worker"}`)}}}
+	response := mapperTestResponse{columns: []string{"uuid", "external_id", "status", "agent_snapshot", "activity_running_since", "activity_closed_micros"}, rows: [][]driver.Value{{"uuid", "thread", "running", []byte(`{"name":"worker"}`), nil, int64(0)}}}
 	root := newMapperTestExecutor(t, response)
 	primary, err := NewSessionThreadMapper(root).FindEventPrimary(t.Context(), "workspace", "session")
 	if err != nil || primary.UUID != "uuid" || primary.Status != "running" || string(primary.AgentSnapshot) != `{"name":"worker"}` {

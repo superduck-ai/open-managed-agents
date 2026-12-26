@@ -519,3 +519,8 @@ tool call 行本身不做 token 级 streaming preview。实时增量主要作用
 工具列表p50、调用执行耗时及等待确认耗时列统一112px，耗时单元格允许换行，不能把本地化单位当作可省略的次要内容。列表最小宽度464px；调用明细根据可选的等待和线程列采用520/642/732px最小宽度。窄屏继续使用共享Table容器内部横向滚动，避免整个页面溢出；工具名称和输入预览仍使用原有截断规则。
 
 2026-10-26真实页面测量：旧p50列64px且“744 毫秒”scrollWidth65px，实际出现省略；新列112px，样本scrollWidth与clientWidth均112px。390px视口body390px，两个表格分别464px和520px。前后截图及补充状态位于独立目录 `session-inspector-review-2026-10-26/`。
+
+## 运行中工具降噪计时
+
+- `useRunningToolElapsedMs`（`web/src/features/managed-agents/sessions/useRunningToolElapsedMs.ts`）仅在 `lifecycle === 'running'` 时按 1s 周期基于本地时间与起始时间戳计算已耗时，达到 **3s 阈值**（`RUNNING_TOOL_ELAPSED_THRESHOLD_MS = 3000`）后才显示 `tabular-nums` 已耗时，避免短工具闪烁；零后端与 SSE 协议改动。
+- `ToolCallRow` 行高保持固定 `h-6`，并同步在 `ToolCallDetailContent` 与 `BatchDetailPanel` 展示运行中已耗时。

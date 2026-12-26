@@ -146,3 +146,53 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 
 - **验证隔离与完整性**：逐条比对导出结果与 PG 原文，覆盖并发清理、跨段读取、多次压缩后旧 Checkpoint 可回收、长 Turn 结束后清理恢复、清理后丢弃新回合仍能恢复消息时间，以及输入、工具结果、系统提示、技能、时间和 MCP 注入 ID 跨压缩重试时的 `HasMessageID`、`AppendEntries` 与 `HasInvalidMessageID` 行为。
 - **默认运行与熔断**：`harness_transcript.enabled` 默认为 `true`，直接运行 Seal + Prune；异常时通过配置 `harness_transcript.enabled: false` 紧急停用，按需从已校验的归档段恢复并核对缺失行。
+
+## 压缩后的只读会话视图
+
+单 Agent 会话的主线程提交压缩检查点后，模型请求在最近的检查点附加一次检索提示，前提是模型可使用 Read 或 Grep。提示只存在于发给主模型的副本，不写入历史，也不进入摘要请求。提示说明归档仅覆盖被替换的历史，要求先利用当前上下文，再将尚未解决的标识符合并为一次 Grep。对不超过 4096 字节的最新用户问题，额外匹配最多 12 个含分隔符和数字的标识符，在最近检查点之后向前检查至多 512 KiB 的用户文本。只把已出现的完整标识符作为临时提醒插到问题前，不复制值，不修改原问题或持久化记录。该策略依赖模型遵循提示，不强制限制调用次数。工具权限保持原样。多 Agent 会话共享沙箱，暂不开放此视图。
+
+```mermaid
+flowchart LR
+    A[主线程检查点] --> B[按 sourceEventSeqs 定位已提交摘要]
+    B --> C[按 shadowedSeqs 投影历史]
+    D[PostgreSQL 尾部和已校验的归档段] --> C
+    C --> E[只读 Markdown]
+    E --> F[Tool Worker 本地查询]
+    E --> G[Filestore 元数据、目录与范围读取]
+    G --> H[现有 /mnt/transcripts FUSE]
+```
+
+- `/mnt/transcripts/compaction/INDEX.md` 列出文件名、消息数、字节数、关键词和摘要摘录。按首次覆盖顺序生成 `segment_001.md` 等文件。逻辑段与按大小封存的 S3 段独立。仅重压旧检查点不会复制原文。摘要取 text 块，原文取用户文本、助手文本、允许的沙箱工具名称与对应文本结果。忽略已丢弃轮次、系统消息、推理、图像和工具参数。历史内容不构成新指令。
+- 复用只读挂载和现有会话鉴权。Filestore 仅接管 `/transcripts/compaction` 子树，根目录列举先返回虚拟条目，再继续持久化分页。沿用挂载目录缓存，首次访问新段时可能有短暂延迟。
+- Tool Worker 先执行当前策略检查。主线程对规范绝对路径的 Read、简单 Glob 和逐行 Grep 直接在服务端执行，共用原工具结果结算。支持 Grep 的内容、计数、文件名、大小写、行号、简单 include 与分页。上下文行、多行、文件类型、复杂 glob 等请求交给原沙箱工具。服务端搜索使用 Go 正则，返回绝对路径，沙箱可能返回相对路径。读取从零开始，结束行不含在内，最多 2000 行，文本输出限制约 32 KB。
+- 以组织、工作区、会话与主线程 checkpoint 序号缓存，每进程最多四项。同一键合并加载，最多两个并发构建，超时 15 秒。首次访问读取一致性快照并校验归档，历史缺口报错。每段在 5 MiB 内按整条消息截断并标记。单次投影最多十万条、64 MiB 原始事件和 16 MiB Markdown，超限拒绝生成。新检查点会重新投影，长历史冷读成本随历史增长。无额外持久化副本。
+- 回归覆盖段编号、摘要块、重复压缩、过滤、截断、检索提示、工具路由、只读权限、分页和范围读取。真实性能对照使用同一会话、同一数据和相同工具参数，用带 `/./` 的等价路径触发沙箱读取，区分首次和后续调用。模型召回另用未指定工具步骤的交接任务独立评分。
+
+## Cloud Harness 记忆诊断
+
+Cloud Harness 在沙箱工具结果成功结算后，对直接指向 `/mnt/memory` 及其子路径的 Read、Write、Edit、Glob、Grep 产生 Debug 事件 `harness memory tool settled`。未开启 Debug 时跳过参数解析。通过 `session_uuid`、`thread_uuid` 和 `tool_uuid` 关联调用。事件仅增加工具名、阶段（write、read、search）、失败标志、返回文本字节数和写入输入字节数。Edit 只计 new_string。写入输入字节数不代表 Store 的净增长。该事件不输出文件路径、查询、正文或原始参数，不改变客户事件、挂载权限或模型上下文。
+
+### 单题离线核对
+
+使用 `cmd/harness-transcript` 导出的完整线程 JSONL。每个写入会话传一次 `-writer`，独立答题会话传 `-reader`。可选 `-snapshot` 为作答前同一 Store 全部文件正文的 JSON 字符串数组。由调用方保障数据来自同一题、同一权限范围和正确的时间点。快照和导出文件可能含敏感信息，只在授权的本地环境使用，按原数据保留策略处理。此工具不主动采集快照或访问数据库。
+
+```sh
+go run ./cmd/harness-memory -writer first.jsonl -writer second.jsonl \
+  -reader answer.jsonl -snapshot documents.json -verdict fail < evidence.json
+```
+
+`evidence.json` 示例为 `[["ukulele lessons","ukulele class"],["guitar tech","guitar servicing"]]`。每组表示一个独立检查点，组内任一短语在单块文本内按忽略大小写的子串匹配即可。仅在作答后核对，检查点与裁判结果不会发给模型。报告按从 1 开始的序号标识各组，不回显短语或正文。
+
+| stage | 可观察到的现象 |
+| --- | --- |
+| source_unmatched | 写入会话的用户输入未匹配，先检查选词及导出范围 |
+| no_write_or_snapshot_match | 原始输入命中，成功写入参数和快照均未命中 |
+| written_without_snapshot_match | 成功写入参数命中，快照未命中，可检查后续覆盖或改写 |
+| retained_without_retrieval_match | 快照命中，答题工具返回文本未命中 |
+| retrieved_with_wrong_answer | 答题工具返回文本命中，整题判错，需核对上下文与裁判 |
+| retrieved | 答题工具返回文本命中，整题判对或未提供判分 |
+| retention_unknown | 缺少快照且答题工具返回文本未命中，无法判定在哪一阶段遗漏 |
+
+补充判读时应同时查看每组的四个匹配字段。写入仅检查成功 Write 的 content、Edit 的 new_string。召回仅检查答题线程成功 Read 和 Grep content 的返回文本。Glob、计数模式、文件列表、失败结果和问题本身不作为召回依据。按线程内调用 ID 关联乱序结果，未完成的调用单列 pending。若有 pending，请先检查导出是否完整。序号断裂和含丢弃轮次的导出会拒绝分析。
+
+匹配反映字面信号。改写、同名实体、返回文本中的路径、截断和上下文压缩都可能影响判断。一次命中不能证明模型看到了全部相关信息或确定推理出错。当前不追踪 Bash、间接路径和外部 API 对 Store 的修改。单测入口为 `go test ./cmd/harness-memory ./internal/harnessmemory ./internal/codesessions`。

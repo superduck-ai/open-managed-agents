@@ -3,38 +3,38 @@ package db
 import "time"
 
 type SandboxToolCall struct {
-	UUID               string
-	OrganizationUUID   string
-	WorkspaceUUID      string
-	CodeSessionUUID    string
-	ExternalID         string
-	ThreadID           string
-	WorkerEpoch        int64
-	SandboxUUID        *string
-	Attempt            int
-	ToolName           string
-	Input              []byte
-	State              string
-	DeadlineAt         time.Time
-	OAuthWaitStartedAt *time.Time
-	TimeoutMS          *int64
-	LeaseExpiresAt     *time.Time
-	CancelRequestedAt  *time.Time
-	CancelReason       *string
-	StopGraceUntil     *time.Time
-	Result             []byte
-	ResultObjectKey    *string
-	ResultBytes        *int64
-	ResultSHA256       *string
-	Finalizer          *string
-	FinalizerState     []byte
-	FinalizeTimeoutMS  int64
-	FinalizeUntil      *time.Time
-	ErrorCode          *string
-	LateResult         []byte
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	FinishedAt         *time.Time
+	UUID               string     `json:"uuid"`
+	OrganizationUUID   string     `json:"organization_uuid"`
+	WorkspaceUUID      string     `json:"workspace_uuid"`
+	CodeSessionUUID    string     `json:"code_session_uuid"`
+	ExternalID         string     `json:"external_id"`
+	ThreadID           string     `json:"thread_id"`
+	WorkerEpoch        int64      `json:"worker_epoch"`
+	SandboxUUID        *string    `json:"sandbox_uuid"`
+	Attempt            int        `json:"attempt"`
+	ToolName           string     `json:"tool_name"`
+	Input              []byte     `json:"input"`
+	State              string     `json:"state"`
+	DeadlineAt         time.Time  `json:"deadline_at"`
+	OAuthWaitStartedAt *time.Time `json:"oauth_wait_started_at"`
+	TimeoutMS          *int64     `json:"timeout_ms"`
+	LeaseExpiresAt     *time.Time `json:"lease_expires_at"`
+	CancelRequestedAt  *time.Time `json:"cancel_requested_at"`
+	CancelReason       *string    `json:"cancel_reason"`
+	StopGraceUntil     *time.Time `json:"stop_grace_until"`
+	Result             []byte     `json:"result"`
+	ResultObjectKey    *string    `json:"result_object_key"`
+	ResultBytes        *int64     `json:"result_bytes"`
+	ResultSHA256       *string    `json:"result_sha256"`
+	Finalizer          *string    `json:"finalizer"`
+	FinalizerState     []byte     `json:"finalizer_state"`
+	FinalizeTimeoutMS  int64      `json:"finalize_timeout_ms"`
+	FinalizeUntil      *time.Time `json:"finalize_until"`
+	ErrorCode          *string    `json:"error_code"`
+	LateResult         []byte     `json:"late_result"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	FinishedAt         *time.Time `json:"finished_at"`
 }
 
 func (r sandboxToolCallRow) model() SandboxToolCall {

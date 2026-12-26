@@ -113,10 +113,6 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 	if !toolCallDone(call.State) {
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventInFlightDelay}
 	}
-	if err := h.restoreToolCallResult(ctx, &call); err != nil {
-		h.logger.WarnContext(ctx, "restore sandbox tool call result failed", "call_uuid", event.CallUUID, "error", err)
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
 	code, found, err := h.getScopedCodeSessionByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CodeSessionUUID)
 	if err != nil {
 		h.logger.WarnContext(ctx, "load code session for harness tool event failed", "code_session_uuid", event.CodeSessionUUID, "error", err)
@@ -125,29 +121,28 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 	if !found {
 		return HarnessToolEventDecision{}
 	}
-	result := harnessSandboxResultWithSpill(ctx, call, h.toolSpillStore(code), code.SessionExternalID)
-	outcome := newHarnessToolOutcome(call.ThreadID, inspection.Tool, result)
-	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, inspection.Turn, outcome)
-	if errors.Is(err, db.ErrNotFound) {
-		return HarnessToolEventDecision{}
-	}
-	if err != nil {
-		h.logger.WarnContext(ctx, "settle waiting harness tool failed",
-			"session_uuid", event.SessionUUID,
-			"thread_uuid", event.ThreadUUID,
-			"call_uuid", event.CallUUID,
-			"tool_uuid", event.ToolUUID,
-			"error", err,
-		)
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
 	end := call.UpdatedAt
 	if call.FinishedAt != nil && !call.FinishedAt.IsZero() {
 		end = *call.FinishedAt
 	}
+	state := h.settleSandboxEvent(ctx, sink, code, inspection, call, end)
+	if state.failure != nil {
+		if state.ignored {
+			return HarnessToolEventDecision{}
+		}
+		h.logger.WarnContext(ctx, "sandbox tool result settlement failed", "session_uuid", event.SessionUUID, "thread_uuid", event.ThreadUUID, "call_uuid", event.CallUUID, "tool_uuid", event.ToolUUID, "degraded", state.degraded, "retry", state.decision.Retry, "error", state.failure)
+		if state.decision.Retry {
+			return state.decision
+		}
+	}
+	result, settlement := state.result, state.receipt
+	h.observeHarnessMemory(ctx, settlement.Status, inspection.Turn, inspection.Tool, result)
 	errCode := ""
 	if call.ErrorCode != nil {
 		errCode = *call.ErrorCode
+	}
+	if state.degraded {
+		errCode = "tool_result_unavailable"
 	}
 	h.emitSettledHarnessToolSpan(ctx, code, settlement, inspection.Tool, call.ThreadID, "", call.CreatedAt, end, result, errCode, true)
 	h.notifyHarnessBatchReady(ctx, event.SessionUUID, event.ThreadUUID, settlement)

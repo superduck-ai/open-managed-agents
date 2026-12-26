@@ -12,6 +12,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
@@ -129,17 +130,14 @@ func sessionStatusEventSequence(status string, source SessionEvent, threadEvents
 	return append(threadEvents, sessionEvent)
 }
 
-// The usage snapshot is cumulative, so it is rendered from the usage read under the Session lock.
-func sessionUsagePayload(event SessionEvent, usage, budget json.RawMessage) (json.RawMessage, error) {
-	if len(usage) == 0 {
-		usage = json.RawMessage(`{}`)
-	}
+func sessionUsagePayload(event SessionEvent, usage json.RawMessage, activeSeconds float64, budget json.RawMessage) (json.RawMessage, error) {
+	rendered := sessioncontract.RenderSessionUsageFromRawJSON(usage, activeSeconds, budget)
 	var topBudget any
 	if len(budget) > 0 && string(budget) != "null" {
 		topBudget = budget
 	}
 	return jsonv2.Marshal(map[string]any{
-		"id": event.ExternalID, "type": event.EventType, "processed_at": event.ProcessedAt, "usage": usage, "budget": topBudget,
+		"id": event.ExternalID, "type": event.EventType, "processed_at": event.ProcessedAt, "usage": rendered, "budget": topBudget,
 	})
 }
 
@@ -435,72 +433,155 @@ func idleReasonChanged(ctx context.Context, executor yourbatis.Executor, session
 	return oldReason.Type != newReason.Type || oldReason.Detail != newReason.Detail || !slices.Equal(slices.Compact(oldReason.EventIDs), slices.Compact(newReason.EventIDs)), nil
 }
 
-func closeSessionRunningInterval(ctx context.Context, executor yourbatis.Executor, session *Session, processedAt time.Time, usdPerHour *big.Rat) error {
-	if session.Status != "running" {
-		return nil
+func settleSessionRuntimeUsage(usage json.RawMessage, runtimeStart *time.Time, processedAt time.Time, usdPerHour *big.Rat) (json.RawMessage, error) {
+	cleaned := stripDerivedUsageFields(usage)
+	if runtimeStart == nil || processedAt.IsZero() {
+		return cleaned, nil
 	}
-	started, found, err := NewSessionEventMapper(executor).FindLatestSessionRunning(ctx, session.WorkspaceUUID, session.ExternalID)
-	if err != nil || !found || started.ProcessedAt == nil {
-		return err
-	}
-	durationMillis := processedAt.Sub(*started.ProcessedAt).Milliseconds()
+	durationMillis := processedAt.Sub(*runtimeStart).Milliseconds()
 	if durationMillis <= 0 {
-		return nil
+		return cleaned, nil
 	}
-	mapper := NewSessionMapper(executor)
-	row, err := mapper.AddActiveMilliseconds(ctx, session.WorkspaceUUID, session.ExternalID, durationMillis)
+	updated, err := addActiveMillisecondsJSON(cleaned, durationMillis)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if usdPerHour == nil || usdPerHour.Sign() <= 0 {
-		session.Usage = row.Usage
-		return nil
+		return updated, nil
 	}
-	usage, err := addRuntimeCostUSD(row.Usage, durationMillis, usdPerHour)
+	return addRuntimeCostUSD(updated, durationMillis, usdPerHour)
+}
+
+func (checks *eventThreadChecks) applyThreadStatusState(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, event SessionEvent, status string) error {
+	threadID := event.StatusThreadID
+	if threadID == "" {
+		threadID = primary.ExternalID
+	}
+	prevStatus, prevActivity, err := checks.resolveThreadActivityStateTx(ctx, executor, *session, *primary, threadID)
 	if err != nil {
 		return err
 	}
-	row, err = mapper.ReplaceUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage)
-	if err != nil {
+	nextSessionActivity, nextThreadActivity, clamped := session.Activity.ApplyThreadTransition(prevActivity, prevStatus, status, event.ProcessedAt)
+	if clamped {
+		logging.LoggerOrDefault(nil).WarnContext(ctx, "session activity timestamp regressed and was clamped",
+			"workspace_uuid", session.WorkspaceUUID,
+			"session_id", session.ExternalID,
+			"thread_id", threadID,
+			"processed_at", event.ProcessedAt,
+			"last_at", activityLastAtLogValue(session.Activity.LastAt),
+		)
+	}
+	if _, err := NewSessionThreadMapper(executor).SetStatusAndActivity(ctx, threadStatusActivityParams{
+		WorkspaceUUID:     session.WorkspaceUUID,
+		SessionExternalID: session.ExternalID,
+		ThreadExternalID:  threadID,
+		Status:            status,
+		Activity:          nextThreadActivity,
+	}); err != nil {
 		return err
 	}
-	session.Usage = row.Usage
+	if _, err := NewSessionMapper(executor).SetActivity(ctx, session.WorkspaceUUID, session.ExternalID, nextSessionActivity); err != nil {
+		return err
+	}
+	session.Activity = nextSessionActivity
+	checks.recordThreadActivity(primary, threadID, status, nextThreadActivity)
 	return nil
 }
 
-// applySessionEventState runs only for newly inserted facts under the session lock.
-func applySessionEventState(ctx context.Context, executor yourbatis.Executor, session *Session, primaryID string, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
+func (checks *eventThreadChecks) resolveThreadActivityStateTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, threadID string) (string, ThreadActivityState, error) {
+	if threadID == primary.ExternalID {
+		return primary.Status, primary.Activity, nil
+	}
+	if checks != nil && checks.child != nil && checks.child.ExternalID == threadID {
+		return checks.child.Status, checks.child.Activity, nil
+	}
+	row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, threadID)
+	if err != nil {
+		return "", ThreadActivityState{}, mapNoRows(err)
+	}
+	return row.Status, row.activityState(), nil
+}
+
+func (checks *eventThreadChecks) recordThreadActivity(primary *SessionThread, threadID, status string, activity ThreadActivityState) {
+	if threadID == primary.ExternalID {
+		primary.Activity = activity
+		primary.Status = status
+		return
+	}
+	if checks != nil && checks.child != nil && checks.child.ExternalID == threadID {
+		checks.child.Activity = activity
+		checks.child.Status = status
+	}
+}
+
+func applySessionStatusState(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, event SessionEvent, status string, usdPerHour *big.Rat) (bool, error) {
+	mapper := NewSessionMapper(executor)
+	nextRuntime := cloneTimePtr(session.RuntimeRunningSince)
+	nextActivity := session.Activity
+	if (status == "rescheduling" || status == "terminated") && session.Status == "running" {
+		updated, err := settleSessionRuntimeUsage(session.Usage, session.RuntimeRunningSince, event.ProcessedAt, usdPerHour)
+		if err != nil {
+			return false, err
+		}
+		row, err := mapper.ReplaceUsageAndRuntime(ctx, session.WorkspaceUUID, session.ExternalID, updated, nil)
+		if err != nil {
+			return false, err
+		}
+		session.Usage = row.Usage
+		nextRuntime = nil
+	} else if status == "running" && session.Status != "running" && nextRuntime == nil && !event.ProcessedAt.IsZero() {
+		nextRuntime = copyTimePtr(event.ProcessedAt)
+	} else if status != "running" {
+		nextRuntime = nil
+	}
+	terminated := session.Status != "terminated" && status == "terminated"
+	if terminated {
+		var clamped bool
+		nextActivity, clamped = nextActivity.CloseAll(event.ProcessedAt)
+		if clamped {
+			logging.LoggerOrDefault(nil).WarnContext(ctx, "session activity close timestamp regressed and was clamped",
+				"workspace_uuid", session.WorkspaceUUID,
+				"session_id", session.ExternalID,
+				"processed_at", event.ProcessedAt,
+				"last_at", activityLastAtLogValue(session.Activity.LastAt),
+			)
+		}
+		if err := NewSessionThreadMapper(executor).CloseRunningBySession(ctx, session.WorkspaceUUID, session.UUID, event.ProcessedAt); err != nil {
+			return false, err
+		}
+		primary.Activity.RunningSince = nil
+	}
+	if _, err := mapper.SetStatusAndActivity(ctx, sessionStatusActivityParams{
+		WorkspaceUUID:       session.WorkspaceUUID,
+		SessionExternalID:   session.ExternalID,
+		Status:              status,
+		Activity:            nextActivity,
+		RuntimeRunningSince: nextRuntime,
+	}); err != nil {
+		return false, err
+	}
+	session.Status = status
+	session.Activity = nextActivity
+	session.RuntimeRunningSince = nextRuntime
+	return terminated, nil
+}
+
+func (checks *eventThreadChecks) applySessionEventState(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
 	if event.threadStatusMirror {
 		return false, nil
 	}
-	mapper := NewSessionMapper(executor)
 	if event.UsageIncrement != nil {
-		row, err := mapper.AddUsage(ctx, session.WorkspaceUUID, session.UUID, *event.ThreadUUID, *event.UsageIncrement)
+		row, err := NewSessionMapper(executor).AddUsage(ctx, session.WorkspaceUUID, session.UUID, *event.ThreadUUID, *event.UsageIncrement)
 		if err != nil {
 			return false, err
 		}
 		session.Usage = row.Usage
 	}
 	if status, ok := maevents.ThreadStatus(event.EventType); ok {
-		threadID := event.StatusThreadID
-		if threadID == "" {
-			threadID = primaryID
-		}
-		_, err := NewSessionThreadMapper(executor).SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, threadID, status)
-		return false, err
+		return false, checks.applyThreadStatusState(ctx, executor, session, primary, event, status)
 	}
 	if status, ok := maevents.SessionStatus(event.EventType); ok {
-		if (status == "rescheduling" || status == "terminated") && session.Status == "running" {
-			if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
-				return false, err
-			}
-		}
-		if _, err := mapper.SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, status); err != nil {
-			return false, err
-		}
-		terminated := session.Status != "terminated" && status == "terminated"
-		session.Status = status
-		return terminated, nil
+		return applySessionStatusState(ctx, executor, session, primary, event, status, usdPerHour)
 	}
 	return false, nil
 }

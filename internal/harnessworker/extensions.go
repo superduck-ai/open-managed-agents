@@ -10,6 +10,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/repeatguard"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -99,11 +100,40 @@ type stepParams struct {
 }
 
 type stepExecution struct {
-	worker      *Worker
-	params      stepParams
-	historySeqs stepHistorySeqs
-	compaction  *workerCompactionRuntime
-	pipeline    *cloudharness.StepPipeline
+	worker          *Worker
+	params          stepParams
+	historySeqs     stepHistorySeqs
+	compaction      *workerCompactionRuntime
+	pipeline        *cloudharness.StepPipeline
+	compactedInStep bool
+}
+
+func (s *stepExecution) needsCompactionHeaderReset(history []cloudharness.Message, checkpointSeq int64) bool {
+	if s != nil && s.compactedInStep {
+		return true
+	}
+	if checkpointSeq <= 0 {
+		return false
+	}
+	var loadedSeqs []int64
+	if s != nil {
+		loadedSeqs = s.params.loadedSeqs
+	}
+	return !hasRequestHeaderAfterSeq(history, loadedSeqs, checkpointSeq)
+}
+
+func hasRequestHeaderAfterSeq(history []cloudharness.Message, loadedSeqs []int64, checkpointSeq int64) bool {
+	if len(loadedSeqs) == 0 {
+		_, found := cloudharness.LatestRequestHeader(history)
+		return found
+	}
+	limit := min(len(history), len(loadedSeqs))
+	for i := limit - 1; i >= 0; i-- {
+		if _, ok := history[i].(cloudharness.RequestHeader); ok {
+			return loadedSeqs[i] > checkpointSeq
+		}
+	}
+	return false
 }
 
 func (s *stepExecution) assemblePrompt(ctx context.Context, threadID cloudharness.ThreadID, suppressOptionalContext bool) (cloudharness.AssembledPrompt, error) {
@@ -201,6 +231,7 @@ func (w *Worker) defaultExtensions(exec *stepExecution) ([]cloudharness.Extensio
 			},
 		}),
 		skillExt,
+		repeatguard.New(),
 		promptctx.NewPreStepInjectorExtension(mcpInstructionsExtensionName, mcpPreStepPriority, func(_ context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
 			if !exec.params.mcpResolved {
 				return nil, nil

@@ -19,7 +19,8 @@ type storedTool struct {
 	Meta    json.RawMessage      `json:"meta,omitempty"`
 }
 type appendedTool struct {
-	SurfaceOp string `json:"surfaceOp"`
+	SurfaceOp       string  `json:"surfaceOp"`
+	SourceEventSeqs []int64 `json:"sourceEventSeqs,omitempty"`
 	storedTool
 }
 

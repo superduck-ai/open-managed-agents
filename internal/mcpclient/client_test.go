@@ -2,7 +2,9 @@ package mcpclient
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -346,6 +348,22 @@ func TestDiscoverInstructionsCaptureAndSizeLimit(t *testing.T) {
 	})
 	if got4.Status != db.HarnessMCPCatalogConnectionFailed || got4.ErrorCode != "mcp_instructions_too_large" || calls4.Load() != 0 {
 		t.Fatalf("expected oversized instructions rejected before tools/list, got %+v listCalls=%d", got4, calls4.Load())
+	}
+}
+
+func TestClassifyCallErrorDistinguishesDeadlineAndCancel(t *testing.T) {
+	deadlineCtx, cancelDeadline := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+	expired := classifyCallError(deadlineCtx, errors.New("deadline exceeded"))
+	if expired.State != db.HarnessMCPCallStateExpired {
+		t.Fatalf("deadline error state = %q, want %q", expired.State, db.HarnessMCPCallStateExpired)
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cancelled := classifyCallError(cancelCtx, context.Canceled)
+	if cancelled.State != db.HarnessMCPCallStateCancelled || cancelled.ErrorMessage != "Tool call interrupted." {
+		t.Fatalf("cancel error outcome = %+v, want cancelled", cancelled)
 	}
 }
 

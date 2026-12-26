@@ -181,6 +181,7 @@ func (w *Worker) executeCompactionModelCall(ctx context.Context, spec compaction
 		Prompt:                   spec.prompt,
 		History:                  spec.history,
 	}, func(attemptCtx context.Context, _ cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
+		attemptCtx = messages.WithPromptContext(attemptCtx, messages.PromptContext{Compaction: true})
 		completed, modelErr := w.effectiveLLMCaller().Complete(attemptCtx, callReq)
 		if spec.direct != nil && spec.direct.admissionErr != nil {
 			return cloudharness.ModelAttemptResult{AdmissionDenied: true}, spec.direct.admissionErr

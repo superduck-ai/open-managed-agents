@@ -111,6 +111,8 @@ func (c *Client) Complete(ctx context.Context, req llm.CallRequest) (harness.Mod
 		WithPrefixBinding(prefixBinding).
 		WithPromptCaching(promptCaching).
 		WithStreamIdleTimeout(idleTimeout)
+	adapter.firstTokenTimeout = req.FirstTokenTimeout
+	adapter.requestTimeout = req.RequestTimeout
 
 	if options := requestProviderOptions(req); options != nil {
 		adapter = adapter.WithProviderOptions(options)

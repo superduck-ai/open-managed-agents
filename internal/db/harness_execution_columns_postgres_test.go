@@ -358,7 +358,7 @@ func TestHarnessThreadStateHOTUpdatesPostgres(t *testing.T) {
 	if _, err := mapper.MarkCompactAfterTools(ctx, harnessCompactionMarkParams{Lease: owner.Lease, PreCompactionTokens: 42000}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mapper.ReleaseTurn(ctx, owner.Lease); err != nil {
+	if _, err := mapper.ReleaseTurn(ctx, owner.Lease, false); err != nil {
 		t.Fatal(err)
 	}
 	var wakeInputUUID string

@@ -1,7 +1,6 @@
 package cloudharness
 
 import (
-	"reflect"
 	"slices"
 	"unicode/utf8"
 )
@@ -173,7 +172,7 @@ func collectReplacement(entries []SequencedEntry, i int, cut int64, results map[
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(msg.Facts, r.Facts) {
+	if !SameToolFacts(msg.Facts, r.Facts) {
 		return ErrInvalidEntryPayload
 	}
 	original, ok := msg.Message.(ToolResult)

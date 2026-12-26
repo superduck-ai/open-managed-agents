@@ -162,7 +162,7 @@ func TestHarnessSandboxResultWakesParkedTurnPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	delivery := HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}
+	delivery := HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}
 	claim, err := store.ClaimHarnessTurn(ctx, ref, delivery, "dispatch-hash", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +207,7 @@ func TestHarnessSandboxResultWakesParkedTurnPostgres(t *testing.T) {
 	inputRef := ref
 	inputRef.UUID = wake.InputUUID
 	resume, found, err := store.HarnessResumeWork(ctx, inputRef, HarnessToolResult)
-	if err != nil || !found || resume != task {
+	if err != nil || !found || !resume.SameIdentity(task) || resume.InputUUID != wake.InputUUID || resume.WakePending {
 		t.Fatalf("resolve sandbox result: %+v, %t, %v", resume, found, err)
 	}
 	delivery.InputUUID = wake.InputUUID
@@ -218,9 +218,16 @@ func TestHarnessSandboxResultWakesParkedTurnPostgres(t *testing.T) {
 	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, resumed.Lease, task.ToolUUID, sessioncontract.HarnessToolResult{Text: "done"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	continuation, found, err := store.HarnessResumeWork(ctx, inputRef, HarnessToolResult)
-	if err != nil || !found || continuation.Kind != HarnessModelTask || continuation.ToolUUID != task.ToolUUID {
-		t.Fatalf("tool result redelivery lost the model: %+v, %t, %v", continuation, found, err)
+	if _, found, err := store.HarnessResumeWork(ctx, inputRef, HarnessToolResult); err != nil || found {
+		t.Fatalf("completed tool input remained active: %v", err)
+	}
+	continuation, state, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || state != "pending" || !continuation.WakePending || continuation.Kind != HarnessModelTask || continuation.InputUUID == wake.InputUUID {
+		t.Fatalf("missing model recovery: %+v %v", continuation, err)
+	}
+	inputRef.UUID = continuation.InputUUID
+	if current, found, err := store.HarnessResumeWork(ctx, inputRef, HarnessTurnRecovery); err != nil || !found || current != continuation {
+		t.Fatalf("resolve next model: %+v %v", current, err)
 	}
 }
 
@@ -557,7 +564,7 @@ func TestHarnessDrainsPreserveModelFailuresPostgres(t *testing.T) {
 			t.Fatalf("step %d state=%s", i, row.State)
 		}
 		old := claim
-		claim, err = store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "next-hash", time.Now().Add(time.Minute))
+		claim, err = store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: *row.ResumeInputUUID}, "next-hash", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -566,4 +573,90 @@ func TestHarnessDrainsPreserveModelFailuresPostgres(t *testing.T) {
 		}
 	}
 	t.Fatal("real model failures did not exhaust retries")
+}
+
+func TestHarnessModelTimeoutWakePostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	completeHarnessControlModel(t, store, initial, HarnessTool{CallID: "toolu_once", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/a"}`)})
+	tool := claimNextHarnessTask(t, store, ref, HarnessToolTask)
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, tool.Lease, tool.Task.ToolUUID, sessioncontract.HarnessToolResult{Text: "done"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	model := claimNextHarnessTask(t, store, ref, HarnessModelTask)
+	if _, err := store.RecordHarnessModelEvents(ctx, model.Lease, model.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, model.Lease, model.CodeSession, HarnessModelError, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	row, found, err := NewCloudHarnessMapper(store.mapperDB).Find(ctx, ref.normalized())
+	if err != nil || !found || !row.WakePending || row.State != "pending" || row.ResumeInputUUID == nil || *row.ResumeInputUUID == model.Task.InputUUID {
+		t.Fatalf("timeout lost new wake: pending=%v state=%s err=%v", row.WakePending, row.State, err)
+	}
+	stale := ref
+	stale.UUID = model.Task.InputUUID
+	if _, ok, err := store.HarnessResumeWork(ctx, stale, HarnessTurnRecovery); err != nil || ok {
+		t.Fatalf("stale resume accepted: %v", err)
+	}
+	next := claimNextHarnessTask(t, store, ref, HarnessModelTask)
+	if next.StepNumber != model.StepNumber || next.Task.UUID != model.Task.UUID || next.Lease.Epoch <= model.Lease.Epoch {
+		t.Fatal("recovered wrong step")
+	}
+	if count, err := store.HarnessExecutionToolCount(ctx, next.Lease); err != nil || count != 1 {
+		t.Fatalf("tool count %d: %v", count, err)
+	}
+}
+
+func TestHarnessOrphanWakePostgres(t *testing.T) {
+	ctx, database, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	check := func(want int64) {
+		t.Helper()
+		if n, err := store.RepairPendingHarnessWakes(ctx, 64); err != nil || n != want {
+			t.Fatalf("repair returned %d want %d: %v", n, want, err)
+		}
+	}
+	check(0)
+	if err := store.ReleaseHarnessTurn(ctx, claim.Lease); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	task, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkHarnessInputPublished(ctx, HarnessWake{Turn: ref, InputUUID: task.InputUUID, Kind: HarnessTurnRecovery}); err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET llm_retry=jsonb_build_object('next_dispatch_at',NOW()+interval '1 hour') WHERE session_uuid=$1`, ref.SessionUUID)
+	check(0)
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET llm_retry=NULL WHERE session_uuid=$1`, ref.SessionUUID)
+	check(0)
+	check(0)
+	before, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || before.InputUUID != task.InputUUID {
+		t.Fatalf("in-flight input replaced: %+v %v", before, err)
+	}
+	if ready, err := store.ListReadyHarnessInputs(ctx, 64); err != nil || len(ready) != 0 {
+		t.Fatalf("early wake %v %v", ready, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET recovery_check_at=NOW()-interval '1 second' WHERE session_uuid=$1`, ref.SessionUUID)
+	check(1)
+	check(0)
+	ready, err := store.ListReadyHarnessInputs(ctx, 64)
+	if err != nil || len(ready) != 1 || ready[0].InputUUID == task.InputUUID || ready[0].Kind != HarnessTurnRecovery {
+		t.Fatalf("missing fresh identity %v %v", ready, err)
+	}
+	next := claimNextHarnessTask(t, store, ref, task.Kind)
+	check(0)
+	if _, err = store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ready[0].InputUUID}, "duplicate", time.Now().Add(time.Minute)); err == nil {
+		t.Fatal("double claim")
+	}
+	if err = store.ReleaseHarnessTurn(ctx, next.Lease); err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `DELETE FROM harness_thread_wakes WHERE session_uuid=$1`, ref.SessionUUID)
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET execution_state='interrupted' WHERE session_uuid=$1`, ref.SessionUUID)
+	check(0)
 }

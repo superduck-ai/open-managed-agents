@@ -308,3 +308,7 @@ func (d *DB) RecoverHarnessTurnByToken(ctx context.Context, target HarnessTokenL
 	}
 	return recovered, batch, nil
 }
+
+func (d *DB) RepairPendingHarnessWakes(ctx context.Context, limit int) (int64, error) {
+	return NewCloudHarnessMapper(d.mapperDB).RepairPendingWakes(ctx, limit)
+}

@@ -147,7 +147,7 @@ func TestSessionActivityStateRandomMonotonicProperty(t *testing.T) {
 
 			checkAt := now.Add(time.Duration(rng.Intn(2_000_000)) * time.Microsecond)
 			liveIntervals := slices.Clone(intervals)
-			for i, st := range openStarts {
+			for _, st := range openStarts {
 				if st != nil {
 					liveIntervals = append(liveIntervals, activityInterval{start: *st, end: checkAt})
 				}

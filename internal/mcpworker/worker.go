@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -288,6 +289,7 @@ func (w *Worker) loadExecutionSnapshot(ctx context.Context, item db.HarnessToolE
 }
 
 func (w *Worker) runStartedCall(ctx context.Context, item db.HarnessToolExecution, target codesessions.HarnessMCPExecutionTarget, watcher *harnessworker.ControlWatcher, hasWatcher, canSpill bool) {
+	startedAt := time.Now()
 	callCtx, callCancel := context.WithTimeout(ctx, defaultCallTimeout)
 	defer callCancel()
 
@@ -311,28 +313,31 @@ func (w *Worker) runStartedCall(ctx context.Context, item db.HarnessToolExecutio
 			SessionUUID: item.Turn.SessionUUID, ThreadUUID: item.Turn.EffectiveThreadUUID(),
 			TurnUUID: item.Turn.UUID, RootTurnUUID: rootTurn,
 		}, callCancel) {
-			w.completeCall(ctx, item, target.ServerName, mcpclient.CallOutcome{State: db.HarnessMCPCallStateCancelled, ErrorMessage: "Tool call interrupted."}, canSpill)
+			w.completeCall(ctx, item, target.ServerName, mcpclient.CallOutcome{State: db.HarnessMCPCallStateCancelled, ErrorMessage: "Tool call interrupted."}, canSpill, time.Since(startedAt))
 			return
 		}
 	}
 	onDelta := func(data []byte) {
 		_ = w.queue.PublishToolDelta(item.Turn.SessionUUID, item.Turn.EffectiveThreadUUID(), item.ToolUUID, data)
 	}
-	w.completeCall(ctx, item, target.ServerName, w.callThroughProxy(callCtx, item, target, onDelta), canSpill)
+	outcome := w.callThroughProxy(callCtx, item, target, onDelta)
+	w.completeCall(ctx, item, target.ServerName, outcome, canSpill, time.Since(startedAt))
 }
 
-func (w *Worker) formatCallResult(ctx context.Context, item db.HarnessToolExecution, outcome mcpclient.CallOutcome, canSpill bool) sessioncontract.HarnessToolResult {
-	if !canSpill || w.attachments == nil || item.SessionExternalID == "" {
-		return codesessions.FormatHarnessMCPResult(outcome.State, outcome.Result, outcome.ErrorMessage)
+func (w *Worker) formatCallResult(ctx context.Context, item db.HarnessToolExecution, outcome mcpclient.CallOutcome, canSpill bool, elapsed time.Duration) sessioncontract.HarnessToolResult {
+	var spillStore toolpolicy.SpillStore
+	callCtx := ctx
+	var cancel context.CancelFunc
+	if canSpill && w.attachments != nil && item.SessionExternalID != "" {
+		callCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), w.spillTimeout)
+		defer cancel()
+		spillStore = codesessions.NewFilestoreToolSpillStore(w.attachments, item.Turn.WorkspaceUUID, item.SessionExternalID, w.logger)
 	}
-	spillCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), w.spillTimeout)
-	defer cancel()
-	spillStore := codesessions.NewFilestoreToolSpillStore(w.attachments, item.Turn.WorkspaceUUID, item.SessionExternalID, w.logger)
-	return codesessions.FormatHarnessMCPResultWithSpill(spillCtx, outcome.State, outcome.Result, outcome.ErrorMessage, item.ToolName, item.ToolUUID, spillStore, item.SessionExternalID)
+	return codesessions.FormatHarnessMCPResultWithTiming(callCtx, outcome.State, outcome.Result, outcome.ErrorMessage, item.ToolName, item.ToolUUID, spillStore, item.SessionExternalID, elapsed, defaultCallTimeout)
 }
 
-func (w *Worker) completeCall(ctx context.Context, item db.HarnessToolExecution, serverName string, outcome mcpclient.CallOutcome, canSpill bool) {
-	formatted := w.formatCallResult(ctx, item, outcome, canSpill)
+func (w *Worker) completeCall(ctx context.Context, item db.HarnessToolExecution, serverName string, outcome mcpclient.CallOutcome, canSpill bool, elapsed time.Duration) {
+	formatted := w.formatCallResult(ctx, item, outcome, canSpill, elapsed)
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dbWriteTimeout)
 	defer cancel()
 	updated, err := w.database.CompleteHarnessMCPToolCall(writeCtx, db.HarnessMCPToolCallCompletion{

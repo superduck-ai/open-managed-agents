@@ -22,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	llmfantasy "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/fantasy"
 	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/repeatguard"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
@@ -203,6 +204,7 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		systemprompt.ExtensionName,
 		timecontext.OMAExtensionName,
 		toolskill.ExtensionName,
+		repeatguard.ExtensionName,
 		mcpInstructionsExtensionName,
 		tokenmeter.ExtensionName,
 		imageoffload.ExtensionName,

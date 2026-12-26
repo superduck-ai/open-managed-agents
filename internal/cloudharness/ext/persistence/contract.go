@@ -145,7 +145,7 @@ func EncodeModelMessage(msg harness.Message, f harness.EventFacts) (string, erro
 	if err := validateStoredMessage(msg); err != nil {
 		return "", err
 	}
-	if f.Turn < 0 || f.Step < 0 || !validStream(f.Stream) {
+	if f.Turn < 0 || f.Step < 0 || !validStream(f.Stream) || !validSourceEventSeqs(f.SourceEventSeqs) {
 		return "", harness.ErrInvalidMessage
 	}
 	var payload any
@@ -165,7 +165,7 @@ func EncodeModelMessage(msg harness.Message, f harness.EventFacts) (string, erro
 		if err != nil {
 			return "", err
 		}
-		payload = appendedTool{"append", t}
+		payload = appendedTool{SurfaceOp: "append", SourceEventSeqs: f.SourceEventSeqs, storedTool: t}
 	case harness.RequestHeader:
 		payload = storeHeader(value)
 	case harness.UnknownMessage:
@@ -207,12 +207,13 @@ func decodeMessage(raw []byte, f *harness.EventFacts) (harness.Message, error) {
 		if err = decodeStrictJSON(raw, &t); err != nil {
 			return nil, err
 		}
-		if t.SurfaceOp != "append" {
+		if t.SurfaceOp != "append" || !validSourceEventSeqs(t.SourceEventSeqs) {
 			return nil, harness.ErrInvalidMessage
 		}
 		var result *harness.ToolResult
 		result, err = t.result(f)
 		if err == nil {
+			f.SourceEventSeqs = t.SourceEventSeqs
 			msg = *result
 		}
 	case env.Message.Role == "system" || env.Message.Role == "developer":
@@ -267,6 +268,15 @@ func decodeStrictJSON(raw []byte, dst any) error {
 	return jsonv2.Unmarshal(raw, dst, jsonv2.RejectUnknownMembers(true))
 }
 
+func validSourceEventSeqs(seqs []int64) bool {
+	for _, seq := range seqs {
+		if seq <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func EncodeEntryPayload(codec MessageCodec, entry harness.SequencedEntry) (string, error) {
 	if codec == nil {
 		codec = JSONMessageCodec{}
@@ -276,10 +286,13 @@ func EncodeEntryPayload(codec MessageCodec, entry harness.SequencedEntry) (strin
 	}
 	switch entry.Kind {
 	case harness.EntryKindMessage:
-		if entry.Facts.Turn != 0 || entry.Facts.Step != 0 || entry.Facts.Stream != nil || entry.Facts.Usage != nil || entry.Facts.Error != nil || entry.Facts.Meta != nil {
+		if entry.Facts.Turn != 0 || entry.Facts.Step != 0 || len(entry.Facts.SourceEventSeqs) > 0 || entry.Facts.Stream != nil || entry.Facts.Usage != nil || entry.Facts.Error != nil || entry.Facts.Meta != nil {
 			return EncodeModelMessage(entry.Message, entry.Facts)
 		}
 		return codec.EncodeMessage(entry.Message)
+	case harness.EntryKindToolCall:
+		raw, err := json.Marshal(entry.ToolCall)
+		return string(raw), err
 	case harness.EntryKindTurnDiscarded:
 		raw, err := json.Marshal(entry.TurnDiscarded)
 		return string(raw), err
@@ -356,6 +369,12 @@ func DecodeEntryPayload(codec MessageCodec, kind harness.EntryKind, raw []byte) 
 			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
 		}
 		out.ImageOffload = &payload
+	case harness.EntryKindToolCall:
+		payload := harness.ToolCallEvent{Turn: -1, Step: -1}
+		if err := decodeStrictJSON(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
+		}
+		out.ToolCall = &payload
 	case harness.EntryKindToolPrune:
 		payload := harness.ShadowPrice{Tokens: -1}
 		if err := decodeStrictJSON(raw, &payload); err != nil {

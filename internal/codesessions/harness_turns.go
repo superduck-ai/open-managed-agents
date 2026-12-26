@@ -549,6 +549,10 @@ func (h *Handler) runToolWorkerMaintenanceTick(ctx context.Context) {
 func (h *Handler) runTurnMaintenanceTick(ctx context.Context, publishReady, publishDispatchable func(context.Context) error) {
 	var errs []error
 	if h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleResumeOutbox) {
+		if h.service != nil && h.service.db != nil {
+			_, err := h.service.db.RepairPendingHarnessWakes(ctx, harnessRecoveryBatchSize)
+			errs = append(errs, err)
+		}
 		errs = append(errs, publishReady(ctx))
 	}
 	if h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleTurnOutbox) {

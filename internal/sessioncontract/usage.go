@@ -41,8 +41,8 @@ func RenderSessionUsageFromRawJSON(raw json.RawMessage, activeSeconds float64, b
 			Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
 		} `json:"cache_creation"`
 		ListCost *struct {
-			Amount   string `json:"amount"`
-			Currency string `json:"currency"`
+			Amount   json.RawMessage `json:"amount"`
+			Currency string          `json:"currency"`
 		} `json:"list_cost"`
 		ModelCostUSD              string `json:"model_cost_usd"`
 		ToolCostUSD               string `json:"tool_cost_usd"`
@@ -78,7 +78,10 @@ func RenderSessionUsageFromRawJSON(raw json.RawMessage, activeSeconds float64, b
 	}
 	out := renderSessionUsageMap(snapshot, true)
 	if parsed.ListCost != nil {
-		out["list_cost"] = billing.CostAmount{Amount: parsed.ListCost.Amount, Currency: parsed.ListCost.Currency}
+		out["list_cost"] = map[string]any{
+			"amount":   parsed.ListCost.Amount,
+			"currency": parsed.ListCost.Currency,
+		}
 	}
 	encoded, err := json.Marshal(out)
 	if err != nil {

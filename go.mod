@@ -7,6 +7,7 @@ ignore ./web/node_modules
 tool github.com/superduck-ai/yourbatis/cmd/sqlmapgen
 
 replace (
+	charm.land/fantasy => github.com/superduck-ai/fantasy v0.48.2-oma-v0.0.1
 	github.com/riverqueue/river => github.com/superduck-ai/river v0.46.0-oma-v0.0.1
 	github.com/riverqueue/river/riverdriver => github.com/superduck-ai/river/riverdriver v0.46.0-oma-v0.0.1
 	github.com/riverqueue/river/riverdriver/riverdatabasesql => github.com/superduck-ai/river/riverdriver/riverdatabasesql v0.46.0-oma-v0.0.1
@@ -28,6 +29,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.3.4
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.114.10
 	github.com/aws/smithy-go v1.28.9
+	github.com/buger/jsonparser v1.1.2
 	github.com/cespare/xxhash/v2 v2.3.0
 	github.com/go-chi/chi/v5 v5.3.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
@@ -108,7 +110,6 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.44.5 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.52.0 // indirect
 	github.com/bahlo/generic-list-go v0.2.0 // indirect
-	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/charmbracelet/openai-go v0.0.0-20260921175203-216db9e71b83 // indirect
 	github.com/charmbracelet/x/exp/slice v0.1.0 // indirect

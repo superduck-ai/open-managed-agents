@@ -295,6 +295,25 @@ func sessionActiveMillis(payload map[string]json.RawMessage) (int64, error) {
 	return millis, nil
 }
 
+func addActiveMillisecondsJSON(usage json.RawMessage, addedMillis int64) (json.RawMessage, error) {
+	payload := map[string]json.RawMessage{}
+	if len(usage) > 0 {
+		if err := json.Unmarshal(usage, &payload); err != nil {
+			return nil, err
+		}
+	}
+	prior, err := sessionActiveMillis(payload)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(prior + addedMillis)
+	if err != nil {
+		return nil, err
+	}
+	payload["session_active_milliseconds"] = encoded
+	return json.Marshal(payload)
+}
+
 func addRuntimeCostUSD(usage json.RawMessage, addedMillis int64, usdPerHour *big.Rat) (json.RawMessage, error) {
 	if usdPerHour == nil || usdPerHour.Sign() <= 0 {
 		return nil, ErrInvalidState

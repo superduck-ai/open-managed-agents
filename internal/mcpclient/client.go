@@ -286,6 +286,9 @@ func classifyDiscoveryError(err error) DiscoveryResult {
 
 func classifyCallError(ctx context.Context, err error) CallOutcome {
 	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return CallOutcome{State: db.HarnessMCPCallStateExpired}
+		}
 		return CallOutcome{State: db.HarnessMCPCallStateCancelled, ErrorMessage: "Tool call interrupted."}
 	}
 	var httpErr *httpStatusError

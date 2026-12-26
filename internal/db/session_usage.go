@@ -93,7 +93,8 @@ func syncSessionUsageTx(ctx context.Context, tx yourbatis.Executor, locked *Sess
 		return SessionUsageTotals{}, nil, err
 	}
 	usage := format(totals, locked.Budget)
-	if _, err = NewSessionMapper(tx).SetUsage(ctx, locked.WorkspaceUUID, locked.ExternalID, agentJSONArg(usage)); err != nil {
+	persisted := stripDerivedUsageFields(usage)
+	if _, err = NewSessionMapper(tx).SetUsage(ctx, locked.WorkspaceUUID, locked.ExternalID, agentJSONArg(persisted)); err != nil {
 		return SessionUsageTotals{}, nil, err
 	}
 	locked.Usage = usage
@@ -347,6 +348,7 @@ func setUsageCosts(usage json.RawMessage, listCost, modelCost, toolCost string, 
 	if err != nil {
 		return nil, err
 	}
+	delete(payload, "active_seconds")
 	payload["list_cost"] = raw
 	payload["model_cost_usd"] = modelRaw
 	payload["tool_cost_usd"] = toolRaw

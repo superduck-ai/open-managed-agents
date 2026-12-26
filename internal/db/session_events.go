@@ -39,96 +39,15 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
-	if err := rejectPausedSessionInput(ctx, executor, session, primary, events); err != nil {
-		return sessionEventBatchResult{}, err
-	}
-	settledInterrupts, err := settledThreadInterruptsTx(ctx, executor, session, primary, worker, events)
+	settledInterrupts, acceptedID, err := prepareSessionEventWriteTx(ctx, executor, session, &primary, &worker, events)
 	if err != nil {
-		return sessionEventBatchResult{}, err
-	}
-	activeInputs := slices.DeleteFunc(slices.Clone(events), func(event SessionEvent) bool {
-		return settledInterrupts[event.ExternalID] || harnessInterruptEvent(session, event)
-	})
-	validationPrimary, validationWorker := primary, worker
-	if primaryHarnessInterruptBeforeInputs(session, primary, events) {
-		validationPrimary.Status = "idle"
-		validationWorker.WorkerStatus = "idle"
-		validationWorker.WorkerExternalMetadata = nil
-	}
-	acceptedID, err := validateSessionInputBatch(validationPrimary, validationWorker, activeInputs)
-	if err != nil {
-		return sessionEventBatchResult{}, err
-	}
-	if err := rejectAcceptedToolControlsTx(ctx, executor, session, primary, worker, activeInputs); err != nil {
 		return sessionEventBatchResult{}, err
 	}
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(events)+2)}
 	var lastProcessedAt time.Time
 	for _, event := range events {
-		if harnessInterruptEvent(session, event) {
-			if err := applyHarnessInterruptEventTx(ctx, executor, &session, &primary, &worker, event, &result, &lastProcessedAt, usdPerHour); err != nil {
-				return sessionEventBatchResult{}, err
-			}
-			continue
-		}
-		settled := settledInterrupts[event.ExternalID] || idleSessionInterrupt(primary, worker, event)
-		startsTurn := event.ExternalID == acceptedID
-		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && event.EventType == "user.message" && primary.Status == "idle" {
-			startsTurn = true
-		}
-		batch, err := sessionClientEventBatchTx(ctx, executor, session, primary, &worker, event, startsTurn, lastProcessedAt)
-		if err != nil {
+		if err := applySessionClientEventTx(ctx, executor, &session, &primary, &worker, event, settledInterrupts, acceptedID, len(events) == 1, &result, &lastProcessedAt, usdPerHour); err != nil {
 			return sessionEventBatchResult{}, err
-		}
-		if len(events) == 1 && startsTurn && !settled {
-			if written, ok, err := tryInsertRunningStartBatchTx(ctx, executor, &session, &primary, batch); err != nil {
-				return sessionEventBatchResult{}, err
-			} else if ok {
-				for _, item := range written {
-					if item.ProcessedAt.After(lastProcessedAt) {
-						lastProcessedAt = item.ProcessedAt
-					}
-					turn, dispatchable, hasPriorTurn, err := enqueueHarnessTurnResultTx(ctx, NewHarnessTurnMapper(executor), session, item)
-					if err != nil {
-						return sessionEventBatchResult{}, err
-					}
-					if dispatchable {
-						result.DispatchableHarnessTurns = append(result.DispatchableHarnessTurns, turn)
-					}
-					if hasPriorTurn {
-						result.SkipTitleEnqueue = true
-					}
-					result.Events = append(result.Events, item)
-				}
-				continue
-			}
-		}
-		for _, next := range batch {
-			write, err := insertSessionEventTx(ctx, executor, &session, primary, next, usdPerHour)
-			if err != nil {
-				return sessionEventBatchResult{}, err
-			}
-			if write.Inserted {
-				if write.Event.ProcessedAt.After(lastProcessedAt) {
-					lastProcessedAt = write.Event.ProcessedAt
-				}
-				turn, dispatchable, hasPriorTurn, err := enqueueHarnessTurnResultTx(ctx, NewHarnessTurnMapper(executor), session, write.Event)
-				if err != nil {
-					return sessionEventBatchResult{}, err
-				}
-				if dispatchable {
-					result.DispatchableHarnessTurns = append(result.DispatchableHarnessTurns, turn)
-				}
-				if hasPriorTurn {
-					result.SkipTitleEnqueue = true
-				}
-				result.Events = append(result.Events, write.Event)
-				if settled {
-					result.SettledInputEventIDs = append(result.SettledInputEventIDs, write.Event.ExternalID)
-				}
-				result.SessionTerminated = result.SessionTerminated || write.SessionTerminated
-				trackPrimaryThreadStatus(&primary, next)
-			}
 		}
 	}
 	workerEvents := (SessionEventChanges{Events: result.Events, SettledInputEventIDs: result.SettledInputEventIDs}).WorkerInputEvents()
@@ -141,6 +60,115 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
 	result.WorkerActive = worker.Status == "active" && !result.SessionTerminated
 	return result, nil
+}
+
+func prepareSessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session Session, primary *SessionThread, worker *codeSessionInputStateRow, events []SessionEvent) (map[string]bool, string, error) {
+	if err := rejectPausedSessionInput(ctx, executor, session, *primary, events); err != nil {
+		return nil, "", err
+	}
+	settledInterrupts, err := settledThreadInterruptsTx(ctx, executor, session, *primary, *worker, events)
+	if err != nil {
+		return nil, "", err
+	}
+	activeInputs := slices.DeleteFunc(slices.Clone(events), func(event SessionEvent) bool {
+		return settledInterrupts[event.ExternalID] || harnessInterruptEvent(session, event)
+	})
+	validationPrimary, validationWorker := *primary, *worker
+	if primaryHarnessInterruptBeforeInputs(session, *primary, events) {
+		validationPrimary.Status = "idle"
+		validationWorker.WorkerStatus = "idle"
+		validationWorker.WorkerExternalMetadata = nil
+	}
+	acceptedID, err := validateSessionInputBatch(validationPrimary, validationWorker, activeInputs)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := rejectAcceptedToolControlsTx(ctx, executor, session, *primary, *worker, activeInputs); err != nil {
+		return nil, "", err
+	}
+	return settledInterrupts, acceptedID, nil
+}
+
+func applySessionClientEventTx(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	session *Session,
+	primary *SessionThread,
+	worker *codeSessionInputStateRow,
+	event SessionEvent,
+	settledInterrupts map[string]bool,
+	acceptedID string,
+	single bool,
+	result *sessionEventBatchResult,
+	lastProcessedAt *time.Time,
+	usdPerHour *big.Rat,
+) error {
+	if harnessInterruptEvent(*session, event) {
+		return applyHarnessInterruptEventTx(ctx, executor, session, primary, worker, event, result, lastProcessedAt, usdPerHour)
+	}
+	settled := settledInterrupts[event.ExternalID] || idleSessionInterrupt(*primary, *worker, event)
+	startsTurn := sessionClientEventStartsTurn(*session, event, acceptedID, primary.Status)
+	batch, err := sessionClientEventBatchTx(ctx, executor, *session, *primary, worker, event, startsTurn, *lastProcessedAt)
+	if err != nil {
+		return err
+	}
+	if single && startsTurn && !settled {
+		written, ok, err := tryInsertRunningStartBatchTx(ctx, executor, session, primary, batch)
+		if err != nil {
+			return err
+		}
+		if ok {
+			for _, item := range written {
+				if err := recordHarnessTurnResultTx(ctx, executor, *session, item, false, result, lastProcessedAt); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	for _, next := range batch {
+		write, err := insertSessionEventTx(ctx, executor, session, *primary, next, usdPerHour)
+		if err != nil {
+			return err
+		}
+		if !write.Inserted {
+			continue
+		}
+		if err := recordHarnessTurnResultTx(ctx, executor, *session, write.Event, settled, result, lastProcessedAt); err != nil {
+			return err
+		}
+		result.SessionTerminated = result.SessionTerminated || write.SessionTerminated
+		trackPrimaryThreadStatus(primary, next)
+	}
+	return nil
+}
+
+func sessionClientEventStartsTurn(session Session, event SessionEvent, acceptedID, primaryStatus string) bool {
+	if event.ExternalID == acceptedID {
+		return true
+	}
+	return session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && event.EventType == "user.message" && primaryStatus == "idle"
+}
+
+func recordHarnessTurnResultTx(ctx context.Context, executor yourbatis.Executor, session Session, event SessionEvent, settled bool, result *sessionEventBatchResult, lastProcessedAt *time.Time) error {
+	if event.ProcessedAt.After(*lastProcessedAt) {
+		*lastProcessedAt = event.ProcessedAt
+	}
+	turn, dispatchable, hasPriorTurn, err := enqueueHarnessTurnResultTx(ctx, NewHarnessTurnMapper(executor), session, event)
+	if err != nil {
+		return err
+	}
+	if dispatchable {
+		result.DispatchableHarnessTurns = append(result.DispatchableHarnessTurns, turn)
+	}
+	if hasPriorTurn {
+		result.SkipTitleEnqueue = true
+	}
+	result.Events = append(result.Events, event)
+	if settled {
+		result.SettledInputEventIDs = append(result.SettledInputEventIDs, event.ExternalID)
+	}
+	return nil
 }
 
 func applyHarnessInterruptEventTx(
@@ -274,7 +302,7 @@ func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Exe
 			continue
 		}
 		for _, next := range batch {
-			write, err := checks.insertSessionEventIfAbsentTx(ctx, executor, &session, *primary, next, usdPerHour)
+			write, err := checks.insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -339,7 +367,8 @@ func eventNeedsExistingCheck(eventType string) bool {
 
 func (r sessionEventThreadRow) thread(session Session) SessionThread {
 	return SessionThread{UUID: r.UUID, ExternalID: r.ExternalID, Status: r.Status, AgentSnapshot: r.AgentSnapshot,
-		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID, SessionExternalID: session.ExternalID}
+		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID, SessionExternalID: session.ExternalID,
+		Activity: r.activityState()}
 }
 
 func primaryForTokenEvent(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, error) {
@@ -593,7 +622,7 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
+	terminated, err := checks.applySessionEventWriteTx(ctx, executor, session, &primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
@@ -603,8 +632,8 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func (checks *eventThreadChecks) insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
-	event, write, err := checks.prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
+func (checks *eventThreadChecks) insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := checks.prepareSessionEventTx(ctx, executor, session, *primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -612,7 +641,7 @@ func (checks *eventThreadChecks) insertSessionEventIfAbsentTx(ctx context.Contex
 	if err != nil || !inserted {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
+	terminated, err := checks.applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
@@ -651,19 +680,26 @@ func (checks *eventThreadChecks) prepareSessionEventTx(ctx context.Context, exec
 		event.ThreadUUID = &thread.UUID
 	}
 	if event.EventType == "session.usage" {
-		if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
-			return SessionEvent{}, false, err
+		if session.Status == "running" {
+			updated, costErr := settleSessionRuntimeUsage(session.Usage, session.RuntimeRunningSince, event.ProcessedAt, usdPerHour)
+			if costErr != nil {
+				return SessionEvent{}, false, costErr
+			}
+			session.Usage = updated
+			session.RuntimeRunningSince = nil
 		}
 		usage, costErr := usageListCostWithRuntime(ctx, executor, *session)
 		if costErr != nil {
 			return SessionEvent{}, false, costErr
 		}
-		replaced, costErr := NewSessionMapper(executor).ReplaceUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage)
+		persisted := stripDerivedUsageFields(usage)
+		replaced, costErr := NewSessionMapper(executor).ReplaceUsageAndRuntime(ctx, session.WorkspaceUUID, session.ExternalID, persisted, nil)
 		if costErr != nil {
 			return SessionEvent{}, false, costErr
 		}
 		session.Usage = replaced.Usage
-		if event.Payload, err = sessionUsagePayload(event, session.Usage, session.Budget); err != nil {
+		session.RuntimeRunningSince = nil
+		if event.Payload, err = sessionUsagePayload(event, session.Usage, session.Activity.UnionSeconds(event.ProcessedAt), session.Budget); err != nil {
 			return SessionEvent{}, false, err
 		}
 	}
@@ -674,14 +710,14 @@ func (checks *eventThreadChecks) prepareSessionEventTx(ctx context.Context, exec
 	return event, true, nil
 }
 
-func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
+func (checks *eventThreadChecks) applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
 	if err := insertSessionUsageRecord(ctx, executor, event); err != nil {
 		return false, err
 	}
 	if err := attachEventPayloadBlob(ctx, executor, session.WorkspaceUUID, event.PayloadBlobUUID); err != nil {
 		return false, err
 	}
-	return applySessionEventState(ctx, executor, session, primary.ExternalID, event, usdPerHour)
+	return checks.applySessionEventState(ctx, executor, session, primary, event, usdPerHour)
 }
 
 func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {

@@ -335,6 +335,9 @@ func TestModelEventRecords(t *testing.T) {
 			f.Stream = []harness.StreamRecord{{Type: "tool-call-chunks", Time: 100, Index: 1, ID: "a", Name: "Read", Args: []string{"{", "}"}, DT: []int64{3}}}
 			f.Usage = &harness.SummaryUsage{Input: 5, Output: 1, Total: 6}
 		}
+		if kind == "tool/result" {
+			f.SourceEventSeqs = []int64{4}
+		}
 		if kind == "user/message" {
 			f = harness.EventFacts{}
 		}
@@ -348,6 +351,34 @@ func TestModelEventRecords(t *testing.T) {
 		got, err := persistence.DecodeRecord(nil, kind, []byte(raw))
 		if err != nil || !reflect.DeepEqual(msg, got.Message) || !reflect.DeepEqual(f, got.Facts) {
 			t.Fatalf("%s mismatch: %s %v", kind, raw, err)
+		}
+	}
+	callEntry := harness.SequencedEntry{
+		Kind: harness.EntryKindToolCall,
+		ToolCall: &harness.ToolCallEvent{
+			Turn:      2,
+			Step:      1,
+			CallID:    "a",
+			Name:      "Read",
+			Arguments: `{"path":"README.md"}`,
+		},
+	}
+	callRaw, err := persistence.EncodeEntryPayload(nil, callEntry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCall, err := persistence.DecodeRecord(nil, harness.EntryKindToolCall, []byte(callRaw))
+	if err != nil || !reflect.DeepEqual(callEntry, gotCall) {
+		t.Fatalf("tool/call mismatch: got=%+v raw=%s err=%v", gotCall, callRaw, err)
+	}
+	for _, invalid := range []string{
+		`{"turn":1,"step":1,"callId":"","name":"Read","arguments":"{}"}`,
+		`{"turn":1,"step":1,"callId":"a","name":"","arguments":"{}"}`,
+		`{"step":1,"callId":"a","name":"Read","arguments":"{}"}`,
+		`{"turn":1,"step":1,"callId":"a","name":"Read","arguments":"{}","extra":true}`,
+	} {
+		if _, err := persistence.DecodeRecord(nil, harness.EntryKindToolCall, []byte(invalid)); err == nil {
+			t.Fatalf("accepted invalid tool/call %s", invalid)
 		}
 	}
 }

@@ -19,10 +19,10 @@ CloudHarness 对照 DeepSeek Harness v4 的 `MessageRoleMap`、`MessageSourceMap
 
 | DSH 消息或操作 | CloudHarness 身份与来源 |
 |---|---|
-| `system/message`、`developer/message`、`request/header` | 首次请求写入 `system-prompt`，内容变化时追加新消息。压缩后能定位首个系统节点时，以 `reset=true` 单点替换该节点。已有工具集合发生增删时写入 `tool-registry`，先列 `tool-addition` 再列 `tool-removal`，有新增时 `headerSeq` 指向同一批次中在前的请求头。请求头的 `header.tools` 保存 `name`、`description` 和 `parameters`，CloudHarness 在其外保留 `systemText`、`systemHeadSeq` 和 `digest` 供恢复。Worker 仍从请求头恢复完整系统提示和工具，避免重复注入。 |
+| `system/message`、`developer/message`、`request/header` | 首次请求写入 `system-prompt`，内容变化时追加新消息。每次压缩后（包括保留区仍存在旧请求头的连续压缩和步内压缩），只要最新 `checkpoint_seq` 之后尚未写入新的 `request/header`，下一步模型提交就会强制以 `compaction` 原因重写请求头，并在能定位上一个系统节点时以 `reset=true` 单点替换该节点。已有工具集合发生增删时写入 `tool-registry`，先列 `tool-addition` 再列 `tool-removal`，有新增时 `headerSeq` 指向同一批次中在前的请求头。请求头的 `header.tools` 保存 `name`、`description` 和 `parameters`，CloudHarness 在其外保留 `systemText`、`systemHeadSeq` 和 `digest` 供恢复。Worker 仍从请求头恢复完整系统提示和工具，避免重复注入。 |
 | `user/message` | 真人输入使用输入事件 UUID 和 `source.kind=user`。子代理委派使用委派工具 UUID 和 `agent-message` 来源，`form=relay`，`senderSessionId` 指向发出委派的主会话 UUID。时间、运行时、技能、MCP、压缩指令与续跑消息保留生产者分配的身份和来源。图片、文档属于所属消息的内容块。 |
-| `assistant/message`、`tool/call` | 普通回复和中断前缀从该次模型请求的完整模型名取得 `source.kind=model`、`provider` 和 `model`。模型名保留供应商前缀。工具表的 `message_id` 指向发起调用的助手消息，`call_index` 保留批内次序，`call.id` 保留模型给出的调用 ID。 |
-| `tool/result` | 结果有独立的 `<tool UUID>:result` 消息 ID。成功、失败和媒体结果均从 `toolCallId` 派生 `source.kind=tool` 和 `source.callId`，解码校验两处调用 ID 一致。公开工具事件 ID 沿用 Events API 合同。 |
+| `assistant/message`、`tool/call` | 普通回复和中断前缀从该次模型请求的完整模型名取得 `source.kind=model`、`provider` 和 `model`。模型名保留供应商前缀。助手消息包含工具调用时，在同一提交事务中紧随其后按批内次序追加独立的 `tool/call` 日志事件（ID 为 `<assistant message_id>:tool_call:<call_id>`，记录 `turn`、`step`、`callId`、`name`、`arguments`，不进入模型工作集）。工具表的 `message_id` 指向发起调用的助手消息，`call_index` 保留批内次序，`call.id` 保留模型给出的调用 ID。 |
+| `tool/result` | 结果有独立的 `<tool UUID>:result` 消息 ID。成功、失败和媒体结果均从 `toolCallId` 派生 `source.kind=tool` 和 `source.callId`，解码校验两处调用 ID 一致；若对应助手消息后存在匹配的 `tool/call` 事件，写入 `sourceEventSeqs: [<tool/call entry_seq>]`（旧历史缺省 `tool/call` 时省略以保持兼容）。公开工具事件 ID 沿用 Events API 合同。 |
 | `compaction/start`、`compaction/summary`、`user/message`、`compaction/end` | 压缩成功后在同一事务追加整组事件。摘要计量记录与替换消息相邻，后者使用 `source.kind=compact-checkpoint`、`source.compactionId` 和外层 ID `compaction:<compaction_id>:checkpoint`。 |
 | `compaction/prune`、`tool/result` | 每个目标写一对相邻事件。后者保留原工具结果的 `turn`、`step`、原始消息引用、调用 ID、失败状态、附件，以及生产者提供的可选 `error` 与 `meta`。按原位置回放，保留原消息身份。 |
 | `image/offload` | 按原始 `entry_seq`、`message_id` 和消息内图片索引定位。图片加载只补齐模型请求中的媒体数据，保留原消息 ID、来源、附件引用和历史正文。 |
@@ -133,6 +133,7 @@ flowchart TD
 ```
 
 - **独立任务**。内部完成帧的 `compacted_through_seq` 取自模型实际读取的 `TailSeq`。缺少边界、空白摘要或意外工具调用都不能完成压缩。[提交事务](../../../internal/db/harness_compaction.go)检查租约、任务与线程尾序号。读取后若有新增记录，整笔提交失败，避免将未读内容纳入摘要。该字段由同进程 Worker 和服务共同传递，无需迁移历史行。
+- **单检查点跳过**。自动压力压缩选定安全范围后，如果其中只有一条来源为 compact-checkpoint 的消息，就在调用摘要模型和读取失败冷却记录之前跳过。此时保留已完成的剪枝或前一轮有效压缩，不生成额外摘要或失败记录。范围包含新消息时仍可压缩，手动压缩和上下文溢出恢复保持原行为。
 - **步内前缀**。只接受从索引零开始、终点落在已持久化消息上的摘要。保留区工具剪枝随检查点提交。响应丢失时按线程和压缩 ID 核对检查点正文、覆盖序号、事件组和裁剪后的实际结果。失租或明确状态冲突时直接失败。无法确认时，[压缩引擎](../../../internal/cloudharness/ext/compaction/basic/engine.go)阻止步前继续或溢出重试。确认后才移动序号映射。例如原序号为 `[1,3,6,8,13]`，覆盖到 6 后变为 `[6,8,13]`，其中 6 代表摘要。同一步再次覆盖到索引 1 时，覆盖边界为 8。
 - **恢复**。[数据库直读](../../../internal/db/harness_conversation_history.go)和[分层缓存](../../../internal/cloudharness/ext/persistence/tiered/cache.go)共用 [RestoreSurface](../../../internal/cloudharness/surface.go)。当前工作集必须完整覆盖 `(compacted_through_seq, tail_seq]`，折叠后的检查点位置、覆盖边界和尾序号必须与水位一致。缓存不一致时回源，权威记录仍不一致则返回错误。历史区间查询仍允许读取指定前缀。恢复按最新检查点生成一条摘要，再应用丢弃回合、图片卸载和工具剪枝规则。检查点自身的位置可以晚于保留消息。
 - **摘要格式**。[摘要恢复](../../../internal/cloudharness/ext/compaction/checkpoint.go)保留完整封装文本及已保存的压缩 ID，不再为仅带摘要标签的旧文本提供特殊还原路径。普通摘要沿用原有英文前缀，正文中提到开始标签不会改变消息来源。未存储的来源字段不做推断。

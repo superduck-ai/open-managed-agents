@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"math"
 	"os"
 	"strings"
 	"testing"
@@ -34,12 +33,14 @@ func assertNoEventScanOrWindow(t *testing.T, label string, plan queryPlanNode) {
 	t.Helper()
 	seqScans, indexes, _, _ := collectQueryPlanSummary(plan)
 	nodeTypes := collectPlanNodeTypes(plan)
-	if containsString(seqScans, "session_events") || containsString(seqScans, "session_threads") {
-		t.Fatalf("%s seq scanned history tables: seqScans=%v indexes=%v", label, seqScans, indexes)
+	for _, table := range []string{"session_events", "session_threads", "session_thread_activity_spans"} {
+		if containsString(seqScans, table) {
+			t.Fatalf("%s seq scanned %s: seqScans=%v indexes=%v", label, table, seqScans, indexes)
+		}
 	}
 	for _, idx := range indexes {
-		if strings.Contains(idx, "session_event") || strings.Contains(idx, "session_activity_status") {
-			t.Fatalf("%s scanned session_events index %s", label, idx)
+		if strings.Contains(idx, "session_event") || strings.Contains(idx, "session_activity_status") || strings.Contains(idx, "activity_spans") {
+			t.Fatalf("%s scanned history index %s", label, idx)
 		}
 	}
 	for _, nt := range nodeTypes {
@@ -52,12 +53,14 @@ func assertNoEventScanOrWindow(t *testing.T, label string, plan queryPlanNode) {
 func assertNoEventScan(t *testing.T, label string, plan queryPlanNode) {
 	t.Helper()
 	seqScans, indexes, _, _ := collectQueryPlanSummary(plan)
-	if containsString(seqScans, "session_events") {
-		t.Fatalf("%s seq scanned session_events: seqScans=%v indexes=%v", label, seqScans, indexes)
+	for _, table := range []string{"session_events", "session_thread_activity_spans"} {
+		if containsString(seqScans, table) {
+			t.Fatalf("%s seq scanned %s: seqScans=%v indexes=%v", label, table, seqScans, indexes)
+		}
 	}
 	for _, idx := range indexes {
-		if strings.Contains(idx, "session_event") || strings.Contains(idx, "session_activity_status") {
-			t.Fatalf("%s scanned session_events index %s", label, idx)
+		if strings.Contains(idx, "session_event") || strings.Contains(idx, "session_activity_status") || strings.Contains(idx, "activity_spans") {
+			t.Fatalf("%s scanned history index %s", label, idx)
 		}
 	}
 }
@@ -116,7 +119,6 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 	execClaimTest(t, ctx, database, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name) VALUES ($1, 'wrk_counter', $2, 'Counter WS')`, wsUUID, orgUUID)
 	execClaimTest(t, ctx, database, `INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config) VALUES ($1, 'env_counter', $2, $3, 'Env', '{"type":"cloud"}'::jsonb)`, envUUID, orgUUID, wsUUID)
 	execClaimTest(t, ctx, database, `INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'env_counter', gen_random_uuid(), 'agent_counter', 1, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, $6, $6)`, sessUUID, sessExt, orgUUID, wsUUID, envUUID, base)
-
 	for _, th := range []struct {
 		uuid, ext string
 		parent    any
@@ -127,7 +129,6 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 	} {
 		execClaimTest(t, ctx, database, `INSERT INTO session_threads (uuid, external_id, session_external_id, organization_uuid, workspace_uuid, session_uuid, parent_thread_uuid, agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, public_event_seq, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, true, true, 0, $8, $8)`, th.uuid, th.ext, sessExt, orgUUID, wsUUID, sessUUID, th.parent, base)
 	}
-
 	execClaimTest(t, ctx, database, `INSERT INTO session_cost_rollups (workspace_uuid, session_uuid, model_base, model_delta, tool_base, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, web_search_requests, list_cost_micro_cents, model_request_ms) VALUES ($1, $2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)`, wsUUID, sessUUID)
 
 	store := yourbatis.NewDB(database, yourbatis.DialectPostgres)
@@ -135,45 +136,67 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 	threadMapper := NewSessionThreadMapper(store)
 	usageMapper := NewSessionUsageMapper(store)
 
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'running', updated_at = $2 WHERE uuid = $1`, thrdRoot, base)
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdRoot, "root", "root", "evt_root_r1", "session.thread_status_running", 1, base)
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdRoot, "root", "root", "evt_root_r1_dup", "session.thread_status_running", 2, base.Add(time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdRoot, "root", "b", "evt_mirror_ignored", "session.thread_status_running", 3, base.Add(time.Second))
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'running', updated_at = $2 WHERE uuid = $1`, thrdA, base.Add(2*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdA, "a", "a", "evt_a_r1", "session.thread_status_running", 1, base.Add(2*time.Second))
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'running', updated_at = $2 WHERE uuid = $1`, thrdB, base.Add(3*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdB, "b", "b", "evt_b_r1", "session.thread_status_running", 1, base.Add(3*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdA, "a", "a", "evt_a_i1", "session.thread_status_idle", 2, base.Add(8*time.Second))
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'idle', updated_at = $2 WHERE uuid = $1`, thrdA, base.Add(8*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdA, "a", "a", "evt_a_i1_dup", "session.thread_status_idle", 3, base.Add(9*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdB, "b", "b", "evt_b_i1", "session.thread_status_idle", 2, base.Add(9*time.Second))
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'idle', updated_at = $2 WHERE uuid = $1`, thrdB, base.Add(9*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdRoot, "root", "root", "evt_root_i1", "session.thread_status_idle", 4, base.Add(10*time.Second))
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'idle', updated_at = $2 WHERE uuid = $1`, thrdRoot, base.Add(10*time.Second))
-
-	var dirty bool
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, sessUUID).Scan(&dirty); err != nil || dirty {
-		t.Fatalf("expected clean session counter after monotonic concurrent events: dirty=%t err=%v", dirty, err)
+	apply := func(threadExt, status string, at time.Time) {
+		t.Helper()
+		err := store.Transaction(ctx, func(tx yourbatis.Executor) error {
+			sess, err := lockSessionForEvents(ctx, NewSessionMapper(tx), wsUUID, sessExt)
+			if err != nil {
+				return err
+			}
+			th, err := NewSessionThreadMapper(tx).FindEventThread(ctx, wsUUID, sess.UUID, threadExt)
+			if err != nil {
+				return err
+			}
+			nextSess, nextTh, _ := sess.Activity.ApplyThreadTransition(th.activityState(), th.Status, status, at)
+			if _, err := NewSessionThreadMapper(tx).SetStatusAndActivity(ctx, threadStatusActivityParams{
+				WorkspaceUUID:     wsUUID,
+				SessionExternalID: sessExt,
+				ThreadExternalID:  threadExt,
+				Status:            status,
+				Activity:          nextTh,
+			}); err != nil {
+				return err
+			}
+			_, err = NewSessionMapper(tx).SetActivity(ctx, wsUUID, sessExt, nextSess)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
+
+	apply("root", "running", base)
+	apply("root", "running", base.Add(time.Second))
+	apply("a", "running", base.Add(2*time.Second))
+	apply("b", "running", base.Add(3*time.Second))
+	apply("a", "idle", base.Add(8*time.Second))
+	apply("a", "idle", base.Add(9*time.Second))
+	apply("b", "idle", base.Add(9*time.Second))
+	apply("root", "idle", base.Add(10*time.Second))
+
 	sessRow, found, err := sessMapper.FindByExternalID(ctx, wsUUID, sessExt)
 	if err != nil || !found {
 		t.Fatalf("FindByExternalID: found=%t err=%v", found, err)
 	}
-	if gotU, gotS := readActivitySeconds(t, sessRow.Activity.Usage), readActivitySeconds(t, sessRow.Activity.Stats); gotU != 10 || gotS != 22 {
+	sess := sessRow.session()
+	if gotU, gotS := readActivitySeconds(t, sess.Usage), readActivitySeconds(t, sess.Stats); gotU != 10 || gotS != 22 {
 		t.Fatalf("session activity got usage=%g stats=%g want usage=10 stats=22", gotU, gotS)
+	}
+	if got := readActivitySeconds(t, sessRow.Usage); got != 0 {
+		t.Fatalf("persisted sessions.usage should not store active_seconds, got %g", got)
 	}
 	threadARow, err := threadMapper.FindByExternalID(ctx, wsUUID, sessExt, "a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := readActivitySeconds(t, threadARow.Activity.Usage); got != 6 {
+	if got := readActivitySeconds(t, threadARow.thread().Usage); got != 6 {
 		t.Fatalf("thread a activity got=%g want=6", got)
 	}
 	threadBRow, err := threadMapper.FindByExternalID(ctx, wsUUID, sessExt, "b")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := readActivitySeconds(t, threadBRow.Activity.Usage); got != 6 {
+	if got := readActivitySeconds(t, threadBRow.thread().Usage); got != 6 {
 		t.Fatalf("thread b activity got=%g want=6", got)
 	}
 	if got, err := usageMapper.SumActiveSeconds(ctx, usageTotalsParams(wsUUID, sessExt, "")); err != nil || got != 10 {
@@ -185,6 +208,17 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 	rollup, found, err := usageMapper.ReadRollup(ctx, usageTotalsParams(wsUUID, sessExt, ""))
 	if err != nil || !found || rollup.ActiveSeconds != 10 {
 		t.Fatalf("ReadRollup active_seconds=%g found=%t err=%v want 10", rollup.ActiveSeconds, found, err)
+	}
+
+	var spansTable *string
+	if err := database.QueryRowContext(ctx, `SELECT to_regclass('session_thread_activity_spans')`).Scan(&spansTable); err != nil {
+		t.Fatal(err)
+	}
+	if spansTable != nil {
+		t.Fatalf("expected session_thread_activity_spans dropped, got %s", *spansTable)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE sessions SET activity_active_threads = -1 WHERE uuid = $1`, sessUUID); err == nil {
+		t.Fatal("expected negative activity_active_threads rejected by CHECK constraint")
 	}
 
 	execClaimTest(t, ctx, database, `VACUUM ANALYZE sessions`)
@@ -211,12 +245,12 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 		{"LockSessionForEvents", buildSessionMapperLockSessionForEvents(yourbatis.DialectPostgres, wsUUID, sessExt), true},
 		{"LockForRecovery", buildSessionMapperLockForRecovery(yourbatis.DialectPostgres, wsUUID, sessUUID), true},
 		{"LockForResourceMutation", buildSessionMapperLockForResourceMutation(yourbatis.DialectPostgres, wsUUID, sessExt), true},
-		{"FindByExternalID", buildSessionMapperFindByExternalID(yourbatis.DialectPostgres, wsUUID, sessExt), false},
-		{"ListPage", buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageMapperParams{WorkspaceUUID: wsUUID, Descending: true, FetchLimit: 20}), false},
+		{"FindByExternalID", buildSessionMapperFindByExternalID(yourbatis.DialectPostgres, wsUUID, sessExt), true},
+		{"ListPage", buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageMapperParams{WorkspaceUUID: wsUUID, Descending: true, FetchLimit: 20}), true},
 		{"ThreadFindByExternalID", buildSessionThreadMapperFindByExternalID(yourbatis.DialectPostgres, wsUUID, sessExt, "a"), false},
 		{"ThreadList", buildSessionThreadMapperList(yourbatis.DialectPostgres, wsUUID, sessExt), false},
-		{"ReadRollup", buildSessionUsageMapperReadRollup(yourbatis.DialectPostgres, usageTotalsParams(wsUUID, sessExt, "")), false},
-		{"SumActiveSecondsSession", buildSessionUsageMapperSumActiveSeconds(yourbatis.DialectPostgres, usageTotalsParams(wsUUID, sessExt, "")), false},
+		{"ReadRollup", buildSessionUsageMapperReadRollup(yourbatis.DialectPostgres, usageTotalsParams(wsUUID, sessExt, "")), true},
+		{"SumActiveSecondsSession", buildSessionUsageMapperSumActiveSeconds(yourbatis.DialectPostgres, usageTotalsParams(wsUUID, sessExt, "")), true},
 		{"SumActiveSecondsThread", buildSessionUsageMapperSumActiveSeconds(yourbatis.DialectPostgres, usageTotalsParams(wsUUID, sessExt, "a")), false},
 	} {
 		plan := explainAnalyzeJSONPlan(t, item.bound.SQL, item.bound.Values(), queryExplain)
@@ -226,49 +260,17 @@ func TestSessionActivityCountersParityAndPlansPostgres(t *testing.T) {
 			assertNoEventScan(t, item.label, plan)
 		}
 	}
-
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'running', updated_at = $2 WHERE uuid = $1`, thrdB, base.Add(12*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, sessUUID, sessExt, thrdB, "b", "b", "evt_b_r2", "session.thread_status_running", 3, base.Add(12*time.Second))
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, sessUUID).Scan(&dirty); err != nil || dirty {
-		t.Fatalf("expected clean live session counter: dirty=%t err=%v", dirty, err)
-	}
-	liveRow, _, err := sessMapper.FindByExternalID(ctx, wsUUID, sessExt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wantLive sessionActivityProjection
-	if err := database.QueryRowContext(ctx, `SELECT oma_session_activity_projection(workspace_uuid, uuid, NULL, NOW(), usage, stats) FROM sessions WHERE uuid = $1`, sessUUID).Scan(&wantLive); err != nil {
-		t.Fatal(err)
-	}
-	if math.Abs(readActivitySeconds(t, liveRow.Activity.Usage)-readActivitySeconds(t, wantLive.Usage)) > 1.0 {
-		t.Fatalf("live usage mismatch: got=%s want=%s", liveRow.Activity.Usage, wantLive.Usage)
-	}
-	if math.Abs(readActivitySeconds(t, liveRow.Activity.Stats)-readActivitySeconds(t, wantLive.Stats)) > 1.0 {
-		t.Fatalf("live stats mismatch: got=%s want=%s", liveRow.Activity.Stats, wantLive.Stats)
-	}
-
-	execClaimTest(t, ctx, database, `UPDATE session_threads SET status = 'terminated', updated_at = $2 WHERE uuid = $1`, thrdB, base.Add(14*time.Second))
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, sessUUID).Scan(&dirty); err != nil || !dirty {
-		t.Fatalf("expected dirty session after direct thread termination: dirty=%t err=%v", dirty, err)
-	}
-	afterTerm, _, err := sessMapper.FindByExternalID(ctx, wsUUID, sessExt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gotU, gotS := readActivitySeconds(t, afterTerm.Activity.Usage), readActivitySeconds(t, afterTerm.Activity.Stats); gotU != 12 || gotS != 24 {
-		t.Fatalf("terminated fallback mismatch: usage=%g stats=%g want 12/24", gotU, gotS)
-	}
 }
 
-func TestSessionActivityCountersFallbackTriggersAndBackfillPostgres(t *testing.T) {
+func TestSessionActivityRefcountBackfillAndRollbackPostgres(t *testing.T) {
 	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
 	if address == "" {
 		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
 	}
 
 	ctx, database, provider := newIsolatedMigrationTestDatabase(t, address)
-	if _, err := provider.UpTo(ctx, 226); err != nil {
-		t.Fatalf("apply migrations up to 226: %v", err)
+	if _, err := provider.UpTo(ctx, 232); err != nil {
+		t.Fatalf("apply migrations up to 232: %v", err)
 	}
 
 	const (
@@ -279,97 +281,137 @@ func TestSessionActivityCountersFallbackTriggersAndBackfillPostgres(t *testing.T
 		liveSess     = "f4000000-0000-4000-8000-000000000002"
 		closedThread = "f5000000-0000-4000-8000-000000000001"
 		liveThread   = "f5000000-0000-4000-8000-000000000002"
-		outOfOrder   = "f4000000-0000-4000-8000-000000000003"
-		oooThread    = "f5000000-0000-4000-8000-000000000003"
 	)
 
 	base := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Microsecond)
 	execClaimTest(t, ctx, database, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Backfill Org')`, orgUUID)
 	execClaimTest(t, ctx, database, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name) VALUES ($1, 'wrk_backfill', $2, 'Backfill WS')`, wsUUID, orgUUID)
 	execClaimTest(t, ctx, database, `INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config) VALUES ($1, 'env_backfill', $2, $3, 'Env', '{"type":"cloud"}'::jsonb)`, envUUID, orgUUID, wsUUID)
-
-	execClaimTest(t, ctx, database, `INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at) VALUES ($1, 'ses_closed', $3, $4, $5, 'env_backfill', gen_random_uuid(), 'agent_bf', 1, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, $6, $6), ($2, 'ses_live', $3, $4, $5, 'env_backfill', gen_random_uuid(), 'agent_bf', 1, '{}'::jsonb, 'running', '{}'::jsonb, '{}'::jsonb, $6, $6)`, closedSess, liveSess, orgUUID, wsUUID, envUUID, base)
+	execClaimTest(t, ctx, database, `INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at) VALUES ($1, 'ses_closed', $3, $4, $5, 'env_backfill', gen_random_uuid(), 'agent_bf', 1, '{}'::jsonb, 'idle', '{"active_seconds":99,"input_tokens":7}'::jsonb, '{}'::jsonb, $6, $6), ($2, 'ses_live', $3, $4, $5, 'env_backfill', gen_random_uuid(), 'agent_bf', 1, '{}'::jsonb, 'running', '{}'::jsonb, '{}'::jsonb, $6, $6)`, closedSess, liveSess, orgUUID, wsUUID, envUUID, base)
 	execClaimTest(t, ctx, database, `INSERT INTO session_threads (uuid, external_id, session_external_id, organization_uuid, workspace_uuid, session_uuid, agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, public_event_seq, created_at, updated_at) VALUES ($1, 't_closed', 'ses_closed', $3, $4, $5, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, true, true, 0, $7, $8), ($2, 't_live', 'ses_live', $3, $4, $6, '{}'::jsonb, 'running', '{}'::jsonb, '{}'::jsonb, true, true, 0, $7, $7)`, closedThread, liveThread, orgUUID, wsUUID, closedSess, liveSess, base, base.Add(15*time.Second))
 
 	insertActivityTestEvent(t, ctx, database, wsUUID, closedSess, "ses_closed", closedThread, "t_closed", "t_closed", "bf_c_r", "session.thread_status_running", 1, base)
 	insertActivityTestEvent(t, ctx, database, wsUUID, closedSess, "ses_closed", closedThread, "t_closed", "t_closed", "bf_c_i", "session.thread_status_idle", 2, base.Add(15*time.Second))
 	insertActivityTestEvent(t, ctx, database, wsUUID, liveSess, "ses_live", liveThread, "t_live", "t_live", "bf_l_r", "session.thread_status_running", 1, base)
+	insertActivityTestEvent(t, ctx, database, wsUUID, liveSess, "ses_live", liveThread, "t_live", "t_live", "bf_l_sr", "session.status_running", 2, base)
 
-	if _, err := provider.UpTo(ctx, 227); err != nil {
-		t.Fatalf("apply migration 227: %v", err)
+	if _, err := provider.UpTo(ctx, 233); err != nil {
+		t.Fatalf("apply migration 233: %v", err)
 	}
 
-	var closedDirty, liveDirty bool
-	var closedSpans int
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, closedSess).Scan(&closedDirty); err != nil {
+	var activeThreads int
+	var unionMicros, sumMicros int64
+	var hasActiveKey bool
+	if err := database.QueryRowContext(ctx, `SELECT activity_active_threads, activity_union_micros, activity_sum_micros, usage ? 'active_seconds' FROM sessions WHERE uuid = $1`, closedSess).Scan(&activeThreads, &unionMicros, &sumMicros, &hasActiveKey); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.QueryRowContext(ctx, `SELECT COUNT(*) FROM session_thread_activity_spans WHERE workspace_uuid = $1 AND session_uuid = $2`, wsUUID, closedSess).Scan(&closedSpans); err != nil {
+	if activeThreads != 0 || unionMicros != 15_000_000 || sumMicros != 15_000_000 || hasActiveKey {
+		t.Fatalf("closed backfill mismatch: active=%d union=%d sum=%d hasActiveKey=%t", activeThreads, unionMicros, sumMicros, hasActiveKey)
+	}
+	var liveActive int
+	var runtimeSince *time.Time
+	if err := database.QueryRowContext(ctx, `SELECT activity_active_threads, runtime_running_since FROM sessions WHERE uuid = $1`, liveSess).Scan(&liveActive, &runtimeSince); err != nil {
 		t.Fatal(err)
 	}
-	if closedDirty || closedSpans != 1 {
-		t.Fatalf("closed backfill mismatch: dirty=%t spans=%d", closedDirty, closedSpans)
+	if liveActive != 1 || runtimeSince == nil {
+		t.Fatalf("live backfill mismatch: active=%d runtimeSince=%v", liveActive, runtimeSince)
 	}
+
+	if _, err := provider.DownTo(ctx, 232); err != nil {
+		t.Fatalf("rollback migration 233: %v", err)
+	}
+}
+
+func TestSessionUsageEventMatchesGetAndIncludesContractFieldsPostgres(t *testing.T) {
+	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if address == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, address)
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+
+	const (
+		orgUUID   = "a1000000-0000-4000-8000-000000000001"
+		wsUUID    = "a2000000-0000-4000-8000-000000000001"
+		envUUID   = "a3000000-0000-4000-8000-000000000001"
+		sessUUID  = "a4000000-0000-4000-8000-000000000001"
+		thrdUUID  = "a5000000-0000-4000-8000-000000000001"
+		sessExt   = "sesn_usage_parity"
+		threadExt = "sthr_usage_parity"
+	)
+
+	base := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Microsecond)
+	execClaimTest(t, ctx, database, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Parity Org')`, orgUUID)
+	execClaimTest(t, ctx, database, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name) VALUES ($1, 'wrk_parity', $2, 'Parity WS')`, wsUUID, orgUUID)
+	execClaimTest(t, ctx, database, `INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config) VALUES ($1, 'env_parity', $2, $3, 'Env', '{"type":"cloud"}'::jsonb)`, envUUID, orgUUID, wsUUID)
+	execClaimTest(t, ctx, database, `INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, activity_active_threads, activity_union_micros, activity_sum_micros, activity_last_at, runtime_running_since, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, 'env_parity', gen_random_uuid(), 'agent_parity', 1, '{}'::jsonb, 'running', '{"input_tokens":100,"output_tokens":50}'::jsonb, '{}'::jsonb, 1, 0, 0, $6, $6, $6, $6)`, sessUUID, sessExt, orgUUID, wsUUID, envUUID, base)
+	execClaimTest(t, ctx, database, `INSERT INTO session_threads (uuid, external_id, session_external_id, organization_uuid, workspace_uuid, session_uuid, agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, public_event_seq, activity_running_since, activity_closed_micros, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, 'running', '{}'::jsonb, '{}'::jsonb, true, true, 0, $7, 0, $7, $7)`, thrdUUID, threadExt, sessExt, orgUUID, wsUUID, sessUUID, base)
+	execClaimTest(t, ctx, database, `INSERT INTO session_cost_rollups (workspace_uuid, session_uuid, model_base, model_delta, tool_base, input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens, cache_write_5m_tokens, cache_write_1h_tokens, web_search_requests, list_cost_micro_cents, model_request_ms) VALUES ($1, $2, '0', 0, '0', 100, 50, 0, 0, 0, 0, 0, 0, 0)`, wsUUID, sessUUID)
+
 	store := yourbatis.NewDB(database, yourbatis.DialectPostgres)
-	sessMapper := NewSessionMapper(store)
-	closedRow, _, err := sessMapper.FindByExternalID(ctx, wsUUID, "ses_closed")
+	endAt := base.Add(12102 * time.Millisecond).Add(321 * time.Microsecond)
+	var settledEvents []SessionEvent
+	err := store.Transaction(ctx, func(tx yourbatis.Executor) error {
+		sess, err := lockSessionForEvents(ctx, NewSessionMapper(tx), wsUUID, sessExt)
+		if err != nil {
+			return err
+		}
+		primaryRow, err := NewSessionThreadMapper(tx).FindEventPrimary(ctx, wsUUID, sess.UUID)
+		if err != nil {
+			return err
+		}
+		primary := primaryRow.thread(sess)
+		batch := []SessionEvent{
+			{UUID: "b1000000-0000-4000-8000-000000000001", ExternalID: "sevt_ti", EventType: "session.thread_status_idle", StatusThreadID: threadExt, Payload: []byte(`{"type":"session.thread_status_idle","session_thread_id":"sthr_usage_parity"}`), CreatedAt: endAt, ProcessedAt: endAt},
+			{UUID: "b1000000-0000-4000-8000-000000000002", ExternalID: "sevt_u", EventType: "session.usage", CreatedAt: endAt, ProcessedAt: endAt},
+			{UUID: "b1000000-0000-4000-8000-000000000003", ExternalID: "sevt_si", EventType: "session.status_idle", Payload: []byte(`{"type":"session.status_idle"}`), CreatedAt: endAt, ProcessedAt: endAt},
+		}
+		var checks eventThreadChecks
+		var ok bool
+		settledEvents, ok, err = tryInsertIdleSettlementBatchTx(ctx, tx, &sess, &primary, &checks, batch, nil)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			t.Fatal("expected idle batch settlement path to run")
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	closedSession := closedRow.session()
-	closedActive := readActivitySeconds(t, closedSession.Usage)
-	closedStats := readActivitySeconds(t, closedSession.Stats)
-	if closedActive != 15 || closedStats != 15 {
-		t.Fatalf("closed FindByExternalID mismatch: active=%v stats=%v", closedActive, closedStats)
+	var evPayload struct {
+		Usage map[string]any `json:"usage"`
 	}
-	listed, err := sessMapper.ListPage(ctx, sessionPageMapperParams{WorkspaceUUID: wsUUID, FetchLimit: 10})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var listedClosed *Session
-	for _, row := range listed {
-		if row.UUID == closedSess {
-			s := row.session()
-			listedClosed = &s
-			break
+	for _, ev := range settledEvents {
+		if ev.EventType == "session.usage" {
+			if err := json.Unmarshal(ev.Payload, &evPayload); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if listedClosed == nil {
-		t.Fatalf("closed session missing from ListPage")
+	for _, key := range []string{"active_seconds", "cache_creation", "server_tool_use", "list_cost", "model_cost_usd", "tool_cost_usd", "model_request_milliseconds", "session_active_milliseconds", "budget"} {
+		if _, ok := evPayload.Usage[key]; !ok {
+			t.Fatalf("session.usage missing required field %q: %+v", key, evPayload.Usage)
+		}
 	}
-	listActive := readActivitySeconds(t, listedClosed.Usage)
-	listStats := readActivitySeconds(t, listedClosed.Stats)
-	if listActive != 15 || listStats != 15 {
-		t.Fatalf("closed ListPage mismatch: active=%v stats=%v", listActive, listStats)
+	sessRow, found, err := NewSessionMapper(store).FindByExternalID(ctx, wsUUID, sessExt)
+	if err != nil || !found {
+		t.Fatalf("FindByExternalID: found=%t err=%v", found, err)
 	}
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, liveSess).Scan(&liveDirty); err != nil || !liveDirty {
-		t.Fatalf("expected live session dirty after backfill: dirty=%t err=%v", liveDirty, err)
+	getActive := readActivitySeconds(t, sessRow.session().Usage)
+	evActive, _ := evPayload.Usage["active_seconds"].(float64)
+	if evActive != 12.102321 || getActive != 12.102321 {
+		t.Fatalf("active_seconds mismatch: event=%g get=%g want 12.102321", evActive, getActive)
 	}
-	execClaimTest(t, ctx, database, `INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at) VALUES ($1, 'ses_ooo', $2, $3, $4, 'env_backfill', gen_random_uuid(), 'agent_bf', 1, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, $5, $5)`, outOfOrder, orgUUID, wsUUID, envUUID, base)
-	execClaimTest(t, ctx, database, `INSERT INTO session_threads (uuid, external_id, session_external_id, organization_uuid, workspace_uuid, session_uuid, agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, public_event_seq, created_at, updated_at) VALUES ($1, 't_ooo', 'ses_ooo', $2, $3, $4, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, true, true, 0, $5, $6)`, oooThread, orgUUID, wsUUID, outOfOrder, base, base.Add(10*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, outOfOrder, "ses_ooo", oooThread, "t_ooo", "t_ooo", "ooo_r1", "session.thread_status_running", 1, base)
-	insertActivityTestEvent(t, ctx, database, wsUUID, outOfOrder, "ses_ooo", oooThread, "t_ooo", "t_ooo", "ooo_i1", "session.thread_status_idle", 2, base.Add(10*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, outOfOrder, "ses_ooo", oooThread, "t_ooo", "t_ooo", "ooo_r2", "session.thread_status_running", 3, base.Add(2*time.Second))
-	insertActivityTestEvent(t, ctx, database, wsUUID, outOfOrder, "ses_ooo", oooThread, "t_ooo", "t_ooo", "ooo_i2", "session.thread_status_idle", 4, base.Add(8*time.Second))
-
-	var oooDirty bool
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, outOfOrder).Scan(&oooDirty); err != nil || !oooDirty {
-		t.Fatalf("expected dirty session on out-of-order event: dirty=%t err=%v", oooDirty, err)
-	}
-	oooRow, _, err := sessMapper.FindByExternalID(ctx, wsUUID, "ses_ooo")
-	if err != nil {
+	var hasPersistedActive bool
+	if err := database.QueryRowContext(ctx, `SELECT usage ? 'active_seconds' FROM sessions WHERE uuid = $1`, sessUUID).Scan(&hasPersistedActive); err != nil {
 		t.Fatal(err)
 	}
-	if got := readActivitySeconds(t, oooRow.Activity.Usage); got != 10 {
-		t.Fatalf("out-of-order fallback mismatch: got=%g want=10", got)
-	}
-
-	execClaimTest(t, ctx, database, `UPDATE session_events SET deleted_at = NOW() WHERE external_id = 'bf_c_i'`)
-	if err := database.QueryRowContext(ctx, `SELECT activity_dirty FROM sessions WHERE uuid = $1`, closedSess).Scan(&closedDirty); err != nil || !closedDirty {
-		t.Fatalf("expected dirty session after event soft delete: dirty=%t err=%v", closedDirty, err)
-	}
-
-	if _, err := provider.DownTo(ctx, 226); err != nil {
-		t.Fatalf("rollback migration 227: %v", err)
+	if hasPersistedActive {
+		t.Fatal("sessions.usage must not persist active_seconds")
 	}
 }

@@ -382,10 +382,10 @@ func (r harnessClaimResultRow) watermarkRow() harnessWatermarkRow {
 }
 
 type harnessFinishParams struct {
-	Drained  bool
-	Rejected bool
-	Lease    HarnessTurnLease
-	State    string
+	Drained        bool
+	AllowUnstarted bool
+	Lease          HarnessTurnLease
+	State          string
 }
 
 type harnessFinishSettleRow struct {
@@ -713,6 +713,7 @@ type CloudHarnessMapper interface {
 	MarkInputsPublishedBatch(ctx context.Context, params harnessWakeBatchParams) error
 	DeferInputFallback(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
 	DeferInputsFallbackBatch(ctx context.Context, params harnessWakeBatchParams) error
+	RepairPendingWakes(ctx context.Context, limit int) (int64, error)
 	ListExpiredRunningTurns(ctx context.Context, limit int) ([]harnessExpiredRunningRow, error)
 	ListStaleRunningRedisLeases(ctx context.Context, olderThan time.Time, limit int) ([]harnessRunningRedisLeaseRow, error)
 	ScheduleTurnRecovery(ctx context.Context, params harnessRecoveryScheduleParams) (int64, error)
@@ -722,7 +723,7 @@ type CloudHarnessMapper interface {
 	ClaimQueuedRootFast(ctx context.Context, params harnessFastClaimParams) (harnessFastClaimRow, error)
 	RenewTurn(ctx context.Context, params harnessLeaseParams) (int64, error)
 	AbandonUnstartedClaim(ctx context.Context, params harnessAbandonParams) (int64, error)
-	ReleaseTurn(ctx context.Context, lease HarnessTurnLease) (int64, error)
+	ReleaseTurn(ctx context.Context, lease HarnessTurnLease, handoff bool) (int64, error)
 	StartModel(ctx context.Context, lease HarnessTurnLease) (harnessTurnRow, error)
 	LockModelTurn(ctx context.Context, lease HarnessTurnLease) (harnessTurnRow, error)
 	LockModelLease(ctx context.Context, lease HarnessTurnLease) (int64, error)

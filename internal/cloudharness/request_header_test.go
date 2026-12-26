@@ -83,4 +83,21 @@ func TestPrepareRequestHeaderLifecycle(t *testing.T) {
 	if !ok || afterSummaryFlag == nil || afterSummaryFlag.Reason != RequestHeaderReasonCompaction {
 		t.Fatalf("expected compaction reason when compacted flag is true, got %#v", afterSummaryFlag)
 	}
+
+	recompactedWithSurvivingHeader := []Message{
+		UserMessage{
+			Text:   "summary v2",
+			Source: &UserMessageSource{Kind: MessageSourceCompactionCheckpoint, CompactionID: "cmp-2"},
+		},
+		*postCompaction,
+		UserMessage{Text: "continue"},
+	}
+	recompactedHeader, ok := PrepareRequestHeader(recompactedWithSurvivingHeader, true, cfg, "system v1", tools)
+	if !ok || recompactedHeader == nil || recompactedHeader.Reason != RequestHeaderReasonCompaction || recompactedHeader.Digest != initial.Digest {
+		t.Fatalf("expected compaction header reset despite surviving header with matching digest, got (%#v, %t)", recompactedHeader, ok)
+	}
+	recompactedChanged, ok := PrepareRequestHeader(recompactedWithSurvivingHeader, true, cfg, "system v2", tools)
+	if !ok || recompactedChanged == nil || recompactedChanged.Reason != RequestHeaderReasonCompaction {
+		t.Fatalf("expected compaction header reset even when system also changed, got (%#v, %t)", recompactedChanged, ok)
+	}
 }

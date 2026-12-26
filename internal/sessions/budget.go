@@ -17,6 +17,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func (h *Handler) prepareCreateBudget(ctx context.Context, principal auth.Principal, snapshot, raw json.RawMessage) (json.RawMessage, error) {
@@ -77,50 +78,23 @@ func budgetGate(eventType string) error {
 	)
 }
 
-// sessionUsageJSON renders the contract-shaped usage object for a session or
-// thread. budget is echoed verbatim (null when absent).
-func costOrZero(amount string) string {
-	if amount == "" {
-		return "0.000000"
-	}
-	return amount
-}
-
 func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json.RawMessage {
-	payload := map[string]any{
-		"input_tokens":            totals.InputTokens,
-		"output_tokens":           totals.OutputTokens,
-		"cache_read_input_tokens": totals.CacheReadInputTokens,
-		"cache_creation": map[string]any{
-			"ephemeral_5m_input_tokens": totals.CacheWrite5mTokens,
-			"ephemeral_1h_input_tokens": totals.CacheWrite1hTokens,
-		},
-		"list_cost":                  billing.CostAmount{Amount: billing.RoundDollarsToCents(totals.ListCostUSD), Currency: billing.CurrencyUSD},
-		"model_cost_usd":             costOrZero(totals.ModelCostUSD),
-		"tool_cost_usd":              costOrZero(totals.ToolCostUSD),
-		"model_request_milliseconds": totals.ModelRequestMilliseconds,
-		"active_seconds":             totals.ActiveSeconds,
-		"server_tool_use": map[string]any{
-			"web_search_requests": totals.WebSearchRequests,
-			"web_fetch_requests":  0,
-		},
-	}
-	if totals.SessionActiveMilliseconds > 0 {
-		payload["session_active_milliseconds"] = totals.SessionActiveMilliseconds
-	}
-	if totals.RuntimeCostUSD != "" {
-		payload["runtime_cost_usd"] = totals.RuntimeCostUSD
-	}
-	if len(budget) > 0 && string(budget) != "null" {
-		payload["budget"] = json.RawMessage(budget)
-	} else {
-		payload["budget"] = nil
-	}
-	raw, err := httpapi.MarshalRaw(payload)
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return raw
+	return sessioncontract.RenderSessionUsageJSON(sessioncontract.SessionUsageSnapshot{
+		InputTokens:               totals.InputTokens,
+		OutputTokens:              totals.OutputTokens,
+		CacheReadInputTokens:      totals.CacheReadInputTokens,
+		CacheWrite5mTokens:        totals.CacheWrite5mTokens,
+		CacheWrite1hTokens:        totals.CacheWrite1hTokens,
+		ListCostUSD:               totals.ListCostUSD,
+		ModelCostUSD:              totals.ModelCostUSD,
+		ToolCostUSD:               totals.ToolCostUSD,
+		ModelRequestMilliseconds:  totals.ModelRequestMilliseconds,
+		ActiveSeconds:             totals.ActiveSeconds,
+		WebSearchRequests:         totals.WebSearchRequests,
+		SessionActiveMilliseconds: totals.SessionActiveMilliseconds,
+		RuntimeCostUSD:            totals.RuntimeCostUSD,
+		Budget:                    budget,
+	})
 }
 
 // filterEventsAtBudgetCap enforces the settlement-only admission rule for a

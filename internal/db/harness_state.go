@@ -47,9 +47,23 @@ type harnessThreadState struct {
 }
 
 func appendHarnessTransition(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID *string, state harnessThreadState, messages []harness.MessageWithID) error {
-	tailSeq, err := appendHarnessMessages(ctx, NewHarnessConversationMapper(executor), key, turnUUID, state.TailSeq, messages)
-	if err != nil || tailSeq == state.TailSeq {
+	return appendHarnessTransitionWithEvents(ctx, executor, key, turnUUID, state, messages, nil)
+}
+
+func appendHarnessTransitionWithEvents(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID *string, state harnessThreadState, messages []harness.MessageWithID, events []harness.SequencedEntry) error {
+	mapper := NewHarnessConversationMapper(executor)
+	tailSeq, err := appendHarnessMessages(ctx, mapper, key, turnUUID, state.TailSeq, messages)
+	if err != nil {
 		return err
+	}
+	if len(events) > 0 {
+		tailSeq, err = appendHistoryEvents(ctx, mapper, key, turnUUID, tailSeq, events)
+		if err != nil {
+			return err
+		}
+	}
+	if tailSeq == state.TailSeq {
+		return nil
 	}
 	state.Version++
 	state.TailSeq = tailSeq

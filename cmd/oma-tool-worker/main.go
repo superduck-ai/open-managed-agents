@@ -22,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesstranscript"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -226,12 +227,14 @@ func buildSandboxToolRuntime(
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("load filestore credentials: %w", err)
 	}
-	filestoreService := filestore.NewService(cfg, database, database, objectStore)
+	transcriptView := harnesstranscript.NewView(database, objectStore)
+	filestoreService := filestore.NewService(cfg, database, database, objectStore).WithTranscripts(transcriptView)
 	sandboxProvider := e2bruntime.NewProvider(cfg.E2B, cfg.EnvironmentPackages.RegistryHosts()...)
 	environmentLogger := logger.With("component", "environment_runner")
 	runnerCodeSessions := codesessions.NewServiceWithCredentials(database, codeCredentials, environmentLogger).
 		WithHarnessInputSender(queue.InputSender).
 		WithWorkerEventState(nil, objectStore).
+		WithTranscripts(transcriptView).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
 		DB:              database,
@@ -278,6 +281,7 @@ func buildSandboxToolRuntime(
 		WithToolCallNotifications(connection).
 		WithBilling(calculator).
 		WithWorkerEventState(nil, objectStore).
+		WithTranscripts(transcriptView).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService).
 		WithSandboxTimeoutExtender(sandboxProvider, cfg.E2B.SandboxTimeout).

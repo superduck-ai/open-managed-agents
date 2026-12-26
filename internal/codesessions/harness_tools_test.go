@@ -79,15 +79,18 @@ func TestHarnessBashKeepsSandboxDiagnostics(t *testing.T) {
 	stdout := "hello\n"
 	success := `{"stdout":"hello\n","stderr":"","exit_code":0,"status":"completed","timed_out":false,"cancelled":false,"stdout_truncated":false,"stderr_truncated":false}`
 	for _, test := range []struct {
-		name, tool, state, metadata, summary string
+		name, tool, state, metadata, summary, want string
 	}{
-		{"failed call", "bash", "failed", success, success},
-		{"nonzero exit", "bash", "failed", strings.Replace(success, `"exit_code":0`, `"exit_code":1`, 1), ""},
-		{"truncated stdout", "bash", "succeeded", strings.Replace(success, `"stdout_truncated":false`, `"stdout_truncated":true`, 1), ""},
-		{"stderr", "bash", "succeeded", strings.Replace(success, `"stderr":""`, `"stderr":"warning"`, 1), ""},
-		{"mismatched summary", "bash", "succeeded", success, `{"stdout":"different"}`},
-		{"missing status", "bash", "succeeded", `{"stdout":"hello\n"}`, ""},
-		{"other tool", "read", "succeeded", success, success},
+		{"failed call", "bash", "failed", success, success, stdout},
+		{"nonzero exit", "bash", "failed", strings.Replace(success, `"exit_code":0`, `"exit_code":1`, 1), "", stdout},
+		{"truncated stdout", "bash", "succeeded", strings.Replace(success, `"stdout_truncated":false`, `"stdout_truncated":true`, 1), "", stdout},
+		{"stderr", "bash", "succeeded", strings.Replace(success, `"stderr":""`, `"stderr":"warning"`, 1), "", stdout},
+		{"execution error", "bash", "failed", strings.Replace(success, `"stderr":""`, `"stderr":"","error":"pipe timeout"`, 1), "", stdout + "\n[execution error: pipe timeout]"},
+		{"stdout error", "bash", "failed", strings.Replace(success, `"stderr":""`, `"stderr":"","stdout_error":"read failed"`, 1), "", stdout + "\n[execution error: read failed]"},
+		{"stderr error", "bash", "failed", strings.Replace(success, `"stderr":""`, `"stderr":"","stderr_error":"stderr read failed"`, 1), "", stdout + "\n[execution error: stderr read failed]"},
+		{"mismatched summary", "bash", "succeeded", success, `{"stdout":"different"}`, stdout + "\n" + `{"stdout":"different"}`},
+		{"missing status", "bash", "succeeded", `{"stdout":"hello\n"}`, "", stdout + "\n" + `{"stdout":"hello\n"}`},
+		{"other tool", "read", "succeeded", success, success, stdout + "\n" + success},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			summary := test.summary
@@ -96,11 +99,29 @@ func TestHarnessBashKeepsSandboxDiagnostics(t *testing.T) {
 			}
 			call := sandboxBashTestCall(t, test.tool, test.state, stdout, test.metadata, summary)
 			got := harnessSandboxResult(call)
-			if got.Text != stdout+"\n"+summary || got.Failed != (test.state == "failed") {
-				t.Fatalf("diagnostic was changed: %+v", got)
+			if got.Text != test.want || got.Failed != (test.state == "failed") {
+				t.Fatalf("got = %+v, want text %q", got, test.want)
 			}
 		})
 	}
+	t.Run("strips summary before trailing note", func(t *testing.T) {
+		metadata := strings.Replace(success, `"stdout_truncated":false`, `"stdout_truncated":true`, 1)
+		note := "[executor shutdown]"
+		result, err := json.Marshal(struct {
+			Content           []ModelRequestContent `json:"content"`
+			StructuredContent json.RawMessage       `json:"structuredContent"`
+		}{
+			Content:           []ModelRequestContent{{Type: "text", Text: &stdout}, {Type: "text", Text: &metadata}, {Type: "text", Text: &note}},
+			StructuredContent: json.RawMessage(metadata),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := harnessSandboxResult(db.SandboxToolCall{ToolName: "bash", State: "succeeded", Result: result})
+		if got.Text != stdout+"\n"+note || got.Failed {
+			t.Fatalf("got = %+v, want text %q", got, stdout+"\n"+note)
+		}
+	})
 }
 
 func TestHarnessBashPreservesExactStdout(t *testing.T) {
@@ -193,5 +214,93 @@ func TestHarnessToolOutcomeDenied(t *testing.T) {
 	})
 	if err != nil || !withMessage.Failed || withMessage.Text != "The user denied this tool call: GATING_DONE" {
 		t.Fatalf("denied tool with message = %+v, %v", withMessage, err)
+	}
+}
+
+func TestHarnessSandboxCancelledDeadlineAndUserInterrupt(t *testing.T) {
+	userReason := "user"
+	for _, reason := range []*string{nil, &userReason} {
+		got := harnessSandboxResult(db.SandboxToolCall{
+			ToolName:     "bash",
+			State:        "cancelled",
+			CancelReason: reason,
+			Result:       json.RawMessage(`{"content":[{"type":"text","text":"partial output"}]}`),
+		})
+		if !got.Failed || got.Text != "Tool call interrupted." {
+			t.Fatalf("user interrupt reason=%v got=%+v", reason, got)
+		}
+	}
+
+	deadlineReason := "deadline"
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	end := start.Add(125 * time.Second)
+	bashCall := sandboxBashTestCall(
+		t,
+		"bash",
+		"cancelled",
+		"step 1 done\nstep 2 done",
+		`{"stdout":"step 1 done\nstep 2 done","stderr":"","exit_code":124,"status":"cancelled","timed_out":true,"cancelled":true,"stdout_truncated":false,"stderr_truncated":false}`,
+		"",
+	)
+	bashCall.CancelReason = &deadlineReason
+	bashCall.Input = json.RawMessage(`{"command":"sleep 300","timeout":120}`)
+	bashCall.CreatedAt = start
+	bashCall.FinishedAt = &end
+	got := harnessSandboxResult(bashCall)
+	if !got.Failed {
+		t.Fatalf("expected failed deadline result: %+v", got)
+	}
+	if !strings.Contains(got.Text, "step 1 done\nstep 2 done") {
+		t.Fatalf("expected partial output preserved, got %q", got.Text)
+	}
+	if !strings.Contains(got.Text, "timed out after 2m5.0s (limit 120s)") || !strings.Contains(got.Text, `on_timeout="background"`) {
+		t.Fatalf("expected timeout notice with elapsed, limit, and background guidance, got %q", got.Text)
+	}
+
+	timeoutMS := int64(30000)
+	nonBash := harnessSandboxResult(db.SandboxToolCall{
+		ToolName:     "grep",
+		State:        "cancelled",
+		CancelReason: &deadlineReason,
+		TimeoutMS:    &timeoutMS,
+	})
+	if !nonBash.Failed || nonBash.Text != "[Tool call timed out (limit 30s).]" {
+		t.Fatalf("unexpected non-bash deadline result: %+v", nonBash)
+	}
+	if strings.Contains(nonBash.Text, "The sandbox tool failed.") {
+		t.Fatalf("unexpected generic failure text: %q", nonBash.Text)
+	}
+}
+
+func TestHarnessSandboxDeadlineFooterPreservedUnderSpillTruncation(t *testing.T) {
+	deadlineReason := "deadline"
+	start := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	end := start.Add(60 * time.Second)
+	longOut := strings.Repeat("x", sessioncontract.HarnessToolResultMaxBytes+4096)
+	raw, err := json.Marshal(struct {
+		Content []ModelRequestContent `json:"content"`
+	}{
+		Content: []ModelRequestContent{{Type: "text", Text: &longOut}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := harnessSandboxResult(db.SandboxToolCall{
+		ToolName:     "bash",
+		State:        "cancelled",
+		CancelReason: &deadlineReason,
+		Input:        json.RawMessage(`{"command":"yes","timeout":60}`),
+		Result:       raw,
+		CreatedAt:    start,
+		FinishedAt:   &end,
+	})
+	if !got.Failed {
+		t.Fatalf("expected failed result: %+v", got)
+	}
+	if !strings.HasSuffix(got.Text, `or on_timeout="background".]`) {
+		t.Fatalf("expected timeout footer preserved after truncation, got tail %q", got.Text[max(0, len(got.Text)-120):])
+	}
+	if !strings.Contains(got.Text, "[Tool result truncated]") {
+		t.Fatalf("expected partial output truncated before footer")
 	}
 }

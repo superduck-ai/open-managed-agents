@@ -14,36 +14,36 @@ import (
 )
 
 type CodeSession struct {
-	UUID                        string
-	ExternalID                  string
-	OrganizationUUID            string
-	WorkspaceUUID               string
-	SessionUUID                 string
-	SessionExternalID           string
-	EnvironmentUUID             string
-	EnvironmentExternalID       string
-	WorkDir                     string
-	PermissionMode              string
-	Model                       string
-	Status                      string
-	Metadata                    json.RawMessage
-	ConnectionStatus            string
-	LastInternalSequenceNum     int64
-	LastWorkerConnectedAt       *time.Time
-	LastWorkerActivityAt        *time.Time
-	CurrentWorkerEpoch          int64
-	WorkerLeaseExpiresAt        *time.Time
-	WorkerRegisteredAt          *time.Time
-	WorkerLastHeartbeatAt       *time.Time
-	WorkerTokenSessionID        *string
-	WorkerBinding               json.RawMessage
-	WorkerStatus                string
-	WorkerTurnStarted           bool
-	WorkerExternalMetadata      json.RawMessage
-	WorkerRequiresActionDetails json.RawMessage
-	CreatedAt                   time.Time
-	UpdatedAt                   time.Time
-	DeletedAt                   *time.Time
+	UUID                        string          `json:"uuid"`
+	ExternalID                  string          `json:"external_id"`
+	OrganizationUUID            string          `json:"organization_uuid"`
+	WorkspaceUUID               string          `json:"workspace_uuid"`
+	SessionUUID                 string          `json:"session_uuid"`
+	SessionExternalID           string          `json:"session_external_id"`
+	EnvironmentUUID             string          `json:"environment_uuid"`
+	EnvironmentExternalID       string          `json:"environment_external_id"`
+	WorkDir                     string          `json:"work_dir"`
+	PermissionMode              string          `json:"permission_mode"`
+	Model                       string          `json:"model"`
+	Status                      string          `json:"status"`
+	Metadata                    json.RawMessage `json:"metadata"`
+	ConnectionStatus            string          `json:"connection_status"`
+	LastInternalSequenceNum     int64           `json:"last_internal_sequence_num"`
+	LastWorkerConnectedAt       *time.Time      `json:"last_worker_connected_at"`
+	LastWorkerActivityAt        *time.Time      `json:"last_worker_activity_at"`
+	CurrentWorkerEpoch          int64           `json:"current_worker_epoch"`
+	WorkerLeaseExpiresAt        *time.Time      `json:"worker_lease_expires_at"`
+	WorkerRegisteredAt          *time.Time      `json:"worker_registered_at"`
+	WorkerLastHeartbeatAt       *time.Time      `json:"worker_last_heartbeat_at"`
+	WorkerTokenSessionID        *string         `json:"worker_token_session_id"`
+	WorkerBinding               json.RawMessage `json:"worker_binding"`
+	WorkerStatus                string          `json:"worker_status"`
+	WorkerTurnStarted           bool            `json:"worker_turn_started"`
+	WorkerExternalMetadata      json.RawMessage `json:"worker_external_metadata"`
+	WorkerRequiresActionDetails json.RawMessage `json:"worker_requires_action_details"`
+	CreatedAt                   time.Time       `json:"created_at"`
+	UpdatedAt                   time.Time       `json:"updated_at"`
+	DeletedAt                   *time.Time      `json:"deleted_at"`
 }
 
 // CreateCodeSessionInput 同时写入 code session 与仅保存 hash 的 OAuth-compatible token。

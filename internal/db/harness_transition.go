@@ -45,7 +45,7 @@ func harnessModelOutcomeKind(phase HarnessModelPhase) harness.ModelOutcomeKind {
 		return harness.ModelOutcomeEnd
 	case HarnessModelRejected:
 		return harness.ModelOutcomeRejected
-	case HarnessModelTerminalError:
+	case HarnessModelTerminalError, HarnessModelStepFailure:
 		return harness.ModelOutcomeTerminalError
 	default:
 		return harness.ModelOutcomeRetryableError

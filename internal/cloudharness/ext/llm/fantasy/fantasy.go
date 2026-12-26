@@ -1,13 +1,14 @@
 package fantasy
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
+
 	"time"
 
 	fantasysdk "charm.land/fantasy"
@@ -42,6 +43,8 @@ type FantasyModel struct {
 	routeModel        string
 	prefixBinding     bool
 	promptCaching     bool
+	firstTokenTimeout time.Duration
+	requestTimeout    time.Duration
 	streamIdleTimeout time.Duration
 }
 
@@ -199,8 +202,8 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 	}
 	streamCtx := ctx
 	var watchdog *streamWatchdog
-	if m.streamIdleTimeout > 0 {
-		streamCtx, watchdog = startStreamWatchdog(ctx, m.streamIdleTimeout)
+	if m.streamIdleTimeout > 0 || m.firstTokenTimeout > 0 || m.requestTimeout > 0 {
+		streamCtx, watchdog = startStreamWatchdog(ctx, m.firstTokenTimeout, m.streamIdleTimeout, m.requestTimeout)
 		defer watchdog.stop()
 	}
 	tools := m.tools
@@ -221,13 +224,18 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 		Headers:          cloneHeaders(m.headers),
 		ProviderOptions:  m.providerOptions,
 	})
-	if err != nil {
-		if watchdog != nil && watchdog.timedOut.Load() && ctx.Err() == nil {
-			return harness.ModelCompleted{}, idleTimeoutError(m.streamIdleTimeout)
-		}
-		return harness.ModelCompleted{}, NormalizeError(err, time.Now())
+	var completed harness.ModelCompleted
+	if err == nil {
+		completed, err = readModelStream(streamCtx, stream, m.callbacks, m.allowMaxTokens, watchdog)
+	} else {
+		err = NormalizeError(err, time.Now())
 	}
-	completed, err := readModelStream(ctx, stream, m.callbacks, m.allowMaxTokens, watchdog, m.streamIdleTimeout)
+	if ctx.Err() != nil {
+		return harness.ModelCompleted{}, NormalizeError(ctx.Err(), time.Now())
+	}
+	if streamCtx.Err() != nil {
+		return harness.ModelCompleted{}, context.Cause(streamCtx)
+	}
 	if err != nil {
 		return harness.ModelCompleted{}, err
 	}
@@ -409,73 +417,92 @@ func toolSchemasFromFantasy(tools []fantasysdk.Tool) []harness.ToolSchema {
 }
 
 type streamWatchdog struct {
-	timeout  time.Duration
-	parent   context.Context
-	cancel   context.CancelFunc
-	beatCh   chan struct{}
-	doneCh   chan struct{}
-	exitedCh chan struct{}
-	stopOnce sync.Once
-	timedOut atomic.Bool
+	mu           sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	stopTotal    context.CancelFunc
+	timer        *time.Timer
+	deadline     time.Time
+	first, idle  time.Duration
+	progressOnly bool
 }
 
-func startStreamWatchdog(parent context.Context, timeout time.Duration) (context.Context, *streamWatchdog) {
-	streamCtx, cancel := context.WithCancel(parent)
-	w := &streamWatchdog{
-		timeout:  timeout,
-		parent:   parent,
-		cancel:   cancel,
-		beatCh:   make(chan struct{}, 1),
-		doneCh:   make(chan struct{}),
-		exitedCh: make(chan struct{}),
+func modelTimeout(phase string, d time.Duration) error {
+	return llm.NewError(llm.CodeTimeout, fmt.Sprintf("model %s timeout after %s", phase, d), context.DeadlineExceeded)
+}
+
+func startStreamWatchdog(parent context.Context, first, idle, total time.Duration) (context.Context, *streamWatchdog) {
+	w := &streamWatchdog{first: first, idle: idle, progressOnly: first > 0}
+	if total > 0 {
+		parent, w.stopTotal = context.WithTimeoutCause(parent, total, modelTimeout("request total", total))
 	}
-	go w.run()
-	return streamCtx, w
+	w.ctx, w.cancel = context.WithCancelCause(parent)
+	w.mu.Lock()
+	w.arm(cmp.Or(first, idle))
+	w.mu.Unlock()
+	return w.ctx, w
 }
 
-func (w *streamWatchdog) run() {
-	defer close(w.exitedCh)
-	timer := time.NewTimer(w.timeout)
-	defer timer.Stop()
-	for {
-		select {
-		case <-w.doneCh:
-			return
-		case <-w.beatCh:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer.Reset(w.timeout)
-		case <-timer.C:
-			if w.parent.Err() == nil {
-				w.timedOut.Store(true)
-			}
-			w.cancel()
-			return
+func (w *streamWatchdog) arm(d time.Duration) {
+	if d <= 0 {
+		if w.timer != nil {
+			w.timer.Stop()
 		}
+		w.deadline = time.Time{}
+		return
+	}
+	w.deadline = time.Now().Add(d)
+	if w.timer == nil {
+		w.timer = time.AfterFunc(d, func() { w.mu.Lock(); defer w.mu.Unlock(); w.checkDeadline() })
+	} else {
+		w.timer.Reset(d)
 	}
 }
 
-func (w *streamWatchdog) beat() {
-	select {
-	case w.beatCh <- struct{}{}:
-	default:
+func (w *streamWatchdog) checkDeadline() {
+	if w.ctx.Err() != nil || w.deadline.IsZero() || time.Now().Before(w.deadline) {
+		return
 	}
+	if w.first > 0 {
+		w.cancel(modelTimeout("first token", w.first))
+	} else {
+		w.cancel(modelTimeout("stream idle", w.idle))
+	}
+}
+
+func (w *streamWatchdog) beat(part fantasysdk.StreamPart) {
+	if w.progressOnly && !modelProgress(part) {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.checkDeadline()
+	if w.ctx.Err() == nil {
+		w.first = 0
+		w.arm(w.idle)
+	}
+}
+
+func modelProgress(part fantasysdk.StreamPart) bool {
+	switch part.Type {
+	case fantasysdk.StreamPartTypeTextDelta, fantasysdk.StreamPartTypeReasoningStart, fantasysdk.StreamPartTypeReasoningDelta, fantasysdk.StreamPartTypeToolInputDelta:
+		return part.Delta != ""
+	case fantasysdk.StreamPartTypeToolInputStart, fantasysdk.StreamPartTypeToolCall:
+		return part.ToolCallName != "" || part.ToolCallInput != ""
+	}
+	return false
 }
 
 func (w *streamWatchdog) stop() {
-	w.stopOnce.Do(func() {
-		close(w.doneCh)
-		w.cancel()
-	})
-	<-w.exitedCh
-}
-
-func idleTimeoutError(timeout time.Duration) *llm.Error {
-	return llm.NewError(llm.CodeTimeout, fmt.Sprintf("model stream idle timeout after %s", timeout), context.DeadlineExceeded)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+	w.cancel(nil)
+	if w.stopTotal != nil {
+		w.stopTotal()
+	}
 }
 
 func fantasyMessages(message harness.Message) ([]fantasysdk.Message, error) {

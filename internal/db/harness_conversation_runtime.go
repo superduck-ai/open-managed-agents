@@ -112,7 +112,8 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 		copied := *completion.TokenAnchor
 		state.TokenAnchor = &copied
 	}
-	if err := appendHarnessTransition(ctx, executor, key, &historyTurnUUID, state, messages); err != nil {
+	callEvents := toolCallEntries(messageID, turn.TurnNumber, turn.StepNumber, calls)
+	if err := appendHarnessTransitionWithEvents(ctx, executor, key, &historyTurnUUID, state, messages, callEvents); err != nil {
 		return nil, err
 	}
 	if len(calls) == 0 {

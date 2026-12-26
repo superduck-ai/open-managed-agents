@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesstranscript"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -90,6 +91,14 @@ func (s codeSessionTurnStarter) StartInStepCompaction(ctx context.Context, claim
 	return &codeSessionTurnSession{service: s.service, request: req}, nil
 }
 
+type stepFailureSettler interface {
+	FailHarnessStep(context.Context, db.HarnessTurnClaim) error
+}
+
+func (s codeSessionTurnStarter) FailHarnessStep(ctx context.Context, claim db.HarnessTurnClaim) error {
+	return s.service.FailHarnessStep(ctx, claim)
+}
+
 type stepRejectionSettler interface {
 	RejectHarnessStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error
 }
@@ -127,12 +136,14 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	}
 	w.pressureFailures.shared = deps.Redis
 	billingCalculator := deps.Billing
-	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects)
+	transcriptView := harnesstranscript.NewView(w.database, w.objects)
+	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects).WithTranscripts(transcriptView)
 	codeSessionService := codesessions.NewHarnessService(w.database, logger.With("component", "codesessions")).
 		WithToolCallNotifications(deps.NATSConn).
 		WithBilling(billingCalculator).
 		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventState(nil, w.objects).
+		WithTranscripts(transcriptView).
 		WithSessionAttachments(filestoreService, deps.Config.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService)
 	if deps.Redis != nil {

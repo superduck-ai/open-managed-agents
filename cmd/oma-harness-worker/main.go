@@ -63,7 +63,10 @@ func validateWorkerOptions(wait, timeout, drainTimeout time.Duration, maxDeliver
 
 func run(logger *slog.Logger) error {
 	wait := flag.Duration("wait", 30*time.Second, "Deadline for one input delivery")
-	timeout := flag.Duration("timeout", 2*time.Minute, "Deadline for processing one input delivery")
+	timeout := flag.Duration("timeout", 2*time.Minute, "Scheduling budget for one input delivery")
+	first := flag.Duration("model-first-token-timeout", 2*time.Minute, "Time to first model output")
+	idle := flag.Duration("model-stream-idle-timeout", 2*time.Minute, "Maximum gap between model outputs")
+	total := flag.Duration("model-request-timeout", 10*time.Minute, "Total time for a model request")
 	instance := flag.Int("instance", 0, "Optional worker replica index")
 	workerIDFlag := flag.String("worker-id", os.Getenv("OMA_WORKER_ID"), "Optional stable worker identifier for affinity ownership")
 	cacheDir := flag.String("cache-dir", os.Getenv("OMA_HARNESS_CACHE_DIR"), "Optional directory for L2 JSONL conversation history cache")
@@ -75,6 +78,9 @@ func run(logger *slog.Logger) error {
 	flag.Parse()
 	if err := validateWorkerOptions(*wait, *timeout, *drainTimeout, *maxDeliveries, *instance); err != nil {
 		return err
+	}
+	if min(*first, *idle, *total) <= 0 {
+		return errors.New("model timeouts must be positive")
 	}
 	registry, err := harnesssupervisor.Inherited()
 	if err != nil {
@@ -193,6 +199,7 @@ func run(logger *slog.Logger) error {
 	defer spanSink.Close(context.Background())
 	worker := harnessworker.New(database, queue, logger.With("component", "harness_worker", "pid", os.Getpid())).
 		WithRegistry(registry).
+		WithModelTimeouts(*first, *idle, *total).
 		WithMaxConcurrentDeliveries(*maxDeliveries).
 		WithDrainTimeout(*drainTimeout).
 		WithObjectStore(objectStore).

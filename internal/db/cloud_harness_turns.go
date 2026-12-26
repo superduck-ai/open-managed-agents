@@ -66,6 +66,7 @@ type HarnessTurnDelivery struct {
 }
 
 type HarnessTurnClaim struct {
+	Attempts          int
 	RecoveryScheduled bool
 	Lease             HarnessTurnLease
 	Session           Session
@@ -111,6 +112,7 @@ const (
 	HarnessModelRejected
 	HarnessModelRetryBlocked
 	HarnessModelDrained
+	HarnessModelStepFailure
 )
 
 type HarnessStepSummary struct {
@@ -312,6 +314,7 @@ func (d *DB) claimQueuedRootFast(ctx context.Context, ref HarnessTurnRef, delive
 		State:          "running",
 		TurnNumber:     row.TurnNumber,
 		StepNumber:     row.StepNumber,
+		Attempts:       1,
 		InputEventUUID: ref.UUID,
 		Task:           HarnessTask{Ref: ref},
 		Watermark:      watermark,
@@ -458,6 +461,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		State:             "running",
 		TurnNumber:        row.TurnNumber,
 		StepNumber:        row.StepNumber,
+		Attempts:          row.Attempts + 1,
 		InputEventUUID:    row.historyInputID(),
 		ParentTurnUUID:    parentTurnUUID,
 		DelegationPrompt:  delegation,
@@ -588,9 +592,17 @@ func (d *DB) AbandonUnstartedHarnessClaim(ctx context.Context, sessionID string,
 }
 
 func (d *DB) ReleaseHarnessTurn(ctx context.Context, lease HarnessTurnLease) error {
+	return d.releaseHarnessTurn(ctx, lease, false)
+}
+
+func (d *DB) HandoffHarnessTurn(ctx context.Context, lease HarnessTurnLease) error {
+	return d.releaseHarnessTurn(ctx, lease, true)
+}
+
+func (d *DB) releaseHarnessTurn(ctx context.Context, lease HarnessTurnLease, handoff bool) error {
 	lease = lease.normalized()
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		return requireHarnessLease(NewCloudHarnessMapper(executor).ReleaseTurn(ctx, lease))
+		return requireHarnessLease(NewCloudHarnessMapper(executor).ReleaseTurn(ctx, lease, handoff))
 	})
 }
 
@@ -1106,7 +1118,7 @@ func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor
 }
 
 func finishHarnessModelTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, phase HarnessModelPhase, state string) error {
-	params := harnessFinishParams{Lease: lease, State: state, Rejected: phase == HarnessModelRejected, Drained: phase == HarnessModelDrained}
+	params := harnessFinishParams{Lease: lease, State: state, AllowUnstarted: phase == HarnessModelRejected || phase == HarnessModelStepFailure, Drained: phase == HarnessModelDrained}
 	return requireHarnessLease(mapper.Finish(ctx, params))
 }
 
@@ -1127,10 +1139,10 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		return stored, nil
 	}
 	settleRow, err := mapper.FinishAndSettle(ctx, harnessFinishParams{
-		Lease:    lease,
-		State:    string(decision.NextPhase),
-		Rejected: phase == HarnessModelRejected,
-		Drained:  phase == HarnessModelDrained,
+		Lease:          lease,
+		State:          string(decision.NextPhase),
+		AllowUnstarted: phase == HarnessModelRejected || phase == HarnessModelStepFailure,
+		Drained:        phase == HarnessModelDrained,
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrWorkerEpochMismatch

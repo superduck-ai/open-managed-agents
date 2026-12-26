@@ -29,7 +29,7 @@ var (
 
 func ValidEntryKind(kind EntryKind) bool {
 	switch kind {
-	case EntryKindCompactionStart, EntryKindCompactionSummary, EntryKindCompactionEnd, EntryKindToolReplacement, EntryKindMessage,
+	case EntryKindCompactionStart, EntryKindCompactionSummary, EntryKindCompactionEnd, EntryKindToolReplacement, EntryKindToolCall, EntryKindMessage,
 		EntryKindTurnDiscarded,
 		EntryKindCompactionCheckpoint,
 		EntryKindImageOffload,
@@ -86,6 +86,7 @@ type SequencedEntry struct {
 	TurnDiscarded   *TurnDiscardedPayload
 	Checkpoint      *CompactionCheckpointPayload
 	ImageOffload    *ImageOffloadPayload
+	ToolCall        *ToolCallEvent
 	ToolPrune       *ShadowPrice
 	Boundary        *CompactionBoundary
 	SummaryEvent    *SummaryEvent

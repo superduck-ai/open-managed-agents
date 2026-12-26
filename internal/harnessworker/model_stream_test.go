@@ -563,10 +563,11 @@ func TestShouldPrepareRequestHeader(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		stepNumber int
-		history    []cloudharness.Message
-		want       bool
+		name            string
+		stepNumber      int
+		history         []cloudharness.Message
+		compactionReset bool
+		want            bool
 	}{
 		{
 			name:       "first step of turn evaluates even when header exists",
@@ -598,12 +599,77 @@ func TestShouldPrepareRequestHeader(t *testing.T) {
 			history:    []cloudharness.Message{header, compactionCheckpoint, cloudharness.UserMessage{Text: "after compact"}},
 			want:       true,
 		},
+		{
+			name:            "mid-turn continuation evaluates when compaction reset is pending despite surviving header",
+			stepNumber:      3,
+			history:         []cloudharness.Message{compactionCheckpoint, header, cloudharness.UserMessage{Text: "after recompact"}},
+			compactionReset: true,
+			want:            true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldPrepareRequestHeader(tc.stepNumber, tc.history); got != tc.want {
-				t.Fatalf("shouldPrepareRequestHeader(%d, history) = %t, want %t", tc.stepNumber, got, tc.want)
+			if got := shouldPrepareRequestHeader(tc.stepNumber, tc.history, tc.compactionReset); got != tc.want {
+				t.Fatalf("shouldPrepareRequestHeader(%d, history, %t) = %t, want %t", tc.stepNumber, tc.compactionReset, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNeedsCompactionHeaderReset(t *testing.T) {
+	header := cloudharness.RequestHeader{
+		Reason: cloudharness.RequestHeaderReasonCompaction,
+		Digest: "abc",
+		Config: cloudharness.RequestModelConfig{Model: "claude-sonnet-4-6"},
+	}
+	checkpoint := cloudharness.UserMessage{
+		Text:   "[Compacted conversation summary]\nsummary",
+		Source: &cloudharness.UserMessageSource{Kind: cloudharness.MessageSourceCompactionCheckpoint},
+	}
+	user := cloudharness.UserMessage{Text: "next"}
+
+	cases := []struct {
+		name          string
+		exec          *stepExecution
+		history       []cloudharness.Message
+		checkpointSeq int64
+		want          bool
+	}{
+		{
+			name:          "no compaction",
+			exec:          &stepExecution{params: stepParams{loadedSeqs: []int64{1, 2}}},
+			history:       []cloudharness.Message{header, user},
+			checkpointSeq: 0,
+			want:          false,
+		},
+		{
+			name:          "surviving header predates recompaction checkpoint",
+			exec:          &stepExecution{params: stepParams{loadedSeqs: []int64{5, 14, 16}}},
+			history:       []cloudharness.Message{checkpoint, header, user},
+			checkpointSeq: 21,
+			want:          true,
+		},
+		{
+			name:          "header written after latest checkpoint does not force reset",
+			exec:          &stepExecution{params: stepParams{loadedSeqs: []int64{5, 14, 23, 25}}},
+			history:       []cloudharness.Message{checkpoint, header, header, user},
+			checkpointSeq: 21,
+			want:          false,
+		},
+		{
+			name:          "in-step compaction always forces reset",
+			exec:          &stepExecution{params: stepParams{loadedSeqs: []int64{5, 14}}, compactedInStep: true},
+			history:       []cloudharness.Message{checkpoint, header, user},
+			checkpointSeq: 12,
+			want:          true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.exec.needsCompactionHeaderReset(tc.history, tc.checkpointSeq); got != tc.want {
+				t.Fatalf("needsCompactionHeaderReset() = %t, want %t", got, tc.want)
 			}
 		})
 	}

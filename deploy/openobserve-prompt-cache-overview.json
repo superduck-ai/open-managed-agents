@@ -1,0 +1,1450 @@
+{
+  "version": 8,
+  "title": "Prompt Cache Overview",
+  "description": "按模型、环境和版本筛选。填写同费率模型每百万输入和缓存读价差计算节省，未设置时不估算。命中率按输入 Token 加权，未知用量不计入分母。点击会话行打开诊断。",
+  "variables": {
+    "list": [
+      {
+        "type": "textbox",
+        "name": "model",
+        "label": "模型包含",
+        "value": "*",
+        "options": null,
+        "query_data": null,
+        "hideOnDashboard": false,
+        "scope": "global"
+      },
+      {
+        "type": "textbox",
+        "name": "env",
+        "label": "环境包含",
+        "value": "*",
+        "options": null,
+        "query_data": null,
+        "hideOnDashboard": false,
+        "scope": "global"
+      },
+      {
+        "type": "textbox",
+        "name": "version",
+        "label": "版本包含",
+        "value": "*",
+        "options": null,
+        "query_data": null,
+        "hideOnDashboard": false,
+        "scope": "global"
+      },
+      {
+        "type": "textbox",
+        "name": "discount",
+        "label": "价差 USD / 百万",
+        "value": "未设置",
+        "options": null,
+        "query_data": null,
+        "hideOnDashboard": false,
+        "scope": "global"
+      }
+    ]
+  },
+  "defaultDatetimeDuration": {
+    "type": "relative",
+    "relativeTimePeriod": "6h"
+  },
+  "tabs": [
+    {
+      "tabId": "overview",
+      "name": "Prompt Cache Overview",
+      "panels": [
+        {
+          "id": "Panel_pc_overview_1",
+          "type": "metric",
+          "title": "命中率 %",
+          "description": "缓存读取量 ÷ 已知总输入量",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "命中率 %",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 1
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_2",
+          "type": "metric",
+          "title": "未缓存输入",
+          "description": "上游报告的未缓存输入",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT SUM(CAST(gen_ai_usage_input_tokens AS BIGINT)) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "未缓存输入",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 32,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 2
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_3",
+          "type": "metric",
+          "title": "检查点后 %",
+          "description": "同线程内紧接压缩请求且已携带检查点的主请求。时间范围须覆盖两次请求。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS value FROM (SELECT *, LAG(oma_prompt_cache_phase) OVER (PARTITION BY oma_session_id, oma_prompt_cache_thread_uuid ORDER BY _timestamp) AS prev_phase FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')) WHERE prev_phase='compaction' AND oma_prompt_cache_phase='main' AND oma_prompt_cache_checkpoint='true'",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "检查点后 %",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 64,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 3
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_4",
+          "type": "metric",
+          "title": "未知 %",
+          "description": "按请求数计算",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read='unknown' THEN 1 ELSE 0 END)/NULLIF(COUNT(*),0),2) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "未知 %",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 96,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 4
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_5",
+          "type": "metric",
+          "title": "节省 USD",
+          "description": "填入同一费率的未缓存输入与缓存读取的每百万 Token 价差。未设置时不估算，不含写入费用。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 6,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "请填价差",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT COALESCE(CAST(ROUND(SUM(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT)) * TRY_CAST(NULLIF('$discount','') AS DOUBLE) / 1000000.0,6) AS VARCHAR), '请填价差') AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "节省 USD",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 128,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 5
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_6",
+          "type": "metric",
+          "title": "请求数",
+          "description": "含无用量请求",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT COUNT(*) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "请求数",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 160,
+            "y": 0,
+            "w": 32,
+            "h": 10,
+            "i": 6
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_7",
+          "type": "line",
+          "title": "缓存命中率 % · 按输入量加权",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": true,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp) AS bucket, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS v0, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') AND oma_prompt_cache_phase='main' THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') AND oma_prompt_cache_phase='main' THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS v1, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') AND oma_prompt_cache_phase='compaction' THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') AND oma_prompt_cache_phase='compaction' THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS v2 FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') GROUP BY bucket ORDER BY bucket",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "时间",
+                    "alias": "bucket",
+                    "column": "bucket",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "总体",
+                    "alias": "v0",
+                    "column": "v0",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "主任务",
+                    "alias": "v1",
+                    "column": "v1",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "压缩",
+                    "alias": "v2",
+                    "column": "v2",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 10,
+            "w": 96,
+            "h": 18,
+            "i": 7
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_8",
+          "type": "line",
+          "title": "输入 Token · 缓存读与未命中",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": true,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp) AS bucket, SUM(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT)) AS v0, SUM(CAST(gen_ai_usage_input_tokens AS BIGINT)) AS v1 FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') GROUP BY bucket ORDER BY bucket",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "时间",
+                    "alias": "bucket",
+                    "column": "bucket",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "缓存读",
+                    "alias": "v0",
+                    "column": "v0",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "未命中",
+                    "alias": "v1",
+                    "column": "v1",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 96,
+            "y": 10,
+            "w": 96,
+            "h": 18,
+            "i": 8
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_9",
+          "type": "h-bar",
+          "title": "模型命中率 %",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT gen_ai_request_model AS model_name, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS pct FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') GROUP BY model_name ORDER BY pct DESC",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "模型",
+                    "alias": "model_name",
+                    "column": "model_name",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "命中率 %",
+                    "alias": "pct",
+                    "column": "pct",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 28,
+            "w": 96,
+            "h": 18,
+            "i": 9
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_10",
+          "type": "stacked",
+          "title": "前缀变化 · 请求次数",
+          "description": "no_baseline 包括首次请求、实例切换和基线淘汰。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT histogram(_timestamp) AS bucket, oma_prompt_cache_change AS reason, COUNT(*) AS calls FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') GROUP BY bucket, reason ORDER BY bucket",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "时间",
+                    "alias": "bucket",
+                    "column": "bucket",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "次数",
+                    "alias": "calls",
+                    "column": "calls",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [
+                  {
+                    "label": "变化",
+                    "alias": "reason",
+                    "column": "reason",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 96,
+            "y": 28,
+            "w": 96,
+            "h": 18,
+            "i": 10
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_11",
+          "type": "table",
+          "title": "会话排行 · 点击会话进入诊断",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            },
+            "drilldown": [
+              {
+                "name": "打开会话诊断",
+                "type": "byDashboard",
+                "targetBlank": false,
+                "findBy": "name",
+                "data": {
+                  "url": "",
+                  "folder": "default",
+                  "dashboard": "Session Prompt Cache Diagnostics",
+                  "tab": "Session Prompt Cache Diagnostics",
+                  "passAllVariables": true,
+                  "variables": [
+                    {
+                      "name": "session_id",
+                      "value": "${row.field.session_id}"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT oma_session_id AS session_id, gen_ai_request_model AS model_name, COUNT(*) AS calls, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS pct, SUM(CAST(gen_ai_usage_input_tokens AS BIGINT)) AS uncached, SUM(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT)) AS cached, SUM(CASE WHEN oma_prompt_cache_phase='compaction' THEN 1 ELSE 0 END) AS compactions FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') GROUP BY session_id, model_name ORDER BY uncached DESC LIMIT 100",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "会话",
+                    "alias": "session_id",
+                    "column": "session_id",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "模型",
+                    "alias": "model_name",
+                    "column": "model_name",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "请求",
+                    "alias": "calls",
+                    "column": "calls",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "命中率 %",
+                    "alias": "pct",
+                    "column": "pct",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "未命中",
+                    "alias": "uncached",
+                    "column": "uncached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "缓存读",
+                    "alias": "cached",
+                    "column": "cached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "压缩请求",
+                    "alias": "compactions",
+                    "column": "compactions",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 46,
+            "w": 192,
+            "h": 21,
+            "i": 11
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_overview_12",
+          "type": "table",
+          "title": "压缩结果与紧随请求 · 点击进入会话诊断",
+          "description": "按同会话同线程排序，紧随请求超出窗口时留空。max_tokens 表示上游达到输出上限。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            },
+            "drilldown": [
+              {
+                "name": "打开会话诊断",
+                "type": "byDashboard",
+                "targetBlank": false,
+                "findBy": "name",
+                "data": {
+                  "url": "",
+                  "folder": "default",
+                  "dashboard": "Session Prompt Cache Diagnostics",
+                  "tab": "Session Prompt Cache Diagnostics",
+                  "passAllVariables": true,
+                  "variables": [
+                    {
+                      "name": "session_id",
+                      "value": "${row.field.session_id}"
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT to_timestamp_micros(_timestamp) AS started, oma_session_id AS session_id, gen_ai_response_finish_reasons AS finish, gen_ai_usage_output_tokens AS produced, next_phase AS following, next_cp AS checkpoint, ROUND(100.0*CAST(next_ratio AS DOUBLE),2) AS pct FROM (SELECT oma_session_id, oma_prompt_cache_phase, gen_ai_response_finish_reasons, gen_ai_usage_output_tokens, _timestamp, LEAD(oma_prompt_cache_phase) OVER w AS next_phase, LEAD(oma_prompt_cache_checkpoint) OVER w AS next_cp, LEAD(oma_prompt_cache_hit_ratio) OVER w AS next_ratio FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$model' IN ('','*') OR gen_ai_request_model LIKE '%$model%') AND ('$env' IN ('','*') OR deployment_environment_name LIKE '%$env%') AND ('$version' IN ('','*') OR service_service_version LIKE '%$version%') WINDOW w AS (PARTITION BY oma_session_id, oma_prompt_cache_thread_uuid ORDER BY _timestamp)) WHERE oma_prompt_cache_phase='compaction' ORDER BY _timestamp DESC LIMIT 100",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "开始 UTC",
+                    "alias": "started",
+                    "column": "started",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "会话",
+                    "alias": "session_id",
+                    "column": "session_id",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "停止原因",
+                    "alias": "finish",
+                    "column": "finish",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "压缩输出",
+                    "alias": "produced",
+                    "column": "produced",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "紧随阶段",
+                    "alias": "following",
+                    "column": "following",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "带检查点",
+                    "alias": "checkpoint",
+                    "column": "checkpoint",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "紧随命中率 %",
+                    "alias": "pct",
+                    "column": "pct",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 67,
+            "w": 192,
+            "h": 15,
+            "i": 12
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        }
+      ]
+    }
+  ]
+}

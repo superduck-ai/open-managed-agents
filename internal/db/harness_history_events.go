@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"slices"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -40,7 +39,9 @@ func toolPruneEntries(ctx context.Context, mapper HarnessConversationMapper, key
 		if err != nil {
 			return nil, ErrInvalidState
 		}
-		replacement.ToolReplacement.Facts = original.Facts
+		facts := original.Facts
+		facts.SourceEventSeqs = nil
+		replacement.ToolReplacement.Facts = facts
 		price.ID = fmt.Sprintf("prune:%d", t.EntrySeq)
 		replacement.ID = price.ID + ":result"
 		entries = append(entries, price, replacement)
@@ -203,7 +204,7 @@ func verifyPrunePairs(ctx context.Context, mapper HarnessConversationMapper, key
 }
 
 func sameToolReplacement(a, b *harness.ToolReplacement) bool {
-	return a != nil && b != nil && reflect.DeepEqual(a.Facts, b.Facts) && a.MessageID == b.MessageID && a.Matches(b.Replacement) && a.Result.CallID == b.Result.CallID && a.Result.Text == b.Result.Text && a.Result.Failed == b.Result.Failed && slices.Equal(a.Result.Media, b.Result.Media)
+	return a != nil && b != nil && harness.SameToolFacts(a.Facts, b.Facts) && a.MessageID == b.MessageID && a.Matches(b.Replacement) && a.Result.CallID == b.Result.CallID && a.Result.Text == b.Result.Text && a.Result.Failed == b.Result.Failed && slices.Equal(a.Result.Media, b.Result.Media)
 }
 
 func pendingPrunes(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, events []harness.SequencedEntry) ([]harness.SequencedEntry, error) {
@@ -264,6 +265,57 @@ func headerEvents(ctx context.Context, mapper HarnessConversationMapper, key har
 	return events, nil
 }
 
+func toolCallEntryID(messageID string, callID harness.ToolCallID) string {
+	return messageID + ":tool_call:" + string(callID)
+}
+
+func toolCallEntries(messageID string, turn, step int, calls []harness.ToolCall) []harness.SequencedEntry {
+	if len(calls) == 0 {
+		return nil
+	}
+	entries := make([]harness.SequencedEntry, 0, len(calls))
+	for _, call := range calls {
+		entries = append(entries, harness.SequencedEntry{
+			ID:   toolCallEntryID(messageID, call.ID),
+			Kind: harness.EntryKindToolCall,
+			ToolCall: &harness.ToolCallEvent{
+				Turn:      turn,
+				Step:      step,
+				CallID:    call.ID,
+				Name:      call.Name,
+				Arguments: call.Arguments,
+			},
+		})
+	}
+	return entries
+}
+
+func toolCallSeqs(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, assistantSeq int64, assistantID string, assistant harness.AssistantMessage) (map[harness.ToolCallID]int64, error) {
+	calls := assistant.ToolCalls()
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	endSeq := assistantSeq + int64(len(calls))
+	rows, err := mapper.LoadEntriesRange(ctx, key, &assistantSeq, &endSeq)
+	if err != nil {
+		return nil, err
+	}
+	seqs := make(map[harness.ToolCallID]int64, len(calls))
+	for _, row := range rows {
+		if row.EntryKind != string(harness.EntryKindToolCall) {
+			continue
+		}
+		entry, err := decodeHarnessEntryRow(row)
+		if err != nil {
+			return nil, err
+		}
+		if entry.ToolCall != nil && row.EntryID == toolCallEntryID(assistantID, entry.ToolCall.CallID) {
+			seqs[entry.ToolCall.CallID] = row.EntrySeq
+		}
+	}
+	return seqs, nil
+}
+
 func positionedToolResults(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, batch []harnessToolRow) ([]harness.MessageWithID, error) {
 	messages, err := harnessHistoryToolResults(batch)
 	if err != nil {
@@ -280,8 +332,19 @@ func positionedToolResults(ctx context.Context, mapper HarnessConversationMapper
 	if err != nil {
 		return nil, err
 	}
+	var callSeqs map[harness.ToolCallID]int64
+	if assistant, ok := entry.Message.(harness.AssistantMessage); ok {
+		callSeqs, err = toolCallSeqs(ctx, mapper, key, row.EntrySeq, row.EntryID, assistant)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for i := range messages {
-		messages[i].Facts = harness.EventFacts{Turn: entry.Facts.Turn, Step: entry.Facts.Step}
+		facts := harness.EventFacts{Turn: entry.Facts.Turn, Step: entry.Facts.Step}
+		if seq, ok := callSeqs[harness.ToolCallID(batch[i].CallID)]; ok {
+			facts.SourceEventSeqs = []int64{seq}
+		}
+		messages[i].Facts = facts
 	}
 	return messages, nil
 }

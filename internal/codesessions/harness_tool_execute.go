@@ -124,7 +124,13 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
 	if !allowed {
-		return h.settleDeniedHarnessToolExecution(ctx, code, item)
+		return h.settleLocalHarnessToolExecution(ctx, code, item, sessioncontract.HarnessToolResult{
+			Text:   "Tool call is no longer allowed by the session policy.",
+			Failed: true,
+		})
+	}
+	if result, handled := h.service.transcriptTool(ctx, item, name); handled {
+		return h.settleLocalHarnessToolExecution(ctx, code, item, result)
 	}
 	return h.handleAsyncSandboxToolExecution(ctx, code, item)
 }
@@ -177,14 +183,10 @@ func (h *Handler) dispatchSandboxToolCall(ctx context.Context, code db.CodeSessi
 	return HarnessToolEventDecision{}
 }
 
-func (h *Handler) settleDeniedHarnessToolExecution(ctx context.Context, code db.CodeSession, item db.HarnessToolExecution) HarnessToolEventDecision {
+func (h *Handler) settleLocalHarnessToolExecution(ctx context.Context, code db.CodeSession, item db.HarnessToolExecution, result sessioncontract.HarnessToolResult) HarnessToolEventDecision {
 	sink, ok := h.service.sink.(harnessToolEventSettler)
 	if !ok {
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	result := sessioncontract.HarnessToolResult{
-		Text:   "Tool call is no longer allowed by the session policy.",
-		Failed: true,
 	}
 	tool := db.HarnessTool{UUID: item.ToolUUID, CallID: item.CallID, Name: item.ToolName}
 	outcome := newHarnessToolOutcome(item.SandboxThreadID(), tool, result)
@@ -193,7 +195,7 @@ func (h *Handler) settleDeniedHarnessToolExecution(ctx context.Context, code db.
 		return HarnessToolEventDecision{}
 	}
 	if err != nil {
-		h.logger.WarnContext(ctx, "settle denied harness tool execution failed",
+		h.logger.WarnContext(ctx, "settle local harness tool execution failed",
 			"session_uuid", item.Turn.SessionUUID,
 			"tool_uuid", item.ToolUUID,
 			"error", err,

@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -237,6 +239,48 @@ func TestHarnessMultiToolBatchCheckpointPostgres(t *testing.T) {
 	}
 	if err != nil || !reflect.DeepEqual(history, want) {
 		t.Fatalf("multi-tool history = %+v, %v", history, err)
+	}
+	conversation := store.HarnessConversation(HarnessTurnLease{Ref: ref})
+	entries, err := conversation.LoadSequencedEntriesRange(ctx, thread, nil, nil)
+	if err != nil || len(entries) != 7 {
+		t.Fatalf("multi-tool entries = %d, err = %v", len(entries), err)
+	}
+	wantKinds := []harness.EntryKind{"user/message", "assistant/message", harness.EntryKindToolCall, harness.EntryKindToolCall, "tool/result", "tool/result", "assistant/message"}
+	for i, kind := range wantKinds {
+		if got := persistence.StorageKind(entries[i].Entry); got != kind {
+			t.Fatalf("entry[%d] kind = %q, want %q", i, got, kind)
+		}
+	}
+	if entries[2].Entry.ToolCall == nil || entries[2].Entry.ToolCall.CallID != firstCall.ID || entries[2].Entry.ToolCall.Name != firstCall.Name || entries[2].Entry.ToolCall.Arguments != firstCall.Arguments {
+		t.Fatalf("first tool/call = %+v", entries[2].Entry.ToolCall)
+	}
+	if entries[3].Entry.ToolCall == nil || entries[3].Entry.ToolCall.CallID != secondCall.ID || entries[3].Entry.ToolCall.Name != secondCall.Name || entries[3].Entry.ToolCall.Arguments != secondCall.Arguments {
+		t.Fatalf("second tool/call = %+v", entries[3].Entry.ToolCall)
+	}
+	if !slices.Equal(entries[4].Entry.Facts.SourceEventSeqs, []int64{entries[2].Seq}) {
+		t.Fatalf("first tool/result sourceEventSeqs = %v, want [%d]", entries[4].Entry.Facts.SourceEventSeqs, entries[2].Seq)
+	}
+	if !slices.Equal(entries[5].Entry.Facts.SourceEventSeqs, []int64{entries[3].Seq}) {
+		t.Fatalf("second tool/result sourceEventSeqs = %v, want [%d]", entries[5].Entry.Facts.SourceEventSeqs, entries[3].Seq)
+	}
+	if err := conversation.RecordToolPrunes(ctx, thread, []harness.ToolPruneTarget{{
+		EntrySeq:      entries[4].Seq,
+		MessageID:     entries[4].ID,
+		CallID:        string(firstCall.ID),
+		HeadChars:     1,
+		TailChars:     1,
+		Marker:        ".",
+		PrunerVersion: harness.CurrentToolPruneVersion,
+	}}); err != nil {
+		t.Fatalf("prune tool/result with sourceEventSeqs: %v", err)
+	}
+	wm, err := conversation.LoadWatermark(ctx, thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	surface, err := conversation.LoadHistorySurface(ctx, thread, wm)
+	if err != nil || surface.Messages[2].(harness.ToolResult).Text != "a.a" {
+		t.Fatalf("surface after prune = (%+v, %v)", surface.Messages, err)
 	}
 }
 

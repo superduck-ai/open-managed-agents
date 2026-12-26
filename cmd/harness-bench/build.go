@@ -38,7 +38,7 @@ func instrument(path string, loss, compact bool) (string, error) {
  err=ctx.Err()
  }
  return claim,claimFailure(ctx,phase,err)`
-		anchor := "func (d *DB) ReleaseHarnessTurn(ctx context.Context, lease HarnessTurnLease) error {"
+		anchor := "func (d *DB) releaseHarnessTurn(ctx context.Context, lease HarnessTurnLease, handoff bool) error {"
 		edits[anchor] = anchor + `
  if window,ok:=ctx.(interface{ReleaseLocked()});ok{
  lockCtx,stop:=context.WithTimeout(context.WithoutCancel(ctx),10*time.Second)
@@ -74,9 +74,9 @@ func instrument(path string, loss, compact bool) (string, error) {
 		edits["settledState, runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)"] = `if probe.PauseBeforeWork(runCtx,claim.Lease) {
  runErr=runCtx.Err()
  }else{settledState,runErr=w.executeWork(withControlWatcher(runCtx,watcher),claim,token,input)}`
-		edits["return w.database.ReleaseHarnessTurn(ctx, lease)"] = `probe.Trace(message,"release_start",nil)
+		edits["return release(ctx, lease)"] = `probe.Trace(message,"release_start",nil)
  releaseCtx:=probe.ReleaseContext(ctx,message,lease)
- err := w.database.ReleaseHarnessTurn(releaseCtx, lease)
+ err := release(releaseCtx, lease)
  probe.ReleaseResult(releaseCtx,err)
  probe.Trace(message,"release_end",err)
  return err`

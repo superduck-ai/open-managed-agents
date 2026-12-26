@@ -166,25 +166,22 @@ func readModelStream(
 	callbacks StreamCallbacks,
 	allowMaxTokens bool,
 	watchdog *streamWatchdog,
-	idleTimeout time.Duration,
+
 ) (harness.ModelCompleted, error) {
 	var assembler assistantBlockAssembler
 	var streamLog deltaLog
 	var finish *fantasysdk.StreamPart
 	for part := range stream {
 		if watchdog != nil {
-			watchdog.beat()
+			watchdog.beat(part)
+			if parentCtx.Err() != nil {
+				return harness.ModelCompleted{}, parentCtx.Err()
+			}
 		}
 		if err := processStreamPart(part, &assembler, &finish, callbacks); err != nil {
-			if watchdog != nil && watchdog.timedOut.Load() && parentCtx.Err() == nil {
-				return harness.ModelCompleted{}, idleTimeoutError(idleTimeout)
-			}
 			return harness.ModelCompleted{}, err
 		}
 		streamLog.observe(part, &assembler)
-	}
-	if watchdog != nil && watchdog.timedOut.Load() && parentCtx.Err() == nil {
-		return harness.ModelCompleted{}, idleTimeoutError(idleTimeout)
 	}
 	if finish == nil {
 		if parentCtx.Err() != nil {

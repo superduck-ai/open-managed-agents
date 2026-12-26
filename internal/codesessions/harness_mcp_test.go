@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -234,6 +235,11 @@ func TestFormatHarnessMCPResultAndMarshalPayload(t *testing.T) {
 		if !got.Failed || !strings.Contains(got.Text, tc.want) {
 			t.Fatalf("state=%s got=%+v want substring %q", tc.state, got, tc.want)
 		}
+	}
+
+	expiredTimed := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateExpired, nil, "", "mcp__demo__slow", "call-1", nil, "", 185200*time.Millisecond, 185*time.Second)
+	if !expiredTimed.Failed || !strings.Contains(expiredTimed.Text, "after 3m5.2s (limit 185s)") || !strings.Contains(expiredTimed.Text, "outcome is unknown") {
+		t.Fatalf("expiredTimed = %+v", expiredTimed)
 	}
 
 	nulText := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"NUL-HEAD\u0000NUL-TAIL"}]}`), "")

@@ -166,7 +166,7 @@ func (r *requestCrashReplay) applyCrash(c harnesstrace.Command) error {
 		return r.active.finish(r.ctx, r.final)
 	case "redeliver":
 		msg := &stubSettleMsg{}
-		next, err := r.worker.runWork(r.ctx, msg, r.ref, db.HarnessTurnDelivery{}, deliveryEnvelope{}, nil)
+		next, err := r.worker.runWork(deliveryBudget{Context: r.ctx, owner: r.ctx}, msg, r.ref, db.HarnessTurnDelivery{}, deliveryEnvelope{}, nil)
 		if err != nil || next != nil || len(msg.delays) != 0 {
 			return fmt.Errorf("redelivery next=%v nak=%d err=%v", next, len(msg.delays), err)
 		}

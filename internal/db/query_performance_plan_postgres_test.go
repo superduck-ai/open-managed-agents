@@ -529,42 +529,23 @@ func TestBatch1QueryPerformancePlansPostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("SessionMapper.ListPage batched activity matches oma_session_activity_projection", func(t *testing.T) {
+	t.Run("SessionMapper.ListPage batched activity projects scalar columns", func(t *testing.T) {
 		baseTime := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
 		const (
 			sessAct1 = "d1000000-0000-4000-8000-000000000001"
 			sessAct2 = "d1000000-0000-4000-8000-000000000002"
-			thrdAct1 = "d2000000-0000-4000-8000-000000000001"
 		)
 		execClaimTest(t, ctx, database, `
 			INSERT INTO sessions (
 				uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
-				agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at
+				agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats,
+				activity_active_threads, activity_union_micros, activity_sum_micros, activity_last_at,
+				created_at, updated_at
 			) VALUES
-				($1::uuid, 'sesn_act_1', $3::uuid, $4::uuid, $5::uuid, 'env_plan', gen_random_uuid(), 'agent_plan', 1, '{}'::jsonb, 'idle', '{"input_tokens":10,"active_seconds":99}'::jsonb, '{"other":1}'::jsonb, $6::timestamptz, $6::timestamptz + interval '10 minutes'),
-				($2::uuid, 'sesn_act_2', $3::uuid, $4::uuid, $5::uuid, 'env_plan', gen_random_uuid(), 'agent_plan', 1, '{}'::jsonb, 'idle', '{"input_tokens":5}'::jsonb, '{}'::jsonb, $6::timestamptz + interval '1 second', $6::timestamptz + interval '10 minutes')
+				($1::uuid, 'sesn_act_1', $3::uuid, $4::uuid, $5::uuid, 'env_plan', gen_random_uuid(), 'agent_plan', 1, '{}'::jsonb, 'idle', '{"input_tokens":10}'::jsonb, '{"other":1}'::jsonb, 0, 75000000, 90000000, $6::timestamptz, $6::timestamptz, $6::timestamptz + interval '10 minutes'),
+				($2::uuid, 'sesn_act_2', $3::uuid, $4::uuid, $5::uuid, 'env_plan', gen_random_uuid(), 'agent_plan', 1, '{}'::jsonb, 'idle', '{"input_tokens":5}'::jsonb, '{}'::jsonb, 0, 0, 0, NULL, $6::timestamptz + interval '1 second', $6::timestamptz + interval '10 minutes')
 		`, sessAct1, sessAct2, orgUUID, wsUUID, envUUID, baseTime)
-		execClaimTest(t, ctx, database, `
-			INSERT INTO session_threads (
-				uuid, external_id, session_external_id, organization_uuid, workspace_uuid, session_uuid,
-				agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, public_event_seq, created_at, updated_at
-			) VALUES (
-				$1::uuid, 'thrd_act_1', 'sesn_act_1', $2::uuid, $3::uuid, $4::uuid,
-				'{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, true, true, 0, $5::timestamptz, $5::timestamptz + interval '10 minutes'
-			)
-		`, thrdAct1, orgUUID, wsUUID, sessAct1, baseTime)
-		execClaimTest(t, ctx, database, `
-			INSERT INTO session_events (
-				uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id,
-				thread_uuid, thread_external_id, event_type, payload, thread_seq, created_at, processed_at
-			) VALUES
-				(gen_random_uuid(), 'evt_act_run_1', $1::uuid, $2::uuid, $3::uuid, 'sesn_act_1', $4::uuid, 'thrd_act_1', 'session.thread_status_running', '{"session_thread_id":"thrd_act_1"}'::jsonb, 1, $5::timestamptz + interval '10 seconds', $5::timestamptz + interval '10 seconds'),
-				(gen_random_uuid(), 'evt_act_idle_1', $1::uuid, $2::uuid, $3::uuid, 'sesn_act_1', $4::uuid, 'thrd_act_1', 'session.thread_status_idle', '{"session_thread_id":"thrd_act_1"}'::jsonb, 2, $5::timestamptz + interval '55 seconds', $5::timestamptz + interval '55 seconds'),
-				(gen_random_uuid(), 'evt_act_run_2', $1::uuid, $2::uuid, $3::uuid, 'sesn_act_1', $4::uuid, 'thrd_act_1', 'session.thread_status_running', '{"session_thread_id":"thrd_act_1"}'::jsonb, 3, $5::timestamptz + interval '100 seconds', $5::timestamptz + interval '100 seconds'),
-				(gen_random_uuid(), 'evt_act_idle_2', $1::uuid, $2::uuid, $3::uuid, 'sesn_act_1', $4::uuid, 'thrd_act_1', 'session.thread_status_idle', '{"session_thread_id":"thrd_act_1"}'::jsonb, 4, $5::timestamptz + interval '130 seconds', $5::timestamptz + interval '130 seconds')
-		`, orgUUID, wsUUID, sessAct1, thrdAct1, baseTime)
 		execClaimTest(t, ctx, database, `VACUUM ANALYZE sessions`)
-		execClaimTest(t, ctx, database, `VACUUM ANALYZE session_events`)
 
 		store := yourbatis.NewDB(database, yourbatis.DialectPostgres)
 		rows, err := NewSessionMapper(store).ListPage(ctx, sessionPageMapperParams{
@@ -581,16 +562,16 @@ func TestBatch1QueryPerformancePlansPostgres(t *testing.T) {
 				continue
 			}
 			found++
-			var wantActivity sessionActivityProjection
-			if err := database.QueryRowContext(ctx, `
-				SELECT oma_session_activity_projection(workspace_uuid, uuid, NULL, NOW(), usage, stats)
-				FROM sessions WHERE uuid = $1
-			`, r.UUID).Scan(&wantActivity); err != nil {
-				t.Fatalf("query oma_session_activity_projection(%s): %v", r.UUID, err)
-			}
-			if string(r.Activity.Usage) != string(wantActivity.Usage) || string(r.Activity.Stats) != string(wantActivity.Stats) {
-				t.Fatalf("session %s activity mismatch:\ngot:  usage=%s stats=%s\nwant: usage=%s stats=%s",
-					r.UUID, string(r.Activity.Usage), string(r.Activity.Stats), string(wantActivity.Usage), string(wantActivity.Stats))
+			s := r.session()
+			if r.UUID == sessAct1 {
+				if got := readActivitySeconds(t, s.Usage); got != 75 {
+					t.Fatalf("sesn_act_1 usage active_seconds=%g want 75", got)
+				}
+				if got := readActivitySeconds(t, s.Stats); got != 90 {
+					t.Fatalf("sesn_act_1 stats active_seconds=%g want 90", got)
+				}
+			} else if got := readActivitySeconds(t, s.Usage); got != 0 {
+				t.Fatalf("sesn_act_2 usage active_seconds=%g want 0", got)
 			}
 		}
 		if found != 2 {

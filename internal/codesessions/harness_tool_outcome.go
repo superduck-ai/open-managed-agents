@@ -15,6 +15,7 @@ type HarnessToolOutcome struct {
 }
 
 func newHarnessToolOutcome(threadID string, tool db.HarnessTool, result sessioncontract.HarnessToolResult) HarnessToolOutcome {
+	result.Text = sandboxResultText(result.Text)
 	result.Media = slices.Clone(result.Media)
 	return HarnessToolOutcome{threadID: threadID, tool: db.HarnessTool{UUID: tool.UUID, CallID: tool.CallID, Name: tool.Name}, result: result}
 }

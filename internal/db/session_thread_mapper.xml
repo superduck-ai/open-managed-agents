@@ -216,7 +216,7 @@
         UPDATE session_threads
         SET activity_closed_micros = activity_closed_micros + CASE
                 WHEN activity_running_since IS NOT NULL AND #{closedAt} &gt; activity_running_since
-                THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (#{closedAt} - activity_running_since)) * 1000000)::bigint, 0)
+                THEN GREATEST(CAST(ROUND(EXTRACT(EPOCH FROM (#{closedAt} - activity_running_since)) * 1000000) AS bigint), 0)
                 ELSE 0
             END,
             activity_running_since = NULL,

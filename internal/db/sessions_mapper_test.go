@@ -335,27 +335,34 @@ func TestSessionEventMapperCreatedAtParametersFilterProcessingTime(t *testing.T)
 }
 
 func TestSessionRunningIntervalSQL(t *testing.T) {
-	bound := buildSessionMapperAddActiveMilliseconds(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", int64(1500))
-	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: sessionMapperAddActiveMillisecondsStatement, bound: bound,
-		wantID: "SessionMapper.AddActiveMilliseconds", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"durationMillis", "workspaceUUID", "sessionExternalID"},
-		wantSQLFragments:  []string{"'{session_active_milliseconds}'", "status = 'running'"},
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	bound := buildSessionMapperSetStatusAndActivity(yourbatis.DialectPostgres, sessionStatusActivityParams{
+		WorkspaceUUID:       "workspace-uuid",
+		SessionExternalID:   "ses_test",
+		Status:              "running",
+		Activity:            SessionActivityState{ActiveThreads: 1, UnionMicros: 1500, SumMicros: 1500, LastAt: &now},
+		RuntimeRunningSince: &now,
 	})
-	replaced := buildSessionMapperReplaceUsage(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", []byte(`{"runtime_cost_usd":"1.00"}`))
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: sessionMapperReplaceUsageStatement, bound: replaced,
-		wantID: "SessionMapper.ReplaceUsage", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID"},
+		statement: sessionMapperSetStatusAndActivityStatement, bound: bound,
+		wantID: "SessionMapper.SetStatusAndActivity", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.Status", "params.Activity.ActiveThreads", "params.Activity.UnionMicros", "params.Activity.SumMicros", "params.Activity.LastAt", "params.RuntimeRunningSince", "params.WorkspaceUUID", "params.SessionExternalID"},
+		wantSQLFragments:  []string{"activity_active_threads", "activity_union_micros", "activity_sum_micros", "activity_last_at", "runtime_running_since"},
+	})
+	replaced := buildSessionMapperReplaceUsageAndRuntime(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", []byte(`{"runtime_cost_usd":"1.00"}`), nil)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionMapperReplaceUsageAndRuntimeStatement, bound: replaced,
+		wantID: "SessionMapper.ReplaceUsageAndRuntime", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"usage", "runtimeRunningSince", "workspaceUUID", "sessionExternalID"},
 		wantSensitiveArgumentNames: []string{"usage"},
-		wantSQLFragments:           []string{"RETURNING usage"},
+		wantSQLFragments:           []string{"runtime_running_since", "RETURNING usage"},
 	})
-	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "ses_test")
+	closed := buildSessionThreadMapperCloseRunningBySession(yourbatis.DialectPostgres, "workspace-uuid", "ses-uuid", now)
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: sessionEventMapperFindLatestSessionRunningStatement, bound: found,
-		wantID: "SessionEventMapper.FindLatestSessionRunning", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID"},
-		wantSQLFragments:  []string{"event_type = 'session.status_running'", "ORDER BY id DESC LIMIT 1"},
+		statement: sessionThreadMapperCloseRunningBySessionStatement, bound: closed,
+		wantID: "SessionThreadMapper.CloseRunningBySession", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"closedAt", "closedAt", "workspaceUUID", "sessionUUID"},
+		wantSQLFragments:  []string{"activity_closed_micros", "activity_running_since = NULL"},
 	})
 	usage := buildSessionEventMapperListRuntimeUsagePoints(yourbatis.DialectPostgres, runtimeUsageQuery{OrganizationUUID: "org"})
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -500,7 +507,7 @@ func TestTokenSessionStatements(t *testing.T) {
 		names = append(names, "workspaceUUID", "sessionUUID")
 		assertMapperBuilderContract(t, mapperBuilderContract{statement: sessionMapperAddUsageStatement, bound: buildSessionMapperAddUsage(d, "w", "s", "t", usage),
 			wantID: "SessionMapper.AddUsage", wantKind: yourbatis.StatementUpdate, wantArgumentNames: names,
-			wantSQLFragments: []string{"UPDATE session_threads", "UPDATE sessions", "RETURNING COALESCE(usage", "'active_seconds' AS usage"}, wantSQLAbsent: []string{"oma_session_activity_projection", "agent_snapshot"}})
+			wantSQLFragments: []string{"UPDATE session_threads", "UPDATE sessions", "RETURNING COALESCE(usage", "AS usage"}, wantSQLAbsent: []string{"oma_session_activity_projection", "agent_snapshot", "'active_seconds'"}})
 	}
 }
 
@@ -542,8 +549,8 @@ func TestSessionMapperLockAndListQueriesAvoidActivityScans(t *testing.T) {
 		{"LockForResourceMutation", buildSessionMapperLockForResourceMutation(d, "w", "ses").SQL},
 	}
 	for _, lock := range locks {
-		if !strings.Contains(lock.sql, "CAST(NULL AS jsonb) AS activity") {
-			t.Fatalf("%s missing null activity projection: %s", lock.name, lock.sql)
+		if !strings.Contains(lock.sql, "CAST(NULL AS timestamptz) AS activity_as_of") {
+			t.Fatalf("%s missing null activity_as_of: %s", lock.name, lock.sql)
 		}
 		for _, forbidden := range []string{"oma_session_activity_projection", "oma_session_activity_metrics"} {
 			if strings.Contains(lock.sql, forbidden) {
@@ -557,7 +564,7 @@ func TestSessionMapperLockAndListQueriesAvoidActivityScans(t *testing.T) {
 			t.Fatalf("ListPage unexpectedly contains %s: %s", forbidden, listSQL)
 		}
 	}
-	for _, required := range []string{"s.activity_dirty", "oma_session_activity_from_threads"} {
+	for _, required := range []string{"s.activity_active_threads", "s.activity_union_micros", "s.activity_sum_micros", "s.activity_last_at"} {
 		if !strings.Contains(listSQL, required) {
 			t.Fatalf("ListPage missing %s: %s", required, listSQL)
 		}
@@ -608,14 +615,21 @@ func TestSessionEventBatchAndIdleSettlementMapperBindings(t *testing.T) {
 		wantSQLFragments:  []string{"uuid <> $3", "status IN ('running', 'rescheduling')"},
 	})
 
-	settleBound := buildSessionThreadMapperSettleIdleState(yourbatis.DialectPostgres, "ws-uuid", "ses_1", "sthr_1", []byte(`{"input_tokens":1}`))
+	settleBound := buildSessionThreadMapperSettleIdleState(yourbatis.DialectPostgres, sessionIdleSettleParams{
+		WorkspaceUUID:     "ws-uuid",
+		SessionExternalID: "ses_1",
+		ThreadExternalID:  "sthr_1",
+		Usage:             []byte(`{"input_tokens":1}`),
+		SessionActivity:   SessionActivityState{ActiveThreads: 0, UnionMicros: 500, SumMicros: 500, LastAt: &now},
+		ThreadActivity:    ThreadActivityState{ClosedMicros: 500},
+	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:                  sessionThreadMapperSettleIdleStateStatement,
 		bound:                      settleBound,
 		wantID:                     "SessionThreadMapper.SettleIdleState",
 		wantKind:                   yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"workspaceUUID", "sessionExternalID", "threadExternalID", "usage", "workspaceUUID", "sessionExternalID"},
-		wantSensitiveArgumentNames: []string{"usage"},
-		wantSQLFragments:           []string{"UPDATE session_threads", "UPDATE sessions"},
+		wantArgumentNames:          []string{"params.ThreadActivity.RunningSince", "params.ThreadActivity.ClosedMicros", "params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.Usage", "params.SessionActivity.ActiveThreads", "params.SessionActivity.UnionMicros", "params.SessionActivity.SumMicros", "params.SessionActivity.LastAt", "params.RuntimeRunningSince", "params.WorkspaceUUID", "params.SessionExternalID"},
+		wantSensitiveArgumentNames: []string{"params.Usage"},
+		wantSQLFragments:           []string{"UPDATE session_threads", "UPDATE sessions", "activity_union_micros", "activity_sum_micros", "runtime_running_since"},
 	})
 }

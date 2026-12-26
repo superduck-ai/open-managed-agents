@@ -5,7 +5,51 @@ export function normalizeSandboxResult(result: Payload, toolName: string): Paylo
   if (typeof result.structuredContent?.rawOutput === "string" || !Array.isArray(result.content)
     || result.content.some((block: Payload) => !block || block.type !== "text" || typeof block.text !== "string")) return result;
   const stdout = successfulBashOutput(result, toolName);
-  return stdout === undefined ? result : { ...result, content: [{ type: "text", text: stdout }] };
+  if (stdout !== undefined) return { ...result, content: [{ type: "text", text: stdout }] };
+  return stripBashSummaryBlocks(result, toolName);
+}
+
+function isBashExecutionSummary(data: Payload | undefined): data is Payload {
+  return Boolean(data && typeof data.stdout === "string" && typeof data.status === "string" && data.status !== "");
+}
+
+function matchesExecutionSummary(text: string, data: Payload): boolean {
+  try {
+    return isDeepStrictEqual(JSON.parse(text), data);
+  } catch {
+    return false;
+  }
+}
+
+function stripBashSummaryBlocks(result: Payload, toolName: string): Payload {
+  const data = result.structuredContent;
+  if (toolName !== "Bash" || result.content.length < 2 || !isBashExecutionSummary(data)) return result;
+  const filtered: Payload[] = [];
+  let removed = false;
+  for (const block of result.content) {
+    if (matchesExecutionSummary(block.text, data)) {
+      removed = true;
+      continue;
+    }
+    filtered.push({ ...block });
+  }
+  if (!removed || filtered.length === 0) return result;
+  return { ...result, content: appendMissingBashDiagnostics(filtered, data) };
+}
+
+function appendMissingBashDiagnostics(blocks: Payload[], data: Payload): Payload[] {
+  let combined = blocks.map((block) => block.text).join("\n");
+  const additions: string[] = [];
+  for (const msg of [data.error, data.stdout_error, data.stderr_error]) {
+    if (typeof msg !== "string" || msg === "" || combined.includes(msg)) continue;
+    const line = `[execution error: ${msg}]`;
+    additions.push(line);
+    combined = combined ? `${combined}\n${line}` : line;
+  }
+  if (additions.length === 0) return blocks;
+  const last = blocks[blocks.length - 1]!;
+  last.text = last.text ? `${last.text}\n${additions.join("\n")}` : additions.join("\n");
+  return blocks;
 }
 
 function successfulBashOutput(result: Payload, toolName?: string): string | undefined {

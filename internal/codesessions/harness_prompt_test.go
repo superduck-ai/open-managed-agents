@@ -19,6 +19,21 @@ func TestHarnessModelConfigurationRejectsMalformedSnapshots(t *testing.T) {
 	}
 }
 
+func TestHarnessCompletionPolicyStable(t *testing.T) {
+	var prefix string
+	for _, dir := range []string{"/one", "/two"} {
+		claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{WorkDir: dir, Metadata: json.RawMessage(`{"config":{}}`)}}
+		_, layers, err := HarnessModelPromptConfiguration(claim, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(layers.Platform, "explicit requirements") != 1 || !strings.Contains(layers.Platform, "literal") || strings.Contains(layers.Platform, dir) || (prefix != "" && prefix != layers.Platform) {
+			t.Fatal("completion policy missing or unstable")
+		}
+		prefix = layers.Platform
+	}
+}
+
 func TestHarnessModelConfigurationLayers(t *testing.T) {
 	code := db.CodeSession{Model: "main-model", WorkDir: "/workspace", Metadata: json.RawMessage(`{
 		"config":{

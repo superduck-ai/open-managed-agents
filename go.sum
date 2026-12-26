@@ -1,5 +1,3 @@
-charm.land/fantasy v0.48.2 h1:0ruLuSuTYri0tDStITCDmqJo1XRQSvZMhknQ9ahWac8=
-charm.land/fantasy v0.48.2/go.mod h1:pJqEcShqOtcOGeCKBSEfZOV0jOAP19cRtvgl64QeuEA=
 cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
 cloud.google.com/go/auth v0.24.4 h1:m49juFKXOaeRwmLgcrd3e4hrwqLDe1+4g8fH0EoznUU=
 cloud.google.com/go/auth v0.24.4/go.mod h1:p4UXqfSXnMVUDutk9xePzI8lj8yyoJ3BLsKWv0NSvQk=
@@ -310,6 +308,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/superduck-ai/e2b-go-sdk v0.0.2 h1:regpFbVLkwXCzgVdVJ5wGJJACH4pE+WJ47nnRJt/Xrw=
 github.com/superduck-ai/e2b-go-sdk v0.0.2/go.mod h1:dWlhv18vJamYp5gQ3ktmjjrX7tUaMe2OyTJXUo8EeXY=
+github.com/superduck-ai/fantasy v0.48.2-oma-v0.0.1 h1:PtGoacRaCk3fVW5Ckzq4Mt14uHNGq9Yun2iRxfbWvF8=
+github.com/superduck-ai/fantasy v0.48.2-oma-v0.0.1/go.mod h1:pJqEcShqOtcOGeCKBSEfZOV0jOAP19cRtvgl64QeuEA=
 github.com/superduck-ai/river v0.46.0-oma-v0.0.1 h1:5Z5l1ZmjQheL8+3oCsoZQJEkI95pcpzG9xv8mx3QA7s=
 github.com/superduck-ai/river v0.46.0-oma-v0.0.1/go.mod h1:e+GMx8BBMixrc52fKnd5obMoxJcmgmWEFfMfMsboljU=
 github.com/superduck-ai/river/riverdriver v0.46.0-oma-v0.0.1 h1:21UyCpH5hPWLI0Wz2sOg6LR3wQUpcZGntChgazNHMAc=

@@ -10,15 +10,36 @@ function bashResult(stdout = "output\n") {
     { type: "text", text: JSON.stringify(structuredContent) }] };
 }
 
-test("Bash preserves diagnostics for failures, truncation, stderr and inconsistent metadata", () => {
-  for (const patch of [{ isError: true }, { structuredContent: { ...bashResult().structuredContent, exit_code: 1 } },
+test("Bash strips duplicate summary JSON while preserving diagnostics and structuredContent", () => {
+  for (const patch of [
+    { isError: true },
+    { structuredContent: { ...bashResult().structuredContent, exit_code: 1 } },
     { structuredContent: { ...bashResult().structuredContent, stderr: "warning" } },
     { structuredContent: { ...bashResult().structuredContent, stdout_truncated: true } },
-    { structuredContent: { ...bashResult().structuredContent, stdout_error: "read failed" } },
-    { structuredContent: { stdout: "output\n" } }]) {
-    const result = { ...bashResult(), ...patch };
-    expect(toolText(normalizeSandboxResult(result, "Bash"))).toBe(result.content.map((c) => c.text).join("\n"));
+  ]) {
+    const base = bashResult();
+    const structuredContent = patch.structuredContent ?? base.structuredContent;
+    const result = {
+      ...base,
+      ...patch,
+      content: [base.content[0]!, { type: "text", text: JSON.stringify(structuredContent) }],
+    };
+    const projected = normalizeSandboxResult(result, "Bash");
+    expect(toolText(projected)).toBe("output\n");
+    expect(projected.structuredContent).toEqual(structuredContent);
   }
+  const stdoutErrContent = { ...bashResult().structuredContent, stdout_error: "read failed" };
+  const stdoutErrResult = {
+    structuredContent: stdoutErrContent,
+    content: [bashResult().content[0]!, { type: "text", text: JSON.stringify(stdoutErrContent) }],
+  };
+  const stdoutErrProjected = normalizeSandboxResult(stdoutErrResult, "Bash");
+  expect(toolText(stdoutErrProjected)).toBe("output\n\n[execution error: read failed]");
+  expect(stdoutErrProjected.structuredContent).toEqual(stdoutErrContent);
+
+  const missingStatus = { ...bashResult(), structuredContent: { stdout: "output\n" } };
+  expect(toolText(normalizeSandboxResult(missingStatus, "Bash"))).toBe(missingStatus.content.map((c) => c.text).join("\n"));
+
   const mismatch = bashResult();
   mismatch.content[1]!.text = "{}";
   expect(toolText(normalizeSandboxResult(mismatch, "Bash"))).toBe("output\n\n{}");

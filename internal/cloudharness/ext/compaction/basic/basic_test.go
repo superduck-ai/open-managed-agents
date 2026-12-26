@@ -1405,3 +1405,23 @@ func TestCompactPressureResetsMeterThreadAfterSummary(t *testing.T) {
 		t.Fatalf("expected 1 summary call and 1 meter reset, got summaryCalls=%d resetCall=%d", summaryCalls, meter.resetCall)
 	}
 }
+
+func TestPressureSkipsOnlyStandaloneCheckpoint(t *testing.T) {
+	sum, calls := stubSummarizer("new summary", nil)
+	engine, err := basic.NewEngine(basic.Options{Config: basic.Config{PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(0), RetainTokens: intPtr(100), ThresholdRatio: floatPtr(0.5), MaxTokens: intPtr(1024)}}, Summarizer: sum})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := compaction.CheckpointMessage(strings.Repeat("history ", 400), "prev", "")
+	tail := harness.NewUserMessage(strings.Repeat("recent ", 100), nil)
+	req := basic.CompactRequest{ThreadID: "single", Target: basic.ModelTarget{Provider: "mock", Model: "mock"}, ContextWindow: 1000, History: []harness.Message{checkpoint, tail}}
+	res, _, err := engine.CompactIfNeeded(t.Context(), req, compaction.TriggerPressure)
+	if err != nil || res != nil || len(*calls) != 0 {
+		t.Fatalf("checkpoint alone: %v %v calls=%d", err, res, len(*calls))
+	}
+	req.History = []harness.Message{checkpoint, harness.TextAssistantMessage("additional information"), tail}
+	res, _, err = engine.CompactIfNeeded(t.Context(), req, compaction.TriggerPressure)
+	if err != nil || res == nil || len(*calls) != 1 {
+		t.Fatalf("checkpoint with new history: %v %v calls=%d", err, res, len(*calls))
+	}
+}

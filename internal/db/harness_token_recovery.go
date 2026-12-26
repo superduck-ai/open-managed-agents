@@ -262,7 +262,7 @@ func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 		skipThreadSeq:     internalOnly,
 	}
 	var checks eventThreadChecks
-	result, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &s, primary, event, nil)
+	result, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &s, &primary, event, nil)
 	return result.Inserted, err
 }
 

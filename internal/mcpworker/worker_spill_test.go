@@ -64,19 +64,19 @@ func TestWorkerFormatCallResultSpillTimeoutAndReadCapabilityGate(t *testing.T) {
 		SpillTimeout: 30 * time.Millisecond,
 	})
 
-	mcpOnly := worker.formatCallResult(t.Context(), item, outcome, false)
+	mcpOnly := worker.formatCallResult(t.Context(), item, outcome, false, 0)
 	if attachments.writes != 0 || len(mcpOnly.Text) > sessioncontract.HarnessToolResultMaxBytes || !strings.HasSuffix(mcpOnly.Text, "\n[Tool result truncated]") {
 		t.Fatalf("MCP-only result should skip spill and keep 64 KiB truncation: writes=%d len=%d", attachments.writes, len(mcpOnly.Text))
 	}
 
-	spilled := worker.formatCallResult(t.Context(), item, outcome, true)
+	spilled := worker.formatCallResult(t.Context(), item, outcome, true, 0)
 	if attachments.writes != 1 || len(spilled.Text) > sessioncontract.HarnessToolResultSpillPreviewMaxBytes || !toolpolicy.HasSpillNotice(spilled.Text) {
 		t.Fatalf("expected spilled preview: writes=%d len=%d text=%q", attachments.writes, len(spilled.Text), spilled.Text)
 	}
 
 	attachments.blockUntilCancel = true
 	start := time.Now()
-	timedOut := worker.formatCallResult(t.Context(), item, outcome, true)
+	timedOut := worker.formatCallResult(t.Context(), item, outcome, true, 0)
 	elapsed := time.Since(start)
 	if elapsed > time.Second {
 		t.Fatalf("spill timeout took %v, expected bounded spillTimeout", elapsed)

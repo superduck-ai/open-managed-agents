@@ -170,7 +170,7 @@ sequenceDiagram
 
 ## MCP 协议、传输层与结算格式
 
-- **Streamable HTTP（唯一传输）**：`internal/mcpclient` 基于官方 `github.com/modelcontextprotocol/go-sdk/mcp` 的 `StreamableClientTransport`（`MaxRetries: -1`、`DisableStandaloneSSE: true`、`CheckRedirect -> http.ErrUseLastResponse`），关闭客户端反向能力（空 `&mcp.ClientCapabilities{}`），进度通知经零落盘 Core NATS `.delta` 转发。
+- **Streamable HTTP（唯一传输）**：`internal/mcpclient` 基于官方 `github.com/modelcontextprotocol/go-sdk/mcp` 的 `StreamableClientTransport`（`MaxRetries: -1`、`DisableStandaloneSSE: true`、`CheckRedirect -> http.ErrUseLastResponse`），关闭客户端反向能力（空 `&mcp.ClientCapabilities{}`），进度通知经零落盘 Core NATS `.delta` 转发。`classifyCallError` 区分 `context.DeadlineExceeded`（`expired`）与 `context.Canceled`（`cancelled`）；`expired` 结果经 `FormatHarnessMCPResultWithTiming` 附带实际等待耗时与超时上限（`185s`），同时保留远端结果未知提示。
 - **结算格式与溢出落盘 / 截断**：
   - Worker 在写入 `mcp_result_text` / `mcp_result_media` 前统一调用 `codesessions.FormatHarnessMCPResultWithSpill`（独立 5 秒 spill 超时，与 8 秒 DB 写超时隔离）：提取文本或 `structuredContent`、校验并保留合法的 `image` 内容块（PNG/JPEG/GIF/WebP，魔数匹配且受 `HarnessToolMediaMaxBytes` 约束）、剔除 `\x00`、拒绝 `audio`/`resource`/`resource_link` 等不支持的非文本内容。
   - 当文本超过 `HarnessToolResultMaxBytes`（64 KiB）且当前线程启用了沙箱读取工具（`read`/`grep`/`bash`）时，优先将全文幂等落盘至 Session Filestore `/tool_results/<tool>-<call_id>.txt`（沙箱只读路径 `/mnt/user-data/tool_results/...`），返回 ≤ 16 KiB 的头尾预览与落盘路径提示；仅启用 MCP（无沙箱读取能力）或落盘超时/失败时自动降级为 64 KiB UTF-8 边界截断并标注 `[Tool result truncated]`。

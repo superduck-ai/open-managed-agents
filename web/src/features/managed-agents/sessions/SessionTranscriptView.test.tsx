@@ -890,3 +890,24 @@ function toolEntry(id: string, bracketId: string, lifecycle: ToolCallEntry['life
 function toolLifecycleText(container: HTMLElement, id: string, lifecycle: ToolCallEntry['lifecycle']) {
   return container.querySelector(`[data-event-id="trace-${id}"] [data-tool-lifecycle="${lifecycle}"]`)?.textContent;
 }
+
+describe('running tool elapsed threshold', () => {
+  test('suppresses duration below 3s and displays elapsed time above threshold', () => {
+    const now = Date.now();
+    const fast = toolEntry('fast_tool', 'b1', 'running');
+    fast.processedAtMs = now - 500;
+    fast.createdAtMs = now - 500;
+
+    const slow = toolEntry('slow_tool', 'b1', 'running');
+    slow.processedAtMs = now - 5200;
+    slow.createdAtMs = now - 5200;
+
+    const { container } = render(transcriptTree([fast, slow]));
+
+    const fastRow = container.querySelector('[data-event-id="trace-fast_tool"]')?.textContent ?? '';
+    expect(fastRow).not.toMatch(/\d+(?:\.\d+)?s/);
+
+    const slowRow = container.querySelector('[data-event-id="trace-slow_tool"]')?.textContent ?? '';
+    expect(slowRow).toMatch(/\d+(?:\.\d+)?s/);
+  });
+});

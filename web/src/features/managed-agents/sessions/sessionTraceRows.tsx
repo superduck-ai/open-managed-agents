@@ -20,6 +20,7 @@ import { ArrowLeft, ArrowRight, ChevronRight, Timer, Wrench } from 'lucide-react
 import { type MouseEvent as ReactMouseEvent, type ReactNode, useContext } from 'react';
 import { SessionDetailDeltaFramesContext } from './sessionDetailData';
 import { formatSessionDuration } from './sessionDetailModel';
+import { useRunningToolElapsedMs } from './useRunningToolElapsedMs';
 import { sessionTranscriptEntryDurationMs } from './sessionTranscriptModel';
 import { HeaderRow, InProgressChip, MetaStrip, OutcomeStatusChip, SynchronizedShimmerText } from './sessionTimeline';
 import {
@@ -27,6 +28,7 @@ import {
   sessionEventFamily,
   sessionEventIsThinking,
   sessionEventLabel,
+  sessionEventProcessedTimestamp,
   sessionEventStructuredContentText,
   sessionEventSummary,
   sessionEventTranscriptText,
@@ -400,8 +402,13 @@ export function ToolCallRow({
 }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
-  const duration =
-    entry.executionMs === undefined ? undefined : formatSessionDuration(entry.executionMs, formatters, msg);
+  const running = entry.lifecycle === 'running';
+  const startedAtMs = entry.confirmationEvent
+    ? sessionEventProcessedTimestamp(entry.confirmationEvent) || entry.processedAtMs || entry.createdAtMs
+    : entry.processedAtMs || entry.createdAtMs;
+  const liveElapsedMs = useRunningToolElapsedMs(startedAtMs, running);
+  const displayedMs = running ? liveElapsedMs : entry.executionMs;
+  const duration = displayedMs === undefined ? undefined : formatSessionDuration(displayedMs, formatters, msg);
   return (
     <div
       data-event-id={entry.traceEntry.id}
@@ -484,7 +491,7 @@ function CompactToolRowContent({
         <span className="min-w-0 flex-1 truncate text-muted-foreground">{preview}</span>
       )}
       <SessionExecutionStateBadge state={lifecycle} tool />
-      {lifecycle !== 'running' && duration ? (
+      {duration ? (
         <span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{duration}</span>
       ) : null}
     </>

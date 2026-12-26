@@ -118,8 +118,15 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("b", base.Add(30*time.Second), 7, 7)
-	var projection sessionActivityProjection
-	if err := database.QueryRowContext(ctx, `SELECT oma_session_activity_projection($1,$2,NULL,$3,'{"input_tokens":19}','{"other":1}')`, workspace, sid, base.Add(30*time.Second)).Scan(&projection); err != nil {
+	var rawProj []byte
+	if err := database.QueryRowContext(ctx, `SELECT oma_session_activity_projection($1,$2,NULL,$3,'{"input_tokens":19}','{"other":1}')`, workspace, sid, base.Add(30*time.Second)).Scan(&rawProj); err != nil {
+		t.Fatal(err)
+	}
+	var projection struct {
+		Usage json.RawMessage `json:"usage"`
+		Stats json.RawMessage `json:"stats"`
+	}
+	if err := json.Unmarshal(rawProj, &projection); err != nil {
 		t.Fatal(err)
 	}
 	var usage map[string]any
@@ -148,8 +155,8 @@ func TestSessionActivityNewWorkerFactAndReplayPostgres(t *testing.T) {
 		databaseURL = cfg.Database.URL
 	}
 	ctx, database, _ := newIsolatedMigrationTestDatabase(t, databaseURL)
-	ddl := `CREATE TABLE sessions(uuid uuid PRIMARY KEY,workspace_uuid uuid,status text,updated_at timestamptz,deleted_at timestamptz);
- CREATE TABLE session_threads(uuid uuid PRIMARY KEY DEFAULT gen_random_uuid(),external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,parent_thread_uuid uuid,parent_thread_external_id text,agent_snapshot jsonb,status text,stats_initialized boolean,usage_initialized boolean,usage jsonb,stats jsonb,created_at timestamptz,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz);
+	ddl := `CREATE TABLE sessions(uuid uuid PRIMARY KEY,workspace_uuid uuid,status text,updated_at timestamptz,deleted_at timestamptz,usage jsonb DEFAULT '{}',stats jsonb DEFAULT '{}',activity_active_threads integer NOT NULL DEFAULT 0,activity_union_micros bigint NOT NULL DEFAULT 0,activity_sum_micros bigint NOT NULL DEFAULT 0,activity_last_at timestamptz,runtime_running_since timestamptz);
+ CREATE TABLE session_threads(uuid uuid PRIMARY KEY DEFAULT gen_random_uuid(),external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,parent_thread_uuid uuid,parent_thread_external_id text,agent_snapshot jsonb,status text,stats_initialized boolean,usage_initialized boolean,usage jsonb,stats jsonb,activity_running_since timestamptz,activity_closed_micros bigint NOT NULL DEFAULT 0,created_at timestamptz,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz);
  CREATE TABLE session_events(id bigint GENERATED ALWAYS AS IDENTITY,uuid uuid,external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,thread_uuid uuid,thread_external_id text,event_type text,payload jsonb,payload_blob_uuid uuid,tool_use_id text,processed_at timestamptz,created_at timestamptz,deleted_at timestamptz,UNIQUE(workspace_uuid,external_id));
  CREATE TABLE code_sessions(uuid uuid DEFAULT gen_random_uuid(),external_id text,workspace_uuid uuid,session_uuid uuid,status text,worker_turn_started boolean,worker_status text,worker_external_metadata jsonb,created_at timestamptz,deleted_at timestamptz);`
 	if _, err := database.ExecContext(ctx, ddl); err != nil {

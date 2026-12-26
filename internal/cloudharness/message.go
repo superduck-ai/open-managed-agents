@@ -29,6 +29,7 @@ const (
 	MessageSourceCompactionInstruction  = "compaction-instruction"
 	MessageSourceTimeContext            = "time-context"
 	MessageSourceRuntimeContext         = "runtime-context"
+	MessageSourceRepeatGuard            = "repeat-guard"
 )
 
 const (
@@ -55,7 +56,16 @@ type MCPInstructionEntry struct {
 	Digest     string `json:"digest"`
 }
 
+type RepeatLevel uint8
+
+const (
+	RepeatReuse RepeatLevel = iota + 1
+	RepeatReplan
+	RepeatSummarize
+)
+
 type UserMessageSource struct {
+	RepeatLevel     RepeatLevel           `json:"repeat_level,omitempty"`
 	SenderSessionID string                `json:"sender_session_id,omitempty"`
 	Kind            string                `json:"kind"`
 	Name            string                `json:"name,omitempty"`
@@ -497,17 +507,19 @@ func PrepareRequestHeader(
 	if digest == "" {
 		return nil, false
 	}
-	if prev, found := LatestRequestHeader(history); found {
-		if prev.Digest == digest {
-			return nil, false
+	if !compacted {
+		if prev, found := LatestRequestHeader(history); found {
+			if prev.Digest == digest {
+				return nil, false
+			}
+			return &RequestHeader{
+				Reason: RequestHeaderReasonChange,
+				Digest: digest,
+				Config: config,
+				System: system,
+				Tools:  cloneToolSchemas(tools),
+			}, true
 		}
-		return &RequestHeader{
-			Reason: RequestHeaderReasonChange,
-			Digest: digest,
-			Config: config,
-			System: system,
-			Tools:  cloneToolSchemas(tools),
-		}, true
 	}
 	reason := RequestHeaderReasonInitial
 	if compacted || historyHasCompactionBoundary(history) {

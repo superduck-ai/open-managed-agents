@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -62,6 +63,9 @@ func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reclaim after defer %d: %v", retry, err)
 		}
+		if reclaimed.Attempts != 1 {
+			t.Fatalf("deferred retry consumed recovery budget: %d", reclaimed.Attempts)
+		}
 		if reclaimed.LLMRetry == nil || reclaimed.LLMRetry.Retry != retry || reclaimed.LLMRetry.RetryID != "rid-initial" {
 			t.Fatalf("reclaimed LLMRetry = %+v, want retry=%d retry_id=rid-initial", reclaimed.LLMRetry, retry)
 		}
@@ -105,6 +109,9 @@ func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextModel := claimNext(HarnessModelTask)
+	if nextModel.Attempts != 1 {
+		t.Fatalf("new step inherited attempts: %d", nextModel.Attempts)
+	}
 	if nextModel.LLMRetry != nil {
 		t.Fatalf("expected llm_retry cleared on step advance, got %+v", nextModel.LLMRetry)
 	}
@@ -200,5 +207,35 @@ func TestHarnessTerminalErrorRequiresStartPostgres(t *testing.T) {
 	_, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelTerminalError, nil, &HarnessModelCompletion{ErrorType: "model_rate_limited_error"})
 	if !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("terminal error without start: %v", err)
+	}
+}
+
+func TestHarnessStepFailureRecoveryPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	for i, release := range []func(context.Context, HarnessTurnLease) error{store.HandoffHarnessTurn, store.ReleaseHarnessTurn, store.ReleaseHarnessTurn} {
+		if err := release(ctx, claim.Lease); err != nil {
+			t.Fatal(err)
+		}
+		delivery, err := recoveryTestDelivery(ctx, store, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previous := claim
+		claim, err = store.ClaimHarnessTurn(ctx, ref, delivery, uuid.NewString(), time.Now().Add(time.Minute))
+		if err != nil || claim.Attempts != i+1 {
+			t.Fatalf("attempts=%d err=%v", claim.Attempts, err)
+		}
+		if _, err = store.RecordHarnessModelEvents(ctx, previous.Lease, previous.CodeSession, HarnessModelStepFailure, nil, nil); !errors.Is(err, ErrWorkerEpochMismatch) {
+			t.Fatalf("stale lease: %v", err)
+		}
+	}
+	events, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStepFailure, nil, &HarnessModelCompletion{ErrorType: "api_error"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.HarnessTurnState(ctx, ref)
+	if err != nil || state != "failed" || !slices.ContainsFunc(events, func(e SessionEvent) bool { return e.EventType == "session.error" }) {
+		t.Fatalf("state=%s err=%v events=%d", state, err, len(events))
 	}
 }

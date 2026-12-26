@@ -181,25 +181,38 @@ func ValidateEntryPayload(entry SequencedEntry) error {
 		}
 		return nil
 	case EntryKindImageOffload:
-		if entry.ImageOffload == nil || len(entry.ImageOffload.Targets) == 0 {
-			return fmt.Errorf("%w: missing image_offload payload", ErrInvalidEntryPayload)
-		}
-		for _, target := range entry.ImageOffload.Targets {
-			if target.EntrySeq <= 0 || target.MessageID == "" || len(target.ImageIndexes) == 0 {
-				return fmt.Errorf("%w: image_offload requires message_id, positive entry_seq and indexes", ErrInvalidEntryPayload)
-			}
-			for _, idx := range target.ImageIndexes {
-				if idx < 0 {
-					return fmt.Errorf("%w: image_offload target has negative index", ErrInvalidEntryPayload)
-				}
-			}
-		}
-		return nil
+		return validateImageOffloadEntry(entry.ImageOffload)
+	case EntryKindToolCall:
+		return validateToolCallEntry(entry.ToolCall)
 	case EntryKindToolPrune, EntryKindToolReplacement, EntryKindCompactionStart, EntryKindCompactionEnd, EntryKindCompactionSummary:
 		return validateCompactionEvent(entry)
 	default:
 		return fmt.Errorf("%w: unsupported entry kind %q", ErrInvalidEntryPayload, entry.Kind)
 	}
+}
+
+func validateImageOffloadEntry(payload *ImageOffloadPayload) error {
+	if payload == nil || len(payload.Targets) == 0 {
+		return fmt.Errorf("%w: missing image_offload payload", ErrInvalidEntryPayload)
+	}
+	for _, target := range payload.Targets {
+		if target.EntrySeq <= 0 || target.MessageID == "" || len(target.ImageIndexes) == 0 {
+			return fmt.Errorf("%w: image_offload requires message_id, positive entry_seq and indexes", ErrInvalidEntryPayload)
+		}
+		for _, idx := range target.ImageIndexes {
+			if idx < 0 {
+				return fmt.Errorf("%w: image_offload target has negative index", ErrInvalidEntryPayload)
+			}
+		}
+	}
+	return nil
+}
+
+func validateToolCallEntry(payload *ToolCallEvent) error {
+	if payload == nil || payload.Turn < 0 || payload.Step < 0 || payload.CallID == "" || payload.Name == "" {
+		return fmt.Errorf("%w: invalid tool/call payload", ErrInvalidEntryPayload)
+	}
+	return nil
 }
 
 func ValidateToolCallRelationships(messages []Message) error {

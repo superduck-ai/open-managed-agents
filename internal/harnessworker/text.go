@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesstranscript"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
@@ -179,6 +180,7 @@ const (
 )
 
 type modelConfig struct {
+	transcriptView  bool
 	id              string
 	apiBackend      string
 	prompt          string
@@ -231,6 +233,7 @@ func resolveModelConfigWithCapabilities(claim db.HarnessTurnClaim, rootSnapshot 
 	selectedCopy := selected
 	def := llmproviders.WithCatalogCapabilities(selected.Definition(), capabilities)
 	config := modelConfig{
+		transcriptView:  harnesstranscript.SupportsView(rootSnapshot),
 		id:              selected.QualifiedModelID(),
 		apiBackend:      apiBackend,
 		prompt:          promptLayers.Render(),
@@ -298,6 +301,7 @@ func (w *Worker) buildCallRequest(
 		MaxOutputTokens:   &maxTokens,
 		HTTPClient:        client,
 		AllowMaxTokens:    allowMaxTokens,
+		FirstTokenTimeout: w.firstTokenTimeout, RequestTimeout: w.requestTimeout,
 		StreamIdleTimeout: w.effectiveStreamIdleTimeout(),
 	}
 }

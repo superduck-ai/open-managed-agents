@@ -375,7 +375,7 @@ func TestWorkerStalledStreamTriggersIdleTimeoutAndRetries(t *testing.T) {
 	defer server.Close()
 
 	worker, _ := newDirectTestWorker(server.URL)
-	worker.WithStreamIdleTimeout(35 * time.Millisecond)
+	worker.WithModelTimeouts(35*time.Millisecond, 35*time.Millisecond, time.Minute)
 	if _, err := worker.WithLLMRetryPolicy(fastWorkerRetryPolicy()); err != nil {
 		t.Fatal(err)
 	}

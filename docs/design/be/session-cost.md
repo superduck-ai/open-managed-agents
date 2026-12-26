@@ -32,26 +32,28 @@ sequenceDiagram
     participant Session as sessions 行
 
     Worker->>Events: 状态变为 running
-    Events->>Events: 写入 session.status_running，processed_at 就是这段起点
+    Events->>Session: 记录 runtime_running_since 并推进引用计数积分
     Worker->>Events: 离开 running
-    Events->>Events: 读取最近一条 session.status_running
-    Events->>Session: 把差值加进 session_active_milliseconds
-    Events->>Events: idle 时再用这份 usage 写 session.usage 快照
+    Events->>Session: 用 runtime_running_since 结算 session_active_milliseconds 并清零起点
+    Events->>Events: idle 时用冻结的活跃积分与已结算 usage 统一渲染 session.usage 快照
 ```
 
 累计会话运行时长只放一个键：`sessions.usage.session_active_milliseconds`，单位是毫秒整数。模型请求耗时另记为 `usage.model_request_milliseconds`，是各次模型请求起止时间之差的毫秒合计，重叠请求分别累加，不参与运行时金额。token 累加使用 `usage || jsonb_build_object(...)`，只覆盖 token 键，不会清掉这个键。线程 `usage` 不加它。没有这段时长时不要写 0。
 
-为对齐 CMA 契约，`GET` 会话/线程响应与 `session.usage` 快照会同时在 `usage` 中输出 `active_seconds`（会话级为所有线程活跃区间并集，线程级为单线程活跃时长）以及存储的 `session_active_milliseconds`（而 `stats.active_seconds` 继续保留各线程活跃时长之和）。迁移 `00227_session_activity_counters.sql` 在 `sessions` 与 `session_threads` 上引入由触发器增量维护的 $O(1)$ 计数列（`activity_active_threads`、`activity_union_since`、`activity_last_at`、`activity_union_closed_micros`、`activity_sum_closed_micros`、`activity_closed_micros`、`activity_running_since`、`activity_last_event_at`、`activity_dirty`）：写路径锁查询（`LockByUUID`、`LockSessionForEvents`、`LockForRecovery`、`LockForResourceMutation`）完全跳过活动投影；读路径（`Find*`、`ListPage`、`ReadRollup`、`SumActiveSeconds`）直接用标量列做 $O(1)$ 计算，仅在乱序事件、事件删除/修改或未发关闭事件直接终止导致 `activity_dirty = TRUE` 时回退到 `oma_session_activity_projection` / `oma_session_activity_metrics`。
+为对齐 CMA 契约，`GET` 会话/线程响应与 `session.usage` 快照统一通过 `sessioncontract` 的渲染器输出完整的 `usage`（含 `active_seconds`、`cache_creation`、`server_tool_use`、`list_cost`、`model_cost_usd`、`tool_cost_usd`、`model_request_milliseconds`、可选 `session_active_milliseconds` 与 `runtime_cost_usd` 及 `budget`），而持久化在 `sessions.usage` 与 `session_threads.usage` JSONB 中的记录不再写入派生的 `active_seconds`。迁移 `00233_session_activity_refcount.sql` 移除了 `session_thread_activity_spans` 表、四个触发器、`activity_dirty` 标记与 `oma_session_activity_*` SQL 函数，改为在 `sessions` 上维护 4 个非索引活动积分标量（`activity_active_threads`、`activity_union_micros`、`activity_sum_micros`、`activity_last_at`）以及独立的计费起点列 `runtime_running_since`，在 `session_threads` 上保留 `activity_running_since` 与 `activity_closed_micros`：
 
-当前这段 `running` 的起点是最近一条已写入的 `session.status_running` 的 `processed_at`。会话还不是 `running` 时才会写入这条事件，重复上报不会再插一条，所以不需要额外的列。会话响应和 `session.usage` 事件都原样输出 `sessions.usage`，起点放进这份 JSON 会变成公开字段。
+- 每次有效线程状态迁移在 `sessions FOR UPDATE` 锁内经纯 Go 状态机完成（重复状态与镜像事件为 no-op，轻微时间回拨钳制为 `delta = 0` 并记录告警日志）：`sum_micros += active_threads * delta`，当 `active_threads > 0` 时 `union_micros += delta`。
+- 写路径锁查询（`LockByUUID`、`LockSessionForEvents`、`LockForRecovery`、`LockForResourceMutation`）直接读取标量列；批量闲置结算（`tryInsertIdleSettlementBatchTx`）先在内存中完成活动迁移与运行费用结算，再用冻结后的标量渲染 `session.usage` 快照，最后通过 `SettleIdleState` 单条 SQL 落盘。
+- 读路径（`Find*`、`ListPage`、`ReadRollup`、`SumActiveSeconds`）仅对标量列做 $O(1)$ 减法，不访问 `session_events` 或任何历史区间表。
+- 会话 `terminated` 时通过 `CloseRunningBySession` 单条集合 SQL 关闭全部运行中线程并清零 `activity_active_threads`。
 
-离开 `running` 时，用离开事件的 `processed_at` 减去这个起点。差值不大于 0 则不加。大于 0 时把整毫秒加进 `usage.session_active_milliseconds`。下一次进入 `running` 会写入更新的状态事件，下一段从那条事件另计。
+当前这段 `running` 的计费起点保存在 `sessions.runtime_running_since`（仅在内部使用，不写入公开 JSON）。离开 `running` 时仍遵循既有契约：用离开事件的 `processed_at` 减去起点，差值大于 0 时把整毫秒加进 `usage.session_active_milliseconds` 并按当时的 `runtime_cost.usd_per_hour` 冻住 `runtime_cost_usd`，随后清空 `runtime_running_since`。下一次进入 `running` 时重新记录起点。
 
-`idle` 的实际写入顺序是线程 `idle`、`session.usage`、会话 `idle`。结算发生在生成 `session.usage` 之前，快照才能带上刚结束的这段。`rescheduling` 和 `terminated` 不发 `session.usage`，在会话状态离开 `running` 时结算到同一行。
+`idle` 的实际写入顺序是线程 `idle`、`session.usage`、会话 `idle`。无论普通路径还是批量结算路径，线程活动收口与运行费用结算均发生在生成 `session.usage` 之前，快照与随后 `GET /v1/sessions/{id}` 读取的是同一份已冻结的积分标量与费用。`rescheduling` 和 `terminated` 不发 `session.usage`，在会话状态离开 `running` 时结算到同一行。
 
 用事件上的 `processed_at`，不用写入时的墙钟。同一状态事件重试时，状态没有再次从 `running` 离开，时长只加一次。这和 token 只在 `span.model_request_end` 首次插入时累加是同一条规则。
 
-`session.usage` 快照继续在真正的会话 `idle` 之前发出，`budget` 仍为 null。快照直接带出这份 `usage`，其中已经是 `session_active_milliseconds`。
+`session.usage` 快照继续在真正的会话 `idle` 之前发出，`budget` 仍为 null，payload 通过统一渲染器补齐全部契约字段并与 `GET` 保持同源。
 
 模型调用失败且上游没有给出 token 时，维持现在的行为：不补 0，也不产生金额。
 

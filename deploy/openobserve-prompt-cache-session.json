@@ -1,0 +1,999 @@
+{
+  "version": 8,
+  "title": "Session Prompt Cache Diagnostics",
+  "description": "按会话查看主任务与压缩请求。星号显示时间范围内最早的 500 次请求，填写完整 session_id 精确筛选。",
+  "variables": {
+    "list": [
+      {
+        "type": "textbox",
+        "name": "session_id",
+        "label": "会话 ID",
+        "value": "*",
+        "options": null,
+        "query_data": null,
+        "hideOnDashboard": false,
+        "scope": "global"
+      }
+    ]
+  },
+  "defaultDatetimeDuration": {
+    "type": "relative",
+    "relativeTimePeriod": "6h"
+  },
+  "tabs": [
+    {
+      "tabId": "session",
+      "name": "Session Prompt Cache Diagnostics",
+      "panels": [
+        {
+          "id": "Panel_pc_session_1",
+          "type": "metric",
+          "title": "请求",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT COUNT(*) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "请求",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 0,
+            "w": 48,
+            "h": 10,
+            "i": 1
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_2",
+          "type": "metric",
+          "title": "命中率 %",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "命中率 %",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 48,
+            "y": 0,
+            "w": 48,
+            "h": 10,
+            "i": 2
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_3",
+          "type": "metric",
+          "title": "未缓存输入",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT SUM(CAST(gen_ai_usage_input_tokens AS BIGINT)) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "未缓存输入",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 96,
+            "y": 0,
+            "w": 48,
+            "h": 10,
+            "i": 3
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_4",
+          "type": "metric",
+          "title": "缓存读取",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 0,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT SUM(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT)) AS value FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id')",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [],
+                "y": [
+                  {
+                    "label": "缓存读取",
+                    "alias": "value",
+                    "column": "value",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 144,
+            "y": 0,
+            "w": 48,
+            "h": 10,
+            "i": 4
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_5",
+          "type": "table",
+          "title": "调用时间线 · 按请求开始时间",
+          "description": "显示最早 500 次调用。无基线时共同消息数为空。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT to_timestamp_micros(_timestamp) AS started, oma_session_id AS session_id, oma_prompt_cache_phase AS phase, CAST(oma_prompt_cache_total_input_tokens AS BIGINT) AS tokens, CAST(gen_ai_usage_input_tokens AS BIGINT) AS uncached, CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) AS cached, ROUND(100.0*CAST(oma_prompt_cache_hit_ratio AS DOUBLE),2) AS pct, oma_prompt_cache_change AS reason, oma_prompt_cache_shared_messages AS shared, oma_prompt_cache_previous_messages AS previous, oma_prompt_cache_transcript_hint AS hint, oma_prompt_cache_checkpoint AS checkpoint, oma_prompt_cache_visible_references AS refs FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id') ORDER BY _timestamp ASC LIMIT 500",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "开始 UTC",
+                    "alias": "started",
+                    "column": "started",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "会话",
+                    "alias": "session_id",
+                    "column": "session_id",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "阶段",
+                    "alias": "phase",
+                    "column": "phase",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "输入合计",
+                    "alias": "tokens",
+                    "column": "tokens",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "未命中",
+                    "alias": "uncached",
+                    "column": "uncached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "缓存读",
+                    "alias": "cached",
+                    "column": "cached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "命中率 %",
+                    "alias": "pct",
+                    "column": "pct",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "前缀变化",
+                    "alias": "reason",
+                    "column": "reason",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "共同消息",
+                    "alias": "shared",
+                    "column": "shared",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "上次消息",
+                    "alias": "previous",
+                    "column": "previous",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "检索提示",
+                    "alias": "hint",
+                    "column": "hint",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "检查点",
+                    "alias": "checkpoint",
+                    "column": "checkpoint",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "引用提醒",
+                    "alias": "refs",
+                    "column": "refs",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 10,
+            "w": 192,
+            "h": 23,
+            "i": 5
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_6",
+          "type": "table",
+          "title": "首处变化与请求关联",
+          "description": "索引从 0 开始。原始前缀较短可能来自 cache_control 移动。基线只在同一实例和阶段内共享。",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT to_timestamp_micros(_timestamp) AS started, oma_session_id AS session_id, oma_prompt_cache_phase AS phase, oma_prompt_cache_change AS reason, oma_prompt_cache_first_changed_index AS first_change, oma_prompt_cache_wire_shared_messages AS raw_shared, oma_prompt_cache_shared_messages AS normalized, oma_prompt_cache_messages AS n, gen_ai_response_finish_reasons AS finish, gen_ai_usage_output_tokens AS produced, service_service_instance_id AS worker, oma_prompt_cache_attempt_uuid AS attempt, oma_prompt_cache_previous_attempt_uuid AS previous, trace_id AS trace FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id') ORDER BY _timestamp ASC LIMIT 500",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "开始 UTC",
+                    "alias": "started",
+                    "column": "started",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "会话",
+                    "alias": "session_id",
+                    "column": "session_id",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "阶段",
+                    "alias": "phase",
+                    "column": "phase",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "变化",
+                    "alias": "reason",
+                    "column": "reason",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "变化索引",
+                    "alias": "first_change",
+                    "column": "first_change",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "原始共同消息",
+                    "alias": "raw_shared",
+                    "column": "raw_shared",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "忽略缓存标记",
+                    "alias": "normalized",
+                    "column": "normalized",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "当前消息",
+                    "alias": "n",
+                    "column": "n",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "停止原因",
+                    "alias": "finish",
+                    "column": "finish",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "输出",
+                    "alias": "produced",
+                    "column": "produced",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "实例",
+                    "alias": "worker",
+                    "column": "worker",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "本次请求",
+                    "alias": "attempt",
+                    "column": "attempt",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "对照请求",
+                    "alias": "previous",
+                    "column": "previous",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "Trace",
+                    "alias": "trace",
+                    "column": "trace",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 33,
+            "w": 192,
+            "h": 20,
+            "i": 6
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        },
+        {
+          "id": "Panel_pc_session_7",
+          "type": "table",
+          "title": "分阶段统计",
+          "description": "",
+          "config": {
+            "show_legends": true,
+            "legends_position": "bottom",
+            "unit": "default",
+            "decimals": 2,
+            "line_thickness": 1.5,
+            "top_results_others": false,
+            "axis_border_show": false,
+            "label_option": {
+              "rotate": 0.0
+            },
+            "show_symbol": false,
+            "line_interpolation": "linear",
+            "legend_width": {
+              "unit": "px"
+            },
+            "base_map": null,
+            "map_view": null,
+            "mark_line": [],
+            "override_config": [],
+            "connect_nulls": true,
+            "no_value_replacement": "",
+            "wrap_table_cells": false,
+            "table_transpose": false,
+            "table_dynamic_columns": false,
+            "mappings": [],
+            "color": {
+              "mode": "palette-classic-by-series",
+              "fixedColor": [
+                "#53ca53"
+              ],
+              "seriesBy": "last"
+            },
+            "trellis": {
+              "layout": null,
+              "num_of_columns": 1
+            }
+          },
+          "queryType": "sql",
+          "queries": [
+            {
+              "query": "SELECT gen_ai_request_model AS model_name, oma_prompt_cache_phase AS phase, COUNT(*) AS calls, ROUND(100.0 * SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT) END) / NULLIF(SUM(CASE WHEN oma_prompt_cache_read IN ('hit','miss') THEN CAST(oma_prompt_cache_total_input_tokens AS BIGINT) END),0),2) AS pct, SUM(CAST(gen_ai_usage_input_tokens AS BIGINT)) AS uncached, SUM(CAST(gen_ai_usage_cache_read_input_tokens AS BIGINT)) AS cached FROM oma_server WHERE oma_prompt_cache_phase IN ('main','compaction') AND ('$session_id' IN ('','*') OR oma_session_id='$session_id') GROUP BY model_name, phase ORDER BY model_name, phase",
+              "vrlFunctionQuery": "",
+              "customQuery": true,
+              "fields": {
+                "stream": "oma_server",
+                "stream_type": "traces",
+                "x": [
+                  {
+                    "label": "模型",
+                    "alias": "model_name",
+                    "column": "model_name",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "阶段",
+                    "alias": "phase",
+                    "column": "phase",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "y": [
+                  {
+                    "label": "请求",
+                    "alias": "calls",
+                    "column": "calls",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "命中率 %",
+                    "alias": "pct",
+                    "column": "pct",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "未命中",
+                    "alias": "uncached",
+                    "column": "uncached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  },
+                  {
+                    "label": "缓存读",
+                    "alias": "cached",
+                    "column": "cached",
+                    "color": null,
+                    "isDerived": false,
+                    "type": "custom",
+                    "args": [],
+                    "functionName": null
+                  }
+                ],
+                "z": [],
+                "breakdown": [],
+                "filter": {
+                  "filterType": "group",
+                  "logicalOperator": "AND",
+                  "conditions": []
+                }
+              },
+              "config": {
+                "promql_legend": "",
+                "layer_type": "scatter",
+                "weight_fixed": 1.0,
+                "limit": 0.0,
+                "min": 0.0,
+                "max": 100.0,
+                "time_shift": []
+              }
+            }
+          ],
+          "layout": {
+            "x": 0,
+            "y": 53,
+            "w": 192,
+            "h": 13,
+            "i": 7
+          },
+          "htmlContent": "",
+          "markdownContent": "",
+          "customChartContent": ""
+        }
+      ]
+    }
+  ]
+}

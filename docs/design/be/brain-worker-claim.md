@@ -189,6 +189,7 @@ RETURNING current_worker_epoch;
 - 提交后由 `codesessions.Service.ClaimBrainWorker` 读取签发上下文并签发带 epoch 的 ingress JWT。model token 在事务前生成，事务内只写 hash。
 - `worker_claim_attempts` 已达上限（5）时，事务改为 `HoldExhausted`：推进 epoch 并清空 `worker_claimed_by`，清空 requested 标记和已过期的租约（worker 注册后、事件流连接前崩溃时会残留非空的过期租约），把领取期限设为 1 分钟后，不返回凭据。推进 epoch 使仍卡在注册或打开会话中的旧领取者无法在失败公开后完成 register 或心跳，避免已宣告失败的会话被旧凭据重新挂上租约。`worker_claimed_by` 为空表示已经推进过，发布失败后再次进入 hold 时 epoch 不变，失败事件 ID 保持稳定。事务提交后服务发布 `session.error`（`retry_status: exhausted`）与 `session.status_idle(retries_exhausted)`，事件 ID 由 Code Session ID 和 hold 推进后的 epoch 稳定派生，重试发布不会重复；发布成功后 `ResetExhausted` 校验 epoch 与保持期一致且领取者为空，再把 attempts 归零并清空期限，未更新任何行时返回错误并记录告警。发布失败时 1 分钟后再次进入同一路径。无新请求时，公共会话变为 idle 后停止重领。一次长轮询最多连续处理 10 个耗尽的行，然后继续寻找可领取的行。
 - 进入耗尽保持期时，服务端清除旧请求。失败事件发布和重置使用独立于领取或释放请求的上下文，在本次保持期结束时超时。保持期内到达的新输入保留请求标记和 trace，不能提前抢占。重试失败发布时保留该标记。
+- 写入耗尽事件的事务先锁定公共会话，再锁定同一工作区和会话下的目标 Code Session。只有该行仍为 active、epoch 匹配、领取者为空、尝试次数大于零且保持期限非空时，才写入这批事件。重置后即使 epoch 尚未推进，迟到的发布也会跳过整批事件及随后的重置。
 - 首次进入保持期或发生永久准入失败时，服务端在推进 epoch 的同一事务中，将主线程当时未处理的用户消息标记为 `claim_exhausted`。输入写入和耗尽处理共用 Code Session 行锁。同一 epoch 重试发布时不扩大标记范围。
 - 如果保持期内有新消息落库，旧的 `session.error` 仍会写入，旧的 `session.status_idle(retries_exhausted)` 不再生效。即使注册清除了 requested 标记，Worker 在消费前崩溃，租约和宽限期结束后仍可按 running 状态接管。新消息处理前普通 result 不能关闭该轮，处理后旧消息不阻止会话回到 idle。
 - 领取事务提交后若签发凭据时发现会话已不存在（例如刚被删除），本次视为未领到并继续扫描下一行，不返回 500。
@@ -247,7 +248,7 @@ sequenceDiagram
 ### 现有接口的变化
 
 - `worker/register`：在 `RegisterCodeSessionWorkerAtEpoch` 的同一事务内清空 `worker_claim_requested_at` 与 `worker_claim_expires_at`。其余行为不变；旧 epoch 仍按现有 fence 拒绝。
-- Worker 上报 running 或 requires_action 时清除请求标记并重置尝试次数。仅注册、打开事件流或上报初始 idle 都保留尝试次数。
+- Worker 本次显式上报 running 或 requires_action 时清除请求标记并重置尝试次数。仅注册、打开事件流或上报初始 idle 都保留尝试次数。仅更新 external_metadata 时，即使上一任 Worker 留下 requires_action，也不会因此清除新请求或重置尝试次数。
 - `codesessions.Service.DispatchWorker(ctx, session, codeSessionID)`：由发布 JetStream 改为置位 `worker_claim_requested_at` 并发布无数据的 Core NATS 通知；Runner 在 `finishManagedAgentRuntime` 中传入公共 Session 与 Code Session ID。
 - `EnvironmentWorkMapper.ClaimNext`：nats 恢复分支删除，只领取 queued Work；`claim` transport 的崩溃恢复完全由领取条件覆盖。
 - 用户消息获得 PubAck 后，claim 模式在同一个行锁事务中登记请求，提交后通知等待中的 Brain。普通输入不触发沙箱续租。

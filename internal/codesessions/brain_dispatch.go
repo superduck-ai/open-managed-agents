@@ -249,7 +249,14 @@ func (s *Service) failExhaustedBrainClaim(ctx context.Context, claim db.CodeSess
 		}
 		payloads = append(payloads, encoded)
 	}
-	if err := s.publishPublicPayloads(ctx, claim.CodeSessionExternalID, payloads); err != nil {
+	if s.sink == nil {
+		s.logger.ErrorContext(ctx, "brain claim failure has no event sink", "code_session_id", claim.CodeSessionExternalID)
+		return
+	}
+	if err := s.sink.PublishBrainClaimFailure(ctx, claim, payloads); err != nil {
+		if errors.Is(err, db.ErrPreconditionFailed) {
+			return
+		}
 		s.logger.ErrorContext(ctx, "publish brain claim failure", "code_session_id", claim.CodeSessionExternalID, "error", err)
 		return
 	}

@@ -34,6 +34,8 @@ type releaseCodeSessionClaimParams struct {
 }
 
 type failedCodeSessionClaimRow struct {
+	WorkspaceUUID      string `db:"workspace_uuid"`
+	SessionExternalID  string `db:"session_external_id"`
 	UUID               string `db:"uuid"`
 	CurrentWorkerEpoch int64  `db:"current_worker_epoch"`
 }
@@ -50,6 +52,7 @@ type CodeSessionClaimMapper interface {
 	LockNextClaimable(ctx context.Context, leaseGraceMicros int64) (codeSessionClaimCandidateRow, bool, error)
 	Claim(ctx context.Context, params claimCodeSessionParams) (int64, error)
 	HoldExhausted(ctx context.Context, uuid string, holdUntil time.Time) (int64, error)
+	LockExhausted(ctx context.Context, workspaceUUID, sessionUUID, codeSessionUUID string, epoch int64) (bool, error)
 	ResetExhausted(ctx context.Context, uuid string, epoch int64) (int64, error)
 	FailPermanently(ctx context.Context, params failCodeSessionClaimParams) (failedCodeSessionClaimRow, error)
 	Release(ctx context.Context, params releaseCodeSessionClaimParams) (int64, error)

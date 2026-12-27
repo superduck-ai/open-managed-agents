@@ -76,6 +76,17 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{"codeSessionExternalID"},
 			wantSQLFragments:  []string{"metadata #>> '{config,worker_transport}'", "AS worker_transport", "FOR UPDATE"},
 		}},
+		{"lock exhausted", mapperBuilderContract{
+			statement: codeSessionClaimMapperLockExhaustedStatement,
+			bound:     buildCodeSessionClaimMapperLockExhausted(yourbatis.DialectPostgres, "workspace", "session", "code", 4),
+			wantID:    "CodeSessionClaimMapper.LockExhausted", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "codeSessionUUID", "epoch"},
+			wantSQLFragments: []string{
+				"workspace_uuid = $1 AND session_uuid = $2", "uuid = $3 AND current_worker_epoch = $4",
+				"status = 'active' AND deleted_at IS NULL", "worker_claimed_by IS NULL AND worker_claim_attempts > 0",
+				"worker_claim_expires_at IS NOT NULL FOR UPDATE",
+			},
+		}},
 		{"reset exhausted", mapperBuilderContract{
 			statement: codeSessionClaimMapperResetExhaustedStatement,
 			bound:     buildCodeSessionClaimMapperResetExhausted(yourbatis.DialectPostgres, "code-session-uuid", 4),
@@ -97,7 +108,7 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			}),
 			wantID: "CodeSessionClaimMapper.FailPermanently", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.HoldUntil", "params.MaxAttempts", "params.ExternalID", "params.Epoch", "params.WorkerID"},
-			wantSQLFragments:  []string{"current_worker_epoch = current_worker_epoch + 1", "worker_claimed_by = NULL", "GREATEST(worker_claim_attempts, $2)", "worker_claimed_by = $5", "RETURNING uuid, current_worker_epoch"},
+			wantSQLFragments:  []string{"current_worker_epoch = current_worker_epoch + 1", "worker_claimed_by = NULL", "GREATEST(worker_claim_attempts, $2)", "worker_claimed_by = $5", "RETURNING uuid, current_worker_epoch, workspace_uuid, session_external_id"},
 		}},
 		{"request", mapperBuilderContract{
 			statement: codeSessionClaimMapperRequestStatement,

@@ -70,6 +70,18 @@
         RETURNING current_worker_epoch
     </update>
 
+    <select id="LockExhausted" result="scalar" resultType="bool">
+        SELECT EXISTS (
+            SELECT 1 FROM code_sessions
+            WHERE workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID}
+              AND uuid = #{codeSessionUUID} AND current_worker_epoch = #{epoch}
+              AND status = 'active' AND deleted_at IS NULL
+              AND worker_claimed_by IS NULL AND worker_claim_attempts > 0
+              AND worker_claim_expires_at IS NOT NULL
+            FOR UPDATE
+        ) AS held
+    </select>
+
     <update id="ResetExhausted" result="rows">
         UPDATE code_sessions
         SET worker_claim_attempts = 0,
@@ -95,7 +107,7 @@
           AND worker_claimed_by = #{params.WorkerID}
           AND status = 'active'
           AND deleted_at IS NULL
-        RETURNING uuid, current_worker_epoch
+        RETURNING uuid, current_worker_epoch, workspace_uuid, session_external_id
     </update>
 
     <update id="Release" result="rows">

@@ -120,6 +120,8 @@ func (d *DB) FailCodeSessionClaimPermanently(ctx context.Context, input FailCode
 	return CodeSessionClaim{
 		CodeSessionUUID:       row.UUID,
 		CodeSessionExternalID: input.CodeSessionExternalID,
+		WorkspaceUUID:         row.WorkspaceUUID,
+		SessionExternalID:     row.SessionExternalID,
 		WorkerEpoch:           row.CurrentWorkerEpoch,
 		ClaimExpiresAt:        holdUntil,
 		Exhausted:             true,

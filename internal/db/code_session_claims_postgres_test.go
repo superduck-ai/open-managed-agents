@@ -262,6 +262,15 @@ func TestCodeSessionClaimsPostgresFreshInputDuringExhaustion(t *testing.T) {
 }
 
 func TestCodeSessionClaimsPostgresWorkerProgressClearsFreshRequest(t *testing.T) {
+	for _, status := range []string{"running", "requires_action"} {
+		t.Run(status, func(t *testing.T) {
+			checkWorkerProgressClearsRequest(t, status)
+		})
+	}
+}
+
+func checkWorkerProgressClearsRequest(t *testing.T, status string) {
+	t.Helper()
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
@@ -272,8 +281,7 @@ func TestCodeSessionClaimsPostgresWorkerProgressClearsFreshRequest(t *testing.T)
 	if err := store.RequestCodeSessionWorker(ctx, claimTestOrganization, claimTestWorkspace, id, claimTestTraceParent); err != nil {
 		t.Fatal(err)
 	}
-	running := "running"
-	if _, err := store.UpdateCodeSessionWorkerState(ctx, id, UpdateCodeSessionWorkerStateInput{WorkerEpoch: claim.WorkerEpoch, WorkerStatus: &running}); err != nil {
+	if _, err := store.UpdateCodeSessionWorkerState(ctx, id, UpdateCodeSessionWorkerStateInput{WorkerEpoch: claim.WorkerEpoch, WorkerStatus: &status}); err != nil {
 		t.Fatal(err)
 	}
 	var requested sql.NullTime
@@ -650,4 +658,47 @@ func TestOAuthHandoffCommitsBeforeWorkerClaim(t *testing.T) {
 		t.Fatalf("交接后仍有待授权请求 %v, %v", pending, err)
 	}
 
+}
+
+func TestCodeSessionClaimsPostgresMetadataPreservesClaimBudget(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	execClaimTest(t, ctx, database, `UPDATE code_sessions SET worker_status = 'requires_action'`)
+	input := claimTestInput("replacement")
+	input.MaxAttempts = 5
+	for attempt := 1; attempt <= input.MaxAttempts; attempt++ {
+		claim, found, err := store.ClaimNextCodeSession(ctx, input)
+		if err != nil || !found || claim.Exhausted {
+			t.Fatalf("attempt %d: found=%t exhausted=%t err=%v", attempt, found, claim.Exhausted, err)
+		}
+		if _, _, err := store.RegisterCodeSessionWorkerAtEpoch(ctx, id, claim.WorkerEpoch, CodeSessionWorkerBinding{}, 20*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 1 {
+			if err := store.RequestCodeSessionWorker(ctx, claimTestOrganization, claimTestWorkspace, id, claimTestTraceParent); err != nil {
+				t.Fatal(err)
+			}
+		}
+		updated, err := store.UpdateCodeSessionWorkerState(ctx, id, UpdateCodeSessionWorkerStateInput{
+			WorkerEpoch: claim.WorkerEpoch, ExternalMetadataSet: true, ExternalMetadata: []byte(`{"task_summary":null,"pending_action":null}`),
+		})
+		if err != nil || updated.WorkerStatus != "requires_action" {
+			t.Fatalf("metadata changed worker state: status=%q err=%v", updated.WorkerStatus, err)
+		}
+		var attempts int
+		var requested bool
+		if err := database.QueryRowContext(ctx, `SELECT worker_claim_attempts, worker_claim_requested_at IS NOT NULL FROM code_sessions WHERE external_id = $1`, id).Scan(&attempts, &requested); err != nil {
+			t.Fatal(err)
+		}
+		if attempts != attempt || requested != (attempt == 1) {
+			t.Errorf("metadata on attempt %d: attempts=%d requested=%t", attempt, attempts, requested)
+		}
+		if err := store.ReleaseCodeSessionClaim(ctx, id, input.WorkerID, claim.WorkerEpoch, CodeSessionClaimReleaseRetry); err != nil {
+			t.Fatal(err)
+		}
+		execClaimTest(t, ctx, database, `UPDATE code_sessions SET worker_claim_expires_at = now() - interval '1 second' WHERE external_id = $1`, id)
+	}
+	if hold, found, err := store.ClaimNextCodeSession(ctx, input); err != nil || !found || !hold.Exhausted {
+		t.Fatalf("expected exhaustion after five failures: found=%t exhausted=%t err=%v", found, hold.Exhausted, err)
+	}
 }

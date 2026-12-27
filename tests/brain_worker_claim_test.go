@@ -669,3 +669,82 @@ func TestBrainClaimDelayedFailurePreservesFreshInput(t *testing.T) {
 		})
 	}
 }
+
+type delayedBrainFailureSink struct {
+	*sessions.Handler
+	beforePublish func(db.CodeSessionClaim)
+}
+
+func (s *delayedBrainFailureSink) PublishBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, payloads []json.RawMessage) error {
+	s.beforePublish(claim)
+	return s.Handler.PublishBrainClaimFailure(ctx, claim, payloads)
+}
+
+func TestBrainClaimStaleFailureCannotCloseFreshTurn(t *testing.T) {
+	for _, phase := range []string{"after reset", "after registration", "during later hold"} {
+		t.Run(phase, func(t *testing.T) {
+			app := newBrainClaimApp(t)
+			code, public := prepareBrainClaimSession(t, app)
+			sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"old"}]}]}`, defaultTestKey)
+			first, found := claimBrainWorker(t, app, "old", 0)
+			if !found {
+				t.Fatal("missing first claim")
+			}
+			service := newCodeSessionService(app, nil, nil)
+			handler := sessions.NewHandler(app.cfg, app.db, service, nil, nil, app.vaultSecrets, nil)
+			var next brainClaimTestResponse
+			startNext := func() {
+				var found bool
+				next, found = claimBrainWorker(t, app, "next", 0)
+				if !found || registerBrainWorker(t, app, next) != http.StatusOK {
+					t.Fatal("fresh input did not start a new worker")
+				}
+			}
+			service.SetPublicEventSink(&delayedBrainFailureSink{Handler: handler, beforePublish: func(held db.CodeSessionClaim) {
+				sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"fresh"}]}]}`, defaultTestKey)
+				expireBrainClaim(t, app, code)
+				if phase == "after reset" {
+					if err := app.db.ResetExhaustedCodeSessionClaim(t.Context(), code.UUID, held.WorkerEpoch); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				startNext()
+				if phase == "during later hold" {
+					_, err := app.db.FailCodeSessionClaimPermanently(t.Context(), db.FailCodeSessionClaimInput{
+						CodeSessionExternalID: code.ExternalID, WorkerID: "next", WorkerEpoch: next.WorkerEpoch,
+						MaxAttempts: 5, Hold: time.Minute,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}})
+			if err := service.ReleaseBrainClaim(t.Context(), code.ExternalID, "old", first.WorkerEpoch, codesessions.BrainClaimPermanent); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "after reset" {
+				var failures int
+				if err := app.pool.QueryRow(t.Context(), `SELECT count(*) FROM session_events WHERE workspace_uuid = $1 AND session_uuid = $2 AND event_type = 'session.error'`, code.WorkspaceUUID, code.SessionUUID).Scan(&failures); err != nil || failures != 0 {
+					t.Fatalf("stale failure published after reset: errors=%d err=%v", failures, err)
+				}
+				startNext()
+			}
+			if got := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; got != "running" {
+				t.Errorf("late failure changed fresh turn status to %s", got)
+			}
+			if phase == "during later hold" {
+				if _, found := claimBrainWorker(t, app, "replacement", 0); found {
+					t.Fatal("late failure released the later hold")
+				}
+				return
+			}
+			if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '11 seconds' WHERE uuid = $1`, code.UUID); err != nil {
+				t.Fatal(err)
+			}
+			if replacement, found := claimBrainWorker(t, app, "replacement", 0); !found || replacement.WorkerEpoch <= next.WorkerEpoch {
+				t.Fatal("fresh input cannot recover after lease expiry")
+			}
+		})
+	}
+}

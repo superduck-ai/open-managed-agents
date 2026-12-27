@@ -2,7 +2,6 @@ package config
 
 import (
 	"errors"
-	"fmt"
 	"maps"
 	"net/url"
 	"regexp"
@@ -27,18 +26,23 @@ type EnvironmentPackageConfig struct {
 type NPMRegistryConfig struct {
 	Registry         string            `yaml:"registry" json:"registry,omitempty"`
 	ScopedRegistries map[string]string `yaml:"scoped_registries" json:"scoped_registries,omitempty"`
+	NodeMirrorURL    string            `yaml:"node_mirror_url" json:"node_mirror_url,omitempty"`
+	BunMirrorURL     string            `yaml:"bun_mirror_url" json:"bun_mirror_url,omitempty"`
 }
 
 type PIPRegistryConfig struct {
-	IndexURL string `yaml:"index_url" json:"index_url,omitempty"`
+	IndexURL        string `yaml:"index_url" json:"index_url,omitempty"`
+	PythonMirrorURL string `yaml:"python_mirror_url" json:"python_mirror_url,omitempty"`
 }
 
 type GoRegistryConfig struct {
-	Proxy string `yaml:"proxy" json:"proxy,omitempty"`
+	Proxy             string `yaml:"proxy" json:"proxy,omitempty"`
+	DownloadMirrorURL string `yaml:"download_mirror_url" json:"download_mirror_url,omitempty"`
 }
 
 type CargoRegistryConfig struct {
-	Registries map[string]string `yaml:"registries" json:"registries,omitempty"`
+	Registries    map[string]string `yaml:"registries" json:"registries,omitempty"`
+	RustMirrorURL string            `yaml:"rust_mirror_url" json:"rust_mirror_url,omitempty"`
 }
 
 type GemRegistryConfig struct {
@@ -46,7 +50,8 @@ type GemRegistryConfig struct {
 }
 
 type MavenRegistryConfig struct {
-	MirrorURL string `yaml:"mirror_url" json:"mirror_url,omitempty"`
+	MirrorURL       string `yaml:"mirror_url" json:"mirror_url,omitempty"`
+	GradleMirrorURL string `yaml:"gradle_mirror_url" json:"gradle_mirror_url,omitempty"`
 }
 
 type ComposerRegistryConfig struct {
@@ -79,7 +84,7 @@ func validateEnvironmentPackageConfig(packages EnvironmentPackageConfig) error {
 	}
 	for _, registry := range packages.registryURLs() {
 		if err := validatePackageRegistry(registry); err != nil {
-			return fmt.Errorf("environment_packages: %w", err)
+			return errors.New("environment_packages: " + err.Error())
 		}
 	}
 	return nil
@@ -103,7 +108,20 @@ func validatePackageRegistry(registry string) error {
 
 func (c EnvironmentPackageConfig) registryURLs() []string {
 	var registries []string
-	for _, registry := range []string{c.NPM.Registry, c.PIP.IndexURL, c.Go.Proxy, c.Maven.MirrorURL, c.Composer.RepositoryURL, c.APT.MirrorURL} {
+	for _, registry := range []string{
+		c.NPM.Registry,
+		c.NPM.NodeMirrorURL,
+		c.NPM.BunMirrorURL,
+		c.PIP.IndexURL,
+		c.PIP.PythonMirrorURL,
+		c.Go.Proxy,
+		c.Go.DownloadMirrorURL,
+		c.Cargo.RustMirrorURL,
+		c.Maven.MirrorURL,
+		c.Maven.GradleMirrorURL,
+		c.Composer.RepositoryURL,
+		c.APT.MirrorURL,
+	} {
 		if registry != "" {
 			registries = append(registries, registry)
 		}

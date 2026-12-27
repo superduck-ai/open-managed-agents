@@ -65,20 +65,22 @@ type templateConfigFields struct {
 	InitScript  string             `json:"init_script"`
 	Environment map[string]string  `json:"environment"`
 	Resources   *templateResources `json:"resources"`
+	Runtimes    map[string]string  `json:"runtimes"`
 }
 
 type environmentBuildSpec struct {
 	Packages   *environmentPackages
 	InitScript string
 	Resources  templateResources
+	Runtimes   map[string]string
 }
 
 func (s *environmentBuildSpec) requiresTemplate() bool {
-	return s != nil && (s.InitScript != "" || !s.Resources.empty())
+	return s != nil && (s.InitScript != "" || !s.Resources.empty() || len(s.Runtimes) > 0)
 }
 
 func (s *environmentBuildSpec) needsImage() bool {
-	return s != nil && (s.Packages != nil || s.InitScript != "")
+	return s != nil && (s.Packages != nil || s.InitScript != "" || len(s.Runtimes) > 0)
 }
 
 func decodeEnvironmentBuildSpec(raw json.RawMessage) (*environmentBuildSpec, error) {
@@ -90,7 +92,7 @@ func decodeEnvironmentBuildSpec(raw json.RawMessage) (*environmentBuildSpec, err
 	if err != nil {
 		return nil, err
 	}
-	spec := &environmentBuildSpec{Packages: packages, InitScript: fields.InitScript}
+	spec := &environmentBuildSpec{Packages: packages, InitScript: fields.InitScript, Runtimes: fields.Runtimes}
 	if fields.Resources != nil {
 		spec.Resources = *fields.Resources
 	}
@@ -118,6 +120,9 @@ func decodeTemplateConfigFields(raw json.RawMessage) (templateConfigFields, erro
 	if err := validateEnvironmentVariables(fields.Environment); err != nil {
 		return templateConfigFields{}, err
 	}
+	if err := validateRuntimes(fields.Runtimes); err != nil {
+		return templateConfigFields{}, err
+	}
 	return fields, nil
 }
 
@@ -135,7 +140,8 @@ func sameBuildSpec(previous, next *environmentBuildSpec) bool {
 	}
 	return samePackages(previous.Packages, next.Packages) &&
 		previous.InitScript == next.InitScript &&
-		previous.Resources == next.Resources
+		previous.Resources == next.Resources &&
+		maps.Equal(previous.Runtimes, next.Runtimes)
 }
 
 func normalizeTemplateConfigFields(fields map[string]json.RawMessage, base map[string]any) error {
@@ -159,6 +165,13 @@ func normalizeTemplateConfigFields(fields map[string]json.RawMessage, base map[s
 			return err
 		}
 		setOrDelete(base, "resources", resources, !resources.empty())
+	}
+	if raw, ok := fields["runtimes"]; ok {
+		runtimes, err := normalizeRuntimes(raw)
+		if err != nil {
+			return err
+		}
+		setOrDelete(base, "runtimes", runtimes, len(runtimes) > 0)
 	}
 	return nil
 }
@@ -242,11 +255,11 @@ func validateTemplateSpecPolicy(raw json.RawMessage, prebuild config.Environment
 	if err != nil {
 		return err
 	}
-	if fields.InitScript == "" && (fields.Resources == nil || fields.Resources.empty()) {
+	if fields.InitScript == "" && (fields.Resources == nil || fields.Resources.empty()) && len(fields.Runtimes) == 0 {
 		return nil
 	}
 	if !prebuild.Enabled {
-		return errors.New("config.init_script and config.resources require environment prebuilds to be enabled")
+		return errors.New("config.init_script, config.resources and config.runtimes require environment prebuilds to be enabled")
 	}
 	if fields.Resources == nil {
 		return nil

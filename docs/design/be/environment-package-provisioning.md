@@ -140,7 +140,7 @@ YAML 不能创建私有网络路由、DNS 或 VPN。预构建发生在 Aliyun Fl
 
 `Prebuild` 为单个环境提前安装软件包并生成可启动模板。开启 `environment_prebuilds` 后，创建环境或修改未归档环境的软件包会在保存环境的同一事务内插入 River 任务；每个环境独立构建。执行链路为 Aliyun Flow 构建镜像 → CubeSandbox 制作模板 → 绑定环境的 `resolved_template`。
 
-Environment 的 `build_job_id` 直接引用 River 的 bigint 主键 `river_job.id`，不新增构建表。任务类型与队列均为 `environment_prebuild`。River args 保存 workspace、environment、服务商配置标识和 Dockerfile；output 保存远端任务引用及检查点。Dockerfile 在入队时固定基础镜像和软件包输入。
+Environment 的 `build_job_id` 直接引用 River 的 bigint 主键 `river_job.id`，不新增构建表。任务类型与队列均为 `environment_prebuild`。River args 保存 workspace、environment、服务商配置标识和 Dockerfile；output 保存远端任务引用及检查点。Dockerfile 在入队时固定基础镜像和软件包输入。普通的创建、配置修改与重试不写 nonce，未变化的前置层（如 `mise install`、APT、大型 pip 层）可以复用构建缓存。只有显式「重新构建」在 `FROM` 之后写入每个任务唯一的 `ARG OMA_PREBUILD_NONCE=<随机值>`：BuildKit 把 ARG 作为后续 `RUN` 的环境，值不同即令其后的所有层失效，`@latest`、`mise install java@temurin-17` 这类浮动版本因此重新解析。
 
 配置了 `apt.mirror_url` 时，Dockerfile 在 `FROM`/`USER`/`WORKDIR` 之后、所有安装之前追加一条改写 APT 源的 `RUN`（无论 APT 列表是否为空），因此 Flow 构建中的 `apt-get update`/`install`、持久化步骤与 `init_script` 都使用该镜像；该 `RUN` 文本随配置变化，其后的缓存层随之失效。改写失败只在构建日志输出 `warning: apt mirror was not applied`，按镜像默认源继续构建。APT 列表非空时，索引更新与软件包安装在同一条 `RUN` 中执行。启用镜像构建缓存后，输入不变时可复用该层，APT 包列表变化时同时重新更新索引和安装；列表为空时跳过 APT。包名通过独立的位置参数传给固定脚本，不拼接为 shell 代码。
 
@@ -166,7 +166,7 @@ flowchart TD
 
 模板绑定遵循以下规则：
 
-- 构建规格由 `packages`、`init_script`、`resources` 组成，任何一项有实质变化都重新入队预构建；仅修改名称、描述、网络或环境变量时保留当前构建与模板。同一包管理器内只调换顺序不算变化，比较时按排序后的列表判断，保存的配置保持用户原样；增删条目或改动版本写法（如 `pkg==1.0`）仍视为变化。三项全部清空时不构建，解除绑定并恢复配置默认模板。
+- 构建规格由 `packages`、`init_script`、`resources`、`runtimes` 组成，任何一项有实质变化都重新入队预构建；仅修改名称、描述、网络或环境变量时保留当前构建与模板。同一包管理器内只调换顺序不算变化，比较时按排序后的列表判断，保存的配置保持用户原样；增删条目或改动版本写法（如 `pkg==1.0`）仍视为变化。四项全部清空时不构建，解除绑定并恢复配置默认模板。
 - 保存配置时，同一包管理器内不允许同一个包名出现多次（重复条目或不同版本都返回 400 `invalid_request_error`，错误文案给出包名），否则调换顺序会改变最终安装的版本。包名按包管理器解析：apt 截至 `=` 或 `/`（保留 `:arch`），pip 截至版本约束、extras、`;`、`@` 或空白并按 PEP 503 规范化（小写，`-_.` 连续段合并为 `-`），npm 截至版本前的 `@`（保留 `@scope/`），gem 截至 `:`，cargo 与 go 截至 `@`；含 `://` 的 URL 形式以整串比较（pip 的 `name @ url` 取 `name`）。校验只在写路径执行，存量配置中已有的重复条目在读取、构建和启动期安装时不报错。
 - 不带 `config` 的更新不解析已存配置，也不协调预构建，因此名称、描述等字段仍可在旧配置中的软件包格式无效时更新。带 `config` 的更新必须产生有效的新配置；若旧软件包无法解析，则将其视为变化，允许有效配置修复旧数据并解除旧任务绑定。
 - 已成功的模板继续复用，不因构建开关、基础镜像或服务商设置变化而重建。新建环境、修改构建规格及显式重试使用当前配置。
@@ -178,7 +178,7 @@ flowchart TD
 - 修改构建规格时，预构建已启用且有成功模板，就保留模板、job ID 与 `resolved_packages`，直至新构建成功；入队时只有没有成功模板的环境才清空 `resolved_template`，使运行时跟随当前配置默认模板。预构建关闭或环境已归档时，规格变化解除绑定，回到配置默认模板。
 - 迁移 `00166_environment_resolved_build_job.sql` 新增两列，并对已绑定模板的行（`build_job_id` 与 `resolved_template` 都非空）回填 `resolved_build_job_id = build_job_id`，以及按上述规范化格式从 `config->'packages'` 回填 `resolved_packages`（缺失或非数组的列表写成 `[]`）。这些行在迁移时处于当前构建状态，当前配置的软件包就是模板中的软件包。
 - 滚动升级兼容集中在 `withLegacyResolution`：部署窗口内旧版本实例绑定构建时只写 `resolved_template`，留下 `build_job_id` 与 `resolved_template` 非空而 `resolved_build_job_id` 为空的行。新代码不会写出这种组合，因此把它视为当前构建，避免这些环境的会话退回默认模板；下一次协调写入时补齐 `resolved_build_job_id = build_job_id` 与 `resolved_packages`。
-- 预构建状态接口：`ready` 只由环境行上的模板来源判断（`current`）。环境与 River job 分两次读取，若 job 已有模板而环境读取时尚未绑定，接口返回 `running` 且 `can_start=false`，下次轮询即为 `ready`。状态接口不返回新会话使用哪个模板。
+- 预构建状态接口：`ready` 只由环境行上的模板来源判断（`current`），同时返回 `active_template_source`（`current`、`previous`、`default`），以便控制台在重建进行中或失败时提示当前是否仍在使用上一次成功构建的模板。环境与 River job 分两次读取，若 job 已有模板而环境读取时尚未绑定，接口返回 `running` 且 `can_start=false`，下次轮询即为 `ready`。
 - 没有关联任务的环境继续使用基础模板与启动期安装；保存包含 `config` 的更新时，按当前 E2B 配置刷新基础模板，手动开始预构建后才建立任务关联。
 - 可观测性：Runner span 记录 `oma.environment.template_source`（`current`、`previous`、`default`），退回默认模板时另记 `oma.environment.template_fallback`；使用默认模板而配置了 `init_script` 或 `resources` 时记录 Warn 日志 `environment template spec not applied`，属性包含 `environment_id`、`workspace_id`、`work_id`、`session_id`、`template`、`template_source` 与 `template_fallback`。
 - River 清理任务记录不影响成功模板，因此 `build_job_id` 不设外键；详情过期后不再返回 job ID、时间或日志。
@@ -203,22 +203,67 @@ Cloud Environment 的 `config` 在 `packages` 之外接受三个字段，构成�
 | `init_script` | 软件包之后追加 `RUN ["bash","-eo","pipefail","-c", script]`，以 root 在 `/home/user` 执行，脚本作为 JSON 数据传入；配置了软件源时先加载存在的 `zz-oma-package-sources.sh` | 是 | 沿用上次成功模板中的旧脚本产物；退回默认模板时不生效 |
 | `resources` | CubeSandbox 模板的 `cpu`（毫核）、`memory`（MiB）、`writableLayerSize`（`disk` GiB） | 是 | 沿用上次成功模板的规格；退回默认模板时使用默认规格 |
 | `environment` | 创建 Sandbox 时的 `envVars`，与平台注入变量同名时平台值优先 | 否 | 直接生效 |
+| `runtimes` | 软件包之前用 mise 安装所选语言版本，并写出 `zz-oma-runtimes.sh` 与镜像 `ENV`，见「语言版本」 | 是 | 沿用上次成功模板中的旧版本；退回默认模板时为镜像默认版本，启动期不安装 |
 
 校验在 HTTP 边界完成，Runner 与预构建解码时重复校验以防数据库被直接改写：
 
 - `init_script` 修剪首尾空白，上限 64 KiB，拒绝 NUL 与带凭据的 URL。脚本会出现在 API 响应、构建日志和镜像层中，不得包含密钥。
 - `environment` 最多 64 个变量、合计 64 KiB，变量名必须符合 `[A-Za-z_][A-Za-z0-9_]*`，不限制前缀；与平台注入变量同名时以平台值为准。
 - `resources` 只接受 `cpu`、`memory`、`disk` 三个正整数，未知字段报错；每个维度不得超过 `environment_prebuilds.template.max_resources` 对应上限，上限为 `0` 表示该维度不可自定义。
-- `init_script` 或 `resources` 非空时要求 `environment_prebuilds.enabled`，否则创建或更新返回 400。
+- `init_script`、`resources` 或 `runtimes` 非空时要求 `environment_prebuilds.enabled`，否则创建或更新返回 400。
+- `runtimes` 是 `语言 → 版本名` 的对象，语言与版本必须在代码内置的版本目录中；`self_hosted` 环境设置非空 `runtimes` 返回 400，`null` 允许。
 - 更新时出现的字段整体替换；`null`、空字符串或空对象表示清除。未出现的字段保持原值。
 
-重建判断比较软件包、`init_script` 与 `resources`；`environment` 不参与。只修改 `resources` 时，River args 不带 Dockerfile，`base_image` 记录基础镜像，任务直接进入模板阶段，跳过镜像构建。模板资源在入队时快照到 args 的 `template`，提交模板时不再读取当前全局配置；入队前的历史任务没有快照时回退到当前配置。
+重建判断比较软件包、`init_script`、`resources` 与 `runtimes`；`environment` 不参与。只修改 `resources` 时，River args 不带 Dockerfile，`base_image` 记录基础镜像，任务直接进入模板阶段，跳过镜像构建。模板资源在入队时快照到 args 的 `template`，提交模板时不再读取当前全局配置；入队前的历史任务没有快照时回退到当前配置。
+
+### 运行时与构建工具版本
+
+`config.runtimes` 是 OMA 扩展字段，例如 `{"java": "17", "maven": "3.8"}`。未设置时响应中不出现，Claude 环境 API 的标准客户端看到的内容不变。版本目录写在 `internal/environments/runtime_catalog.go`，包含镜像内置的所有主流语言与构建工具（附 `label`、`category`、`default_version` 及可切换版本列表）：
+
+| 名称 | 分类 | 镜像默认版本 | 可切换版本 | mise 规格 | 附加环境变量 / 处理 |
+| --- | --- | --- | --- | --- | --- |
+| `java` | `language` | `25.0.3+9` | `8`、`11`、`17`、`21` | `java@temurin-<版本>` | `JAVA_HOME` |
+| `python` | `language` | `3.13.14` | `3.10`、`3.11`、`3.12` | `python@<版本>` | 创建 `/opt/oma-runtimes/python-venv` 并导出 `VIRTUAL_ENV` |
+| `node` | `language` | `24.18.0` | `18`、`20`、`22` | `node@<版本>` | `PATH` |
+| `go` | `language` | `1.26.5` | `1.22`、`1.23`、`1.24`、`1.25` | `go@<版本>` | `GOROOT` |
+| `rust` | `language` | `1.97.0` | `1.80`、`1.85`、`1.88`、`1.90` | `rust@<版本>` | `PATH` |
+| `bun` | `language` | `1.3.14` | `1.1`、`1.2` | `bun@<版本>` | `PATH` |
+| `ruby` / `php` / `gcc` | `language` | `3.4.10` / `8.5.8` / `14.2.0` | 只读展示（不可切换） | — | 写入 `config.runtimes` 返回 400 |
+| `maven` | `tool` | `3.9.11` | `3.6`、`3.8` | `maven@<版本>` | `MAVEN_HOME` |
+| `gradle` | `tool` | `9.2.1` | `7`、`8` | `gradle@<版本>` | `GRADLE_HOME` |
+| `pnpm` | `tool` | `10.12.1` | `8`、`9` | `pnpm@<版本>` | `PATH` |
+
+镜像内置默认版本对应「不设置」。目录通过控制台专用只读接口 `GET /api/console/organizations/{orgUuid}/workspaces/{workspaceId}/environments/options` 返回给前端（同时返回 `prebuilds_enabled` 与 `terminal_enabled`，以及每个可切换项的 `allow_custom_version`），不进入 `/v1` 兼容命名空间。预设版本只到主/次版本（补丁版本在构建或试运行时解析）；`python`、`node`、`go`、`rust`、`bun`、`maven`、`gradle`、`pnpm` 额外开放严格数字格式自定义版本号（`^[0-9]+(\.[0-9]+){0,2}$`，上限 24 字符，例如 `20.18.1`、`3.11.9`、`3.8.6`），`java` 保持预设列表以匹配内网 APT 的 `openjdk-{8,11,17,21}-jdk-headless`。配置了 `maven.mirror_url` 时，预设 `3.6`/`3.8` 映射为 `3.6.3`/`3.8.9`，任意三段精确版本（如 `3.8.6`）也直接从该 Maven 源下载并校验 `.sha1`。
+
+正式会话中的版本变更通过预构建模板生效；构建完成前会话按「模板绑定」规则继续使用旧模板中的旧版本，退回默认模板时使用镜像默认版本。控制台网页终端的「实时试运行（`live`）」模式会复用同一套安装脚本在临时沙箱中实时通过 mise 切换运行时，用于高频调试而不等待预构建；正式模板模式（`template`）与会话保持一致，不运行 mise。
+
+生成的 Dockerfile 在软件包之前追加（若工具解压后无 `bin/` 子目录，则将工具根目录直接链接为 `/opt/oma-runtimes/<名称>/bin` 以兼容 pnpm 等扁平目录结构；切换 Python 时额外用新版本重建 `/opt/oma-runtimes/python-venv` 并覆盖镜像 `oma-sandbox.sh` 设置的 `VIRTUAL_ENV`）：
+
+```dockerfile
+RUN ["env","MISE_YES=1","MISE_URL_REPLACEMENTS={...}","sh","-c","<安装脚本>","oma-runtimes","java=java@temurin-17"]
+RUN ["sh","-c","printf '%s' \"$1\" > /etc/profile.d/zz-oma-runtimes.sh && chmod 0644 ...","oma-runtimes","export JAVA_HOME=/opt/oma-runtimes/java\nexport PATH=\"/opt/oma-runtimes/java/bin:$PATH\"\n"]
+ENV JAVA_HOME=/opt/oma-runtimes/java PATH=/opt/oma-runtimes/java/bin:$PATH
+```
+
+- 安装脚本先检查 `command -v mise`，基础镜像缺少 mise 时输出 `base image is missing mise; upgrade managed-agent-sandbox` 并失败；构建失败不影响会话继续使用旧模板。
+- `mise install` 装入基础镜像设置的 `MISE_DATA_DIR=/opt/mise`，再把 `mise where` 的结果链接到稳定路径 `/opt/oma-runtimes/<语言>`，最后 `mise cache clear` 并对数据目录 `chmod -R a+rX`，`user`、`claude` 均可读。
+- `/etc/profile.d/zz-oma-runtimes.sh` 排在镜像的 `oma-sandbox.sh`（无条件导出 `JAVA_HOME=/opt/java/current`）与 `zz-oma-package-sources.sh` 之后，登录 shell（E2B 命令均为 `bash -l -c`）最终使用所选版本，PATH 中所选 `bin` 位于最前。`ENV` 覆盖后续 `packages`、`init_script` 的非登录 `RUN` 与不经登录 shell 的进程。镜像 profile 无需修改。
+- 运行时安装包镜像统一收口在既有 `environment_packages` 各生态块下，不对外暴露底层 `mise` 细节，所有 URL 复用同一 HTTPS 443 校验、`RegistryHosts()` 放行与预构建 provider key：
+  - **直接复用已有包源**：配置了 `apt.mirror_url` 时，Java 直接通过 APT 安装 `openjdk-<版本>-jdk-headless` 并软链至 `/opt/oma-runtimes/java`（预构建中 APT 源改写 `RUN` 排在运行时安装之前，实时试运行中 `persistPackageSources` 亦先于运行时安装）；配置了 `maven.mirror_url` 时，Maven 直接从 `<maven.mirror_url>/org/apache/maven/apache-maven/<版本>/apache-maven-<版本>-bin.tar.gz` 下载并校验 `.sha1`；配置了 `npm.registry` 时，`pnpm` 直接通过 `npm install --prefix /opt/oma-runtimes/pnpm` 走该 npm 源安装。
+  - **按生态补充二进制镜像字段**（仅注入运行时安装步骤的环境变量，不写入镜像或会话）：
+    - `npm.node_mirror_url`（Node.js：`https://nodejs.org/dist/`）与 `npm.bun_mirror_url`（Bun）
+    - `pip.python_mirror_url`（Python `python-build-standalone`，同时关闭 GitHub attestation 校验）
+    - `go.download_mirror_url`（Go：`MISE_GO_DOWNLOAD_MIRROR` 与 `https://dl.google.com/go/`）
+    - `cargo.rust_mirror_url`（Rust：`RUSTUP_DIST_SERVER`、`RUSTUP_UPDATE_ROOT` 与 `https://static.rust-lang.org/`）
+    - `maven.gradle_mirror_url`（Gradle 发行包：`services.gradle.org/distributions/` 与 `gradle/gradle-distributions` 发布归档）
+
+已在本地 arm64 镜像实测（mise `2026.12.5`，JDK 17 公网安装约 36 秒）：`bash -l` 与非登录 shell、登录 shell 的子进程、`sudo -u user|claude bash -l`、`init_script` 中的 `java`、`mvn -v`、`gradle --version` 均为 17；未设置时仍为镜像默认 25。`ENV PATH=...:$PATH` 在 Cube 模板启动后是否保留留待真实验证。
 
 ```mermaid
 flowchart LR
-    Spec["config: packages / init_script / resources"] --> Same{"与当前规格相同?"}
+    Spec["config: packages / init_script / resources / runtimes"] --> Same{"与当前规格相同?"}
     Same -->|是| Keep["保留 build_job_id 与模板"]
-    Same -->|否| NeedImage{"packages 或 init_script 非空?"}
+    Same -->|否| NeedImage{"packages、init_script 或 runtimes 非空?"}
     NeedImage -->|是| Image["镜像阶段：Dockerfile → 镜像"]
     NeedImage -->|否| Template["模板阶段：基础镜像 + 资源"]
     Image --> Template
@@ -259,16 +304,18 @@ CPU 单位为毫核，内存单位为 MiB；CPU/内存为 `0` 时由集群选择
 已保存环境的详情页在配置表单下方展示工作队列，通过 `GET /v1/environments/{id}/work` 加载工作项 ID、状态、创建时间和更新时间，并提供加载提示、空状态及错误提示；归档环境仍可查看。新建环境页面仅显示配置表单。
 
 API 沿用 `/v1/environments` 的鉴权，返回 `build` 对象。`beta` 查询参数和 `anthropic-beta` 请求头均可省略。`job_id` 全程使用十进制字符串，避免 JavaScript 大整数精度丢失。
+创建或更新环境时默认沿用原有自动入队预构建行为；请求头携带 `X-OMA-Auto-Prebuild: false` 时只保存配置而不自动触发预构建：构建规格变化后清空 `build_job_id`（状态回到 `idle`），若原本已绑定成功模板且未清空构建规格，则保留 `resolved_template`、`resolved_build_job_id` 与 `resolved_packages`（状态栏显示「待构建」及「使用上次构建」），供用户在调试稳定后点击「立即构建」进入低频正式构建。
 开始或取消操作在读取环境后仍会于事务中重新加锁；如果环境在两次读取之间被删除，返回环境不存在的 404。
 
 | 路由（相对于 `/v1/environments`） | 行为 |
 | --- | --- |
-| `GET /{id}/prebuild` | 当前状态、时间、`can_start`、`can_cancel` 和日志能力；有软件包但未关联任务时为 `idle`。 |
-| `POST /{id}/prebuild` | 无请求体；活动任务和成功结果直接复用，失败、取消或无成功模板且详情过期时创建新任务，不提供强制重建。 |
+| `GET /{id}/prebuild` | 当前状态、`active_template_source`、时间、`can_start`、`can_rebuild`、`can_cancel` 和日志能力；有构建规格但未关联任务时为 `idle`。 |
+| `POST /{id}/prebuild` | 无请求体；活动任务和成功结果直接复用，失败、取消或无成功模板且详情过期时创建新任务。 |
+| `POST /{id}/prebuild/rebuild` | 无请求体；当前任务不活动时（`ready`、`failed`、`cancelled`、`unknown`）以当前配置创建新任务，Dockerfile 带新的 nonce；有活动任务时返回 409，但任务已写回模板且环境来源为 `current`（River 尚未标记完成的窗口期）时视为已完成，允许重新构建，`can_rebuild` 同理。已有成功模板时保留模板、`resolved_build_job_id` 与 `resolved_packages`，新模板就绪前会话继续使用当前模板（来源变为 `previous`）。 |
 | `GET /{id}/prebuild/logs?stage=image\|template&job_id=...&cursor=...` | 读取当前任务指定阶段的日志；过期、不匹配或尚未提交远端阶段的任务返回冲突。 |
 | `POST /{id}/prebuild/cancel` | 请求体为字符串 `job_id`，仅取消当前任务；服务商不支持时明确返回不支持。 |
 
-控制台在软件包之后依次提供「初始化脚本」「资源规格」「环境变量」三个区块，客户端校验与服务端规则一致；预安装状态在软件包、初始化脚本或资源任一非空时显示，三者任一未保存时显示「待保存」，环境变量变化不影响构建状态。控制台在软件包标题旁显示预安装状态，详情弹窗呈现两个阶段、状态、发起时间、耗时及可用操作。耗时包含排队与观察时间。操作遵从后端能力，归档环境不显示操作；软件包有未保存修改时显示「待保存」。软件包输入框每次添加一个包，通过「添加」按钮或 Enter 生成独立条目；空白输入或同时输入多个包时禁用按钮，输入法组词确认不提交；创建或保存环境时统一提交草稿。包名、输入框和日志禁用字体连字，确保版本符号逐字符显示。
+控制台在基本信息之后按「构建配置 → 运行时配置」分组排列：先依次提供「运行时」（仅将已覆写的语言/构建工具显示为版本下拉框并附一键恢复默认按钮，提供可按名称或别名如 `mvn` 搜索的「切换运行时」选择器，下方紧凑展示镜像内置默认版本，支持点击可切换项展开，Ruby/PHP/GCC 以只读标签展示；预构建未启用且环境没有已存版本时隐藏）、「软件包」、「初始化脚本」、「资源规格」，再提供「网络访问」与「环境变量」。保存配置与触发正式预构建解耦：编辑或创建时若涉及构建规格变化且启用了预构建，操作栏同时提供「仅保存 / 仅创建」（携带 `X-OMA-Auto-Prebuild: false`）与「保存并构建 / 创建并构建」，已保存环境编辑浮条另提供「试运行」按钮直接拉起实时调试终端。客户端校验与服务端规则一致；环境构建状态条统一位于详情页头部下方（不在软件包标题旁重复显示），在软件包、初始化脚本、资源或运行时任一非空时出现，任一未保存时显示「待保存」，保存但未构建且仍沿用旧模板时显示「待构建」，环境变量与网络变化不影响构建状态；直接提供「查看日志」与「重新构建 / 重试 / 取消 / 立即构建」操作，失败、待构建或构建中若仍绑定旧模板则显示「使用上次构建」。详情弹窗顶部以横向双步骤展示镜像与模板阶段、状态、发起时间、耗时及可用操作；构建就绪且模板阶段无日志时默认打开有日志的「构建镜像」阶段；失败或待确认时，失败原因始终显示在当前阶段日志之上，阶段选择在状态变化时自动切到失败阶段。耗时包含排队与观察时间。操作遵从后端能力，归档环境不显示操作。软件包输入框每次添加一个包，通过「添加」按钮或 Enter 生成独立条目；空白输入或同时输入多个包时禁用按钮，输入法组词确认不提交；创建或保存环境时统一提交草稿。包名、输入框和日志禁用字体连字，确保版本符号逐字符显示。
 
 状态缓存按组织、workspace、环境及已保存的软件包隔离，仅活动任务轮询。日志缓存另按 job ID 和阶段隔离，拼接分页后去除 ANSI 颜色控制码，以纯文本呈现且不入库。前端连续读取分页，追上输出后每 3 秒查询新增日志，直到服务商确认完整；构建结束不提前停读，暂时性下载失败保留已读内容并从失败游标重试。Flow 日志缩短导致游标失效时返回 409，控制台提示从头加载并重置该任务阶段的分页缓存；416 缺少长度或与游标不一致时，通过无 Range 下载确认是否发生截断，当前位置恰好位于末尾时继续正常轮询。自动跟随末尾，用户上滚时保留位置。Flow 已完成步骤读完后继续下一步。不支持日志的阶段显示失败原因或「此阶段不提供日志」。
 

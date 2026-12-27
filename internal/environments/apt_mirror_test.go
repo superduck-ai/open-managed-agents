@@ -259,7 +259,7 @@ func TestAPTMirrorBuildStepDoesNotFailBuild(t *testing.T) {
 
 func TestPackageDockerfileAppliesAPTMirrorBeforeInstalls(t *testing.T) {
 	sources := config.EnvironmentPackageConfig{APT: config.APTRegistryConfig{MirrorURL: "https://mirrors.example.internal/ubuntu/"}}
-	file := packageDockerfile("registry.example.internal/base:stable", &environmentPackages{APT: []string{"jq"}, NPM: []string{"left-pad"}}, sources)
+	file := testPackageDockerfile("registry.example.internal/base:stable", &environmentPackages{APT: []string{"jq"}, NPM: []string{"left-pad"}}, sources)
 	encoded, err := json.Marshal(aptMirrorBuildCommand(sources.APT.MirrorURL))
 	if err != nil {
 		t.Fatal(err)
@@ -269,10 +269,10 @@ func TestPackageDockerfileAppliesAPTMirrorBeforeInstalls(t *testing.T) {
 	if mirror < 0 || install < mirror || mirror < strings.Index(file, "WORKDIR") {
 		t.Fatalf("unexpected Dockerfile:\n%s", file)
 	}
-	if bare := packageDockerfile("registry.example.internal/base:stable", &environmentPackages{}, sources); !strings.Contains(bare, aptMirrorScriptName) {
+	if bare := testPackageDockerfile("registry.example.internal/base:stable", &environmentPackages{}, sources); !strings.Contains(bare, aptMirrorScriptName) {
 		t.Fatalf("apt mirror missing without apt packages:\n%s", bare)
 	}
-	if plain := packageDockerfile("registry.example.internal/base:stable", &environmentPackages{APT: []string{"jq"}}, config.EnvironmentPackageConfig{}); strings.Contains(plain, aptMirrorScriptName) {
+	if plain := testPackageDockerfile("registry.example.internal/base:stable", &environmentPackages{APT: []string{"jq"}}, config.EnvironmentPackageConfig{}); strings.Contains(plain, aptMirrorScriptName) {
 		t.Fatalf("apt mirror added without configuration:\n%s", plain)
 	}
 	if persist := packageSourcePersistScript(sources); persist != "" {

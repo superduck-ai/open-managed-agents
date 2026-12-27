@@ -28,6 +28,39 @@ const entity: EnvironmentApiResponse = {
   metadata: {},
   config: { type: 'cloud', packages: {}, networking: { type: 'unrestricted' } },
 };
+const noOptions = { prebuilds_enabled: false, terminal_enabled: false, runtimes: [] };
+const javaOptions = {
+  prebuilds_enabled: true,
+  terminal_enabled: false,
+  resources: {
+    defaults: { cpu: 2000, memory: 2048, disk: 10 },
+    limits: { cpu: 6000, memory: 8192, disk: 10 },
+  },
+  runtimes: [
+    {
+      name: 'java',
+      label: 'Java',
+      category: 'language',
+      default_version: '25.0.3+9',
+      versions: [{ name: '8' }, { name: '11' }, { name: '17' }, { name: '21' }],
+    },
+    {
+      name: 'gcc',
+      label: 'GCC',
+      category: 'language',
+      default_version: '14.2.0',
+      versions: [],
+    },
+    {
+      name: 'maven',
+      label: 'Maven',
+      category: 'tool',
+      default_version: '3.9.11',
+      allow_custom_version: true,
+      versions: [{ name: '3.6' }, { name: '3.8' }],
+    },
+  ],
+};
 function mount(children: ReactNode, path = '/workspaces/default/environments') {
   resetTestDom(`https://oma.duck.ai${path}`);
   setConsoleRequestContext({ workspaceId: 'default', organizationUuid: 'org_test', csrfToken: 'test-csrf' });
@@ -69,6 +102,227 @@ test('creates only cloud environments through the authenticated API', async () =
   expect(requests[0].body).toMatchObject({ name: 'Local tools', config: { type: 'cloud' } });
   expect(requests[0].headers.get('x-csrf-token')).toBe('test-csrf');
   expect(requests[0].headers.get('x-workspace-id')).toBe('default');
+});
+
+test('hides language versions when prebuilds are disabled', async () => {
+  globalThis.fetch = mock(async () => Response.json(noOptions)) as typeof fetch;
+  mount(<EnvironmentForm entity={entity} workspaceId="default" onSaved={() => {}} onCancel={() => {}} />);
+  await waitFor(() => expect(globalThis.fetch).toHaveBeenCalled());
+  expect(screen.queryByRole('combobox', { name: 'Java' })).toBeNull();
+});
+
+test('selects a language version with save-only or save-and-build and clears it back to the image default', async () => {
+  const requests: { body: Record<string, unknown>; autoPrebuild: string | null }[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname === '/api/console/organizations/org_test/workspaces/default/environments/options')
+      return Response.json(javaOptions);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requests.push({ body, autoPrebuild: new Headers(init.headers).get('x-oma-auto-prebuild') });
+      return Response.json({ ...entity, config: body.config });
+    }
+    return Response.json({ build: null });
+  }) as typeof fetch;
+  mount(<EnvironmentForm entity={entity} workspaceId="default" onSaved={() => {}} onCancel={() => {}} />);
+  expect(await screen.findByText('GCC')).toBeTruthy();
+  expect(screen.queryByRole('combobox', { name: 'GCC' })).toBeNull();
+  const java = await screen.findByRole('combobox', { name: 'Java' });
+  expect(java.textContent).toContain('25.0.3+9');
+  fireEvent.click(java);
+  fireEvent.click(await screen.findByRole('option', { name: '17' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save only', exact: true }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body.config).toMatchObject({ runtimes: { java: '17' } });
+  expect(requests[0].autoPrebuild).toBe('false');
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'Java' }).textContent).toContain('17'));
+  fireEvent.click(screen.getByRole('button', { name: 'Reset Java to default' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save & build', exact: true }));
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1].body.config).toMatchObject({ runtimes: null });
+  expect(requests[1].autoPrebuild).toBeNull();
+});
+
+test('keeps saved language versions editable when prebuilds are off', async () => {
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json({ ...javaOptions, prebuilds_enabled: false });
+    return Response.json({ build: null });
+  }) as typeof fetch;
+  const saved = { ...entity, config: { ...entity.config, runtimes: { java: '17' } } };
+  mount(<EnvironmentForm entity={saved} workspaceId="default" onSaved={() => {}} onCancel={() => {}} />);
+  const java = await screen.findByRole('combobox', { name: 'Java' });
+  expect(java.textContent).toContain('17');
+  fireEvent.click(java);
+  expect((await screen.findAllByRole('option')).map((option) => option.textContent)).toEqual([
+    'Default version25.0.3+9',
+    '17',
+  ]);
+  fireEvent.click(screen.getByRole('option', { name: /Default version/ }));
+  expect(screen.getByRole('combobox', { name: 'Java' }).textContent).toContain('25.0.3+9');
+});
+
+test('supports typing a valid custom runtime version and rejects invalid custom input', async () => {
+  const requests: Record<string, unknown>[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(javaOptions);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requests.push(body);
+      return Response.json({ ...entity, config: body.config });
+    }
+    return Response.json({ build: null });
+  }) as typeof fetch;
+  mount(<EnvironmentForm entity={entity} workspaceId="default" onSaved={() => {}} onCancel={() => {}} />);
+  const maven = await screen.findByRole('combobox', { name: 'Maven' });
+  fireEvent.click(maven);
+  const input = await screen.findByLabelText('Custom Maven version');
+  const apply = screen.getByRole('button', { name: 'Apply', exact: true }) as HTMLButtonElement;
+  expect(apply.disabled).toBe(true);
+  fireEvent.change(input, { target: { value: 'latest' } });
+  expect(await screen.findByText('Enter a numeric version (e.g. 3.8.6).')).toBeTruthy();
+  expect(apply.disabled).toBe(true);
+  fireEvent.change(input, { target: { value: 'v3.8.6' } });
+  expect(apply.disabled).toBe(false);
+  fireEvent.click(apply);
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'Maven' }).textContent).toContain('3.8.6'));
+  fireEvent.click(screen.getByRole('button', { name: 'Save only', exact: true }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].config).toMatchObject({ runtimes: { maven: '3.8.6' } });
+});
+
+test('shows default resource spec, converts human-readable CPU/memory units, and enforces limits', async () => {
+  const requests: Record<string, unknown>[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(javaOptions);
+    if (init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      requests.push(body);
+      return Response.json({ ...entity, config: body.config });
+    }
+    return Response.json({ build: null });
+  }) as typeof fetch;
+  mount(<EnvironmentForm entity={entity} workspaceId="default" onSaved={() => {}} onCancel={() => {}} />);
+  expect(await screen.findByText('Default: 2 vCPU / 2 GiB / 10 GiB.')).toBeTruthy();
+  expect(screen.getByText('Max limits')).toBeTruthy();
+  const cpu = screen.getByRole('combobox', { name: 'CPU' });
+  expect(cpu.textContent).toContain('2 vCPU');
+  fireEvent.click(cpu);
+  const cpuInput = await screen.findByLabelText('Custom CPU (vCPU)');
+  fireEvent.change(cpuInput, { target: { value: '8' } });
+  expect(await screen.findByText('Must not exceed 6 vCPU.')).toBeTruthy();
+  fireEvent.change(cpuInput, { target: { value: '3.5' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Apply', exact: true }));
+  await waitFor(() => expect(screen.getByRole('combobox', { name: 'CPU' }).textContent).toContain('3.5 vCPU'));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Memory' }));
+  fireEvent.click(await screen.findByRole('option', { name: '8 GiB' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save only', exact: true }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].config).toMatchObject({ resources: { cpu: 3500, memory: 8192 } });
+});
+
+test('hides generic raw FAIL status on failed build banner while keeping meaningful errors visible', async () => {
+  const packaged = { ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } };
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(javaOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          job_id: '2560',
+          stage: 'image',
+          state: 'failed',
+          message: 'FAIL',
+          active_template_source: 'default',
+          can_start: true,
+          can_rebuild: true,
+          can_cancel: false,
+          image_logs: true,
+          template_logs: false,
+        },
+      });
+    return Response.json(packaged);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  expect(await screen.findByText('Build failed')).toBeTruthy();
+  expect(screen.getByText('Build image')).toBeTruthy();
+  expect(screen.queryByText('FAIL')).toBeNull();
+});
+
+test('the unified header build bar shows needs-build when saved without auto-build and defaults terminal to live debug', async () => {
+  const built = { ...entity, config: { ...entity.config, runtimes: { java: '17' } } };
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json({ ...javaOptions, terminal_enabled: true });
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          state: 'idle',
+          active_template_source: 'previous',
+          can_start: true,
+          can_rebuild: false,
+          can_cancel: false,
+          image_logs: false,
+          template_logs: false,
+        },
+      });
+    return Response.json(built);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  expect(await screen.findByText('Needs build')).toBeTruthy();
+  expect(screen.getByText('Using previous build')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Build now' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Try & debug' })).toBeTruthy();
+});
+
+test('shows resume terminal when a retained sandbox is running on the server', async () => {
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json({ ...javaOptions, terminal_enabled: true });
+    if (url.pathname.endsWith('/terminal/session'))
+      return Response.json({ active: true, attached: false, mode: 'live', sandbox_id: 'sbx-keep' });
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/prebuild')) return Response.json({ build: null });
+    return Response.json(entity);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  expect(await screen.findByRole('button', { name: 'Resume terminal' })).toBeTruthy();
+});
+
+test('the unified header build bar follows the unsaved draft and shows previous build fallback', async () => {
+  const built = { ...entity, config: { ...entity.config, runtimes: { java: '17' } } };
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(javaOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          job_id: '1',
+          stage: 'image',
+          state: 'failed',
+          message: 'mirror returned 403',
+          active_template_source: 'previous',
+          can_start: false,
+          can_rebuild: true,
+          can_cancel: false,
+          image_logs: true,
+          template_logs: false,
+        },
+      });
+    return Response.json(built);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  await waitFor(() => expect(screen.getAllByText('Build failed')).toHaveLength(1));
+  expect(screen.getByText('Using previous build')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Rebuild' })).toBeTruthy();
+  fireEvent.click(await screen.findByRole('combobox', { name: 'Java' }));
+  fireEvent.click(await screen.findByRole('option', { name: '21' }));
+  await waitFor(() => expect(screen.getAllByText('Unsaved')).toHaveLength(1));
 });
 
 test('shows save only after edits, discards locally, and retains changes on API failure', async () => {
@@ -120,6 +374,7 @@ test('background detail refresh preserves a draft and saving establishes the nex
   globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
     if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/options')) return Response.json(noOptions);
     if (init?.method === 'POST') {
       current = { ...current, ...JSON.parse(String(init.body)), updated_at: '2026-09-22T00:02:00Z' };
     } else {
@@ -155,6 +410,23 @@ test('background detail refresh preserves a draft and saving establishes the nex
   expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Next draft');
   fireEvent.click(screen.getByRole('button', { name: 'Discard', exact: true }));
   await waitFor(() => expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('Server update'));
+});
+
+test('the terminal button follows the deployment switch and environment hosting', async () => {
+  let options = { ...noOptions, terminal_enabled: true };
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(options);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    return Response.json(entity);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  expect(await screen.findByRole('button', { name: 'Terminal' })).toBeTruthy();
+  cleanup();
+  options = noOptions;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  await screen.findByLabelText('Name');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Terminal' })).toBeNull());
 });
 
 test('archived environments cannot be edited', () => {
@@ -261,25 +533,32 @@ test('selection and name links do not open preview; clicking the row does', asyn
 });
 
 test('package edits replace saved build status without affecting unrelated form edits', async () => {
-  globalThis.fetch = mock(async () =>
-    Response.json({ build: { state: 'ready', stage: 'template', can_start: false, can_cancel: false } }),
-  ) as typeof fetch;
-  mount(
-    <EnvironmentForm
-      entity={{ ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } }}
-      workspaceId="default"
-      onSaved={() => {}}
-      onCancel={() => {}}
-    />,
-  );
-  expect(await screen.findByRole('button', { name: 'Preinstalled' })).toBeTruthy();
+  const packaged = { ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } };
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
+    if (url.pathname.endsWith('/options')) return Response.json(noOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          state: 'ready',
+          stage: 'template',
+          active_template_source: 'current',
+          can_start: false,
+          can_cancel: false,
+        },
+      });
+    return Response.json(packaged);
+  }) as typeof fetch;
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  expect(await screen.findByText('Ready')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Renamed' } });
-  expect(screen.getByRole('button', { name: 'Preinstalled' })).toBeTruthy();
+  expect(screen.getByText('Ready')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Remove is-number@7.0.0' }));
-  expect(screen.queryByRole('button', { name: 'Preinstalled' })).toBeNull();
+  expect(screen.queryByText('Ready')).toBeNull();
   expect(screen.getByText('Unsaved', { exact: true })).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Discard', exact: true }));
-  expect(await screen.findByRole('button', { name: 'Preinstalled' })).toBeTruthy();
+  expect(await screen.findByText('Ready')).toBeTruthy();
 });
 
 test('packages support the Add button and Enter while preserving version syntax and IME input', async () => {
@@ -303,39 +582,37 @@ test('packages support the Add button and Enter while preserving version syntax 
 });
 
 test('opening logs drains pages, strips split ANSI colors, and preserves literal text', async () => {
+  const packaged = { ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } };
   const requests: URL[] = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL) => {
     const url = new URL(String(input), 'https://oma.duck.ai');
     requests.push(url);
+    if (url.pathname.endsWith('/options')) return Response.json(noOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
     if (url.pathname.endsWith('/logs'))
       return Response.json(
         url.searchParams.get('cursor') === 'next'
           ? { text: '196m\nfinished pyfiglet==1.0.4\u001b[39m', next_cursor: '', complete: true }
           : { text: '<script>literal log</script>\u001b[38;5;', next_cursor: 'next', complete: false },
       );
-    return Response.json({
-      build: {
-        job_id: '9007199254740993',
-        state: 'running',
-        stage: 'image',
-        can_start: false,
-        can_cancel: false,
-        image_logs: true,
-        template_logs: false,
-      },
-    });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          job_id: '9007199254740993',
+          state: 'running',
+          stage: 'image',
+          can_start: false,
+          can_cancel: false,
+          image_logs: true,
+          template_logs: false,
+        },
+      });
+    return Response.json(packaged);
   }) as typeof fetch;
-  mount(
-    <EnvironmentForm
-      entity={{ ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } }}
-      workspaceId="default"
-      onSaved={() => {}}
-      onCancel={() => {}}
-    />,
-  );
-  await screen.findByRole('button', { name: 'Preparing' });
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  await screen.findByText('Building');
   expect(requests.some((url) => url.pathname.endsWith('/logs'))).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: 'Preparing' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Logs' }));
   expect(screen.queryByRole('button', { name: 'Cancel', exact: true })).toBeNull();
   expect((await screen.findByText(/finished/)).textContent).toBe(
     '<script>literal log</script>\nfinished pyfiglet==1.0.4',
@@ -414,69 +691,70 @@ test('a log download failure retains output and retries the same cursor', async 
 });
 
 test('failed cancel refreshes the job ID before the next cancellation', async () => {
+  const packaged = { ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } };
   let jobId = '9007199254740993';
   const cancellations: unknown[] = [];
-  globalThis.fetch = mock(async (_input: RequestInfo | URL, init?: RequestInit) => {
+  globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.endsWith('/options')) return Response.json(noOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
     if (init?.method === 'POST') {
       cancellations.push(JSON.parse(String(init.body)));
       jobId = '9007199254740994';
       if (cancellations.length === 1) return Response.json({ error: { message: 'stale job' } }, { status: 409 });
       return new Response(null, { status: 202 });
     }
-    return Response.json({
-      build: { job_id: jobId, state: 'running', stage: 'image', can_start: false, can_cancel: true },
-    });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: { job_id: jobId, state: 'running', stage: 'image', can_start: false, can_cancel: true },
+      });
+    return Response.json(packaged);
   }) as typeof fetch;
-  mount(
-    <EnvironmentForm
-      entity={{ ...entity, config: { type: 'cloud', packages: { npm: ['is-number@7.0.0'] } } }}
-      workspaceId="default"
-      onSaved={() => {}}
-      onCancel={() => {}}
-    />,
-  );
-  fireEvent.click(await screen.findByRole('button', { name: 'Preparing' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel', exact: true }));
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  fireEvent.click(await screen.findByRole('button', { name: 'Details' }));
+  const cancelButtons = screen.getAllByRole('button', { name: 'Cancel', exact: true });
+  fireEvent.click(cancelButtons.at(-1)!);
   expect(await screen.findByText('Could not complete the request. Try again.')).toBeTruthy();
   await waitFor(() =>
-    expect((screen.getByRole('button', { name: 'Cancel', exact: true }) as HTMLButtonElement).disabled).toBe(false),
+    expect((screen.getAllByRole('button', { name: 'Cancel', exact: true }).at(-1) as HTMLButtonElement).disabled).toBe(
+      false,
+    ),
   );
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel', exact: true }));
+  fireEvent.click(screen.getAllByRole('button', { name: 'Cancel', exact: true }).at(-1)!);
   await waitFor(() => expect(cancellations).toEqual([{ job_id: '9007199254740993' }, { job_id: '9007199254740994' }]));
   await waitFor(() => expect(screen.queryByText('Could not complete the request. Try again.')).toBeNull());
 });
 
 test('template failures show the actual error even without template logs', async () => {
+  const packaged = { ...entity, config: { type: 'cloud', packages: { npm: ['is-number'] } } };
   const message = 'MANIFEST_UNKNOWN: the previous image no longer exists';
   globalThis.fetch = mock(async (input: RequestInfo | URL) => {
-    if (String(input).includes('/logs')) return Response.json({ text: 'image build logs', complete: true });
-    return Response.json({
-      build: {
-        job_id: '42',
-        stage: 'template',
-        state: 'failed',
-        message,
-        can_start: true,
-        image_logs: true,
-        template_logs: false,
-      },
-    });
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.endsWith('/options')) return Response.json(noOptions);
+    if (url.pathname.endsWith('/work')) return Response.json({ data: [], has_more: false });
+    if (url.pathname.endsWith('/logs')) return Response.json({ text: 'image build logs', complete: true });
+    if (url.pathname.endsWith('/prebuild'))
+      return Response.json({
+        build: {
+          job_id: '42',
+          stage: 'template',
+          state: 'failed',
+          message,
+          can_start: true,
+          image_logs: true,
+          template_logs: false,
+        },
+      });
+    return Response.json(packaged);
   }) as typeof fetch;
-  mount(
-    <EnvironmentForm
-      entity={{ ...entity, config: { type: 'cloud', packages: { npm: ['is-number'] } } }}
-      workspaceId="default"
-      onSaved={() => {}}
-      onCancel={() => {}}
-    />,
-  );
-  fireEvent.click(await screen.findByRole('button', { name: 'Preparation failed' }));
-  expect((await screen.findByText(message)).tagName).toBe('PRE');
+  mount(<EnvironmentsPage />, '/workspaces/default/environments/env_form');
+  fireEvent.click(await screen.findByRole('button', { name: 'Logs' }));
+  expect((await screen.findByText(message, { selector: 'pre' })).tagName).toBe('PRE');
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('button', { name: /Build template/ }).getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(screen.getByRole('button', { name: /Build image/ }));
   expect(await screen.findByText('image build logs')).toBeTruthy();
-  expect(screen.queryByText(message)).toBeNull();
+  expect(screen.queryByText(message, { selector: 'pre' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: /Build template/ }));
-  expect(screen.getByText(message).tagName).toBe('PRE');
+  expect(screen.getByText(message, { selector: 'pre' }).tagName).toBe('PRE');
 });

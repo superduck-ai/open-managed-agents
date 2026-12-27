@@ -656,6 +656,7 @@ function environmentTemplateValues(config: Record<string, unknown>) {
   const resources = objectRecord(config.resources);
   const resourceText = (value: unknown) => (typeof value === 'number' && value > 0 ? String(value) : '');
   return {
+    runtimes: runtimeValues(config.runtimes),
     initScript: typeof config.init_script === 'string' ? config.init_script : '',
     environmentRows: Object.entries(objectRecord(config.environment)).map(([key, value]) => ({
       key,
@@ -667,6 +668,12 @@ function environmentTemplateValues(config: Record<string, unknown>) {
       disk: resourceText(resources.disk),
     },
   };
+}
+
+function runtimeValues(value: unknown) {
+  return Object.fromEntries(
+    Object.entries(objectRecord(value)).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  );
 }
 
 export function environmentTemplateBody(values: EnvironmentEditValues) {
@@ -687,6 +694,7 @@ export function environmentTemplateBody(values: EnvironmentEditValues) {
     init_script: values.initScript.trim(),
     environment,
     resources: Object.keys(resources).length ? resources : null,
+    runtimes: Object.keys(values.runtimes).length ? values.runtimes : null,
   };
 }
 

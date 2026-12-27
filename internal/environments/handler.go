@@ -31,10 +31,12 @@ const maxEnvironmentBodySize = 4 << 20
 
 type Handler struct {
 	prebuilds *Prebuilds
+	terminals *Terminals
 	cfg       config.Config
 	db        *db.DB
 	webhooks  webhookEnqueuer
 	router    chi.Router
+	errors    *httpapi.ErrorAdapter
 }
 
 type environmentResponse struct {
@@ -122,8 +124,8 @@ type workStatsResponse struct {
 
 func NewHandler(cfg config.Config, database *db.DB, logger *slog.Logger) *Handler {
 	logger = logging.LoggerOrDefault(logger)
-	h := &Handler{cfg: cfg, db: database}
-	wrap := httpapi.NewErrorAdapter(logger).Wrap
+	h := &Handler{cfg: cfg, db: database, errors: httpapi.NewErrorAdapter(logger)}
+	wrap := h.errors.Wrap
 	router := chi.NewRouter()
 	router.NotFound(wrap(h.notFound))
 	router.MethodNotAllowed(wrap(h.notFound))
@@ -134,6 +136,7 @@ func NewHandler(cfg config.Config, database *db.DB, logger *slog.Logger) *Handle
 	router.Get("/{environment_id}/prebuild/logs", wrap(h.getPrebuildLogs))
 	router.Post("/{environment_id}/prebuild", wrap(h.startPrebuild))
 	router.Post("/{environment_id}/prebuild/cancel", wrap(h.cancelPrebuild))
+	router.Post("/{environment_id}/prebuild/rebuild", wrap(h.rebuildPrebuild))
 	router.Post("/{environment_id}", wrap(h.updateRoute))
 	router.Post("/{environment_id}/archive", wrap(h.archiveRoute))
 	router.Delete("/{environment_id}", wrap(h.deleteRoute))
@@ -195,7 +198,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		return internalError("Could not generate environment ID", fmt.Errorf("generate environment ID: %w", err))
 	}
 	now := time.Now().UTC()
-	created, err := h.createEnvironment(r.Context(), db.Environment{
+	created, err := h.createEnvironmentWithBuild(r.Context(), db.Environment{
 		UUID:                uuid.NewV4().String(),
 		ExternalID:          envID,
 		OrganizationUUID:    principal.OrganizationUUID,
@@ -209,7 +212,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		Provider:            "e2b",
 		ResolvedTemplate:    h.resolvedTemplate(configRaw),
 		CreatedAt:           now,
-	})
+	}, autoPrebuildRequested(r))
 	if err != nil {
 		if errors.Is(err, db.ErrDuplicate) {
 			return environmentNameConflict(err)
@@ -307,7 +310,7 @@ func (h *Handler) update(w http.ResponseWriter, r *http.Request, environmentID s
 	if err != nil {
 		return invalidRequest(err)
 	}
-	updated, changed, err := h.updateEnvironment(r.Context(), principal.WorkspaceUUID, environmentID, *body)
+	updated, changed, err := h.updateEnvironment(r.Context(), principal.WorkspaceUUID, environmentID, *body, autoPrebuildRequested(r))
 	if err != nil {
 		var appError *apperr.Error
 		if errors.As(err, &appError) {
@@ -743,14 +746,18 @@ func platformEnvironmentConfigForResponse(raw json.RawMessage) json.RawMessage {
 		out, _ := marshalRaw(map[string]any{"type": "self_hosted"})
 		return out
 	case "", "cloud":
-		out, _ := marshalRaw(map[string]any{
+		config := map[string]any{
 			"type":        "cloud",
 			"packages":    platformPackagesForResponse(fields["packages"]),
 			"networking":  platformNetworkingForResponse(fields["networking"]),
 			"init_script": rawStringOrEmpty(fields["init_script"]),
 			"environment": platformObjectForResponse(fields["environment"]),
 			"resources":   platformResourcesForResponse(fields["resources"]),
-		})
+		}
+		if runtimes, err := normalizeRuntimes(fields["runtimes"]); err == nil && len(runtimes) > 0 {
+			config["runtimes"] = runtimes
+		}
+		out, _ := marshalRaw(config)
 		return out
 	default:
 		return raw
@@ -919,7 +926,7 @@ func normalizeConfigForUpdate(current json.RawMessage, raw json.RawMessage) (jso
 		configType = rawConfigType(current)
 	}
 	if configType == "self_hosted" {
-		return marshalRaw(map[string]any{"type": "self_hosted"})
+		return selfHostedConfig(fields)
 	}
 	if configType != "cloud" {
 		return nil, errors.New("config.type must be cloud or self_hosted")
@@ -959,7 +966,7 @@ func normalizeFullConfig(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	switch configType {
 	case "self_hosted":
-		return marshalRaw(map[string]any{"type": "self_hosted"})
+		return selfHostedConfig(fields)
 	case "cloud":
 		packages, err := normalizePackages(fields["packages"])
 		if err != nil {
@@ -977,6 +984,13 @@ func normalizeFullConfig(raw json.RawMessage) (json.RawMessage, error) {
 	default:
 		return nil, errors.New("config.type must be cloud or self_hosted")
 	}
+}
+
+func selfHostedConfig(fields map[string]json.RawMessage) (json.RawMessage, error) {
+	if runtimes, err := normalizeRuntimes(fields["runtimes"]); err != nil || len(runtimes) > 0 {
+		return nil, errSelfHostedRuntimes
+	}
+	return marshalRaw(map[string]any{"type": "self_hosted"})
 }
 
 func defaultCloudConfig() json.RawMessage {

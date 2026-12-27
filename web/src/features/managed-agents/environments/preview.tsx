@@ -22,6 +22,7 @@ import { EnvironmentHosting, EnvironmentScope } from './common';
 import { handleInternalLinkClick, managedEntityDetailHref, objectRecord } from '../utils';
 import { environmentErrorMessage, localizedRelativeTime } from '../resources/environment-model';
 import { environmentFormValues, packageManagers } from './model';
+import { formatResourceAmount } from './resources';
 import type { EnvironmentApiResponse } from '../types';
 
 export function EnvironmentPreview({
@@ -304,6 +305,7 @@ export function EnvironmentSummary({ entity }: { entity: EnvironmentApiResponse 
               none
             )}
           </section>
+          <EnvironmentBuildDetailsSummary values={values} />
         </>
       ) : null}
       <section>
@@ -322,5 +324,81 @@ export function EnvironmentSummary({ entity }: { entity: EnvironmentApiResponse 
         )}
       </section>
     </div>
+  );
+}
+
+const previewLanguageNames: Record<string, string> = {
+  java: 'Java',
+  python: 'Python',
+  node: 'Node.js',
+  go: 'Go',
+  rust: 'Rust',
+  bun: 'Bun',
+  maven: 'Maven',
+  gradle: 'Gradle',
+  pnpm: 'pnpm',
+};
+
+function EnvironmentBuildDetailsSummary({ values }: { values: ReturnType<typeof environmentFormValues> }) {
+  const { msg } = useI18n();
+  const runtimes = Object.entries(values.runtimes);
+  const resources = [
+    values.resources.cpu
+      ? `${msg('environmentTemplate.resources.cpu', 'CPU')} ${formatResourceAmount('cpu', values.resources.cpu, msg)}`
+      : '',
+    values.resources.memory
+      ? `${msg('environmentTemplate.resources.memory', 'Memory')} ${formatResourceAmount('memory', values.resources.memory, msg)}`
+      : '',
+    values.resources.disk
+      ? `${msg('environmentTemplate.resources.disk', 'Disk')} ${formatResourceAmount('disk', values.resources.disk, msg)}`
+      : '',
+  ].filter(Boolean);
+  return (
+    <>
+      {runtimes.length ? (
+        <section>
+          <h3 className="mb-3 font-medium">{msg('environmentRuntimes.title', 'Runtimes')}</h3>
+          <dl className="grid grid-cols-[120px_minmax(0,1fr)] gap-2">
+            {runtimes.map(([language, version]) => (
+              <div key={language} className="contents">
+                <dt className="text-muted-foreground">{previewLanguageNames[language] ?? language}</dt>
+                <dd>{`${previewLanguageNames[language] ?? language} ${version}`}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ) : null}
+      {values.initScript.trim() ? (
+        <section>
+          <h3 className="mb-3 font-medium">{msg('environmentTemplate.initScript.title', 'Init script')}</h3>
+          <pre className="m-0 overflow-x-auto whitespace-pre-wrap break-words rounded-lg border-[0.5px] border-border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
+            {values.initScript}
+          </pre>
+        </section>
+      ) : null}
+      {resources.length ? (
+        <section>
+          <h3 className="mb-3 font-medium">{msg('environmentTemplate.resources.title', 'Resources')}</h3>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
+            {resources.map((item) => (
+              <span key={item}>{item}</span>
+            ))}
+          </div>
+        </section>
+      ) : null}
+      {values.environmentRows.length ? (
+        <section>
+          <h3 className="mb-3 font-medium">{msg('environmentTemplate.variables.title', 'Environment variables')}</h3>
+          <dl className="grid grid-cols-2 gap-2 font-mono text-xs">
+            {values.environmentRows.map(({ key, value }) => (
+              <div key={key} className="contents">
+                <dt className="break-all text-muted-foreground">{key}</dt>
+                <dd className="break-all">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
+      ) : null}
+    </>
   );
 }

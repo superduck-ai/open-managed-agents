@@ -130,7 +130,7 @@ func readPackageSourceFile(t *testing.T, name string) []byte {
 
 func TestPrebuildScopedRegistryOptions(t *testing.T) {
 	sources := config.EnvironmentPackageConfig{NPM: config.NPMRegistryConfig{ScopedRegistries: map[string]string{"@example": "https://registry.example.com/private/"}}}
-	file := packageDockerfile("registry.example.com/base:stable", &environmentPackages{NPM: []string{"@example/demo-cli"}}, sources)
+	file := testPackageDockerfile("registry.example.com/base:stable", &environmentPackages{NPM: []string{"@example/demo-cli"}}, sources)
 	lines := strings.Split(strings.TrimSpace(file), "\n")
 	var argv []string
 	if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[len(lines)-1], "RUN ")), &argv); err != nil {

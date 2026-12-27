@@ -877,6 +877,7 @@ export type EnvironmentEditValues = {
   initScript: string;
   environmentRows: EnvironmentMetadataRow[];
   resources: EnvironmentResourceValues;
+  runtimes: Record<string, string>;
 };
 
 export type EnvironmentResourceValues = { cpu: string; memory: string; disk: string };

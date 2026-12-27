@@ -332,6 +332,18 @@ sandbox_lifecycle:
   dry_run: true
   idle_timeout: 24h
 
+# Interactive web terminal on the console environment page. Each terminal creates a
+# sandbox the same way a session does, opens bash -l, and deletes the sandbox when the
+# browser disconnects, after idle_timeout without input, or at max_duration.
+# max_duration is also the E2B sandbox timeout so a lost server still cannot leak it.
+# max_per_user is counted per OMA instance.
+environment_terminal:
+  enabled: false
+  idle_timeout: 10m
+  detach_timeout: 5m
+  max_duration: 1h
+  max_per_user: 2
+
 # External access to HTTP ports inside cloud Session sandboxes via session port URLs.
 # host_pattern uses the ingress wildcard host syntax: a leading "*" followed by "." or "-"
 # and a lowercase DNS name. "*" becomes {port}-{label} (one DNS label), e.g.
@@ -371,19 +383,30 @@ session_ports:
 environment_packages:
   npm:
     registry: ""
-    # Also BUN_CONFIG_REGISTRY for bun; yarn and pnpm read the npm userconfig.
+    # Also BUN_CONFIG_REGISTRY for bun and pnpm runtime installs; yarn and pnpm read the npm userconfig.
     scoped_registries: {}
     # Example: {"@example": "https://registry.example.internal/npm/"}
+    node_mirror_url: ""
+    # Optional Node.js release mirror for config.runtimes.node (replaces https://nodejs.org/dist/).
+    # Example: "https://packages.example.internal/node/"
+    bun_mirror_url: ""
+    # Optional Bun release mirror for config.runtimes.bun.
   pip:
     index_url: ""
     # Example: "https://packages.example.internal/pypi/simple/"
     # Also UV_DEFAULT_INDEX for uv.
+    python_mirror_url: ""
+    # Optional python-build-standalone release mirror for config.runtimes.python.
   go:
     proxy: ""
     # Example: "https://packages.example.internal/goproxy/"
+    download_mirror_url: ""
+    # Optional Go toolchain archive mirror for config.runtimes.go (replaces https://dl.google.com/go/).
   cargo:
     registries: {}
     # Example: {example: "https://packages.example.internal/cargo/index/"}
+    rust_mirror_url: ""
+    # Optional Rustup mirror for config.runtimes.rust (sets RUSTUP_DIST_SERVER and RUSTUP_UPDATE_ROOT).
   gem:
     sources: []
     # Example: ["https://packages.example.internal/rubygems/"]
@@ -391,7 +414,9 @@ environment_packages:
   maven:
     mirror_url: ""
     # Example: "https://packages.example.internal/maven-public/"
-    # Maven mirrorOf=* and the first Gradle repository.
+    # Maven mirrorOf=*, first Gradle repository, and Maven runtime tarball downloads.
+    gradle_mirror_url: ""
+    # Optional Gradle distribution archive mirror for config.runtimes.gradle.
   composer:
     repository_url: ""
     # Example: "https://packages.example.internal/composer/"
@@ -399,6 +424,7 @@ environment_packages:
     mirror_url: ""
     # Example: "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/"
     # Replaces the URIs of Ubuntu official sources in the sandbox as-is; must end with "/".
+    # Also used to install openjdk-<ver>-jdk-headless for config.runtimes.java.
     # Use the repository that matches the sandbox architecture: /ubuntu/ for amd64, /ubuntu-ports/ for arm64.
     # Upgrade every OMA instance before adding this field; older binaries reject it at startup.
 

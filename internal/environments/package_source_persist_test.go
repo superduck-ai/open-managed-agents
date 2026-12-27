@@ -73,18 +73,18 @@ func TestPackageSourcePersistScriptRewritesManagerConfigIdempotently(t *testing.
 
 func TestTemplateDockerfilePersistsSourcesBeforeInitScript(t *testing.T) {
 	spec := &environmentBuildSpec{Packages: &environmentPackages{NPM: []string{"left-pad"}}, InitScript: "make"}
-	file := templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
+	file := templateDockerfile("registry.example.com/base:1", "nonce", spec, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
 	npm := strings.Index(file, `RUN ["npm"`)
 	persist := strings.Index(file, `RUN ["sh","-c","set -eu`)
 	script := strings.Index(file, `RUN ["bash","-eo","pipefail","-c","[ ! -f /etc/profile.d/zz-oma-package-sources.sh ] || . /etc/profile.d/zz-oma-package-sources.sh\nmake"]`)
 	if npm < 0 || persist < npm || script < persist {
 		t.Fatalf("unexpected Dockerfile:\n%s", file)
 	}
-	plain := templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{})
+	plain := templateDockerfile("registry.example.com/base:1", "nonce", spec, config.EnvironmentPackageConfig{})
 	if strings.Contains(plain, `RUN ["sh","-c"`) || strings.Contains(plain, "zz-oma-package-sources") || !strings.HasSuffix(plain, `RUN ["bash","-eo","pipefail","-c","make"]`+"\n") {
 		t.Fatalf("persist step or profile added without configured sources:\n%s", plain)
 	}
-	if bare := templateDockerfile("registry.example.com/base:1", &environmentBuildSpec{Packages: spec.Packages}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}}); strings.Contains(bare, `RUN ["bash"`) {
+	if bare := templateDockerfile("registry.example.com/base:1", "nonce", &environmentBuildSpec{Packages: spec.Packages}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}}); strings.Contains(bare, `RUN ["bash"`) {
 		t.Fatalf("init script layer added without init_script:\n%s", bare)
 	}
 }
@@ -92,7 +92,7 @@ func TestTemplateDockerfilePersistsSourcesBeforeInitScript(t *testing.T) {
 func TestTemplateInitScriptLoadsPackageSourceProfile(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "zz-oma-package-sources.sh")
-	file := templateDockerfile("registry.example.com/base:1", &environmentBuildSpec{InitScript: `printf '%s' "$UV_DEFAULT_INDEX" > "$OUT"`}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
+	file := templateDockerfile("registry.example.com/base:1", "nonce", &environmentBuildSpec{InitScript: `printf '%s' "$UV_DEFAULT_INDEX" > "$OUT"`}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
 	line := file[strings.LastIndex(file, `RUN ["bash"`)+len("RUN "):]
 	var argv []string
 	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &argv); err != nil {

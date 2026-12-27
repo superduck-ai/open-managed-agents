@@ -12,8 +12,13 @@ html:has(.environment-page) {
   background-color: var(--background);
 }
 
-.environment-preview[data-slot='sheet-content'] {
+.environment-preview[data-slot='sheet-content'],
+.environment-terminal-sheet[data-slot='sheet-content'] {
   background: transparent;
+}
+
+body:has(.unified-console) .environment-terminal-sheet[data-slot='sheet-content'] {
+  width: calc(100vw - var(--console-panel-left) - var(--console-panel-gap));
 }
 
 .environment-page,
@@ -55,11 +60,13 @@ html:has(.environment-page) {
     overflow: hidden;
   }
 
-  .environment-preview [data-slot='resizable-panel']:first-child {
+  .environment-preview [data-slot='resizable-panel']:first-child,
+  .environment-terminal-sheet [data-slot='resizable-panel']:first-child {
     display: none !important;
   }
 
-  .environment-preview [data-slot='resizable-handle'] {
+  .environment-preview [data-slot='resizable-handle'],
+  .environment-terminal-sheet [data-slot='resizable-handle'] {
     display: none;
   }
 }

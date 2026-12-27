@@ -27,6 +27,7 @@ type Resolution struct {
 	Timeout             time.Duration
 	AllowInternetAccess bool
 	Network             *e2b.SandboxNetworkOpts
+	KillOnTimeout       bool
 }
 
 type Sandbox struct {
@@ -34,9 +35,12 @@ type Sandbox struct {
 }
 
 type CommandRequest struct {
-	Command string
-	Stdin   []byte
-	Timeout time.Duration
+	Command  string
+	Stdin    []byte
+	Timeout  time.Duration
+	Envs     map[string]string
+	OnStdout func([]byte)
+	OnStderr func([]byte)
 }
 
 type CommandResult struct {
@@ -138,7 +142,7 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 		AllowInternetAccess: &allowInternet,
 		Network:             resolved.Network,
 		Lifecycle: &e2b.SandboxLifecycle{
-			OnTimeout: "pause",
+			OnTimeout: timeoutAction(resolved.KillOnTimeout),
 		},
 	}
 	sandbox, err := e2b.Create(ctx, resolved.Template, opts)
@@ -146,6 +150,13 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 		return Sandbox{}, err
 	}
 	return Sandbox{ID: sandbox.SandboxID}, nil
+}
+
+func timeoutAction(kill bool) string {
+	if kill {
+		return "kill"
+	}
+	return "pause"
 }
 
 // Kill deletes by ID without Connect: paused sandboxes must not resume merely
@@ -354,7 +365,7 @@ type e2bCommandProcess struct {
 
 func startE2BCommand(commands *e2b.Commands) commandStarter {
 	return func(ctx context.Context, request CommandRequest) (commandProcess, error) {
-		opts := &e2b.CommandStartOpts{Background: true}
+		opts := &e2b.CommandStartOpts{Background: true, Envs: request.Envs}
 		if len(request.Stdin) != 0 {
 			stdinEnabled := true
 			opts.Stdin = &stdinEnabled
@@ -362,6 +373,14 @@ func startE2BCommand(commands *e2b.Commands) commandStarter {
 		if request.Timeout > 0 {
 			timeoutMs := int(request.Timeout / time.Millisecond)
 			opts.TimeoutMs = &timeoutMs
+		}
+		if request.OnStdout != nil {
+			onStdout := request.OnStdout
+			opts.OnStdout = func(data string) { onStdout([]byte(data)) }
+		}
+		if request.OnStderr != nil {
+			onStderr := request.OnStderr
+			opts.OnStderr = func(data string) { onStderr([]byte(data)) }
 		}
 		execution, err := commands.Run(ctx, request.Command, opts)
 		if err != nil {

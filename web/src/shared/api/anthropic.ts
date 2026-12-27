@@ -124,6 +124,14 @@ function requestOptions(workspaceId?: string) {
   };
 }
 
+function environmentMutationOptions(workspaceId?: string, autoPrebuild?: boolean) {
+  const headers = anthropicRequestHeaders({ workspaceId });
+  if (autoPrebuild === false) {
+    headers['x-oma-auto-prebuild'] = 'false';
+  }
+  return { headers };
+}
+
 export function toPlainPage<T>(page: PageLike<T>): AnthropicPageResponse<T> {
   const response: AnthropicPageResponse<T> = {
     data: page.data ?? [],
@@ -490,9 +498,12 @@ export const anthropicBetaApi = {
     },
   },
   environments: {
-    create<T>(params: Record<string, unknown>, workspaceId?: string) {
+    create<T>(params: Record<string, unknown>, workspaceId?: string, options?: { autoPrebuild?: boolean }) {
       return sdkCall(() =>
-        getAnthropicClient().beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
+        getAnthropicClient().beta.environments.create(
+          sdkParams(params),
+          environmentMutationOptions(workspaceId, options?.autoPrebuild),
+        ),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
@@ -503,9 +514,18 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    update<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
+    update<T>(
+      environmentId: string,
+      params: Record<string, unknown>,
+      workspaceId?: string,
+      options?: { autoPrebuild?: boolean },
+    ) {
       return sdkCall(() =>
-        getAnthropicClient().beta.environments.update(environmentId, sdkParams(params), requestOptions(workspaceId)),
+        getAnthropicClient().beta.environments.update(
+          environmentId,
+          sdkParams(params),
+          environmentMutationOptions(workspaceId, options?.autoPrebuild),
+        ),
       ) as Promise<T>;
     },
     archive<T>(environmentId: string, workspaceId?: string) {
@@ -531,6 +551,14 @@ export const anthropicBetaApi = {
       start(environmentId: string, workspaceId: string) {
         return sdkCall(() =>
           getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
+            ...requestOptions(workspaceId),
+            query: { beta: true },
+          }),
+        );
+      },
+      rebuild(environmentId: string, workspaceId: string) {
+        return sdkCall(() =>
+          getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/rebuild`, {
             ...requestOptions(workspaceId),
             query: { beta: true },
           }),

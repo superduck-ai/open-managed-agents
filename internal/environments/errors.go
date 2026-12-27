@@ -21,6 +21,17 @@ var (
 	errPrebuildLogCursorExpired    = errors.New("Build log changed; reload logs from the beginning")
 	errPrebuildMissingOutput       = errors.New("successful build is missing its output")
 	errTemplateResourceNotPositive = errors.New("resource values must be positive")
+	errSelfHostedRuntimes          = errors.New("config.runtimes is only supported for cloud environments")
+	errTerminalIdle                = errors.New("Terminal closed after being idle.")
+	errTerminalMaxDuration         = errors.New("Terminal reached its maximum duration.")
+	errTerminalOutputLimit         = errors.New("Terminal output limit reached (16 MiB). Reconnect to continue.")
+	errTerminalShutdown            = errors.New("Server is restarting. Reconnect to continue.")
+	errTerminalConnectionLost      = errors.New("terminal connection lost")
+	errTerminalDisconnected        = errors.New("terminal disconnected")
+	errTerminalReplaced            = errors.New("Terminal session was replaced by a newer session.")
+	errTerminalStopped             = errors.New("Terminal sandbox was stopped.")
+	errTerminalUnavailable         = errors.New("Terminals are only available for active cloud environments.")
+	errTerminalLimit               = errors.New("Too many open terminals. Close one and try again.")
 	// errPrebuildMissingBuildRef reports a provider that accepted the submission
 	// without returning a reference, so remote work may have started unobserved.
 	errPrebuildMissingBuildRef = errors.New("build provider accepted the submission without returning a build reference")
@@ -101,4 +112,31 @@ func environmentHeartbeatPreconditionFailed(cause error) error {
 
 func invalidEnvironmentListStatus() error {
 	return apperr.New(apperr.InvalidArgument, "status must be all, active or archived", nil)
+}
+
+func terminalDisabled() error {
+	return apperr.New(apperr.NotFound, "Not found", nil)
+}
+
+func terminalOriginRejected() error {
+	return apperr.New(apperr.PermissionDenied, "Terminal connections must come from the console", nil)
+}
+
+func terminalEnvironmentError(id string, err error) error {
+	if errors.Is(err, db.ErrNotFound) {
+		return environmentNotFound(id, err)
+	}
+	return internalError("Could not open terminal", err)
+}
+
+func terminalSessionModeInvalid() error {
+	return apperr.New(apperr.InvalidArgument, "mode must be live or template", nil)
+}
+
+func terminalSessionUnavailable() error {
+	return apperr.New(apperr.Conflict, errTerminalUnavailable.Error(), nil)
+}
+
+func terminalSessionNotFound() error {
+	return apperr.New(apperr.NotFound, "Terminal session expired or not found", nil)
 }

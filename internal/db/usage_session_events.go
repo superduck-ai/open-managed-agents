@@ -91,10 +91,10 @@ func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
 	return record, nil
 }
 
-func modelRequestDollars(raw []byte) *big.Rat {
+func modelRequestDollars(raw []byte) (*big.Rat, bool) {
 	var payload sessionUsageEvent
 	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
-		return new(big.Rat)
+		return new(big.Rat), true
 	}
 	usage := payload.Usage
 	if usage == nil {
@@ -102,22 +102,30 @@ func modelRequestDollars(raw []byte) *big.Rat {
 	}
 	if payload.Billing != nil && payload.Billing.Currency == "USD" && strings.Contains(payload.Billing.ListCost, ".") {
 		if dollars, ok := new(big.Rat).SetString(payload.Billing.ListCost); ok && dollars.Sign() >= 0 {
-			return dollars
+			return dollars, true
 		}
 	}
 	if payload.PriceSnapshot != nil && usage != nil {
 		if dollars, ok := payload.PriceSnapshot.BudgetDollars(usage.Tokens()); ok {
-			return dollars
+			return dollars, true
 		}
 	}
 	if payload.Billing == nil || payload.Billing.Currency != "USD" || strings.Contains(payload.Billing.ListCost, ".") {
-		return new(big.Rat)
+		return new(big.Rat), !billableTokens(usage)
 	}
 	cents, err := strconv.ParseInt(payload.Billing.ListCost, 10, 64)
 	if err != nil || cents <= 0 {
-		return new(big.Rat)
+		return new(big.Rat), true
 	}
-	return new(big.Rat).SetFrac64(cents, 100)
+	return new(big.Rat).SetFrac64(cents, 100), true
+}
+
+func billableTokens(usage *billing.Usage) bool {
+	if usage == nil {
+		return false
+	}
+	tokens := usage.Tokens()
+	return tokens.InputTokens > 0 || tokens.OutputTokens > 0 || tokens.CacheReadInputTokens > 0 || tokens.CacheCreationInputTokens > 0
 }
 
 func ApplyUsage(record *UsageRecord, usage billing.Usage) {

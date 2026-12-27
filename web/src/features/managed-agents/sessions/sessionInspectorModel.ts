@@ -6,7 +6,13 @@ import {
   type SessionThreadAgentSnapshot,
   type ToolCallEntry,
 } from '../types';
-import { objectRecord, optionalNumericValueFromKeys, sessionListCost, stringValueFromKeys } from '../utils';
+import {
+  objectRecord,
+  optionalNumericValueFromKeys,
+  sessionListCost,
+  sessionModelUnpriced,
+  stringValueFromKeys,
+} from '../utils';
 import { extractSessionEventUsage, sessionEventEntrySourceIds, sessionEventThreadId } from './sessionDetailModel';
 import {
   buildSessionEventEntries,
@@ -91,6 +97,7 @@ export type InspectorCostPoint = {
   currency: string;
   eventId: string;
   stepCents: number;
+  unpriced: boolean;
   usage: SessionUsage;
 };
 
@@ -382,6 +389,7 @@ export function buildInspectorCostPoints(events: QuickstartSessionEvent[]) {
       currency: listCost.currency,
       eventId: sessionEventKey(event),
       stepCents: cents - previousCents,
+      unpriced: sessionModelUnpriced(usageRecord),
       usage: parseSessionUsage(usageRecord),
     });
   });
@@ -389,6 +397,15 @@ export function buildInspectorCostPoints(events: QuickstartSessionEvent[]) {
 }
 
 export const inspectorSessionListCost = sessionListCost;
+
+export function inspectorCostUnpriced(
+  points: InspectorCostPoint[],
+  sessionUsage: unknown,
+  listCost: { amount: number } | null,
+) {
+  if (listCost?.amount) return false;
+  return points.at(-1)?.unpriced || sessionModelUnpriced(sessionUsage);
+}
 
 function inspectorMoneyInCents(value: unknown) {
   const money = objectRecord(value);

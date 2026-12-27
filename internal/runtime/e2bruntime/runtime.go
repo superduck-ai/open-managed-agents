@@ -93,13 +93,14 @@ func (p *E2BProvider) Resolve(env db.Environment, work *db.EnvironmentWork) (Res
 	}
 	resolved := Resolution{
 		Template:            template,
-		Metadata:            map[string]string{"environment_id": env.ExternalID, "workspace_id": env.WorkspaceUUID},
+		Metadata:            map[string]string{"environment_id": env.ExternalID, "workspace_id": env.WorkspaceUUID, "organization_uuid": env.OrganizationUUID},
 		Envs:                map[string]string{"ANTHROPIC_ENVIRONMENT_ID": env.ExternalID},
 		Timeout:             p.cfg.SandboxTimeout,
 		AllowInternetAccess: true,
 	}
 	if work != nil {
 		resolved.Metadata["work_id"] = work.ExternalID
+		resolved.Metadata["session_uuid"] = work.SessionUUID
 		resolved.Envs["ANTHROPIC_WORK_ID"] = work.ExternalID
 	}
 

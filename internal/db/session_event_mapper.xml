@@ -163,21 +163,20 @@
         AND e.event_type = 'session.usage'
         AND e.deleted_at IS NULL
         AND e.processed_at &lt; #{params.EndingBefore}
-        <if test="params.WorkspaceExternalID != ''">
-            AND w.external_id = #{params.WorkspaceExternalID}
+        <if test="params.WorkspaceUUID != ''">
+            AND e.workspace_uuid = #{params.WorkspaceUUID}
         </if>
         AND (
             e.processed_at &gt;= #{params.StartingAt}
             OR e.id IN (
                 SELECT DISTINCT ON (baseline.session_uuid) baseline.id
                 FROM session_events baseline
-                JOIN workspaces baseline_workspace ON baseline_workspace.uuid = baseline.workspace_uuid
                 WHERE baseline.organization_uuid = #{params.OrganizationUUID}
                 AND baseline.event_type = 'session.usage'
                 AND baseline.deleted_at IS NULL
                 AND baseline.processed_at &lt; #{params.StartingAt}
-                <if test="params.WorkspaceExternalID != ''">
-                    AND baseline_workspace.external_id = #{params.WorkspaceExternalID}
+                <if test="params.WorkspaceUUID != ''">
+                    AND baseline.workspace_uuid = #{params.WorkspaceUUID}
                 </if>
                 ORDER BY baseline.session_uuid, baseline.processed_at DESC, baseline.id DESC
             )

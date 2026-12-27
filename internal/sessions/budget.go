@@ -114,6 +114,9 @@ func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json
 	if totals.RuntimeCostUSD != "" {
 		payload["runtime_cost_usd"] = totals.RuntimeCostUSD
 	}
+	if totals.UnpricedModelRequests > 0 {
+		payload["unpriced_model_requests"] = totals.UnpricedModelRequests
+	}
 	if len(budget) > 0 && string(budget) != "null" {
 		payload["budget"] = json.RawMessage(budget)
 	} else {

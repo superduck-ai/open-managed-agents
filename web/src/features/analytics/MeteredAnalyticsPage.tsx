@@ -3,6 +3,7 @@ import { Alert, AlertDescription } from '@/shared/ui/alert';
 import { Card, CardContent, CardHeader, CardTitle } from '@/shared/ui/card';
 import { AnalyticsPageRoot, FilterBar, FilterControl } from './analytics-chrome';
 import { RuntimeCostChart } from './RuntimeCostChart';
+import { SandboxCostSection } from './SandboxCostSection';
 import {
   apiErrorStatus,
   isRuntimeCostReport,
@@ -138,7 +139,19 @@ function MeteredAnalyticsBody({
           cost={cost}
           runtimeValue={cost ? runtimeCardValue(runtimeReport, locale, msg) : undefined}
           runtimeDollars={runtimeAmount(runtimeReport)}
-          afterSummary={<RuntimeCostChartCard report={runtimeReport} />}
+          afterSummary={
+            <>
+              <RuntimeCostChartCard report={runtimeReport} />
+              {cost && orgUuid ? (
+                <SandboxCostSection
+                  orgUuid={orgUuid}
+                  workspaceId={workspaceId || 'all-workspaces'}
+                  startingOn={bounds.start.slice(0, 10)}
+                  endingBefore={bounds.end.slice(0, 10)}
+                />
+              ) : null}
+            </>
+          }
         />
       ) : null}
     </>

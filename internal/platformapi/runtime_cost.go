@@ -1,34 +1,35 @@
 package platformapi
 
 import (
+	"context"
 	"errors"
+	"math/big"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
+
+type runtimeCostStore interface {
+	costWorkspaceStore
+	RuntimeUSDPerHour() *big.Rat
+	RuntimeCost(ctx context.Context, query db.RuntimeCostQuery) (db.RuntimeCost, error)
+}
 
 func RegisterOrganizationRuntimeCostRoutes(r chi.Router, database *db.DB) {
 	r.Get("/runtime_cost", handleRuntimeCost(database))
 }
 
-func handleRuntimeCost(database *db.DB) http.HandlerFunc {
+func handleRuntimeCost(database runtimeCostStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, ok := visibleOrgUUID(w, r)
+		scope, ok := resolveCostReportScope(w, r, database)
 		if !ok {
 			return
 		}
-		if r.URL.Query().Get("workspace_id") == "" {
-			principal, allowed := auth.PrincipalFromContext(r.Context())
-			if !allowed || !principal.WorkspaceAccess.ManageOrganization() {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "organization administrator required"})
-				return
-			}
-		}
-		query, err := runtimeCostQuery(r, orgUUID)
+		query, err := runtimeCostQuery(r, scope)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid runtime cost query"})
 			return
@@ -59,25 +60,33 @@ func handleRuntimeCost(database *db.DB) http.HandlerFunc {
 	}
 }
 
-func runtimeCostQuery(r *http.Request, organizationUUID string) (db.RuntimeCostQuery, error) {
+func runtimeCostQuery(r *http.Request, scope costReportScope) (db.RuntimeCostQuery, error) {
 	values := r.URL.Query()
-	starting, err := time.Parse("2006-01-02", values.Get("starting_on"))
-	if err != nil {
-		return db.RuntimeCostQuery{}, err
-	}
-	ending, err := time.Parse("2006-01-02", values.Get("ending_before"))
+	starting, ending, err := costReportDates(values)
 	if err != nil {
 		return db.RuntimeCostQuery{}, err
 	}
 	return db.RuntimeCostQuery{
-		OrganizationUUID:    organizationUUID,
-		WorkspaceExternalID: values.Get("workspace_id"),
-		Model:               values.Get("model"),
-		ServiceAccountID:    values.Get("service_account_id"),
-		GroupBy:             values.Get("group_by"),
-		StartingAt:          starting.UTC(),
-		EndingBefore:        ending.UTC(),
+		OrganizationUUID: scope.organizationUUID,
+		WorkspaceUUID:    scope.workspaceUUID,
+		Model:            values.Get("model"),
+		ServiceAccountID: values.Get("service_account_id"),
+		GroupBy:          values.Get("group_by"),
+		StartingAt:       starting,
+		EndingBefore:     ending,
 	}, nil
+}
+
+func costReportDates(values url.Values) (time.Time, time.Time, error) {
+	starting, err := time.Parse("2006-01-02", values.Get("starting_on"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	ending, err := time.Parse("2006-01-02", values.Get("ending_before"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return starting.UTC(), ending.UTC(), nil
 }
 
 func runtimeCostResponse(result db.RuntimeCost) map[string]any {

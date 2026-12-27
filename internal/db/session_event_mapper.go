@@ -43,10 +43,10 @@ type sessionEventWriteParams struct {
 }
 
 type runtimeUsageQuery struct {
-	OrganizationUUID    string
-	WorkspaceExternalID string
-	StartingAt          time.Time
-	EndingBefore        time.Time
+	OrganizationUUID string
+	WorkspaceUUID    string
+	StartingAt       time.Time
+	EndingBefore     time.Time
 }
 
 type adminUsageQuery struct {

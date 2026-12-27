@@ -12,18 +12,18 @@ const (
 	RuntimeCostGroupModel          = "model"
 	RuntimeCostGroupWorkspace      = "workspace"
 	RuntimeCostGroupServiceAccount = "service_account"
-	runtimeCostMaxDays             = 31
+	costReportMaxDays              = 31
 )
 
 type RuntimeCostQuery struct {
-	OrganizationUUID    string
-	WorkspaceExternalID string
-	Model               string
-	ServiceAccountID    string
-	GroupBy             string
-	StartingAt          time.Time
-	EndingBefore        time.Time
-	USDPerHour          *big.Rat
+	OrganizationUUID string
+	WorkspaceUUID    string
+	Model            string
+	ServiceAccountID string
+	GroupBy          string
+	StartingAt       time.Time
+	EndingBefore     time.Time
+	USDPerHour       *big.Rat
 }
 
 type RuntimeCostGroup struct {
@@ -57,10 +57,10 @@ func (d *DB) RuntimeCost(ctx context.Context, query RuntimeCostQuery) (RuntimeCo
 		return RuntimeCost{}, err
 	}
 	points, err := NewSessionEventMapper(d.mapperDB).ListRuntimeUsagePoints(ctx, runtimeUsageQuery{
-		OrganizationUUID:    query.OrganizationUUID,
-		WorkspaceExternalID: query.WorkspaceExternalID,
-		StartingAt:          query.StartingAt,
-		EndingBefore:        query.EndingBefore,
+		OrganizationUUID: query.OrganizationUUID,
+		WorkspaceUUID:    query.WorkspaceUUID,
+		StartingAt:       query.StartingAt,
+		EndingBefore:     query.EndingBefore,
 	})
 	if err != nil {
 		return RuntimeCost{}, err
@@ -69,10 +69,7 @@ func (d *DB) RuntimeCost(ctx context.Context, query RuntimeCostQuery) (RuntimeCo
 }
 
 func validateRuntimeCostQuery(query RuntimeCostQuery) error {
-	if query.OrganizationUUID == "" || query.StartingAt.IsZero() || !query.EndingBefore.After(query.StartingAt) {
-		return ErrInvalidState
-	}
-	if query.EndingBefore.Sub(query.StartingAt) > runtimeCostMaxDays*24*time.Hour {
+	if query.OrganizationUUID == "" || !validCostPeriod(query.StartingAt, query.EndingBefore) {
 		return ErrInvalidState
 	}
 	if query.USDPerHour == nil || query.USDPerHour.Sign() <= 0 {
@@ -84,6 +81,10 @@ func validateRuntimeCostQuery(query RuntimeCostQuery) error {
 	default:
 		return ErrInvalidState
 	}
+}
+
+func validCostPeriod(start, end time.Time) bool {
+	return !start.IsZero() && end.After(start) && end.Sub(start) <= costReportMaxDays*24*time.Hour
 }
 
 func aggregateRuntimeUsage(points []runtimeUsagePointRow, query RuntimeCostQuery) RuntimeCost {

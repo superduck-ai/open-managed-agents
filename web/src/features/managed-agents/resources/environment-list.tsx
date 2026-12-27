@@ -7,7 +7,8 @@ import {
   type ManagedEntitySection,
   type SessionApiResponse,
 } from '../types';
-import { objectRecord, optionalNumericValueFromKeys, sessionListCost } from '../utils';
+import { objectRecord, optionalNumericValueFromKeys, sessionListCost, sessionModelUnpriced } from '../utils';
+import { UnpricedCost } from '../components/UnpricedCost';
 import { cellsForEntity, entityDisplayName, statusPillTone } from './model';
 import { DeploymentTriggerCell } from './deployment-list';
 import { localizedRelativeTime } from './environment-model';
@@ -32,7 +33,9 @@ export function useManagedEntityCells(
       ) : (
         '—'
       ),
-      Cost: cost ? (
+      Cost: sessionModelUnpriced(session.usage) ? (
+        <UnpricedCost />
+      ) : cost ? (
         <span className="font-mono tabular-nums">
           {formatters.currency(cost.amount, cost.currency, {
             minimumFractionDigits: 6,

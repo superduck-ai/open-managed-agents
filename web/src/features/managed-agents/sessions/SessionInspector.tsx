@@ -51,6 +51,7 @@ import {
   managedEntityDetailHref,
   objectRecord,
 } from '../utils';
+import { UnpricedCost } from '../components/UnpricedCost';
 import {
   formatCompactTokenCount,
   formatSessionDuration,
@@ -60,6 +61,7 @@ import {
 } from './sessionDetailModel';
 import {
   buildInspectorCostPoints,
+  inspectorCostUnpriced,
   buildInspectorEventRows,
   buildInspectorEventListItems,
   buildInspectorThreadRows,
@@ -83,6 +85,8 @@ import {
 import { EventDetailPanel } from './SessionTracePanel';
 import { areSessionFileResourcesValid, SessionFileResourcesField } from './SessionFileResourcesField';
 import { SessionGitResources } from './SessionGitResources';
+import { SessionSandboxCostRow } from './SessionSandboxCostRow';
+import { sessionSandboxCost } from './sessionSandboxCost';
 import { useSessionFileMetadata, type SessionFileSummary } from './sessionFiles';
 import { useSessionFileDownload } from './useSessionFileDownload';
 import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './sessionTraceModel';
@@ -437,11 +441,13 @@ function SessionOverviewPanel({
         firstEventAt={events[0] ? sessionEventProcessedTimestamp(events[0]) || sessionEventTimestamp(events[0]) : 0}
         hoveredEventId={hoveredEventId}
         listCost={listCost}
+        unpriced={inspectorCostUnpriced(costPoints, session.usage, listCost)}
         points={costPoints}
         selectedEventId={selectedCostEventId}
         onHoverEvent={onHoverEvent}
         onSelectEntry={onSelectEntry}
       />
+      <SessionSandboxCostRow cost={sessionSandboxCost(session.usage)} />
     </div>
   );
 }
@@ -455,11 +461,13 @@ function SessionCostSection({
   onSelectEntry,
   points,
   selectedEventId,
+  unpriced,
 }: {
   usage?: SessionUsage;
   firstEventAt: number;
   hoveredEventId: string | null;
   listCost: { amount: number; currency: string } | null;
+  unpriced: boolean;
   onHoverEvent: (eventId: string | null) => void;
   onSelectEntry: (entryId: string | null) => void;
   points: InspectorCostPoint[];
@@ -476,7 +484,7 @@ function SessionCostSection({
       <div className="flex items-center justify-between gap-4 font-medium">
         <span>{msg('managedAgents.sessions.inspector.cost', 'Cost')}</span>
         <span className="font-mono tabular-nums">
-          {listCost ? formatters.currency(listCost.amount, listCost.currency) : '—'}
+          {unpriced ? <UnpricedCost /> : listCost ? formatters.currency(listCost.amount, listCost.currency) : '—'}
         </span>
       </div>
       <SessionCostChart

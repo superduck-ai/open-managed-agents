@@ -5,7 +5,6 @@ export class ConfigurationError extends Error {}
 export const BRAIN_WORKER_LEASE_MS = 20_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 6_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5_000;
-const DEFAULT_MAX_ACTIVE_SESSIONS = 24;
 
 export function readCcrHeartbeatOptions(
   env: Record<string, string | undefined> = process.env,
@@ -44,7 +43,7 @@ export function readMaxActiveSessions(
   env: Record<string, string | undefined> = process.env,
 ): number {
   const raw = env.OMA_BRAIN_MAX_ACTIVE_SESSIONS;
-  if (raw === undefined) return Math.min(maxSessions, DEFAULT_MAX_ACTIVE_SESSIONS);
+  if (raw === undefined) return maxSessions;
   const value = raw.trim() ? Number(raw) : Number.NaN;
   if (!Number.isSafeInteger(value) || value < 1)
     throw new ConfigurationError("OMA_BRAIN_MAX_ACTIVE_SESSIONS must be a positive integer");

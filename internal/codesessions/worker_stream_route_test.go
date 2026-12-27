@@ -55,6 +55,10 @@ func (s *recordingWorkerStreamSink) ProcessCodeSessionInputs(context.Context, db
 	return nil
 }
 
+func (s *recordingWorkerStreamSink) PublishBrainClaimFailure(context.Context, db.CodeSessionClaim, []json.RawMessage) error {
+	return nil
+}
+
 func (s *recordingWorkerStreamSink) PublishCodeSessionEvents(context.Context, db.CodeSession, []json.RawMessage) error {
 	return nil
 }

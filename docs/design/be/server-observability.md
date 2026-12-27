@@ -1180,7 +1180,7 @@ OTEL_EXPORTER_OTLP_LOGS_HEADERS=Authorization=Basic%20<base64>,stream-name=oma_s
   blocked、inbound_ended、admission_failed、aborted、idle、shutdown）、`oma_session_task_failed`（含
   `failure_reason` 与 `error_stack` 代码位置）、`oma_brain_ready`、`oma_brain_shutdown_started/failed`、
   `oma_brain_startup_failed`；`ccrv2_lease_lost`、`ccrv2_heartbeat_failed/recovered` 同步导出。
-- 指标：`oma.brain.sessions.active`、`oma.brain.sessions.capacity`（就绪时加 `OMA_BRAIN_MAX_SESSIONS`、退出时减回），
+- 指标：`oma.brain.sessions.active`、`oma.brain.sessions.capacity`（就绪时加上有效上限 `min(OMA_BRAIN_MAX_SESSIONS, OMA_BRAIN_MAX_ACTIVE_SESSIONS)`，退出时减回同一数值，未设置活跃上限时使用 `OMA_BRAIN_MAX_SESSIONS`），
   不含会话标识。准入、领取/释放失败、会话任务停止、租约丢失与 worker 请求失败只记日志
   （`oma_task_admitted`/`oma_task_admission_failed`、`oma_task_claim_failed`/`oma_task_release_failed`、
   `oma_session_retired`/`oma_session_task_failed`、`ccrv2_lease_lost`、`cli_worker_request_failed`/`cli_worker_request_error`），

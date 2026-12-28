@@ -1,5 +1,5 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button } from '../../../shared/ui/button';
@@ -14,7 +14,8 @@ import {
 import { Input } from '../../../shared/ui/input';
 import { Label } from '../../../shared/ui/label';
 import { AgentSelectField } from '../agents/AgentSelectField';
-import { LockedAgentReferenceField, ManagedSelectField } from '../components/common';
+import { LockedAgentReferenceField } from '../components/common';
+import { EnvironmentSelectField } from '../environments/EnvironmentSelectField';
 import { BudgetField } from '../resources/budget-field';
 import { entityBudgetUsdInput } from '../resources/budget';
 import { budgetErrorMessage } from '../resources/budget-errors';
@@ -54,11 +55,6 @@ export function SessionCreateDialog({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  useEffect(() => {
-    const firstEnvironmentId = references.environments[0]?.id;
-    if (firstEnvironmentId)
-      setValues((current) => (current.environmentId ? current : { ...current, environmentId: firstEnvironmentId }));
-  }, [references.environments]);
   const patch = (changes: Partial<ManagedEntityFormValues>) => setValues((current) => ({ ...current, ...changes }));
   const titleTooLong = values.name !== values.originalSessionTitle && Array.from(values.name.trim()).length > 500;
   const canSubmit =
@@ -161,17 +157,14 @@ export function SessionCreateDialog({
                       onChange={(agentId) => patch({ agentId })}
                     />
                   )}
-                  <ManagedSelectField
+                  <EnvironmentSelectField
+                    workspaceId={workspaceId}
                     label={msg('managedAgents.environments.kindTitle', 'Environment')}
                     manageHref={`/workspaces/${encodeURIComponent(workspaceId)}/environments`}
                     manageLabel={msg('managedAgents.environments.manage', 'Manage environments')}
                     value={values.environmentId}
-                    options={references.environments}
-                    placeholder={
-                      references.loading
-                        ? msg('managedAgents.environments.loading', 'Loading environments...')
-                        : msg('managedAgents.quickstart.selectEnvironment', 'Select an environment')
-                    }
+                    defaultFirst
+                    placeholder={msg('managedAgents.quickstart.selectEnvironment', 'Select an environment')}
                     onChange={(environmentId) => patch({ environmentId })}
                   />
                 </>

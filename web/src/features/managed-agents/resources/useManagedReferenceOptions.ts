@@ -1,22 +1,16 @@
 import { useQuery } from '@tanstack/react-query';
 import { listManagedEntities, listMemoryStoreOptions } from '../api';
-import type { EntityOption, EnvironmentApiResponse, MemoryStoreApiResponse, VaultApiResponse } from '../types';
+import type { EntityOption, MemoryStoreApiResponse, VaultApiResponse } from '../types';
 import { errorMessage } from '../utils';
 
 const emptyOptions: EntityOption[] = [];
 
 async function loadManagedReferenceOptions(workspaceId: string) {
-  const [environmentPage, vaultPage, memoryStorePage] = await Promise.all([
-    listManagedEntities('environments', workspaceId),
+  const [vaultPage, memoryStorePage] = await Promise.all([
     listManagedEntities('credential-vaults', workspaceId),
     listMemoryStoreOptions(workspaceId),
   ]);
   return {
-    environments: ((environmentPage.data ?? []) as EnvironmentApiResponse[]).map((environment) => ({
-      id: environment.id,
-      label: environment.name || environment.id,
-      secondary: environment.id,
-    })),
     vaults: ((vaultPage.data ?? []) as VaultApiResponse[]).map((vault) => ({
       id: vault.id,
       label: vault.display_name || vault.id,
@@ -40,7 +34,6 @@ export function useManagedReferenceOptions(workspaceId: string, enabled = true) 
     refetchOnWindowFocus: 'always',
   });
   return {
-    environments: query.data?.environments ?? emptyOptions,
     vaults: query.data?.vaults ?? emptyOptions,
     memoryStores: query.data?.memoryStores ?? emptyOptions,
     loading: enabled && query.isPending,

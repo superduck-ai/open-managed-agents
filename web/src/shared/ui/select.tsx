@@ -17,6 +17,13 @@ import { Popover, PopoverContent, PopoverTrigger } from './popover';
 
 type SelectOpenChangeDetails = Parameters<NonNullable<React.ComponentProps<typeof Popover>['onOpenChange']>>[1];
 
+function selectFilter(_value: string, search: string, keywords?: string[]) {
+  const tokens = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return 1;
+  const haystack = (keywords ?? []).join(' ').toLowerCase();
+  return tokens.every((token) => haystack.includes(token)) ? 1 : 0;
+}
+
 const SelectContext = React.createContext<{
   value: string | null;
   disabled: boolean;
@@ -155,7 +162,11 @@ function SelectContent({
       {...props}
     >
       {customContent ?? (
-        <Command label={searchLabel} defaultValue={value === null ? undefined : JSON.stringify(value)}>
+        <Command
+          label={searchLabel}
+          filter={selectFilter}
+          defaultValue={value === null ? undefined : JSON.stringify(value)}
+        >
           <CommandInput autoFocus placeholder={searchLabel} />
           <CommandList className="max-h-72 p-1 [&_[cmdk-group]]:p-0">
             <CommandEmpty>{emptyLabel ?? msg('select.empty', 'No matching options.')}</CommandEmpty>
@@ -196,11 +207,12 @@ function SelectItem({
   label?: string;
 }) {
   const context = useSelect();
+  const keywords = [label ?? '', optionText(children)].filter((keyword) => keyword.trim().length > 0);
   return (
     <CommandItem
       data-slot="select-item"
       value={JSON.stringify(value)}
-      keywords={[value, label ?? optionText(children)]}
+      keywords={keywords}
       className={cn('w-full min-w-0', className)}
       onSelect={() => context.select(value)}
       {...props}

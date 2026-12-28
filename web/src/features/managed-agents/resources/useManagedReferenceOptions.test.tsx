@@ -23,7 +23,7 @@ afterEach(() => {
 function mountReferences() {
   resetTestDom('https://oma.duck.ai/');
   setConsoleRequestContext({ workspaceId: 'workspace_test', organizationUuid: 'org_test' });
-  let environments: { id: string; name: string }[] = [];
+  let vaults: { id: string; display_name: string; created_at: string }[] = [];
   let failNext = false;
   globalThis.fetch = (async (input) => {
     if (failNext) {
@@ -31,7 +31,7 @@ function mountReferences() {
       return new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } });
     }
     const url = input instanceof Request ? input.url : String(input);
-    return Response.json({ data: url.includes('/environments') ? environments : [], has_more: false, next_page: null });
+    return Response.json({ data: url.includes('/vaults') ? vaults : [], has_more: false, next_page: null });
   }) as typeof fetch;
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 15_000, refetchOnWindowFocus: false } },
@@ -42,8 +42,8 @@ function mountReferences() {
   );
   return {
     mount: () => renderHook(() => useManagedReferenceOptions('workspace_test'), { wrapper }),
-    createEnvironment: () => {
-      environments = [{ id: 'env_created', name: 'New environment' }];
+    createVault: () => {
+      vaults = [{ id: 'vault_created', display_name: 'New vault', created_at: '2026-08-24T00:00:00Z' }];
     },
     failNextFetch: () => {
       failNext = true;
@@ -51,41 +51,41 @@ function mountReferences() {
   };
 }
 
-const createdEnvironmentOption = { id: 'env_created', label: 'New environment', secondary: 'env_created' };
+const createdVaultOption = { id: 'vault_created', label: 'New vault', createdAt: '2026-08-24T00:00:00Z' };
 
-test('refreshes environment options after creating an environment in another tab', async () => {
-  const { mount, createEnvironment } = mountReferences();
+test('refreshes vault options after creating a vault in another tab', async () => {
+  const { mount, createVault } = mountReferences();
   const hook = mount();
   await waitFor(() => expect(hook.result.current.loading).toBe(false));
-  expect(hook.result.current.environments).toEqual([]);
+  expect(hook.result.current.vaults).toEqual([]);
   act(() => focusManager.setFocused(false));
-  createEnvironment();
+  createVault();
   await act(async () => focusManager.setFocused(true));
-  await waitFor(() => expect(hook.result.current.environments).toEqual([createdEnvironmentOption]));
+  await waitFor(() => expect(hook.result.current.vaults).toEqual([createdVaultOption]));
 });
 
 test('refreshes options when reopening the dialog while the previous cache is still fresh', async () => {
-  const { mount, createEnvironment } = mountReferences();
+  const { mount, createVault } = mountReferences();
   const initial = mount();
   await waitFor(() => expect(initial.result.current.loading).toBe(false));
-  expect(initial.result.current.environments).toEqual([]);
+  expect(initial.result.current.vaults).toEqual([]);
   initial.unmount();
-  createEnvironment();
+  createVault();
   const reopened = mount();
-  await waitFor(() => expect(reopened.result.current.environments).toEqual([createdEnvironmentOption]));
+  await waitFor(() => expect(reopened.result.current.vaults).toEqual([createdVaultOption]));
 });
 
 test('keeps cached options usable when a background refresh fails', async () => {
-  const { mount, createEnvironment, failNextFetch } = mountReferences();
-  createEnvironment();
+  const { mount, createVault, failNextFetch } = mountReferences();
+  createVault();
   const hook = mount();
-  await waitFor(() => expect(hook.result.current.environments).toEqual([createdEnvironmentOption]));
+  await waitFor(() => expect(hook.result.current.vaults).toEqual([createdVaultOption]));
   expect(hook.result.current.error).toBeNull();
   act(() => focusManager.setFocused(false));
   failNextFetch();
   await act(async () => focusManager.setFocused(true));
   await waitFor(() => expect(hook.result.current.error).toBeNull());
-  expect(hook.result.current.environments).toEqual([createdEnvironmentOption]);
+  expect(hook.result.current.vaults).toEqual([createdVaultOption]);
 });
 
 test('surfaces an error when the first load fails with no cached options', async () => {
@@ -93,5 +93,5 @@ test('surfaces an error when the first load fails with no cached options', async
   failNextFetch();
   const hook = mount();
   await waitFor(() => expect(hook.result.current.error).toBeTruthy());
-  expect(hook.result.current.environments).toEqual([]);
+  expect(hook.result.current.vaults).toEqual([]);
 });

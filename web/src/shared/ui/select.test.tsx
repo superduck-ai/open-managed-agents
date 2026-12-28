@@ -106,3 +106,32 @@ test('keeps equal option names distinct and returns the original value', async (
   fireEvent.click(matches[1]!);
   expect(selected).toBe('second');
 });
+
+test('matches visible labels deterministically without hidden IDs or order drift', async () => {
+  render(
+    <I18nProvider initialLocale="en">
+      <Select value="alpha">
+        <SelectTrigger aria-label="Hidden ids">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="env_hidden_alpha">Alpha option</SelectItem>
+          <SelectItem value="env_hidden_beta">Beta option</SelectItem>
+          <SelectItem value="env_hidden_gamma">Gamma option</SelectItem>
+        </SelectContent>
+      </Select>
+    </I18nProvider>,
+  );
+  fireEvent.click(screen.getByRole('combobox', { name: 'Hidden ids' }));
+  const search = screen.getByPlaceholderText('Search options...');
+  const optionLabels = () => screen.queryAllByRole('option').map((option) => option.textContent);
+  expect(optionLabels()).toEqual(['Alpha option', 'Beta option', 'Gamma option']);
+  fireEvent.change(search, { target: { value: 'hidden_alpha' } });
+  expect(await screen.findByText('No matching options.')).toBeTruthy();
+  fireEvent.change(search, { target: { value: 'beta' } });
+  expect(optionLabels()).toEqual(['Beta option']);
+  fireEvent.change(search, { target: { value: '' } });
+  expect(optionLabels()).toEqual(['Alpha option', 'Beta option', 'Gamma option']);
+  fireEvent.change(search, { target: { value: 'option gam' } });
+  expect(optionLabels()).toEqual(['Gamma option']);
+});

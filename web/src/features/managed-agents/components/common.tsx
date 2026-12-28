@@ -378,10 +378,7 @@ export function DeploymentSelectField({
 }) {
   const id = `deployment-select-${useId()}`;
   const selected = options.find((option) => option.id === value);
-  const items = [
-    { value: '', label: placeholder },
-    ...options.map((option) => ({ value: option.id, label: option.label })),
-  ];
+  const items = options.map((option) => ({ value: option.id, label: option.label }));
   return (
     <div>
       <DeploymentFieldHeader
@@ -392,25 +389,18 @@ export function DeploymentSelectField({
         manageLabel={manageLabel}
       />
       <Select<string>
-        value={value}
+        value={value || null}
         items={items}
         onValueChange={(nextValue) => {
-          if (nextValue !== null) {
-            onChange(nextValue);
-          }
+          onChange(nextValue ?? '');
         }}
       >
         <SelectTrigger id={id} className="h-10 w-full min-w-0">
-          <SelectValue className={value ? 'text-foreground' : 'text-muted-foreground'}>
+          <SelectValue className={value ? 'text-foreground' : 'text-muted-foreground'} placeholder={placeholder}>
             {selected?.label ?? placeholder}
           </SelectValue>
         </SelectTrigger>
         <SelectContent alignItemWithTrigger={false}>
-          {placeholder ? (
-            <SelectItem value="" label={placeholder}>
-              {placeholder}
-            </SelectItem>
-          ) : null}
           {options.map((option) => (
             <SelectItem key={option.id} value={option.id} label={option.label}>
               {option.label}
@@ -453,10 +443,7 @@ export function ManagedAddSelectField({
   const triggerPlaceholder = availableOptions.length
     ? (placeholder ?? msg('managedAgents.common.addValue', 'Add {label}', { label: valueLabel }))
     : msg('managedAgents.common.noValuesAvailable', 'No {label}s available', { label: valueLabel });
-  const items = [
-    { value: '', label: triggerPlaceholder },
-    ...availableOptions.map((option) => ({ value: option.id, label: option.label })),
-  ];
+  const items = availableOptions.map((option) => ({ value: option.id, label: option.label }));
 
   return (
     <div>
@@ -468,7 +455,7 @@ export function ManagedAddSelectField({
         manageLabel={manageLabel}
       />
       <Select<string>
-        value=""
+        value={null}
         items={items}
         disabled={!availableOptions.length}
         onValueChange={(nextId) => {
@@ -482,9 +469,6 @@ export function ManagedAddSelectField({
           <SelectValue className="text-muted-foreground">{triggerPlaceholder}</SelectValue>
         </SelectTrigger>
         <SelectContent alignItemWithTrigger={false}>
-          <SelectItem value="" label={triggerPlaceholder} disabled>
-            {triggerPlaceholder}
-          </SelectItem>
           {availableOptions.map((option) => (
             <SelectItem key={option.id} value={option.id} label={option.label}>
               <span className="flex min-w-0 flex-col gap-0.5 text-left">
@@ -616,10 +600,7 @@ export function ManagedSelectField({
 }) {
   const id = `managed-select-${useId()}`;
   const selected = options.find((option) => option.id === value);
-  const items = [
-    { value: '', label: placeholder },
-    ...options.map((option) => ({ value: option.id, label: option.label })),
-  ];
+  const items = options.map((option) => ({ value: option.id, label: option.label }));
   return (
     <div>
       {manageHref && manageLabel ? (
@@ -630,16 +611,14 @@ export function ManagedSelectField({
         </Label>
       )}
       <Select<string>
-        value={value}
+        value={value || null}
         items={items}
         onValueChange={(nextValue) => {
-          if (nextValue !== null) {
-            onChange(nextValue);
-          }
+          onChange(nextValue ?? '');
         }}
       >
         <SelectTrigger id={id} className="mt-2 h-10 w-full min-w-0">
-          <SelectValue className={value ? 'text-foreground' : 'text-muted-foreground'}>
+          <SelectValue className={value ? 'text-foreground' : 'text-muted-foreground'} placeholder={placeholder}>
             <span className="flex min-w-0 items-center gap-2">
               {selected?.icon}
               <span className="truncate">{selected?.label ?? placeholder}</span>
@@ -647,9 +626,6 @@ export function ManagedSelectField({
           </SelectValue>
         </SelectTrigger>
         <SelectContent alignItemWithTrigger={false}>
-          <SelectItem value="" label={placeholder}>
-            {placeholder}
-          </SelectItem>
           {options.map((option) => (
             <SelectItem key={option.id} value={option.id} label={option.label}>
               {option.icon}

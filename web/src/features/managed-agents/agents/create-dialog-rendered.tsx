@@ -375,6 +375,7 @@ function ModelPicker({
 }) {
   const { msg } = useI18n();
   const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
   const value = typeof model === 'string' ? model : model.id;
   const effort = agentModelEffort(model);
   const normalizedOptions = useMemo((): AgentModelOption[] => {
@@ -383,6 +384,13 @@ function ModelPicker({
     }
     return [{ id: value, displayName: value }, ...options];
   }, [options, value]);
+  const visibleOptions = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    if (!needle) return normalizedOptions;
+    return normalizedOptions.filter(
+      (option) => option.displayName.toLowerCase().includes(needle) || option.id.toLowerCase().includes(needle),
+    );
+  }, [normalizedOptions, search]);
   const selected = normalizedOptions.find((option) => option.id === value);
   const effortLevels = effortChoices(selected?.efforts, effort);
   const effortSuffix = effort
@@ -399,6 +407,7 @@ function ModelPicker({
           return;
         }
         setOpen(next);
+        if (!next) setSearch('');
       }}
     >
       <PopoverTrigger
@@ -424,14 +433,19 @@ function ModelPicker({
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[min(520px,calc(100vw-2rem))] gap-0 p-0">
         <Command
+          shouldFilter={false}
           defaultValue={selected ? `${selected.displayName} ${selected.id}` : undefined}
           label={msg('managedAgents.agents.createDialog.searchModels', 'Search models...')}
         >
-          <CommandInput placeholder={msg('managedAgents.agents.createDialog.searchModels', 'Search models...')} />
+          <CommandInput
+            value={search}
+            onValueChange={setSearch}
+            placeholder={msg('managedAgents.agents.createDialog.searchModels', 'Search models...')}
+          />
           <CommandList>
             <CommandEmpty>{msg('managedAgents.agents.createDialog.noModels', 'No models found.')}</CommandEmpty>
             <CommandGroup>
-              {normalizedOptions.map((option) => (
+              {visibleOptions.map((option) => (
                 <CommandItem
                   key={option.id}
                   value={`${option.displayName} ${option.id}`}
@@ -441,6 +455,7 @@ function ModelPicker({
                       const kept = agentModelEffort(next);
                       onChange(modelOptionKeepsEffort(option, kept) ? next : updateAgentModelEffort(next, null));
                     }
+                    setSearch('');
                     setOpen(false);
                   }}
                 >

@@ -21,6 +21,7 @@ function Sample() {
         menu="status"
         open={menu === 'status'}
         menuWidthClass="w-56"
+        searchable
         onOpenChange={setMenu}
         onSelect={setValue}
       />

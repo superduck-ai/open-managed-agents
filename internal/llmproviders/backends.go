@@ -96,6 +96,6 @@ func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Sto
 	if model.InputModalities == nil {
 		runtime.InputModalities = recommended.InputModalities
 	}
-	runtime.Efforts = recommended.EffortsFor(backend)
+	runtime.Efforts = ResolveModelEffort(model.ID, backend, capabilities).AllowedLevels()
 	return runtime
 }

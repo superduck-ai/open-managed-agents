@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { APICallError } from "@ai-sdk/provider";
-import { modelError } from "../src/llm-ai-sdk/stream.ts";
+import { LlmError } from "@deepseek-ai/dsh-llm";
+import { modelError, UNSUPPORTED_EFFORT_CODE, type ModelErrorContext } from "../src/llm-ai-sdk/stream.ts";
+import { turnOutcome } from "../src/ccrv2/session-output.ts";
 
 const observedRangeError = "<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 260096]";
 
@@ -26,4 +28,80 @@ test("ambiguous lower bounds and unrelated provider validation remain ordinary H
     expect(modelError(requestError(message, { messages: [{ content: "nonempty" }] }))).toMatchObject({ code: "HTTP_ERROR" });
   }
   expect(modelError(requestError(observedRangeError, { messages: [{ content: "nonempty" }] }, 503))).toMatchObject({ code: "SERVER" });
+});
+
+function rawApiError(responseBody: string, statusCode = 400, message = "Bad Request"): APICallError {
+  return new APICallError({ message, url: "http://model.test/v1/responses", requestBodyValues: {}, statusCode, responseBody });
+}
+
+test("unrelated 400 and 422 errors are never misclassified as effort rejections", () => {
+  const ctx: ModelErrorContext = { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" };
+  const nonEffortCases: Array<[APICallError, ModelErrorContext | undefined, string]> = [
+    [rawApiError(JSON.stringify({ error: { message: "Invalid messages format" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "temperature must be between 0 and 2", param: "temperature" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Invalid reasoning encrypted content" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "reasoning item rs_123 not found" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "tools[0].input_schema: invalid property 'effort'", param: "tools" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "tools[0].input_schema: invalid effort value" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Your effort to parse JSON failed" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "temperature"], msg: "Input should be <= 2" }] }), 422), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 400), { model: "pro/gpt-6.3-astra-ptu", backend: "chat_completions" }, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 503), ctx, "SERVER"],
+  ];
+  for (const [error, errorContext, wantCode] of nonEffortCases) {
+    expect(modelError(error, undefined, errorContext)).toMatchObject({ code: wantCode });
+  }
+});
+
+test("explicit 400 and 422 effort rejections produce safe actionable errors without leaking body or secrets", () => {
+  const cases: Array<{ name: string; status: number; body: string; context: ModelErrorContext }> = [
+    {
+      name: "chat_completions param",
+      status: 400,
+      body: JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort' sk-secret-1", param: "reasoning_effort" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "chat_completions", reasoningEffort: "high" },
+    },
+    {
+      name: "responses nested param",
+      status: 400,
+      body: JSON.stringify({ error: { message: "Unsupported value 'max' for reasoning.effort sk-secret-2", param: "reasoning.effort" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "max" },
+    },
+    {
+      name: "responses container param",
+      status: 400,
+      body: JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning' is not supported sk-secret-3", param: "reasoning" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" },
+    },
+    {
+      name: "messages output_config.effort text",
+      status: 400,
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "output_config.effort: Input should be 'low' or 'high' sk-secret-4" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "xhigh" },
+    },
+    {
+      name: "messages effort parameter phrase",
+      status: 400,
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support the effort parameter. sk-secret-5" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
+    },
+    {
+      name: "fastapi 422 detail loc",
+      status: 422,
+      body: JSON.stringify({ detail: [{ loc: ["body", "reasoning", "effort"], msg: "Extra inputs are not permitted sk-secret-6" }] }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" },
+    },
+  ];
+  for (const tc of cases) {
+    const result = modelError(rawApiError(tc.body, tc.status), undefined, tc.context) as LlmError;
+    expect(result).toBeInstanceOf(LlmError);
+    expect(result.code).toBe(UNSUPPORTED_EFFORT_CODE);
+    expect(result.failure.status).toBe(tc.status);
+    expect(result.message).toContain(tc.context.model!);
+    expect(result.message).toContain(tc.context.backend!);
+    expect(result.message).toContain(tc.context.reasoningEffort!);
+    expect(result.message).toContain(`HTTP ${tc.status}`);
+    expect(result.message).not.toContain("sk-secret");
+    expect(turnOutcome({ kind: "error", error: result })).toEqual({ kind: "failed", text: result.message });
+  }
 });

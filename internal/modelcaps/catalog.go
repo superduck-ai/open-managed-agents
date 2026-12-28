@@ -14,6 +14,14 @@ const maxSafeInteger = 9007199254740991
 
 var effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
+func AllEffortLevels() []string {
+	return slices.Clone(effortLevels)
+}
+
+func ValidEffortLevel(level string) bool {
+	return slices.Contains(effortLevels, level)
+}
+
 type BackendEfforts struct {
 	Messages        []string `json:"messages,omitempty"`
 	ChatCompletions []string `json:"chat_completions,omitempty"`

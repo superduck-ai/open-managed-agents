@@ -267,7 +267,7 @@ func NewServer(deps ServerDeps) *Server {
 		filestore:         filestoreHandler,
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),
 		messages:          messagesapi.NewHandler(deps.DB, deps.VaultSecrets, codeSessionService, componentLogger("messages")).WithMetering(billingCalculator).WithFileStore(deps.ObjectStore),
-		models:            modelsapi.NewHandler(deps.DB),
+		models:            modelsapi.NewHandler(deps.DB).WithModelCapabilities(deps.ModelCapabilities),
 		sessions:          sessionsapi.NewHandler(deps.Config, deps.DB, codeSessionService, webhookEnqueuer, deps.SessionEventBus, deps.VaultSecrets, componentLogger("sessions")).WithModelCapabilities(deps.ModelCapabilities).WithSessionAttachments(filestoreService).WithIdentityGate(identityService.AdmitExecution, identityService.ResolveConsoleSessionIdentity),
 		identities:        identityHandler,
 		skills:            skillsapi.NewHandler(deps.DB, deps.ObjectStore, componentLogger("skills")),

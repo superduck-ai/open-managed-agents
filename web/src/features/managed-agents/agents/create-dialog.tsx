@@ -40,8 +40,8 @@ type CreateAgentEditorProps = {
 export function CreateAgentEditor(props: CreateAgentEditorProps) {
   const { orgUuid } = useWorkspace();
   const modelsQuery = useQuery({
-    queryKey: ['create-agent', 'models', props.workspaceId, orgUuid],
-    queryFn: () => listCreateAgentModels(props.workspaceId, orgUuid),
+    queryKey: ['create-agent', 'models', props.workspaceId],
+    queryFn: () => listCreateAgentModels(props.workspaceId),
     retry: false,
   });
   if (modelsQuery.isPending) {

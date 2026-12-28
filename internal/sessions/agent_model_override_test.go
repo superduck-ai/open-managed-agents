@@ -2,7 +2,13 @@ package sessions
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 func TestSessionModelOverrideReferenceRecognizesPublicType(t *testing.T) {
@@ -24,5 +30,24 @@ func TestSessionModelOverrideReferenceRecognizesPublicType(t *testing.T) {
 	}
 	if err := (sessionAgentReference{Type: "agent_with_overrides", Skills: json.RawMessage(`[]`)}).validateType(); err != nil {
 		t.Fatal("implemented public skills field rejected", err)
+	}
+}
+
+func TestSessionModelOverrideEffortValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model-capabilities.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"models":[{"id":"glm-5.3","efforts":{"messages":["low","high"]}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := agents.RejectUnsupportedModelEffort(store, "glm-5.3", "messages", "max"); err == nil || !strings.Contains(err.Error(), "supported values: low, high") {
+		t.Fatalf("cataloged unsupported effort error = %v", err)
+	}
+	for _, level := range []string{"", "low", "medium", "high", "xhigh", "max"} {
+		if err := agents.RejectUnsupportedModelEffort(store, "gpt-6.3-astra-ptu", "responses", level); err != nil {
+			t.Fatalf("uncataloged override effort %q rejected: %v", level, err)
+		}
 	}
 }

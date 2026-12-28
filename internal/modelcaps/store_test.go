@@ -169,6 +169,29 @@ func TestLookupReturnsIndependentCopies(t *testing.T) {
 	if second.InputModalities[0] != "text" || second.Efforts.Messages[0] != "low" {
 		t.Fatalf("copy = %#v", second)
 	}
+	efforts := store.EffortsFor("vision", "messages")
+	efforts[0] = "changed"
+	if got := store.EffortsFor("vision", "messages"); len(got) != 1 || got[0] != "low" {
+		t.Fatalf("EffortsFor mutated = %#v", got)
+	}
+	if got := store.EffortsFor("vision", "responses"); got != nil {
+		t.Fatalf("missing backend efforts = %#v", got)
+	}
+	if got := store.EffortsFor("vision-ptu", "messages"); got != nil {
+		t.Fatalf("unlisted model efforts = %#v", got)
+	}
+	var nilStore *Store
+	if got := nilStore.EffortsFor("vision", "messages"); got != nil {
+		t.Fatalf("nil store efforts = %#v", got)
+	}
+	all := AllEffortLevels()
+	all[0] = "mutated"
+	if got := strings.Join(AllEffortLevels(), ","); got != "low,medium,high,xhigh,max" {
+		t.Fatalf("AllEffortLevels() = %s", got)
+	}
+	if ValidEffortLevel("turbo") || !ValidEffortLevel("high") {
+		t.Fatal("ValidEffortLevel mismatch")
+	}
 }
 
 func writeCatalog(t *testing.T, directory, body string) string {

@@ -357,3 +357,70 @@ test("messages requests omit effort when the agent uses the provider default", a
     await session.close();
   } finally { await ctx.fiber.dispose(); backend.stop(); }
 });
+
+test("upstream 400 effort rejection fails once with safe actionable message and zero retry or downgrade", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "pro/gpt-6.3-astra-ptu";
+  backend.a.launch.model_effort = "high";
+  backend.a.launch.models = {
+    "pro/gpt-6.3-astra-ptu": {
+      id: "gpt-6.3-astra-ptu",
+      api_backend: "messages",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+  };
+  backend.onModel = async () => Response.json(
+    { type: "error", error: { type: "invalid_request_error", message: "output_config.effort is not supported for this model (secret=sk-leak-999)" } },
+    { status: 400 },
+  );
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("effort-reject", { content: "hello" });
+    expect(backend.requests).toHaveLength(1);
+    expect(backend.requests[0]!.output_config?.effort).toBe("high");
+    const events = [...backend.publicLog.values()];
+    const message = events.find((event) => event.type === "system.message");
+    const text = message?.content?.[0]?.text as string | undefined;
+    expect(text).toContain("pro/gpt-6.3-astra-ptu");
+    expect(text).toContain("messages");
+    expect(text).toContain("high");
+    expect(text).not.toContain("sk-leak-999");
+    expect(text).not.toBe("The turn stopped before successful completion.");
+    expect(events.some((event) => event.type === "result" && event.is_error)).toBe(true);
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("unrelated upstream 400 on a turn carrying effort stays a generic failure without effort misclassification", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "pro/gpt-6.3-astra-ptu";
+  backend.a.launch.model_effort = "high";
+  backend.a.launch.models = {
+    "pro/gpt-6.3-astra-ptu": {
+      id: "gpt-6.3-astra-ptu",
+      api_backend: "messages",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+  };
+  backend.onModel = async () => Response.json(
+    { type: "error", error: { type: "invalid_request_error", message: "Invalid messages format" } },
+    { status: 400 },
+  );
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("unrelated-400", { content: "hello" });
+    expect(backend.requests).toHaveLength(1);
+    const events = [...backend.publicLog.values()];
+    const message = events.find((event) => event.type === "system.message");
+    expect(message?.content?.[0]?.text).toBe("The turn stopped before successful completion.");
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});

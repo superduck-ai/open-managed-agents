@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { multiagentSchema } from './subagents-model';
 export { selectedSubagentReferences, toggleSubagent } from './subagents-model';
 import { type AgentModelInput, type AgentSkillInput, type CreateAgentInput } from '../types';
-import { agentEffortSchema, type AgentEffortLevel, normalizeAgentModel } from './model-effort';
+import { agentEffortSchema, type AgentModelEffort, normalizeAgentModel } from './model-effort';
 import { cloneJsonValue, toRecord } from '../utils';
 import {
   isHTTPMCPServerURL,
@@ -24,8 +24,7 @@ export type EditablePermission = Exclude<ToolPermissionState, 'custom'>;
 export type AgentModelOption = {
   id: string;
   displayName: string;
-  efforts?: AgentEffortLevel[];
-  effortsKnown?: boolean;
+  effort?: AgentModelEffort;
 };
 
 export type AgentSkillOption = {

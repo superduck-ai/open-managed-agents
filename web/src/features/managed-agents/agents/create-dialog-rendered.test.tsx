@@ -43,7 +43,7 @@ function mountModelPicker(
                 {
                   id: 'provider/model-one',
                   displayName: 'provider/model-one',
-                  efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+                  effort: { status: 'supported', levels: ['low', 'medium', 'high', 'xhigh', 'max'] },
                 },
                 { id: 'provider/model-two', displayName: 'Model Two' },
               ]
@@ -161,12 +161,12 @@ test('moves thinking effort with the arrow keys', async () => {
   );
 });
 
-test('hides thinking effort when the selected model has no catalog levels', () => {
+test('hides thinking effort when the selected model omits oma_effort and has no stored effort', () => {
   mountModelPicker('provider/model-two');
   expect(screen.queryByRole('button', { name: /Thinking effort/ })).toBeNull();
 });
 
-test('shows a saved effort when the catalog lists no levels', () => {
+test('shows a saved effort when oma_effort is absent on an older server', () => {
   const onChange = mountModelPicker(
     'provider/model-one',
     [{ id: 'provider/model-one', displayName: 'provider/model-one' }],
@@ -174,16 +174,69 @@ test('shows a saved effort when the catalog lists no levels', () => {
   );
   showThinkingEffort();
   expect(screen.getByRole('radio', { name: 'Max' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(screen.getByRole('radio', { name: 'Default' }));
   expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ model: 'provider/model-one' }));
 });
 
-test('keeps a saved effort when the next model catalog is unavailable', () => {
+test('shows all five levels and unverified hint for unknown models and preserves effort when switching to one', () => {
   const onChange = mountModelPicker(
     'provider/model-one',
     [
-      { id: 'provider/model-one', displayName: 'provider/model-one', effortsKnown: false },
-      { id: 'provider/model-two', displayName: 'Model Two', effortsKnown: false },
+      {
+        id: 'provider/model-one',
+        displayName: 'provider/model-one',
+        effort: { status: 'supported', levels: ['low', 'high'] },
+      },
+      {
+        id: 'pro/gpt-6.3-astra-ptu',
+        displayName: 'pro/gpt-6.3-astra-ptu',
+        effort: { status: 'unknown' },
+      },
+    ],
+    { id: 'provider/model-one', effort: { type: 'high' } },
+  );
+  fireEvent.click(screen.getByRole('option', { name: 'pro/gpt-6.3-astra-ptu' }));
+  expect(onChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ model: { id: 'pro/gpt-6.3-astra-ptu', effort: { type: 'high' } } }),
+  );
+  fireEvent.click(screen.getByRole('combobox', { name: 'Model' }));
+  showThinkingEffort();
+  expect(screen.getByText('Not verified in capability catalog; will be passed through to upstream')).toBeTruthy();
+  for (const label of ['Default', 'Low', 'Medium', 'High', 'Extra high', 'Max']) {
+    expect(screen.getByRole('radio', { name: label })).toBeTruthy();
+  }
+});
+
+test('marks an unsupported stored effort with conflict indication instead of wiping it', () => {
+  const onChange = mountModelPicker(
+    'provider/model-one',
+    [
+      {
+        id: 'provider/model-one',
+        displayName: 'provider/model-one',
+        effort: { status: 'supported', levels: ['low', 'high'] },
+      },
+    ],
+    { id: 'provider/model-one', effort: { type: 'max' } },
+  );
+  expect(screen.getByRole('combobox', { name: 'Model' }).textContent).toContain('Max (Unsupported)');
+  showThinkingEffort();
+  expect(screen.getByRole('alert').textContent).toContain('Current thinking effort is not supported by this model');
+  expect(screen.getByRole('radio', { name: 'Max (Unsupported)' })).toBeTruthy();
+  fireEvent.pointerDown(screen.getByRole('radio', { name: 'High' }), { button: 0, pointerType: 'mouse' });
+  expect(onChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ model: { id: 'provider/model-one', effort: { type: 'high' } } }),
+  );
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('keeps a saved effort when the next model omits oma_effort', () => {
+  const onChange = mountModelPicker(
+    'provider/model-one',
+    [
+      { id: 'provider/model-one', displayName: 'provider/model-one' },
+      { id: 'provider/model-two', displayName: 'Model Two' },
     ],
     { id: 'provider/model-one', effort: { type: 'low' } },
   );
@@ -196,17 +249,28 @@ test('keeps a saved effort when the next model catalog is unavailable', () => {
 test('keeps a saved effort when the current model is selected again', async () => {
   const onChange = mountModelPicker(
     'provider/model-one',
-    [{ id: 'provider/model-one', displayName: 'provider/model-one', efforts: ['low'] }],
+    [{ id: 'provider/model-one', displayName: 'provider/model-one', effort: { status: 'supported', levels: ['low'] } }],
     { id: 'provider/model-one', effort: { type: 'max' } },
   );
   fireEvent.click(screen.getByRole('option', { name: 'provider/model-one' }));
   expect(onChange).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
-  expect(screen.getByRole('combobox', { name: 'Model' }).textContent).toContain('Max');
+  expect(screen.getByRole('combobox', { name: 'Model' }).textContent).toContain('Max (Unsupported)');
 });
 
-test('clears thinking effort when the next model does not list it', () => {
-  const onChange = mountModelPicker();
+test('clears thinking effort when the next supported model does not list it', () => {
+  const onChange = mountModelPicker('provider/model-one', [
+    {
+      id: 'provider/model-one',
+      displayName: 'provider/model-one',
+      effort: { status: 'supported', levels: ['low', 'high'] },
+    },
+    {
+      id: 'provider/model-two',
+      displayName: 'Model Two',
+      effort: { status: 'supported', levels: ['high'] },
+    },
+  ]);
   showThinkingEffort();
   fireEvent.click(screen.getByRole('radio', { name: 'Low' }));
   fireEvent.click(screen.getByRole('option', { name: 'Model Two provider/model-two' }));

@@ -5,6 +5,20 @@ import {
   type ContentBlock, type FinishReason, type StreamChunk, type TokenUsage,
 } from "@deepseek-ai/dsh-llm";
 
+export const UNSUPPORTED_EFFORT_CODE = "UNSUPPORTED_EFFORT";
+
+export interface ModelErrorContext {
+  model?: string;
+  backend?: string;
+  reasoningEffort?: string;
+}
+
+const VALID_WIRE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const EFFORT_REJECTION_SIGNAL = /\b(?:unsupported|not supported|does not support|doesn't support|invalid|unknown|unrecognized|unrecognised|unexpected|extra inputs? (?:are )?not permitted|not permitted|not allowed|disallowed|forbidden|must be|should be|allowed values?|supported values?|cannot be used|incompatible|not a valid)\b/i;
+const EXPLICIT_EFFORT_PARAM = /\b(?:output_config\.effort|reasoning_effort|reasoning\.effort)\b/i;
+const NAMED_EFFORT_PHRASE = /\b(?:output_config\b.*\beffort|effort\b.*\boutput_config|effort\s+(?:parameter|level|value|option|setting|field|mode)|(?:unsupported|invalid|unknown|unrecognized|unrecognised|unexpected|disallowed)\s+(?:thinking\s+|reasoning\s+)?effort)\b|["'`]effort["'`]/i;
+const TOOL_SCHEMA_ERROR = /\b(?:tools\[\d+\]|tool_choice|input_schema|function\.parameters)\b/i;
+
 interface BlockState {
   index: number;
   block: ContentBlock;
@@ -22,7 +36,11 @@ export class AiSdkStream {
   private usage?: TokenUsage;
   private finishReason?: LanguageModelV4FinishReason;
 
-  constructor(private readonly replayFormat: string, private readonly requestID?: string) {}
+  constructor(
+    private readonly replayFormat: string,
+    private readonly requestID?: string,
+    private readonly errorContext?: ModelErrorContext,
+  ) {}
 
   accept(part: LanguageModelV4StreamPart): StreamChunk[] {
     switch (part.type) {
@@ -38,7 +56,7 @@ export class AiSdkStream {
       case "tool-input-delta": return this.toolInput(part.id, part.delta);
       case "tool-call": return [...this.toolCall(part.toolCallId, part.toolName, part.input), ...this.end(part.toolCallId, "tool-call")];
       case "finish": this.usage = tokenUsage(part.usage); this.finishReason = part.finishReason; return [];
-      case "error": throw modelError(part.error);
+      case "error": throw modelError(part.error, undefined, this.errorContext);
       default: throw new LlmError(`Unsupported model stream part: ${part.type}`, "TRANSPORT");
     }
   }
@@ -128,15 +146,103 @@ export class AiSdkStream {
   }
 }
 
-export function modelError(error: unknown, signal?: AbortSignal): unknown {
+export function modelError(error: unknown, signal?: AbortSignal, context?: ModelErrorContext): unknown {
   if (signal?.aborted || error instanceof LlmError) return error;
   if (APICallError.isInstance(error)) {
     const message = apiErrorMessage(error);
-    return billingError(error.responseBody, error.statusCode) ?? providerError(message, error.statusCode, retryAfterMs(error.responseHeaders), inputRangeOverflow(error, message));
+    const billing = billingError(error.responseBody, error.statusCode);
+    if (billing) return billing;
+    const overflow = inputRangeOverflow(error, message);
+    const effort = !overflow && !isContextWindowExceededError(message) && !isQuotaExceededError(message)
+      ? unsupportedEffortError(error, message, context)
+      : undefined;
+    if (effort) return effort;
+    return providerError(message, error.statusCode, retryAfterMs(error.responseHeaders), overflow);
   }
   if (error instanceof Error) return providerError(error.message);
   const message = typeof error === "object" && error && "message" in error ? String(error.message) : String(error);
   return providerError(message);
+}
+
+function unsupportedEffortError(error: APICallError, message: string, context?: ModelErrorContext): LlmError | undefined {
+  if (error.statusCode !== 400 && error.statusCode !== 422) return undefined;
+  const effort = context?.reasoningEffort;
+  if (!effort || !VALID_WIRE_EFFORTS.has(effort)) return undefined;
+  if (!isEffortRejection(error, message, context?.backend)) return undefined;
+  const model = context?.model || "unknown";
+  const backend = context?.backend || "unknown";
+  return new LlmError(
+    `Model "${model}" rejected thinking effort "${effort}" on the "${backend}" API (HTTP ${error.statusCode}). Remove or change model.effort (or set it to Default) and retry.`,
+    UNSUPPORTED_EFFORT_CODE,
+    { status: error.statusCode },
+  );
+}
+
+function isEffortRejection(error: APICallError, message: string, backend?: string): boolean {
+  const parsed = parseJsonRecord(error.responseBody);
+  const errorObj = asRecord(parsed?.error);
+  const param = typeof errorObj?.param === "string" ? errorObj.param.trim() : "";
+  if (param) return isEffortParamName(param, backend);
+  if (Array.isArray(parsed?.detail)) {
+    const locs = parsed.detail
+      .map((item) => asRecord(item)?.loc)
+      .filter((loc): loc is unknown[] => Array.isArray(loc));
+    if (locs.length > 0) return locs.some((loc) => isEffortDetailLoc(loc, backend));
+  }
+  const detailText = typeof parsed?.detail === "string" ? parsed.detail : "";
+  const combined = [message, detailText].filter(Boolean).join(" ");
+  if (!combined) return false;
+  if (TOOL_SCHEMA_ERROR.test(combined) && !EXPLICIT_EFFORT_PARAM.test(combined)) return false;
+  if (EXPLICIT_EFFORT_PARAM.test(combined) && EFFORT_REJECTION_SIGNAL.test(combined)) return true;
+  if (NAMED_EFFORT_PHRASE.test(combined) && EFFORT_REJECTION_SIGNAL.test(combined)) return true;
+  return isContainerEffortRejection(combined, backend);
+}
+
+function isEffortParamName(param: string, backend?: string): boolean {
+  const lower = param.toLowerCase();
+  if (lower === "reasoning_effort" || lower === "reasoning.effort" || lower === "output_config.effort" || lower === "effort") {
+    return true;
+  }
+  if (lower === "output_config") return !backend || backend === "messages";
+  if (lower === "reasoning") return !backend || backend === "responses";
+  return false;
+}
+
+function isEffortDetailLoc(loc: unknown[], backend?: string): boolean {
+  const parts = loc.filter((part): part is string => typeof part === "string").map((part) => part.toLowerCase());
+  const last = parts.at(-1);
+  const prev = parts.at(-2);
+  if (last === "reasoning_effort" || last === "reasoning.effort" || last === "output_config.effort") return true;
+  if (last === "effort" && (prev === "reasoning" || prev === "output_config")) return true;
+  if (last === "output_config") return !backend || backend === "messages";
+  if (last === "reasoning") return !backend || backend === "responses";
+  return false;
+}
+
+function isContainerEffortRejection(text: string, backend?: string): boolean {
+  if ((!backend || backend === "messages") && /\boutput_config\b/i.test(text)
+    && /\b(?:unsupported parameter|extra inputs? (?:are )?not permitted|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|not supported)\b/i.test(text)) {
+    return true;
+  }
+  if ((!backend || backend === "responses")
+    && (/\b(?:unsupported parameter|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|extra inputs? (?:are )?not permitted)\b[^.\n]*["'`]?reasoning["'`]?\b/i.test(text)
+      || /["'`]?reasoning["'`]?\s+(?:is not supported|parameter is not supported)\b/i.test(text))) {
+    return true;
+  }
+  return false;
+}
+
+function parseJsonRecord(body: string | undefined): Record<string, unknown> | undefined {
+  if (!body) return undefined;
+  try {
+    return asRecord(JSON.parse(body));
+  } catch {
+    return undefined;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function apiErrorMessage(error: APICallError): string {

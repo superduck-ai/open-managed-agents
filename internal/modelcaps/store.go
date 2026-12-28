@@ -203,9 +203,15 @@ func newSnapshot(models []Model) *snapshot {
 	return &snapshot{models: models, index: index}
 }
 
-func (s *Store) SupportsEffort(modelID, backend, level string) bool {
-	capabilities, ok := s.Lookup(modelID)
-	return ok && slices.Contains(capabilities.EffortsFor(backend), level)
+func (s *Store) EffortsFor(modelID, backend string) []string {
+	if s == nil {
+		return nil
+	}
+	capabilities, ok := s.current.Load().index[modelID]
+	if !ok {
+		return nil
+	}
+	return slices.Clone(capabilities.EffortsFor(backend))
 }
 
 func (c Capabilities) clone() Capabilities {

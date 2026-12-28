@@ -62,13 +62,15 @@ llm_providers:
 - 版本为 1，`models` 为数组，拒绝未知字段，文件不超过 1 MiB。
 - ID 非空、无首尾空白、不超过 255 字符，且文件内唯一。
 - 能力字段均可选，但 `max_output_tokens` 必须与 `context_window` 一起出现（可单独设置 `context_window`）；容量为正的 JavaScript 安全整数，`max_output_tokens` 必须小于 `context_window`；`input_modalities` 为 `text`/`image` 的非空不重复集合。`efforts` 是按 `messages`、`chat_completions`、`responses` 分列的对象，每一列都是 `low`、`medium`、`high`、`xhigh`、`max` 的非空不重复子集。对象至少要有一列。这些字段可以缺省，但不接受显式 `null`，也不接受旧的档位数组、空对象或未知后端键。
-- `efforts` 与容量独立解析。运行时按 Provider 的 `api_backend` 取出对应列，作为字符串数组交给 Brain，不要求 Provider 条目保存思考强度，也不回写数据库。某个后端没有这一列时，该路由不能设置思考强度，请求也不带该参数。不能用另一个后端的列表填上。
+- `efforts` 与容量独立解析，由 `llmproviders.ResolveModelEffort(upstreamModelID, backend, capabilities)` 统一判定。查找始终使用上游模型 ID 与 Provider `api_backend` 的精确字面匹配，不剥离 `-ptu`、日期或前缀，也不跨后端借用。不要求 Provider 条目保存思考强度，也不回写数据库。
+  - 目录中存在对应 `(upstreamModelID, api_backend)` 的非空档位列表时，解析结果为 `supported` 与精确 `levels`：保存 Agent 或会话模型覆盖时仅允许该子集（越界返回 400 `invalid_request_error`，提示 `model.effort is not supported by this model (supported values: ...)`）；运行时将 `levels` 投影到 Brain `session_context.models[id].efforts`；`GET /v1/models` 与 `GET /v1/models/{model_id}` 在顶层扩展字段 `oma_effort` 中返回 `{"status":"supported","levels":[...]}`。
+  - 模型未收录、对应后端未配置列、或目录未配置/`nil` 时，解析结果为 `unknown`（透传模式）：保存时允许全部 5 个合法枚举档位（`low`、`medium`、`high`、`xhigh`、`max`）以及省略/`null` 默认值；运行时向 Brain 投影完整的 5 档数组 `["low","medium","high","xhigh","max"]`（永不发 `[]` 或 `null`，保持与已部署 `validateModels` 滚动兼容）；`GET /v1/models` 与 `GET /v1/models/{model_id}` 返回 `oma_effort: {"status":"unknown"}`。控制台直接消费 `/v1/models` 的 `oma_effort`，不再二次请求 `/api/console/.../llm_model_capabilities` 做前端前缀裁剪拼接。
 
 模板的容量和输入类型只收录能在厂商官方文档核实的数值。`efforts` 按接口收录：该档位在该接口返回 200 且响应里能看到思考，同时非法档位会被拒绝。某一档 400 只去掉该档。非法值也返回 200、整条接口失败、或 200 但没有看到思考的档位不写入。无法确认的字段不写，无法确认的条目不加入。单测校验模板始终合法。
 
 ## 加载与热更新
 
-`modelcaps.Store` 由 `cmd/oma-server` 在打开数据库前创建，通过 `api.ServerDeps` 注入 code session 服务与控制台路由。
+`modelcaps.Store` 由 `cmd/oma-server` 在打开数据库前创建，通过 `api.ServerDeps` 注入 code session 服务、agents/sessions/models handler 与控制台路由。
 
 - 配置了 `llm_model_capabilities_file` 时启动阶段读取并校验，文件缺失或非法时服务启动失败；未配置时目录为空，不启动热加载。
 - 运行中每 10 秒读取文件并比较 SHA-256，内容变化时校验并原子替换内存快照，记录 Info 日志。
@@ -88,7 +90,8 @@ Kubernetes 中目录文件所在目录须整目录挂载 ConfigMap，不能使�
 ## 测试
 
 - `internal/modelcaps`：校验失败场景（含能力字段显式 `null` 与缺少 `context_window` 的 `max_output_tokens`）、部分字段条目、模板文件有效性、未配置时为空、启动时文件缺失或非法、热加载更新、失败、热更为 `null` 与删除后保留上一份、查询结果相互独立。
-- `internal/llmproviders`：`RuntimeModels` 对未收录模型不补值、人工目录与缓存均为空时只保留已保存值、已保存值优先、任一容量已保存时另一容量不取目录值、两个容量都为空时成对取目录值，以及输入类型独立补值。
+- `internal/llmproviders`：`ResolveModelEffort` 的精确匹配与 `supported`/`unknown` 解析（不剥离后缀、不跨后端借用、未配置/nil 返回 5 档透传）、`RuntimeModels` 对未收录模型不补容量/模态但始终输出合法非空 `efforts`、已保存值优先、任一容量已保存时另一容量不取目录值、两个容量都为空时成对取目录值，以及输入类型独立补值。
+- `internal/agents` / `internal/sessions` / `internal/models` / `internal/codesessions`：`unknown` 模型放行 5 个合法 effort 枚举，`supported` 模型越界返回含 `supported values:` 的 400 错误；`/v1/models` 与 `/v1/models/{model_id}` 在保持 `capabilities: null` 的同时输出 `oma_effort`；`session_context.models` 向 Brain 输出非空 `efforts`。
 - `internal/platformapi`：读取接口的组织可见性与目录内容。
 - `internal/pricing`：按缺项查询、同轮请求去重、原厂优先、第三方筛选、版本与别名匹配、失败复用、只读重载以及价格与能力独立发布。
 - `internal/config`：内置模板不含能力字段，自定义模板的旧能力字段被接受、校验并丢弃。

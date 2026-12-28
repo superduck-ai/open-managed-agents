@@ -26,6 +26,7 @@ import { CcrAssistantStream, type AssistantBlockOutput } from "./assistant.ts";
 import { withAttachmentSession } from "../attachments/remote.ts";
 import { userInputContent } from "./user-content.ts";
 import { appendedSystemContext } from "./system-context.ts";
+import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { TRACE_TURNS_METADATA, traceHooks, traceTurnsOf, type TurnTrace } from "../observability/trace-context.ts";
 
 declare module "@deepseek-ai/dsh-session/types" {
@@ -494,6 +495,12 @@ export class CcrSession {
       if (reason?.kind === "error" && reason.error.code === "SESSION_BUDGET_REACHED") this.budgetPaused = true;
       if (!threadId && reason?.kind === "error" && reason.error.code === "MODEL_PRICE_UNAVAILABLE")
         this.turnErrorMessage = "Model pricing is unavailable. Retry after pricing recovers.";
+      if (!threadId && reason?.kind === "error" && reason.error.code === UNSUPPORTED_EFFORT_CODE) {
+        this.turnErrorMessage = reason.error.message || "The model rejected the configured thinking effort.";
+        workerDiagnostic("warn", "ccrv2_turn_failed", {
+          session_id: this.id, input_id: this.inputId, failure_reason: "unsupported_model_effort",
+        });
+      }
       if (!threadId && reason?.kind === "error"
         && [QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE].includes(reason.error.code)) {
         this.turnErrorMessage = "Model provider balance or quota is exhausted. Top up the provider account or switch model credentials.";

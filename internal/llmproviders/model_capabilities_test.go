@@ -112,7 +112,7 @@ func TestRuntimeModelsCopyEffortsIndependently(t *testing.T) {
 	if *glm.ContextWindow != 64000 || *glm.MaxOutputTokens != 8192 || !slices.Equal(glm.Efforts, []string{"low", "high"}) {
 		t.Fatalf("glm-5.3 = %+v", glm)
 	}
-	if models["glm/plain"].Efforts != nil {
+	if !slices.Equal(models["glm/plain"].Efforts, modelcaps.AllEffortLevels()) {
 		t.Fatalf("plain = %+v", models["glm/plain"])
 	}
 }
@@ -123,12 +123,19 @@ func TestRuntimeModelsSelectEffortsByBackend(t *testing.T) {
 	models, err := NewCatalog([]db.LLMProvider{
 		{Slug: "kimi", APIBackend: Messages, Models: db.LLMModels{{ID: "shared"}}},
 		{Slug: "deepseek", APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "shared"}}},
+		{Slug: "pro", APIBackend: Responses, Models: db.LLMModels{{ID: "shared"}, {ID: "gpt-6.3-astra-ptu"}}},
 	}).RuntimeModels(capabilities)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(models["kimi/shared"].Efforts, []string{"low"}) || !slices.Equal(models["deepseek/shared"].Efforts, []string{"high"}) {
 		t.Fatalf("shared = messages %v chat %v", models["kimi/shared"].Efforts, models["deepseek/shared"].Efforts)
+	}
+	if !slices.Equal(models["pro/shared"].Efforts, modelcaps.AllEffortLevels()) {
+		t.Fatalf("missing backend column efforts = %v", models["pro/shared"].Efforts)
+	}
+	if !slices.Equal(models["pro/gpt-6.3-astra-ptu"].Efforts, modelcaps.AllEffortLevels()) {
+		t.Fatalf("uncataloged efforts = %v", models["pro/gpt-6.3-astra-ptu"].Efforts)
 	}
 	if _, ok := models["shared"]; ok {
 		t.Fatal("ambiguous bare id published")
@@ -253,7 +260,7 @@ func TestOpenRouterFillsOnlyMissingCapabilities(t *testing.T) {
 	store := newTestCapabilitiesStore(t, `{"version":1,"models":[{"id":"model","context_window":300000,"input_modalities":["text"],"efforts":{"messages":["low"]}}]}`)
 	store.UseOpenRouter(prices)
 	manual, ok := store.Lookup("model")
-	if !ok || *manual.ContextWindow != 300000 || *manual.MaxOutputTokens != 200000 || !slices.Equal(manual.InputModalities, []string{"text"}) || !store.SupportsEffort("model", "messages", "low") {
+	if !ok || *manual.ContextWindow != 300000 || *manual.MaxOutputTokens != 200000 || !slices.Equal(manual.InputModalities, []string{"text"}) || !slices.Equal(store.EffortsFor("model", "messages"), []string{"low"}) {
 		t.Fatalf("manual precedence: %+v", manual)
 	}
 	models := store.Models()

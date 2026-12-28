@@ -725,8 +725,31 @@ test('MemoryStoreSelectField displays empty state when excludeIds filters out th
   expect(await screen.findByText('No memory stores found')).toBeTruthy();
 });
 
-test('AgentSkillPickerField preserves page-1 names and falls back to per-ID hydration when bulk page 2 fails, and keeps 8 cached names on 8->9 transition', async () => {
+function skillPickerElement(client: QueryClient, selectedIds: readonly string[]) {
+  const draft = {
+    ...createDialogAgentConfig(blankAgentTemplate, 'en'),
+    skills: selectedIds.map((skillId) => ({ type: 'custom', skill_id: skillId })),
+  };
+  return (
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AgentSkillPickerField
+          orgUuid="org_test"
+          workspaceId="ws_test"
+          draft={draft}
+          onChange={() => undefined}
+          onCreateSkill={() => undefined}
+        />
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+}
+
+test('AgentSkillPickerField preserves page-1 names and falls back immediately without retrying failed bulk page 2 under retry: 1 client', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: 1 } } });
+  clients.push(client);
   const detailCalls: string[] = [];
+  let page2Requests = 0;
   const firstEight = Array.from({ length: 8 }, (_, idx) => `skill_bulkerr${String(idx + 1).padStart(16, '0')}`);
   const ninthId = 'skill_bulkerr0000000000000009';
   let releaseBulkPage1: ((res: Response) => void) | null = null;
@@ -736,6 +759,7 @@ test('AgentSkillPickerField preserves page-1 names and falls back to per-ID hydr
     const url = new URL(String(input), 'https://oma.duck.ai');
     if (url.pathname === '/v1/skills') {
       if (url.searchParams.get('page') === 'cursor_page_2') {
+        page2Requests += 1;
         return Response.json({ error: { type: 'api_error', message: 'page 2 down' } }, { status: 500 });
       }
       const response = Response.json({
@@ -768,40 +792,14 @@ test('AgentSkillPickerField preserves page-1 names and falls back to per-ID hydr
     return Response.json({ data: [], next_page: null });
   }) as typeof fetch;
 
-  let setSelectedIdsExternal: ((ids: string[]) => void) | null = null;
-
-  function Harness() {
-    const [ids, setIds] = useState(firstEight);
-    setSelectedIdsExternal = setIds;
-    const draft = {
-      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
-      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
-    };
-    return (
-      <AgentSkillPickerField
-        orgUuid="org_test"
-        workspaceId="ws_test"
-        draft={draft}
-        onChange={() => undefined}
-        onCreateSkill={() => undefined}
-      />
-    );
-  }
-
-  render(
-    <QueryClientProvider client={createClient()}>
-      <I18nProvider initialLocale="en">
-        <Harness />
-      </I18nProvider>
-    </QueryClientProvider>,
-  );
+  const { rerender } = render(skillPickerElement(client, firstEight));
 
   expect(await screen.findByText('Skill 8')).toBeTruthy();
   expect(detailCalls).toHaveLength(8);
   detailCalls.length = 0;
 
   holdBulkPage1 = true;
-  act(() => setSelectedIdsExternal?.([...firstEight, ninthId]));
+  rerender(skillPickerElement(client, [...firstEight, ninthId]));
   await waitFor(() => expect(releaseBulkPage1).not.toBeNull());
   expect(screen.getByText('Skill 1')).toBeTruthy();
   expect(screen.getByText('Skill 8')).toBeTruthy();
@@ -821,10 +819,11 @@ test('AgentSkillPickerField preserves page-1 names and falls back to per-ID hydr
 
   expect(await screen.findByText('Skill 9')).toBeTruthy();
   expect(screen.getByText('Skill 1')).toBeTruthy();
+  expect(page2Requests).toBe(1);
   expect(detailCalls).toEqual([ninthId]);
 });
 
-test('AgentSkillPickerField ignores disabled bulk cache and shows Unavailable on fresh 404 when dropping from 9 to 1 skill', async () => {
+test('AgentSkillPickerField keeps fresh 404 Unavailable on 9->1 drop and when switching back to original 9 skills', async () => {
   const client = createClient();
   const nineIds = Array.from({ length: 9 }, (_, idx) => `skill_drop404${String(idx + 1).padStart(16, '0')}`);
   const survivingId = nineIds[0]!;
@@ -852,44 +851,72 @@ test('AgentSkillPickerField ignores disabled bulk cache and shows Unavailable on
     return Response.json({ data: [], next_page: null });
   }) as typeof fetch;
 
-  let setIdsExternal: ((ids: string[]) => void) | null = null;
-
-  function Harness() {
-    const [ids, setIds] = useState(nineIds);
-    setIdsExternal = setIds;
-    const draft = {
-      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
-      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
-    };
-    return (
-      <AgentSkillPickerField
-        orgUuid="org_test"
-        workspaceId="ws_test"
-        draft={draft}
-        onChange={() => undefined}
-        onCreateSkill={() => undefined}
-      />
-    );
-  }
-
-  render(
-    <QueryClientProvider client={client}>
-      <I18nProvider initialLocale="en">
-        <Harness />
-      </I18nProvider>
-    </QueryClientProvider>,
-  );
+  const { rerender } = render(skillPickerElement(client, nineIds));
 
   expect(await screen.findByText('Bulk Nine 9')).toBeTruthy();
 
   deleted = true;
-  act(() => setIdsExternal?.([survivingId]));
+  rerender(skillPickerElement(client, [survivingId]));
   await act(async () => {
     await client.invalidateQueries({ queryKey: ['skill-picker', 'selected'] });
   });
 
   expect(await screen.findByText(`${survivingId} (Unavailable)`)).toBeTruthy();
   expect(screen.queryByText('Bulk Nine 1')).toBeNull();
+
+  rerender(skillPickerElement(client, nineIds));
+  expect(await screen.findByText('Bulk Nine 9')).toBeTruthy();
+  expect(screen.getByText(`${survivingId} (Unavailable)`)).toBeTruthy();
+  expect(screen.queryByText('Bulk Nine 1')).toBeNull();
+});
+
+test('AgentSkillPickerField prevents delayed in-flight bulk page 1 from overwriting a fresher 404 after 9->8 switch', async () => {
+  const client = createClient();
+  const nineIds = Array.from({ length: 9 }, (_, idx) => `skill_race404${String(idx + 1).padStart(16, '0')}`);
+  const deletedId = nineIds[0]!;
+  const eightIds = nineIds.slice(0, 8);
+  let resolvePage1: ((res: Response) => void) | null = null;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/skills') {
+      return await new Promise<Response>((resolve) => {
+        resolvePage1 = resolve;
+      });
+    }
+    if (url.pathname === `/v1/skills/${deletedId}`) {
+      return Response.json({ error: { type: 'not_found_error', message: 'deleted' } }, { status: 404 });
+    }
+    if (url.pathname.startsWith('/v1/skills/')) {
+      const id = url.pathname.slice('/v1/skills/'.length);
+      return Response.json({ id, display_title: `Live ${id.slice(-2)}`, latest_version: '1', source: 'custom' });
+    }
+    return Response.json({ data: [], next_page: null });
+  }) as typeof fetch;
+
+  const { rerender } = render(skillPickerElement(client, nineIds));
+  await waitFor(() => expect(resolvePage1).not.toBeNull());
+
+  rerender(skillPickerElement(client, eightIds));
+  expect(await screen.findByText(`${deletedId} (Unavailable)`)).toBeTruthy();
+
+  await act(async () => {
+    resolvePage1?.(
+      Response.json({
+        data: nineIds.map((id, idx) => ({
+          id,
+          display_title: `Stale Bulk ${idx + 1}`,
+          latest_version: '1',
+          source: 'custom',
+        })),
+        next_page: null,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  expect(screen.getByText(`${deletedId} (Unavailable)`)).toBeTruthy();
+  expect(screen.queryByText('Stale Bulk 1')).toBeNull();
 });
 
 test('AgentSkillPickerField reuses cached catalog pages across consecutive drafts without firing per-ID detail storm', async () => {
@@ -930,40 +957,14 @@ test('AgentSkillPickerField reuses cached catalog pages across consecutive draft
     return Response.json({ error: { type: 'not_found_error', message: 'unexpected' } }, { status: 404 });
   }) as typeof fetch;
 
-  let setDraftIds: ((ids: string[]) => void) | null = null;
-
-  function Harness() {
-    const [ids, setIds] = useState(draftAIds);
-    setDraftIds = setIds;
-    const draft = {
-      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
-      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
-    };
-    return (
-      <AgentSkillPickerField
-        orgUuid="org_test"
-        workspaceId="ws_test"
-        draft={draft}
-        onChange={() => undefined}
-        onCreateSkill={() => undefined}
-      />
-    );
-  }
-
-  render(
-    <QueryClientProvider client={client}>
-      <I18nProvider initialLocale="en">
-        <Harness />
-      </I18nProvider>
-    </QueryClientProvider>,
-  );
+  const { rerender } = render(skillPickerElement(client, draftAIds));
 
   expect(await screen.findByText('Catalog Skill 9')).toBeTruthy();
   expect(listCursors).toEqual([null]);
   expect(detailCalls).toEqual([]);
 
   listCursors.length = 0;
-  act(() => setDraftIds?.(draftBIds));
+  rerender(skillPickerElement(client, draftBIds));
 
   expect(await screen.findByText('Catalog Skill 101')).toBeTruthy();
   expect(await screen.findByText('Catalog Skill 600')).toBeTruthy();

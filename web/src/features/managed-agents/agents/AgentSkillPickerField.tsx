@@ -30,27 +30,51 @@ const SKILL_PICKER_PAGE_LIMIT = 20;
 const BULK_SKILL_HYDRATION_THRESHOLD = 8;
 const BULK_SKILL_HYDRATION_PAGE_LIMIT = 100;
 
+function hasFresherNotFoundState(
+  queryClient: QueryClient,
+  scopeKey: string,
+  skillId: string,
+  sinceTimestamp: number,
+): boolean {
+  const state = queryClient.getQueryState(['skill-picker', 'selected', scopeKey, skillId]);
+  return (
+    state?.status === 'error' &&
+    (state.error as { status?: number } | null | undefined)?.status === 404 &&
+    state.errorUpdatedAt >= sinceTimestamp
+  );
+}
+
 async function hydrateSkillCatalogSelection(
   queryClient: QueryClient,
   scopeKey: string,
   workspaceId: string,
   targetIds: readonly string[],
+  signal?: AbortSignal,
 ): Promise<ReadonlyMap<string, AgentSkillOption>> {
   const remaining = new Set(targetIds);
   const resolved = new Map<string, AgentSkillOption>();
+  let pageFreshnessAt = Date.now();
   await walkAgentSkillsCatalog(workspaceId, {
-    fetchPage: (cursor) =>
-      queryClient.fetchQuery({
-        queryKey: ['skill-picker', 'catalog-page', scopeKey, cursor ?? ''],
+    fetchPage: async (cursor) => {
+      const pageKey = ['skill-picker', 'catalog-page', scopeKey, cursor ?? ''] as const;
+      const startedAt = Date.now();
+      const page = await queryClient.fetchQuery({
+        queryKey: pageKey,
         queryFn: () => listAgentSkillsPage(workspaceId, cursor, BULK_SKILL_HYDRATION_PAGE_LIMIT),
         staleTime: 60_000,
-      }),
+        retry: false,
+      });
+      const updatedAt = queryClient.getQueryState(pageKey)?.dataUpdatedAt;
+      pageFreshnessAt = updatedAt ? Math.min(startedAt, updatedAt) : startedAt;
+      return page;
+    },
     onPage: (items) => {
+      if (signal?.aborted) return true;
       for (const option of items) {
-        if (remaining.delete(option.id)) {
-          resolved.set(option.id, option);
-          queryClient.setQueryData(['skill-picker', 'selected', scopeKey, option.id], option);
-        }
+        if (!remaining.delete(option.id)) continue;
+        if (hasFresherNotFoundState(queryClient, scopeKey, option.id, pageFreshnessAt)) continue;
+        resolved.set(option.id, option);
+        queryClient.setQueryData(['skill-picker', 'selected', scopeKey, option.id], option);
       }
       return remaining.size === 0;
     },
@@ -92,16 +116,19 @@ export function AgentSkillPickerField({
   const bulkKey = useMemo(() => [...selectedIds].sort().join(','), [selectedIds]);
   const bulkHydrationQuery = useQuery({
     queryKey: ['skill-picker', 'bulk-selected', scopeKey, bulkKey],
-    queryFn: () => hydrateSkillCatalogSelection(queryClient, scopeKey, workspaceId, selectedIds),
+    queryFn: ({ signal }) => hydrateSkillCatalogSelection(queryClient, scopeKey, workspaceId, selectedIds, signal),
     enabled: Boolean(workspaceId) && useBulkHydration,
     staleTime: 60_000,
     retry: false,
   });
   const activeBulkMap = useBulkHydration ? bulkHydrationQuery.data : undefined;
+  const bulkUpdatedAt = bulkHydrationQuery.dataUpdatedAt;
   const unresolvedSelectedIds = useMemo(() => {
     if (!activeBulkMap) return selectedIds;
-    return selectedIds.filter((id) => !activeBulkMap.has(id));
-  }, [activeBulkMap, selectedIds]);
+    return selectedIds.filter(
+      (id) => !activeBulkMap.has(id) || hasFresherNotFoundState(queryClient, scopeKey, id, bulkUpdatedAt),
+    );
+  }, [activeBulkMap, bulkUpdatedAt, queryClient, scopeKey, selectedIds]);
 
   const listPage = useCallback(
     (page: string | null) => listAgentSkillsPage(workspaceId, page, SKILL_PICKER_PAGE_LIMIT),
@@ -139,10 +166,12 @@ export function AgentSkillPickerField({
   });
 
   const handleToggle = (skillId: string) => {
-    const skill =
-      picker.items.find((candidate) => candidate.id === skillId) ??
-      activeBulkMap?.get(skillId) ??
-      picker.resolvedSelectedMap.get(skillId);
+    const isUnavailable = picker.unavailableSelectedIds.has(skillId);
+    const skill = isUnavailable
+      ? undefined
+      : (picker.items.find((candidate) => candidate.id === skillId) ??
+        activeBulkMap?.get(skillId) ??
+        picker.resolvedSelectedMap.get(skillId));
     if (skill) {
       onChange(toggleSkill(draft, skill));
       return;
@@ -157,11 +186,13 @@ export function AgentSkillPickerField({
       {selectedSkills.length ? (
         <div className="mb-2 flex flex-wrap gap-2">
           {selectedSkills.map((reference) => {
-            const resolved =
-              activeBulkMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id);
+            const isUnavailable = picker.unavailableSelectedIds.has(reference.skill_id);
+            const resolved = isUnavailable
+              ? undefined
+              : (activeBulkMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id));
             const label = resolved?.displayTitle
               ? resolved.displayTitle
-              : picker.unavailableSelectedIds.has(reference.skill_id)
+              : isUnavailable
                 ? `${reference.skill_id} (${msg('managedAgents.agents.detail.skillUnavailableBadge', 'Unavailable')})`
                 : reference.skill_id;
             return (

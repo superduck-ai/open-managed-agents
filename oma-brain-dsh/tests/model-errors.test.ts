@@ -39,6 +39,12 @@ test("unrelated 400 and 422 errors are never misclassified as effort rejections"
   const nonEffortCases: Array<[APICallError, ModelErrorContext | undefined, string]> = [
     [rawApiError(JSON.stringify({ error: { message: "Invalid messages format" } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "temperature must be between 0 and 2", param: "temperature" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'." } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'.", param: "reasoning.summary" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "output_config.format: Extra inputs are not permitted" } }), 400), { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" }, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Invalid schema for function 'log': In context=('properties', 'effort'), 'type' is required." } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Extra inputs are not permitted", param: "body.tools.0.parameters.properties.reasoning.effort" } }), 422), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "tools", 0, "parameters", "properties", "reasoning", "effort"], msg: "Extra inputs are not permitted" }] }), 422), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "Invalid reasoning encrypted content" } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "reasoning item rs_123 not found" } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "tools[0].input_schema: invalid property 'effort'", param: "tools" } }), 400), ctx, "HTTP_ERROR"],
@@ -84,6 +90,18 @@ test("explicit 400 and 422 effort rejections produce safe actionable errors with
       status: 400,
       body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support the effort parameter. sk-secret-5" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
+    },
+    {
+      name: "messages param-less direct effort rejection",
+      status: 400,
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support effort. sk-secret-7" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
+    },
+    {
+      name: "responses param-less reasoning effort value rejection",
+      status: 400,
+      body: JSON.stringify({ error: { type: "invalid_request_error", message: "Reasoning effort 'high' is not supported with this model. sk-secret-8" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" },
     },
     {
       name: "fastapi 422 detail loc",

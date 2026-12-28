@@ -143,6 +143,42 @@ test('keeps the effort flyout inside a narrow viewport', () => {
   }
 });
 
+test('clamps and scrolls the effort flyout when opened near the bottom viewport edge', () => {
+  const heightDescriptor = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 400 });
+  try {
+    mountModelPicker('pro/gpt-6.3-astra-ptu', [
+      { id: 'pro/gpt-6.3-astra-ptu', displayName: 'pro/gpt-6.3-astra-ptu', effort: { status: 'unknown' } },
+    ]);
+    const row = screen.getByRole('button', { name: /Thinking effort/ }).parentElement!;
+    row.getBoundingClientRect = () =>
+      ({
+        top: 340,
+        left: 16,
+        right: 320,
+        bottom: 380,
+        width: 304,
+        height: 40,
+        x: 16,
+        y: 340,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect;
+    fireEvent.mouseEnter(row);
+    const flyout = document.querySelector('[data-model-effort-flyout]') as HTMLElement;
+    const top = Number.parseFloat(flyout.style.top);
+    const maxHeight = Number.parseFloat(flyout.style.maxHeight);
+    expect(top).toBeGreaterThanOrEqual(8);
+    expect(maxHeight).toBeLessThanOrEqual(384);
+    expect(top + Math.min(360, maxHeight)).toBeLessThanOrEqual(392);
+    expect(flyout.className).toContain('overflow-y-auto');
+    expect(screen.getByRole('radio', { name: 'Max' })).toBeTruthy();
+  } finally {
+    if (heightDescriptor) Object.defineProperty(window, 'innerHeight', heightDescriptor);
+  }
+});
+
 test('moves thinking effort with the arrow keys', async () => {
   const onChange = mountModelPicker();
   showThinkingEffort();

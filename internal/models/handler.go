@@ -89,7 +89,7 @@ func (h *Handler) retrieve(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return modelLookupFailed(modelID, err)
 	}
-	httpapi.WriteJSON(w, http.StatusOK, newModelResponse(selected, h.modelCapabilities))
+	httpapi.WriteJSON(w, http.StatusOK, newModelResponse(selected, h.modelCapabilities.Snapshot()))
 	return nil
 }
 

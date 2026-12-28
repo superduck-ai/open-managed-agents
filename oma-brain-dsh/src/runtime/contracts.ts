@@ -36,13 +36,14 @@ export interface SubagentThread {
 /** Runtime facts; protocol adapters choose wire names, IDs and envelopes. */
 export type SubagentEvent =
   | { kind: "created" | "running" | "terminated"; thread: SubagentThread }
-  | { kind: "idle"; thread: SubagentThread; completed: boolean }
+  | { kind: "idle"; thread: SubagentThread; completed: boolean; errorText?: string }
   | { kind: "message-sent" | "report-received"; thread: SubagentThread; text: string };
 
 /** Awaited storage, policy and event adapters for child orchestration. */
 export interface SubagentBridge {
   validateThread?(threadId: string, signal: AbortSignal, allowRunning?: boolean): Promise<void>;
   archivedThreads?(threadIds: string[], signal: AbortSignal): Promise<string[]>;
+  consumeThreadError?(threadId: string): string | undefined;
   threads(): SubagentThread[];
   restoreThreads?(): Promise<void>;
   bindPersistence(threadId: string): void;

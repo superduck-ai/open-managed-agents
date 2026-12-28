@@ -1,7 +1,7 @@
 import { documentationHref } from '../../../shared/documentation';
 import { useQuery } from '@tanstack/react-query';
 import { Check, ChevronDown, ChevronRight, ExternalLink, X } from 'lucide-react';
-import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AuthContext } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
@@ -521,6 +521,25 @@ function ModelEffortSection({
 
   useEffect(() => () => window.clearTimeout(closeTimer.current), []);
 
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    const flyout = flyoutRef.current;
+    if (!open || !row || !flyout) return;
+    const measured = Math.max(flyout.scrollHeight, flyout.getBoundingClientRect().height);
+    if (measured <= 0) return;
+    const next = effortFlyoutPlace(row.getBoundingClientRect(), window.innerWidth, window.innerHeight, measured);
+    setPlace((currentPlace) =>
+      currentPlace &&
+      currentPlace.top === next.top &&
+      currentPlace.left === next.left &&
+      currentPlace.width === next.width &&
+      currentPlace.maxHeight === next.maxHeight &&
+      currentPlace.side === next.side
+        ? currentPlace
+        : next,
+    );
+  }, [open, levels.length, status, conflict]);
+
   useEffect(() => {
     const flyout = flyoutRef.current;
     if (!open || !flyout) return;
@@ -575,8 +594,8 @@ function ModelEffortSection({
             <div
               ref={flyoutRef}
               data-model-effort-flyout=""
-              style={{ top: place.top, left: place.left, width: place.width }}
-              className="fixed z-[60] rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
+              style={{ top: place.top, left: place.left, width: place.width, maxHeight: place.maxHeight }}
+              className="fixed z-[60] overflow-y-auto rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
               onMouseEnter={show}
               onMouseLeave={hideSoon}
               onKeyDownCapture={(event) => {
@@ -641,12 +660,19 @@ function ModelEffortSection({
   );
 }
 
-type EffortFlyoutPlace = { top: number; left: number; width: number; side: 'left' | 'right' };
+type EffortFlyoutPlace = { top: number; left: number; width: number; maxHeight: number; side: 'left' | 'right' };
 
-function effortFlyoutPlace(anchor: DOMRect, viewportWidth: number, viewportHeight: number): EffortFlyoutPlace {
+function effortFlyoutPlace(
+  anchor: DOMRect,
+  viewportWidth: number,
+  viewportHeight: number,
+  measuredHeight?: number,
+): EffortFlyoutPlace {
   const margin = 8;
   const gap = 8;
-  const height = 280;
+  const maxHeight = Math.max(0, viewportHeight - margin * 2);
+  const height =
+    measuredHeight !== undefined && measuredHeight > 0 ? Math.min(measuredHeight, maxHeight) : Math.min(360, maxHeight);
   const width = Math.min(240, Math.max(0, viewportWidth - margin * 2));
   const spaceRight = viewportWidth - anchor.right - gap;
   const spaceLeft = anchor.left - gap;
@@ -654,8 +680,9 @@ function effortFlyoutPlace(anchor: DOMRect, viewportWidth: number, viewportHeigh
   const preferred = side === 'right' ? anchor.right + gap : anchor.left - gap - width;
   const maxLeft = Math.max(margin, viewportWidth - margin - width);
   const left = Math.min(Math.max(margin, preferred), maxLeft);
-  const top = Math.min(Math.max(margin, anchor.top), Math.max(margin, viewportHeight - height));
-  return { top, left, width, side };
+  const maxTop = Math.max(margin, viewportHeight - margin - height);
+  const top = Math.min(Math.max(margin, anchor.top), maxTop);
+  return { top, left, width, maxHeight, side };
 }
 
 function effortRadio(flyout: HTMLElement | null): HTMLElement | null {

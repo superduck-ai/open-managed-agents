@@ -15,9 +15,8 @@ export interface ModelErrorContext {
 
 const VALID_WIRE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const EFFORT_REJECTION_SIGNAL = /\b(?:unsupported|not supported|does not support|doesn't support|invalid|unknown|unrecognized|unrecognised|unexpected|extra inputs? (?:are )?not permitted|not permitted|not allowed|disallowed|forbidden|must be|should be|allowed values?|supported values?|cannot be used|incompatible|not a valid)\b/i;
-const EXPLICIT_EFFORT_PARAM = /\b(?:output_config\.effort|reasoning_effort|reasoning\.effort)\b/i;
-const NAMED_EFFORT_PHRASE = /\b(?:output_config\b.*\beffort|effort\b.*\boutput_config|effort\s+(?:parameter|level|value|option|setting|field|mode)|(?:unsupported|invalid|unknown|unrecognized|unrecognised|unexpected|disallowed)\s+(?:thinking\s+|reasoning\s+)?effort)\b|["'`]effort["'`]/i;
-const TOOL_SCHEMA_ERROR = /\b(?:tools\[\d+\]|tool_choice|input_schema|function\.parameters)\b/i;
+const SCHEMA_CONTEXT_ERROR = /\b(?:tools\[\d+\]|tools\.\d+|tool_choice|input_schema|function\.parameters|invalid schema for function)\b|in\s+context\s*=\s*\(|['"]properties['"]\s*,\s*['"](?:effort|reasoning|output_config)['"]/i;
+const DIRECT_EFFORT_PHRASE = /(?:does not|doesn't|not)\s+support\s+(?:the\s+)?(?:thinking\s+|reasoning\s+)?effort(?![a-z0-9_])(?!\.[a-z0-9_])|\b(?:unsupported|invalid|unknown|unrecognized|unrecognised|unexpected|disallowed)\s+(?:thinking\s+|reasoning\s+)?effort(?:\s+(?:parameter|level|value|option|setting|field|mode))?(?![a-z0-9_])(?!\.[a-z0-9_])|\b(?:unsupported|invalid|unknown|unrecognized|unrecognised|unexpected)\s+(?:parameter|field|argument|value)[^.\n]{0,60}['"`]effort['"`]/i;
 
 interface BlockState {
   index: number;
@@ -168,7 +167,7 @@ function unsupportedEffortError(error: APICallError, message: string, context?: 
   if (error.statusCode !== 400 && error.statusCode !== 422) return undefined;
   const effort = context?.reasoningEffort;
   if (!effort || !VALID_WIRE_EFFORTS.has(effort)) return undefined;
-  if (!isEffortRejection(error, message, context?.backend)) return undefined;
+  if (!isEffortRejection(error, message, context?.backend, effort)) return undefined;
   const model = context?.model || "unknown";
   const backend = context?.backend || "unknown";
   return new LlmError(
@@ -178,7 +177,7 @@ function unsupportedEffortError(error: APICallError, message: string, context?: 
   );
 }
 
-function isEffortRejection(error: APICallError, message: string, backend?: string): boolean {
+function isEffortRejection(error: APICallError, message: string, backend: string | undefined, effort: string): boolean {
   const parsed = parseJsonRecord(error.responseBody);
   const errorObj = asRecord(parsed?.error);
   const param = typeof errorObj?.param === "string" ? errorObj.param.trim() : "";
@@ -191,42 +190,59 @@ function isEffortRejection(error: APICallError, message: string, backend?: strin
   }
   const detailText = typeof parsed?.detail === "string" ? parsed.detail : "";
   const combined = [message, detailText].filter(Boolean).join(" ");
-  if (!combined) return false;
-  if (TOOL_SCHEMA_ERROR.test(combined) && !EXPLICIT_EFFORT_PARAM.test(combined)) return false;
-  if (EXPLICIT_EFFORT_PARAM.test(combined) && EFFORT_REJECTION_SIGNAL.test(combined)) return true;
-  if (NAMED_EFFORT_PHRASE.test(combined) && EFFORT_REJECTION_SIGNAL.test(combined)) return true;
+  if (!combined || SCHEMA_CONTEXT_ERROR.test(combined)) return false;
+  if (matchesBackendEffortParam(combined, backend) && EFFORT_REJECTION_SIGNAL.test(combined)) return true;
+  if (matchesDirectEffortRejection(combined, effort)) return true;
   return isContainerEffortRejection(combined, backend);
 }
 
 function isEffortParamName(param: string, backend?: string): boolean {
-  const lower = param.toLowerCase();
-  if (lower === "reasoning_effort" || lower === "reasoning.effort" || lower === "output_config.effort" || lower === "effort") {
-    return true;
-  }
-  if (lower === "output_config") return !backend || backend === "messages";
-  if (lower === "reasoning") return !backend || backend === "responses";
-  return false;
+  const normalized = param.trim().toLowerCase().replace(/^body\./, "");
+  if (normalized === "effort") return true;
+  if (backend === "messages") return normalized === "output_config.effort" || normalized === "output_config";
+  if (backend === "chat_completions") return normalized === "reasoning_effort";
+  if (backend === "responses") return normalized === "reasoning.effort" || normalized === "reasoning";
+  return normalized === "output_config.effort"
+    || normalized === "output_config"
+    || normalized === "reasoning_effort"
+    || normalized === "reasoning.effort"
+    || normalized === "reasoning";
 }
 
 function isEffortDetailLoc(loc: unknown[], backend?: string): boolean {
-  const parts = loc.filter((part): part is string => typeof part === "string").map((part) => part.toLowerCase());
-  const last = parts.at(-1);
-  const prev = parts.at(-2);
-  if (last === "reasoning_effort" || last === "reasoning.effort" || last === "output_config.effort") return true;
-  if (last === "effort" && (prev === "reasoning" || prev === "output_config")) return true;
-  if (last === "output_config") return !backend || backend === "messages";
-  if (last === "reasoning") return !backend || backend === "responses";
-  return false;
+  const parts = loc
+    .filter((part): part is string | number => typeof part === "string" || typeof part === "number")
+    .map((part) => String(part).toLowerCase());
+  if (!parts.length) return false;
+  const trimmed = parts[0] === "body" ? parts.slice(1) : parts;
+  return trimmed.length > 0 && isEffortParamName(trimmed.join("."), backend);
+}
+
+function matchesBackendEffortParam(text: string, backend?: string): boolean {
+  if (backend === "messages") return /(?<![a-z0-9_.])(?:body\.)?output_config\.effort(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text);
+  if (backend === "chat_completions") return /(?<![a-z0-9_.])(?:body\.)?reasoning_effort(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text);
+  if (backend === "responses") return /(?<![a-z0-9_.])(?:body\.)?reasoning\.effort(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text);
+  return /(?<![a-z0-9_.])(?:body\.)?(?:output_config\.effort|reasoning_effort|reasoning\.effort)(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text);
+}
+
+function matchesDirectEffortRejection(text: string, effort: string): boolean {
+  if (DIRECT_EFFORT_PHRASE.test(text)) return true;
+  const activeEffortValue = new RegExp(
+    `(?:^|[\\s:;,('"\\[])(?:thinking\\s+|reasoning\\s+)?effort(?:\\s+(?:parameter|level|value|option|setting|field|mode))?(?:\\s+['"\`]?${effort}['"\`]?)?\\s+(?:is\\s+not\\s+supported|is\\s+unsupported|is\\s+invalid|is\\s+not\\s+allowed|is\\s+not\\s+permitted|must\\s+be|should\\s+be|cannot\\s+be\\s+used)\\b`,
+    "i",
+  );
+  return activeEffortValue.test(text);
 }
 
 function isContainerEffortRejection(text: string, backend?: string): boolean {
-  if ((!backend || backend === "messages") && /\boutput_config\b/i.test(text)
-    && /\b(?:unsupported parameter|extra inputs? (?:are )?not permitted|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|not supported)\b/i.test(text)) {
+  if ((!backend || backend === "messages")
+    && /(?<![a-z0-9_.])(?:body\.)?output_config(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text)
+    && /\b(?:unsupported parameter|extra inputs? (?:are )?not permitted|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|is not supported|does not support|doesn't support)\b/i.test(text)) {
     return true;
   }
   if ((!backend || backend === "responses")
-    && (/\b(?:unsupported parameter|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|extra inputs? (?:are )?not permitted)\b[^.\n]*["'`]?reasoning["'`]?\b/i.test(text)
-      || /["'`]?reasoning["'`]?\s+(?:is not supported|parameter is not supported)\b/i.test(text))) {
+    && (/\b(?:unsupported parameter|unrecognized request argument|unrecognised request argument|unknown (?:parameter|field)|unexpected (?:parameter|field)|extra inputs? (?:are )?not permitted)\b[^.\n]{0,40}['"`]?(?:body\.)?reasoning(?![a-z0-9_])(?!\.[a-z0-9_])['"`]?(?![a-z0-9_])(?!\.[a-z0-9_])/i.test(text)
+      || /(?<![a-z0-9_.])['"`]?(?:body\.)?reasoning(?![a-z0-9_])(?!\.[a-z0-9_])['"`]?\s+(?:is not supported|parameter is not supported)\b/i.test(text))) {
     return true;
   }
   return false;

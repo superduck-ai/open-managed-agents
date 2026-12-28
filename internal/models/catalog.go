@@ -22,16 +22,17 @@ type modelResponse struct {
 }
 
 func modelResponses(catalog llmproviders.Catalog, capabilities *modelcaps.Store) []modelResponse {
+	snapshot := capabilities.Snapshot()
 	modelIDs := catalog.ModelIDs()
 	models := make([]modelResponse, 0, len(modelIDs))
 	for _, modelID := range modelIDs {
 		selected, _ := catalog.Lookup(modelID)
-		models = append(models, newModelResponse(selected, capabilities))
+		models = append(models, newModelResponse(selected, snapshot))
 	}
 	return models
 }
 
-func newModelResponse(selected llmproviders.CatalogModel, capabilities *modelcaps.Store) modelResponse {
+func newModelResponse(selected llmproviders.CatalogModel, capabilities modelcaps.Snapshot) modelResponse {
 	modelID := selected.QualifiedModelID()
 	name := modelID
 	for _, model := range selected.Provider.Models {
@@ -46,6 +47,6 @@ func newModelResponse(selected llmproviders.CatalogModel, capabilities *modelcap
 		DisplayName: name,
 		CreatedAt:   unknownModelCreatedAt,
 		APIBackend:  selected.Provider.APIBackend,
-		OMAEffort:   llmproviders.ResolveModelEffort(selected.UpstreamModelID, selected.Provider.APIBackend, capabilities),
+		OMAEffort:   llmproviders.ResolveModelEffortFromSnapshot(selected.UpstreamModelID, selected.Provider.APIBackend, capabilities),
 	}
 }

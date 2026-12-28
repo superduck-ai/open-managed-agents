@@ -271,7 +271,7 @@ func TestOpenRouterFillsOnlyMissingCapabilities(t *testing.T) {
 	*models[1].ContextWindow = 1
 	empty := db.LLMModel{ID: "vendor/model"}
 	defaults := ApplyNewModelDefaults(db.LLMModels{empty}, nil, store)[0]
-	runtime := runtimeModel(empty, Messages, store)
+	runtime := runtimeModel(empty, Messages, store.Snapshot())
 	if *defaults.ContextWindow != 200000 || *defaults.MaxOutputTokens != 200000 || !slices.Equal(defaults.InputModalities, []string{"text", "image"}) || !reflect.DeepEqual(runtime.LLMModel, defaults) {
 		t.Fatalf("catalog or runtime lost declared values: %+v %+v", defaults, runtime)
 	}

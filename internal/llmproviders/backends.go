@@ -53,6 +53,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 		}
 		count += len(provider.Models)
 	}
+	snapshot := capabilities.Snapshot()
 	models := make(map[string]RuntimeModel, 2*count)
 	aliases := make(map[string]string, count)
 	for _, provider := range c.providers {
@@ -65,7 +66,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 				continue
 			}
 			seen[model.ID] = true
-			runtime := runtimeModel(model, provider.APIBackend, capabilities)
+			runtime := runtimeModel(model, provider.APIBackend, snapshot)
 			qualified := QualifiedModelID(provider.Slug, model.ID)
 			if _, exists := models[qualified]; !exists {
 				models[qualified] = runtime
@@ -85,7 +86,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 	return models, nil
 }
 
-func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Store) RuntimeModel {
+func runtimeModel(model db.LLMModel, backend string, capabilities modelcaps.Snapshot) RuntimeModel {
 	runtime := RuntimeModel{LLMModel: model, APIBackend: backend}
 	needsPair := model.ContextWindow == nil && model.MaxOutputTokens == nil
 	recommended := capabilities.ForModel(model.ID, modelcaps.Missing{Window: needsPair, Output: needsPair, Inputs: model.InputModalities == nil})
@@ -96,6 +97,6 @@ func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Sto
 	if model.InputModalities == nil {
 		runtime.InputModalities = recommended.InputModalities
 	}
-	runtime.Efforts = ResolveModelEffort(model.ID, backend, capabilities).AllowedLevels()
+	runtime.Efforts = ResolveModelEffortFromSnapshot(model.ID, backend, capabilities).AllowedLevels()
 	return runtime
 }

@@ -424,3 +424,78 @@ test("unrelated upstream 400 on a turn carrying effort stays a generic failure w
     await session.close();
   } finally { await ctx.fiber.dispose(); backend.stop(); }
 });
+
+test("subagent upstream 400 effort rejection surfaces to parent and thread events while keeping root outcome independent", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.models = {
+    "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["low", "high"] },
+    "pro/gpt-6.3-astra-ptu": {
+      id: "gpt-6.3-astra-ptu",
+      api_backend: "messages",
+      efforts: ["low", "medium", "high", "xhigh", "max"],
+    },
+  };
+  backend.a.launch.subagents = {
+    inlineAgents: false,
+    agents: [{
+      name: "specialist",
+      description: "Specialist",
+      systemPrompt: "Help",
+      model: "pro/gpt-6.3-astra-ptu",
+      effort: "high",
+      tools: [],
+    }],
+  };
+  let parentCalls = 0;
+  backend.onModel = async (request) => {
+    if (request.model === "pro/gpt-6.3-astra-ptu") {
+      return Response.json(
+        { type: "error", error: { type: "invalid_request_error", message: "This model does not support effort. secret=sk-subagent-999" } },
+        { status: 400 },
+      );
+    }
+    if (parentCalls++ === 0) {
+      return toolEvents().map((event) => event.type === "content_block_start"
+        ? { ...event, content_block: { ...event.content_block, name: "subagent" } }
+        : event.type === "content_block_delta"
+          ? { ...event, delta: { type: "input_json_delta", partial_json: JSON.stringify({ agent_preset: `${backend.a.session_id}/specialist`, description: "specialist", prompt: "help" }) } }
+          : event);
+    }
+    return textEvents("parent handled child effort error");
+  };
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    backend.onDelegationApproval = async (payload) => {
+      await session.control({
+        type: "control_response",
+        response: { subtype: "success", request_id: payload.request_id, response: { behavior: "allow" } },
+      });
+    };
+    await session.open();
+    await session.receive("subagent-effort-reject", { content: "delegate" });
+    const childRequests = backend.requests.filter((request) => request.model === "pro/gpt-6.3-astra-ptu");
+    const parentRequests = backend.requests.filter((request) => request.model === "claude-sonnet-4-6");
+    expect(childRequests).toHaveLength(1);
+    expect(childRequests[0]!.output_config?.effort).toBe("high");
+    expect(parentRequests.length).toBeGreaterThanOrEqual(2);
+    const parentFollowup = JSON.stringify(parentRequests.at(-1)!.messages);
+    expect(parentFollowup).toContain("pro/gpt-6.3-astra-ptu");
+    expect(parentFollowup).toContain("messages");
+    expect(parentFollowup).toContain("high");
+    expect(parentFollowup).not.toContain("sk-subagent-999");
+
+    const events = [...backend.publicLog.values()];
+    const threadError = events.find((event) => event.type === "system.message" && typeof event.session_thread_id === "string");
+    const threadErrorText = threadError?.content?.[0]?.text as string | undefined;
+    expect(threadErrorText).toContain("pro/gpt-6.3-astra-ptu");
+    expect(threadErrorText).toContain("messages");
+    expect(threadErrorText).toContain("high");
+    expect(threadErrorText).not.toContain("sk-subagent-999");
+    expect(events.some((event) => event.type === "result" && event.is_error === false)).toBe(true);
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});

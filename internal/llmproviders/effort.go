@@ -17,6 +17,10 @@ type EffortResolution struct {
 }
 
 func ResolveModelEffort(upstreamModelID, backend string, capabilities *modelcaps.Store) EffortResolution {
+	return ResolveModelEffortFromSnapshot(upstreamModelID, backend, capabilities.Snapshot())
+}
+
+func ResolveModelEffortFromSnapshot(upstreamModelID, backend string, capabilities modelcaps.Snapshot) EffortResolution {
 	if ValidBackend(backend) {
 		if levels := capabilities.EffortsFor(upstreamModelID, backend); len(levels) > 0 {
 			return EffortResolution{

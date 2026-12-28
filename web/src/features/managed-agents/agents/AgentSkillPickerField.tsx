@@ -44,36 +44,43 @@ function hasFresherNotFoundState(
   );
 }
 
+type BulkHydratedEntry = {
+  option: AgentSkillOption;
+  startedAt: number;
+};
+
 async function hydrateSkillCatalogSelection(
   queryClient: QueryClient,
   scopeKey: string,
   workspaceId: string,
   targetIds: readonly string[],
   signal?: AbortSignal,
-): Promise<ReadonlyMap<string, AgentSkillOption>> {
+): Promise<ReadonlyMap<string, BulkHydratedEntry>> {
   const remaining = new Set(targetIds);
-  const resolved = new Map<string, AgentSkillOption>();
-  let pageFreshnessAt = Date.now();
+  const resolved = new Map<string, BulkHydratedEntry>();
+  let pageStartedAt = Date.now();
   await walkAgentSkillsCatalog(workspaceId, {
     fetchPage: async (cursor) => {
       const pageKey = ['skill-picker', 'catalog-page', scopeKey, cursor ?? ''] as const;
-      const startedAt = Date.now();
-      const page = await queryClient.fetchQuery({
+      const entry = await queryClient.fetchQuery({
         queryKey: pageKey,
-        queryFn: () => listAgentSkillsPage(workspaceId, cursor, BULK_SKILL_HYDRATION_PAGE_LIMIT),
+        queryFn: async () => {
+          const startedAt = Date.now();
+          const page = await listAgentSkillsPage(workspaceId, cursor, BULK_SKILL_HYDRATION_PAGE_LIMIT);
+          return { page, startedAt };
+        },
         staleTime: 60_000,
         retry: false,
       });
-      const updatedAt = queryClient.getQueryState(pageKey)?.dataUpdatedAt;
-      pageFreshnessAt = updatedAt ? Math.min(startedAt, updatedAt) : startedAt;
-      return page;
+      pageStartedAt = entry.startedAt;
+      return entry.page;
     },
     onPage: (items) => {
       if (signal?.aborted) return true;
       for (const option of items) {
         if (!remaining.delete(option.id)) continue;
-        if (hasFresherNotFoundState(queryClient, scopeKey, option.id, pageFreshnessAt)) continue;
-        resolved.set(option.id, option);
+        if (hasFresherNotFoundState(queryClient, scopeKey, option.id, pageStartedAt)) continue;
+        resolved.set(option.id, { option, startedAt: pageStartedAt });
         queryClient.setQueryData(['skill-picker', 'selected', scopeKey, option.id], option);
       }
       return remaining.size === 0;
@@ -122,13 +129,13 @@ export function AgentSkillPickerField({
     retry: false,
   });
   const activeBulkMap = useBulkHydration ? bulkHydrationQuery.data : undefined;
-  const bulkUpdatedAt = bulkHydrationQuery.dataUpdatedAt;
   const unresolvedSelectedIds = useMemo(() => {
     if (!activeBulkMap) return selectedIds;
-    return selectedIds.filter(
-      (id) => !activeBulkMap.has(id) || hasFresherNotFoundState(queryClient, scopeKey, id, bulkUpdatedAt),
-    );
-  }, [activeBulkMap, bulkUpdatedAt, queryClient, scopeKey, selectedIds]);
+    return selectedIds.filter((id) => {
+      const entry = activeBulkMap.get(id);
+      return !entry || hasFresherNotFoundState(queryClient, scopeKey, id, entry.startedAt);
+    });
+  }, [activeBulkMap, queryClient, scopeKey, selectedIds]);
 
   const listPage = useCallback(
     (page: string | null) => listAgentSkillsPage(workspaceId, page, SKILL_PICKER_PAGE_LIMIT),
@@ -170,7 +177,7 @@ export function AgentSkillPickerField({
     const skill = isUnavailable
       ? undefined
       : (picker.items.find((candidate) => candidate.id === skillId) ??
-        activeBulkMap?.get(skillId) ??
+        activeBulkMap?.get(skillId)?.option ??
         picker.resolvedSelectedMap.get(skillId));
     if (skill) {
       onChange(toggleSkill(draft, skill));
@@ -189,7 +196,7 @@ export function AgentSkillPickerField({
             const isUnavailable = picker.unavailableSelectedIds.has(reference.skill_id);
             const resolved = isUnavailable
               ? undefined
-              : (activeBulkMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id));
+              : (activeBulkMap?.get(reference.skill_id)?.option ?? picker.resolvedSelectedMap.get(reference.skill_id));
             const label = resolved?.displayTitle
               ? resolved.displayTitle
               : isUnavailable

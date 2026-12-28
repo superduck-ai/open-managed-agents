@@ -919,6 +919,66 @@ test('AgentSkillPickerField prevents delayed in-flight bulk page 1 from overwrit
   expect(screen.queryByText('Stale Bulk 1')).toBeNull();
 });
 
+for (const resolveBeforeSwitchBack of [true, false]) {
+  test(`AgentSkillPickerField preserves 404 across 9->1->9 when delayed page 1 resolves ${resolveBeforeSwitchBack ? 'before' : 'after'} switching back`, async () => {
+    const client = createClient();
+    const prefix = resolveBeforeSwitchBack ? 'skill_combobef' : 'skill_comboaft';
+    const nineIds = Array.from({ length: 9 }, (_, idx) => `${prefix}${String(idx + 1).padStart(14, '0')}`);
+    const deletedId = nineIds[0]!;
+    let resolvePage1: ((res: Response) => void) | null = null;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === '/v1/skills') {
+        return await new Promise<Response>((resolve) => {
+          resolvePage1 = resolve;
+        });
+      }
+      if (url.pathname === `/v1/skills/${deletedId}`) {
+        return Response.json({ error: { type: 'not_found_error', message: 'deleted' } }, { status: 404 });
+      }
+      return Response.json({ data: [], next_page: null });
+    }) as typeof fetch;
+
+    const { rerender } = render(skillPickerElement(client, nineIds));
+    await waitFor(() => expect(resolvePage1).not.toBeNull());
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    rerender(skillPickerElement(client, [deletedId]));
+    expect(await screen.findByText(`${deletedId} (Unavailable)`)).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const finishPage1 = async () => {
+      await act(async () => {
+        resolvePage1?.(
+          Response.json({
+            data: nineIds.map((id, idx) => ({
+              id,
+              display_title: `Delayed Bulk ${idx + 1}`,
+              latest_version: '1',
+              source: 'custom',
+            })),
+            next_page: null,
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+    };
+
+    if (resolveBeforeSwitchBack) {
+      await finishPage1();
+      rerender(skillPickerElement(client, nineIds));
+    } else {
+      rerender(skillPickerElement(client, nineIds));
+      await finishPage1();
+    }
+
+    expect(await screen.findByText('Delayed Bulk 9')).toBeTruthy();
+    expect(screen.getByText(`${deletedId} (Unavailable)`)).toBeTruthy();
+    expect(screen.queryByText('Delayed Bulk 1')).toBeNull();
+  });
+}
+
 test('AgentSkillPickerField reuses cached catalog pages across consecutive drafts without firing per-ID detail storm', async () => {
   const client = createClient();
   const listCursors: Array<string | null> = [];

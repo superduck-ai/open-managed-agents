@@ -119,6 +119,24 @@ func TestRenderBoundsCardJSONSize(t *testing.T) {
 	if len(singleBlock) > maxCardBytes || !strings.Contains(singleBlock, "单块最终结论") {
 		t.Fatalf("单块超长文本也必须截断在上限内并保留尾部结论: len=%d max=%d", len(singleBlock), maxCardBytes)
 	}
+	interleaved := make([]contracts.ReplyBlock, 0, 65)
+	for range 30 {
+		interleaved = append(interleaved,
+			contracts.ReplyBlock{Text: "中间说明：" + strings.Repeat("记录步骤", 20)},
+			contracts.ReplyBlock{Tool: &contracts.ReplyTool{
+				ID:     "t",
+				Name:   "Bash",
+				Input:  `{"command":"echo ` + strings.Repeat("a", 500) + `"}`,
+				Output: strings.Repeat("stdout ", 180),
+				Status: "done",
+			}},
+		)
+	}
+	interleaved = append(interleaved, contracts.ReplyBlock{Text: "交替工具最终结论"})
+	interleavedCard := Render(contracts.Reply{Ended: true, Status: "已完成", Blocks: interleaved})
+	if len(interleavedCard) > maxCardBytes || !strings.Contains(interleavedCard, "交替工具最终结论") {
+		t.Fatalf("交替工具与文本超限时必须兜底省略历史工具并控制在上限内: len=%d max=%d", len(interleavedCard), maxCardBytes)
+	}
 }
 
 func TestPatchClassifiesPermanentFeishuErrors(t *testing.T) {

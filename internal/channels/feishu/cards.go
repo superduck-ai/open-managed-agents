@@ -121,7 +121,38 @@ func buildCard(r contracts.Reply, streaming bool) renderedCard {
 			return card
 		}
 	}
-	return renderCardWithLimits(r, streaming, 1, 200)
+	card = renderCardWithLimits(r, streaming, 1, 200)
+	if len(card.json) <= maxCardBytes {
+		return card
+	}
+	return renderCompactReplyWithoutTools(r, streaming)
+}
+
+func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool) renderedCard {
+	compact := r
+	toolCount := 0
+	textBlocks := make([]contracts.ReplyBlock, 0, len(r.Blocks)+1)
+	for _, block := range r.Blocks {
+		if block.Tool != nil {
+			toolCount++
+			continue
+		}
+		if block.Text != "" {
+			textBlocks = append(textBlocks, block)
+		}
+	}
+	if toolCount > 0 {
+		notice := fmt.Sprintf("_已省略 %d 个历史工具调用，完整过程请在 OMA 会话中查看_", toolCount)
+		textBlocks = append([]contracts.ReplyBlock{{Text: notice}}, textBlocks...)
+	}
+	compact.Blocks = textBlocks
+	for _, limit := range []int{6000, 3000, 1500, 600, 200} {
+		card := renderCardWithLimits(compact, streaming, 0, limit)
+		if len(card.json) <= maxCardBytes {
+			return card
+		}
+	}
+	return renderCardWithLimits(compact, streaming, 0, 80)
 }
 
 func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRunes int) renderedCard {

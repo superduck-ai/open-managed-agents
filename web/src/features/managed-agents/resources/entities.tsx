@@ -451,6 +451,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         return;
       }
 
+      pageRevision.current += 1;
       setLoading(true);
       setLoadError(null);
       try {
@@ -824,15 +825,21 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     return false;
   };
 
-  const reloadCurrentEntityPage = async (removedEntityId: string) => {
+  const reloadCurrentEntityPage = async (removedEntityId: string, expectedRevision: number) => {
     try {
       let cursor = entityPageCursor;
       let history = entityPageHistory;
       let page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+      if (pageRevision.current !== expectedRevision) {
+        return;
+      }
       if ((page.data ?? []).length === 0 && history.length > 0) {
         cursor = history[history.length - 1];
         history = history.slice(0, -1);
         page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+        if (pageRevision.current !== expectedRevision) {
+          return;
+        }
       }
       setEntities(page.data ?? []);
       setEntityPageState({
@@ -844,6 +851,9 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         totalCount: resourceListTotalCount(page.total_count),
       });
     } catch (error) {
+      if (pageRevision.current !== expectedRevision) {
+        return;
+      }
       setEntities((current) => current.filter((item) => item.id !== removedEntityId));
       setLoadError(errorMessage(error));
     }
@@ -854,6 +864,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       return;
     }
     const { action, entity } = confirmState;
+    const requestRevision = pageRevision.current;
     setBusyAction(`${action}:${entity.id}`);
     setMutationError(null);
     try {
@@ -874,7 +885,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
-        await reloadCurrentEntityPage(entity.id);
+        await reloadCurrentEntityPage(entity.id, requestRevision);
       } else if (action === 'archive' && config.section === 'deployments') {
         const archivedAt = new Date().toISOString();
         setEntities((current) =>
@@ -891,6 +902,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   };
 
   const handleDeploymentAction = async (action: 'run' | 'pause' | 'unpause', entity: ManagedEntityApiResponse) => {
+    const requestRevision = pageRevision.current;
     setBusyAction(`${action}:${entity.id}`);
     setMutationError(null);
     try {
@@ -906,8 +918,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           (action === 'pause' && deploymentStatusFilter === 'active') ||
           (action === 'unpause' && deploymentStatusFilter === 'paused');
         if (dropsRow) {
-          await reloadCurrentEntityPage(entity.id);
-        } else {
+          await reloadCurrentEntityPage(entity.id, requestRevision);
+        } else if (pageRevision.current === requestRevision) {
           setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
         }
         toast.success(

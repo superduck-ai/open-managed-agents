@@ -174,7 +174,7 @@ func (h *Handler) resolveSinglePendingMatch(
 	if credential != nil {
 		return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, candidate, true)
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "missing", "", 0)
+	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, mitmOAuthTargetHost(targetHost, targetPort), "missing", "", 0)
 	if status == mitmQueuePending {
 		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
 	}
@@ -234,11 +234,18 @@ func (h *Handler) resolveBoundPendingCredential(
 	if scope.PinBindings && credential.VaultExternalID != scope.OAuthVaultID {
 		return "", mitmPendingOutcome{action: mitmPendingRejected}
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "reauthorization_required", credential.ExternalID, credential.SecretVersion)
+	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, mitmOAuthTargetHost(targetHost, targetPort), "reauthorization_required", credential.ExternalID, credential.SecretVersion)
 	if status == mitmQueuePending {
 		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
 	}
 	return "", mitmPendingOutcome{action: mitmPendingRejected}
+}
+
+func mitmOAuthTargetHost(targetHost, targetPort string) string {
+	if targetPort == "" || targetPort == "443" {
+		return targetHost
+	}
+	return net.JoinHostPort(targetHost, targetPort)
 }
 
 func findBoundEnvOAuthCredential(scope db.CredentialScope, credentials []db.VaultCredential, providerKey, secretName string) (*db.VaultCredential, bool) {

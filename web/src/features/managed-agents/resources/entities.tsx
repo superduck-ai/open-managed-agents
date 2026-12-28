@@ -824,6 +824,31 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     return false;
   };
 
+  const reloadCurrentEntityPage = async (removedEntityId: string) => {
+    try {
+      let cursor = entityPageCursor;
+      let history = entityPageHistory;
+      let page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+      if ((page.data ?? []).length === 0 && history.length > 0) {
+        cursor = history[history.length - 1];
+        history = history.slice(0, -1);
+        page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+      }
+      setEntities(page.data ?? []);
+      setEntityPageState({
+        workspaceId: activeWorkspaceId,
+        section: config.section,
+        cursor,
+        history,
+        nextPage: page.next_page ?? null,
+        totalCount: resourceListTotalCount(page.total_count),
+      });
+    } catch (error) {
+      setEntities((current) => current.filter((item) => item.id !== removedEntityId));
+      setLoadError(errorMessage(error));
+    }
+  };
+
   const handleConfirm = async () => {
     if (!confirmState) {
       return;
@@ -849,28 +874,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
-        try {
-          let cursor = entityPageCursor;
-          let history = entityPageHistory;
-          let page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
-          if ((page.data ?? []).length === 0 && history.length > 0) {
-            cursor = history[history.length - 1];
-            history = history.slice(0, -1);
-            page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
-          }
-          setEntities(page.data ?? []);
-          setEntityPageState({
-            workspaceId: activeWorkspaceId,
-            section: config.section,
-            cursor,
-            history,
-            nextPage: page.next_page ?? null,
-            totalCount: resourceListTotalCount(page.total_count),
-          });
-        } catch (error) {
-          setEntities((current) => current.filter((item) => item.id !== entity.id));
-          setLoadError(errorMessage(error));
-        }
+        await reloadCurrentEntityPage(entity.id);
       } else if (action === 'archive' && config.section === 'deployments') {
         const archivedAt = new Date().toISOString();
         setEntities((current) =>
@@ -898,7 +902,14 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           action === 'pause'
             ? await pauseDeployment(entity.id, activeWorkspaceId)
             : await unpauseDeployment(entity.id, activeWorkspaceId);
-        setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        const dropsRow =
+          (action === 'pause' && deploymentStatusFilter === 'active') ||
+          (action === 'unpause' && deploymentStatusFilter === 'paused');
+        if (dropsRow) {
+          await reloadCurrentEntityPage(entity.id);
+        } else {
+          setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        }
         toast.success(
           action === 'pause'
             ? msg('managedAgents.deployments.toastPaused', 'Deployment paused')

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -122,6 +123,61 @@ func TestValidateTurnProviderRequest(t *testing.T) {
 	wrongSecret.SecretName = "OTHER_TOKEN"
 	if err := svc.validateTurnProviderRequest(t.Context(), wrongSecret); err == nil {
 		t.Fatal("expected mismatched secret name to fail")
+	}
+	portSvc := &Service{
+		oauthProviders: stubEnvOAuthResolver{
+			"custom:gitlab": {
+				ProviderKey:         "custom:gitlab",
+				Name:                "GitLab",
+				Enabled:             true,
+				Configured:          true,
+				DefaultSecretName:   "GITLAB_TOKEN",
+				NetworkingType:      "limited",
+				DefaultAllowedHosts: []string{"gitlab.example.com:8443"},
+			},
+		},
+	}
+	withPort := valid
+	withPort.TargetHost = "gitlab.example.com:8443"
+	if err := portSvc.validateTurnProviderRequest(t.Context(), withPort); err != nil {
+		t.Fatalf("expected non-default port 8443 to pass, got %v", err)
+	}
+	if err := portSvc.validateTurnProviderRequest(t.Context(), valid); err == nil {
+		t.Fatal("expected default 443 to be rejected when only 8443 is allowed")
+	}
+}
+
+func TestSessionMatchesChannelBindingFallbackWindow(t *testing.T) {
+	now := time.Now()
+	if now.Sub(now.Add(-time.Minute)) <= firstBindingFallbackWindow {
+		t.Fatal("unexpected fallback window")
+	}
+	for _, tc := range []struct {
+		name    string
+		session db.Session
+		want    bool
+	}{
+		{
+			name:    "first binding window idle session",
+			session: db.Session{ExternalID: "sesn_new", WorkspaceUUID: "ws_1", Status: "idle", CreatedAt: now},
+			want:    true,
+		},
+		{
+			name:    "reset running session rejected",
+			session: db.Session{ExternalID: "sesn_reset", WorkspaceUUID: "ws_1", Status: "running", CreatedAt: now},
+			want:    false,
+		},
+		{
+			name:    "reset aged idle session rejected",
+			session: db.Session{ExternalID: "sesn_old", WorkspaceUUID: "ws_1", Status: "idle", CreatedAt: now.Add(-2 * time.Minute)},
+			want:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := eligibleForFirstBindingFallback(tc.session); got != tc.want {
+				t.Fatalf("fallback eligibility = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

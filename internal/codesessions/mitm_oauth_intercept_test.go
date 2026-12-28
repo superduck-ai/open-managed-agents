@@ -65,6 +65,18 @@ func TestQueueMITMOAuthTurnRespectsChannelAvailability(t *testing.T) {
 	}
 }
 
+func TestMITMOAuthTargetHostPreservesNonDefaultPort(t *testing.T) {
+	if got := mitmOAuthTargetHost("open.feishu.cn", ""); got != "open.feishu.cn" {
+		t.Fatalf("empty port target = %q", got)
+	}
+	if got := mitmOAuthTargetHost("open.feishu.cn", "443"); got != "open.feishu.cn" {
+		t.Fatalf("443 port target = %q", got)
+	}
+	if got := mitmOAuthTargetHost("gitlab.example.com", "8443"); got != "gitlab.example.com:8443" {
+		t.Fatalf("8443 port target = %q", got)
+	}
+}
+
 func TestFindBoundEnvOAuthCredential(t *testing.T) {
 	scope := db.CredentialScope{
 		VaultIDs:     []string{"vlt_personal", "vlt_shared"},

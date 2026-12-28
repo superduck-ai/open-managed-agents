@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -131,6 +132,15 @@ func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Sess
 	return candidates, nil
 }
 
+const firstBindingFallbackWindow = 30 * time.Second
+
+func eligibleForFirstBindingFallback(session db.Session) bool {
+	if session.ArchivedAt != nil || session.DeletedAt != nil || (session.Status != "" && session.Status != "idle") {
+		return false
+	}
+	return session.CreatedAt.IsZero() || time.Since(session.CreatedAt) <= firstBindingFallbackWindow
+}
+
 func (s *Service) sessionMatchesChannelBinding(ctx context.Context, session db.Session, channelExternalID, scopeKey string) (bool, error) {
 	boundSession, err := s.store.GetChannelSessionBinding(ctx, channelExternalID, scopeKey)
 	if err == nil {
@@ -138,6 +148,9 @@ func (s *Service) sessionMatchesChannelBinding(ctx context.Context, session db.S
 	}
 	if !errors.Is(err, db.ErrNotFound) {
 		return false, err
+	}
+	if !eligibleForFirstBindingFallback(session) {
+		return false, nil
 	}
 	identity, err := s.store.FindSessionIdentity(ctx, session.WorkspaceUUID, session.ExternalID)
 	if err != nil {

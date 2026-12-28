@@ -8,7 +8,7 @@ const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-l
 
 afterEach(cleanup);
 
-function Sample({ searchable = true }: { searchable?: boolean }) {
+function Sample({ searchable }: { searchable?: boolean }) {
   const [value, setValue] = useState('one');
   return (
     <I18nProvider initialLocale="en">
@@ -29,7 +29,7 @@ function Sample({ searchable = true }: { searchable?: boolean }) {
   );
 }
 
-test('searches displayed labels and preserves the selected value when no options match', async () => {
+test('searches displayed labels by default and preserves the selected value when no options match', async () => {
   render(<Sample />);
   fireEvent.click(screen.getByRole('combobox', { name: 'Environment' }));
   const search = screen.getByPlaceholderText('Search options...');
@@ -60,7 +60,7 @@ test('supports empty values and starts each reopening with an unfiltered search'
 test('preserves original option order after clearing search and never matches quotes or hidden values', async () => {
   render(
     <I18nProvider initialLocale="zh-CN">
-      <Select value="running" searchable>
+      <Select value="running">
         <SelectTrigger aria-label="状态">
           <SelectValue />
         </SelectTrigger>
@@ -74,7 +74,7 @@ test('preserves original option order after clearing search and never matches qu
           <SelectItem value="terminated" label="已终止">
             已终止
           </SelectItem>
-          <SelectItem value="env_01mock000013" label="生产环境">
+          <SelectItem value="env_01mock0000000000000013" label="生产环境">
             生产环境
           </SelectItem>
         </SelectContent>
@@ -93,7 +93,7 @@ test('preserves original option order after clearing search and never matches qu
   fireEvent.change(input, { target: { value: 'terminated' } });
   expect(optionTexts()).toEqual([]);
 
-  fireEvent.change(input, { target: { value: 'env_01mock000013' } });
+  fireEvent.change(input, { target: { value: 'env_01mock0000000000000013' } });
   expect(optionTexts()).toEqual([]);
 
   fireEvent.change(input, { target: { value: '环' } });
@@ -103,10 +103,17 @@ test('preserves original option order after clearing search and never matches qu
   expect(optionTexts()).toEqual(initialOrder);
 });
 
-test('hides the search input by default for short static option lists', () => {
+test('supports keyboard navigation when searchable is explicitly false', async () => {
+  let selected: string | null = 'read_write';
   render(
     <I18nProvider initialLocale="en">
-      <Select defaultValue="read_write">
+      <Select
+        defaultValue="read_write"
+        searchable={false}
+        onValueChange={(next) => {
+          selected = next;
+        }}
+      >
         <SelectTrigger aria-label="Access">
           <SelectValue />
         </SelectTrigger>
@@ -119,8 +126,20 @@ test('hides the search input by default for short static option lists', () => {
   );
   fireEvent.click(screen.getByRole('combobox', { name: 'Access' }));
   expect(screen.queryByPlaceholderText('Search options...')).toBeNull();
-  expect(screen.getByRole('option', { name: 'Read & write' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: 'Read only' })).toBeTruthy();
+  const command = document.querySelector('[data-slot="command"]') as HTMLElement;
+  await waitFor(() => expect(document.activeElement).toBe(command));
+  const previousEvent = globalThis.Event;
+  globalThis.Event = window.Event;
+  try {
+    fireEvent.keyDown(command, { key: 'ArrowDown', code: 'ArrowDown' });
+    await waitFor(() =>
+      expect(screen.getByRole('option', { name: 'Read only' }).getAttribute('data-selected')).toBe('true'),
+    );
+    fireEvent.keyDown(command, { key: 'Enter', code: 'Enter' });
+  } finally {
+    globalThis.Event = previousEvent;
+  }
+  await waitFor(() => expect(selected).toBe('read_only'));
 });
 
 test('renders an uncontrolled selected label from the provided items', () => {
@@ -147,7 +166,6 @@ test('keeps equal option names distinct and returns the original value', async (
   render(
     <I18nProvider initialLocale="en">
       <Select
-        searchable
         onValueChange={(value) => {
           selected = value;
         }}

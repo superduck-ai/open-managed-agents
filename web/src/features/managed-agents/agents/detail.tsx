@@ -1772,7 +1772,6 @@ export function AgentVersionDropdown({
     <AgentDetailSelect
       label={label}
       value={String(activeVersion)}
-      searchable
       options={uniqueVersionNumbers(versions, latestVersion).map((version) => ({
         value: String(version),
         label: `v${version}`,

@@ -110,6 +110,8 @@ export function EnvironmentSelectField({
     getId: getEnvironmentId,
     getLabel: getEnvironmentLabel,
     isArchived: isEnvironmentArchived,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
   });
 
   const firstId = picker.listItems[0]?.id;

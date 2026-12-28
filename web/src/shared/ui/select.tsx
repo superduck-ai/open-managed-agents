@@ -17,8 +17,6 @@ import { Popover, PopoverContent, PopoverTrigger } from './popover';
 
 type SelectOpenChangeDetails = Parameters<NonNullable<React.ComponentProps<typeof Popover>['onOpenChange']>>[1];
 
-const DEFAULT_SEARCHABLE_THRESHOLD = 8;
-
 const SelectContext = React.createContext<{
   value: string | null;
   disabled: boolean;
@@ -26,7 +24,6 @@ const SelectContext = React.createContext<{
   search: string;
   setSearch: (value: string) => void;
   searchable?: boolean;
-  itemCount: number;
   emptyLabel?: React.ReactNode;
   labels: ReadonlyMap<string, React.ReactNode>;
   select: (value: string) => void;
@@ -89,7 +86,6 @@ function Select<Value extends string = string>({
         search,
         setSearch,
         searchable,
-        itemCount: items?.length ?? 0,
         labels,
         select,
         emptyLabel,
@@ -158,21 +154,6 @@ function SelectTrigger({
   );
 }
 
-function countSelectItems(children: React.ReactNode): number {
-  let count = 0;
-  React.Children.forEach(children, (child) => {
-    if (!React.isValidElement<{ children?: React.ReactNode }>(child)) return;
-    if (child.type === SelectItem) {
-      count += 1;
-      return;
-    }
-    if (child.props.children) {
-      count += countSelectItems(child.props.children);
-    }
-  });
-  return count;
-}
-
 function SelectContent({
   className,
   children,
@@ -187,24 +168,34 @@ function SelectContent({
   searchable?: boolean;
 }) {
   const { msg } = useI18n();
-  const { value, emptyLabel, search, setSearch, searchable: contextSearchable, itemCount } = useSelect();
+  const { value, emptyLabel, open, search, setSearch, searchable: contextSearchable } = useSelect();
   const searchLabel = msg('select.search', 'Search options...');
-  const explicitSearchable = searchable ?? contextSearchable;
-  const effectiveItemCount = itemCount > 0 ? itemCount : countSelectItems(children);
-  const showSearch = explicitSearchable ?? effectiveItemCount >= DEFAULT_SEARCHABLE_THRESHOLD;
+  const showSearch = searchable ?? contextSearchable ?? true;
+  const commandRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (open && !showSearch) {
+      commandRef.current?.focus();
+    }
+  }, [open, showSearch]);
+
   return (
     <PopoverContent
       data-slot="select-content"
       data-align-trigger={alignItemWithTrigger}
       align={align}
+      initialFocus={showSearch ? undefined : commandRef}
       className={cn('w-(--anchor-width) min-w-48 gap-0 overflow-hidden p-0', className)}
       {...props}
     >
       {customContent ?? (
         <Command
+          ref={commandRef}
+          tabIndex={showSearch ? undefined : -1}
           shouldFilter={false}
           label={searchLabel}
           defaultValue={value === null ? undefined : JSON.stringify(value)}
+          className={cn(!showSearch && 'outline-hidden')}
         >
           {showSearch ? (
             <CommandInput autoFocus placeholder={searchLabel} value={search} onValueChange={setSearch} />

@@ -167,7 +167,7 @@ function InteractiveVaultSelectField({
   });
 
   const visibleVaultIds = useMemo(
-    () => Array.from(new Set([...selectedIds, ...picker.items.slice(0, 8).map((vault) => vault.id)])),
+    () => Array.from(new Set([...selectedIds, ...picker.items.map((vault) => vault.id)])),
     [selectedIds, picker.items],
   );
   const { presentationFor } = useVaultCredentialSummaries({

@@ -32,7 +32,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '.
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
 import { Textarea } from '../../../shared/ui/textarea';
 import clsx from 'clsx';
-import { AlertCircle, Archive, ArrowUpRight, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, Archive, ArrowUpRight, Search, Trash2, TriangleAlert } from 'lucide-react';
 import { type FormEvent, type ReactNode, useId, useState } from 'react';
 import { compactAgentId } from '../agents/AgentsResourcePage';
 import { entityKindLabel, resourceEmptyBody, resourceEmptyTitle } from '../labels';
@@ -411,100 +411,6 @@ export function DeploymentSelectField({
     </div>
   );
 }
-
-export function ManagedAddSelectField({
-  label,
-  optional = false,
-  valueLabel,
-  selectedIds,
-  options,
-  manageHref,
-  manageLabel,
-  placeholder,
-  showPlus = true,
-  onChange,
-}: {
-  label: string;
-  optional?: boolean;
-  valueLabel: string;
-  selectedIds: string[];
-  options: EntityOption[];
-  manageHref: string;
-  manageLabel: string;
-  /** When set, replaces the default “Add {label}” trigger copy while options remain. */
-  placeholder?: string;
-  showPlus?: boolean;
-  onChange: (value: string[]) => void;
-}) {
-  const { msg } = useI18n();
-  const id = `managed-add-select-${useId()}`;
-  const availableOptions = options.filter((option) => !selectedIds.includes(option.id));
-  const selectedOptions = options.filter((option) => selectedIds.includes(option.id));
-  const triggerPlaceholder = availableOptions.length
-    ? (placeholder ?? msg('managedAgents.common.addValue', 'Add {label}', { label: valueLabel }))
-    : msg('managedAgents.common.noValuesAvailable', 'No {label}s available', { label: valueLabel });
-  const items = availableOptions.map((option) => ({ value: option.id, label: option.label }));
-
-  return (
-    <div>
-      <DeploymentFieldHeader
-        id={id}
-        label={label}
-        optional={optional}
-        manageHref={manageHref}
-        manageLabel={manageLabel}
-      />
-      <Select<string>
-        value={null}
-        items={items}
-        disabled={!availableOptions.length}
-        onValueChange={(nextId) => {
-          if (nextId) {
-            onChange([...selectedIds, nextId]);
-          }
-        }}
-      >
-        <SelectTrigger id={id} className="h-10 w-full min-w-0 text-muted-foreground disabled:cursor-not-allowed">
-          {showPlus ? <Plus className="size-4 shrink-0 text-muted-foreground" aria-hidden /> : null}
-          <SelectValue className="text-muted-foreground">{triggerPlaceholder}</SelectValue>
-        </SelectTrigger>
-        <SelectContent alignItemWithTrigger={false}>
-          {availableOptions.map((option) => (
-            <SelectItem key={option.id} value={option.id} label={option.label}>
-              <span className="flex min-w-0 flex-col gap-0.5 text-left">
-                <span className="truncate">{option.label}</span>
-                {option.secondary ? (
-                  <span className="truncate text-xs text-muted-foreground" aria-hidden>
-                    {option.secondary}
-                  </span>
-                ) : null}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {selectedOptions.length ? (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {selectedOptions.map((option) => (
-            <Button
-              key={option.id}
-              type="button"
-              variant="outline"
-              size="xs"
-              className="h-7 bg-secondary text-xs text-foreground"
-              onClick={() => onChange(selectedIds.filter((idValue) => idValue !== option.id))}
-            >
-              {option.label}
-              <X className="size-3" aria-hidden />
-            </Button>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-export const DeploymentAddSelectField = ManagedAddSelectField;
 
 export function ManagedTextField({
   label,

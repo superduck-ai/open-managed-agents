@@ -46,6 +46,7 @@ import {
   updateManagedEntity,
 } from '../api';
 import { AgentSelectionCheckbox, ConfirmEntityDialog, EmptyState, ManagedErrorAlert } from '../components/common';
+import { AgentFilterSelect } from './async-pickers';
 import {
   entityActionLabel,
   entityKindLabel,
@@ -287,21 +288,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     ],
     [msg],
   );
-  const deploymentAgentFilterOptions = useMemo(() => {
-    const options: Array<{ value: string; label: string }> = [{ value: '', label: msg('common.all', 'All') }];
-    const seen = new Set(options.map((option) => option.value));
-    for (const option of deploymentAgentOptions) {
-      if (seen.has(option.id)) {
-        continue;
-      }
-      seen.add(option.id);
-      options.push({ value: option.id, label: option.label });
-    }
-    if (deploymentAgentFilter && !seen.has(deploymentAgentFilter)) {
-      options.push({ value: deploymentAgentFilter, label: deploymentAgentFilter });
-    }
-    return options;
-  }, [deploymentAgentFilter, deploymentAgentOptions, msg]);
   const deploymentStatusFilterOptions = useMemo(
     () => [
       { value: 'all' as const, label: msg('common.all', 'All') },
@@ -310,21 +296,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     ],
     [msg],
   );
-  const sessionAgentFilterOptions = useMemo(() => {
-    const options: Array<{ value: string; label: string }> = [{ value: '', label: msg('common.all', 'All') }];
-    const seen = new Set(options.map((option) => option.value));
-    for (const option of deploymentAgentOptions) {
-      if (!option.id || seen.has(option.id)) {
-        continue;
-      }
-      seen.add(option.id);
-      options.push({ value: option.id, label: option.label });
-    }
-    if (sessionAgentFilter && !seen.has(sessionAgentFilter)) {
-      options.push({ value: sessionAgentFilter, label: sessionAgentFilter });
-    }
-    return options;
-  }, [deploymentAgentOptions, msg, sessionAgentFilter]);
   const sessionDeploymentFilterOptions = useMemo(() => {
     const options: Array<{ value: string; label: string }> = [{ value: '', label: msg('common.all', 'All') }];
     const seen = new Set(options.map((option) => option.value));
@@ -349,11 +320,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     createdFilter,
     msg('managedAgents.filters.allTime', 'All time'),
   );
-  const deploymentAgentValueLabel = managedFilterValueLabel(
-    deploymentAgentFilterOptions,
-    deploymentAgentFilter,
-    msg('common.all', 'All'),
-  );
   const deploymentStatusValueLabel = managedFilterValueLabel(
     deploymentStatusFilterOptions,
     deploymentStatusFilter,
@@ -362,11 +328,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const genericStatusValueLabel = managedFilterValueLabel(
     genericStatusFilterOptions,
     genericStatusFilter,
-    msg('common.all', 'All'),
-  );
-  const sessionAgentValueLabel = managedFilterValueLabel(
-    sessionAgentFilterOptions,
-    sessionAgentFilter,
     msg('common.all', 'All'),
   );
   const sessionDeploymentValueLabel = managedFilterValueLabel(
@@ -670,19 +631,20 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         );
       case 'Agent  All':
         return (
-          <ResourceFilterDropdown
+          <AgentFilterSelect
             key={`${config.section}-agent`}
+            workspaceId={activeWorkspaceId}
             label={msg('managedAgents.common.agent', 'Agent')}
-            valueLabel={config.section === 'sessions' ? sessionAgentValueLabel : deploymentAgentValueLabel}
-            options={config.section === 'sessions' ? sessionAgentFilterOptions : deploymentAgentFilterOptions}
-            value={config.section === 'sessions' ? sessionAgentFilter : deploymentAgentFilter}
-            menu="agent"
+            allLabel={msg('common.all', 'All')}
+            value={(config.section === 'sessions' ? sessionAgentFilter : deploymentAgentFilter) || 'all'}
             open={openFilterMenu === 'agent'}
             menuWidthClass={config.section === 'sessions' ? 'w-[240px]' : 'w-[280px]'}
-            onOpenChange={setOpenFilterMenu}
-            onSelect={
-              config.section === 'sessions' ? handleSessionAgentFilterChange : handleDeploymentAgentFilterChange
-            }
+            onOpenChange={(nextOpen) => setOpenFilterMenu(nextOpen ? 'agent' : null)}
+            onSelect={(nextValue) => {
+              const normalizedValue = nextValue === 'all' ? '' : nextValue;
+              if (config.section === 'sessions') handleSessionAgentFilterChange(normalizedValue);
+              else handleDeploymentAgentFilterChange(normalizedValue);
+            }}
           />
         );
       case 'Deployment  All':

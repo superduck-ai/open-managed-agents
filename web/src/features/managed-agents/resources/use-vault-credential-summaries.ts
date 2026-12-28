@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+
 import { listVaultCredentials } from '../api';
 import { type I18nMsg, type VaultCredentialApiResponse } from '../types';
 import {
@@ -10,6 +11,8 @@ import {
   vaultCredentialSummaryPendingIds,
   vaultCredentialSummaryPresentation,
 } from './model';
+
+const MAX_CONCURRENT_SUMMARY_REQUESTS = 4;
 
 type ListVaultCredentials = (
   vaultId: string,
@@ -28,11 +31,22 @@ function patchSummaryCache(
   };
 }
 
-/**
- * Lazy-load vault credential name summaries when the picker opens.
- * Callers only need presentationFor(vaultId) — fetch/cache/retry stay inside.
- * Cache is workspace-scoped: a mismatched workspace reads as empty (loading).
- */
+async function runWithConcurrency(
+  ids: string[],
+  limit: number,
+  worker: (vaultId: string) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const runNext = async () => {
+    while (cursor < ids.length) {
+      const nextId = ids[cursor];
+      cursor += 1;
+      if (nextId) await worker(nextId);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, ids.length) }, runNext));
+}
+
 export function useVaultCredentialSummaries({
   workspaceId,
   vaultIds,
@@ -58,7 +72,6 @@ export function useVaultCredentialSummaries({
   const vaultIdsKey = vaultCredentialSummaryCacheKey(vaultIds);
 
   useEffect(() => {
-    // Drop foreign-workspace rows even while the picker is closed.
     setCache((current) => (current.workspaceId === workspaceId ? current : { workspaceId, summaries: {} }));
 
     if (!enabled || !vaultIdsKey) {
@@ -78,23 +91,18 @@ export function useVaultCredentialSummaries({
     }
     setCache((current) => patchSummaryCache(current, workspaceId, loadingPatch));
 
-    void Promise.all(
-      pendingIds.map(async (vaultId) => {
-        try {
-          const page = await listCredentials(vaultId, workspaceId);
-          if (!active) {
-            return;
-          }
-          const names = vaultCredentialNames(page.data ?? [], msg);
-          setCache((current) => patchSummaryCache(current, workspaceId, { [vaultId]: { status: 'ready', names } }));
-        } catch {
-          if (!active) {
-            return;
-          }
-          setCache((current) => patchSummaryCache(current, workspaceId, { [vaultId]: { status: 'error', names: [] } }));
-        }
-      }),
-    );
+    void runWithConcurrency(pendingIds, MAX_CONCURRENT_SUMMARY_REQUESTS, async (vaultId) => {
+      if (!active) return;
+      try {
+        const page = await listCredentials(vaultId, workspaceId);
+        if (!active) return;
+        const names = vaultCredentialNames(page.data ?? [], msg);
+        setCache((current) => patchSummaryCache(current, workspaceId, { [vaultId]: { status: 'ready', names } }));
+      } catch {
+        if (!active) return;
+        setCache((current) => patchSummaryCache(current, workspaceId, { [vaultId]: { status: 'error', names: [] } }));
+      }
+    });
 
     return () => {
       active = false;

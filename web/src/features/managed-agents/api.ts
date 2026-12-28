@@ -371,31 +371,59 @@ export function listManagedEntities(
   }
 }
 
-export const memoryStorePickerPageLimit = 100;
-
-export async function listMemoryStoreOptions(workspaceId: string): Promise<PageResponse<MemoryStoreApiResponse>> {
-  const data: MemoryStoreApiResponse[] = [];
+async function collectPickerPages<Row>(
+  loadPage: (cursor: PageCursor) => Promise<PageResponse<Row>>,
+  staleCursorMessage: string,
+): Promise<PageResponse<Row>> {
+  const data: Row[] = [];
   let cursor: PageCursor = null;
 
   for (;;) {
-    const page = (await anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(
-      {
-        limit: memoryStorePickerPageLimit,
-        include_archived: false,
-        ...(cursor ? { page: cursor } : {}),
-      },
-      workspaceId,
-    )) as PageResponse<MemoryStoreApiResponse>;
+    const page = await loadPage(cursor);
     data.push(...(page.data ?? []));
     const nextPage = page.next_page ?? null;
     if (!nextPage) {
       return { data, next_page: null };
     }
     if (nextPage === cursor) {
-      throw new Error('Memory store pagination did not return a new cursor');
+      throw new Error(staleCursorMessage);
     }
     cursor = nextPage;
   }
+}
+
+export const environmentPickerPageLimit = 100;
+
+export function listEnvironmentOptions(workspaceId: string): Promise<PageResponse<EnvironmentApiResponse>> {
+  return collectPickerPages(
+    (cursor) =>
+      anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+        {
+          limit: environmentPickerPageLimit,
+          include_archived: false,
+          ...(cursor ? { page: cursor } : {}),
+        },
+        workspaceId,
+      ) as Promise<PageResponse<EnvironmentApiResponse>>,
+    'Environment pagination did not return a new cursor',
+  );
+}
+
+export const memoryStorePickerPageLimit = 100;
+
+export function listMemoryStoreOptions(workspaceId: string): Promise<PageResponse<MemoryStoreApiResponse>> {
+  return collectPickerPages(
+    (cursor) =>
+      anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(
+        {
+          limit: memoryStorePickerPageLimit,
+          include_archived: false,
+          ...(cursor ? { page: cursor } : {}),
+        },
+        workspaceId,
+      ) as Promise<PageResponse<MemoryStoreApiResponse>>,
+    'Memory store pagination did not return a new cursor',
+  );
 }
 
 export function retrieveManagedEntity(section: ManagedEntitySection, entityId: string, workspaceId: string) {

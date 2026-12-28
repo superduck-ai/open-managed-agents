@@ -95,3 +95,36 @@ test('surfaces an error when the first load fails with no cached options', async
   await waitFor(() => expect(hook.result.current.error).toBeTruthy());
   expect(hook.result.current.environments).toEqual([]);
 });
+
+test('loads environment options across pages', async () => {
+  resetTestDom('https://oma.duck.ai/');
+  setConsoleRequestContext({ workspaceId: 'workspace_test', organizationUuid: 'org_test' });
+  const requestedPages: Array<string | null> = [];
+  globalThis.fetch = (async (input) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (!url.includes('/environments')) {
+      return Response.json({ data: [], has_more: false, next_page: null });
+    }
+    const page = new URL(url, 'https://oma.duck.ai').searchParams.get('page');
+    requestedPages.push(page);
+    return Response.json(
+      page
+        ? { data: [{ id: 'env_second', name: 'Second environment' }], has_more: false, next_page: null }
+        : { data: [{ id: 'env_first', name: 'First environment' }], has_more: true, next_page: 'env_next' },
+    );
+  }) as typeof fetch;
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 15_000, refetchOnWindowFocus: false } },
+  });
+  clients.push(client);
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  const hook = renderHook(() => useManagedReferenceOptions('workspace_test'), { wrapper });
+  await waitFor(() => expect(hook.result.current.loading).toBe(false));
+  expect(requestedPages).toEqual([null, 'env_next']);
+  expect(hook.result.current.environments).toEqual([
+    { id: 'env_first', label: 'First environment', secondary: 'env_first' },
+    { id: 'env_second', label: 'Second environment', secondary: 'env_second' },
+  ]);
+});

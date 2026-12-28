@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { listManagedEntities, listMemoryStoreOptions } from '../api';
+import { listEnvironmentOptions, listManagedEntities, listMemoryStoreOptions } from '../api';
 import type { EntityOption, EnvironmentApiResponse, MemoryStoreApiResponse, VaultApiResponse } from '../types';
 import { errorMessage } from '../utils';
 
@@ -7,7 +7,7 @@ const emptyOptions: EntityOption[] = [];
 
 async function loadManagedReferenceOptions(workspaceId: string) {
   const [environmentPage, vaultPage, memoryStorePage] = await Promise.all([
-    listManagedEntities('environments', workspaceId),
+    listEnvironmentOptions(workspaceId),
     listManagedEntities('credential-vaults', workspaceId),
     listMemoryStoreOptions(workspaceId),
   ]);

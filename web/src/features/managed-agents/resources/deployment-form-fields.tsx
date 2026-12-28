@@ -5,10 +5,10 @@ import { FieldGroup } from '../../../shared/ui/field';
 import {
   DeploymentTextField,
   DeploymentTextArea,
-  DeploymentSelectField,
   DeploymentAddSelectField,
   LockedAgentReferenceField,
 } from '../components/common';
+import { EnvironmentSelectField } from '../environments/EnvironmentSelectField';
 import { type AgentApiResponse, type EntityOption, type ManagedEntityFormValues } from '../types';
 import { BudgetField } from './budget-field';
 import { DeploymentScheduleFields } from './deployment-schedule-fields';
@@ -66,7 +66,7 @@ export function DeploymentFormFields({
             onChange={(agentId) => onChange({ agentId })}
           />
         )}
-        <DeploymentSelectField
+        <EnvironmentSelectField
           label={msg('managedAgents.environments.kindTitle', 'Environment')}
           value={values.environmentId}
           placeholder={

@@ -14,7 +14,8 @@ import {
 import { Input } from '../../../shared/ui/input';
 import { Label } from '../../../shared/ui/label';
 import { AgentSelectField } from '../agents/AgentSelectField';
-import { LockedAgentReferenceField, ManagedSelectField } from '../components/common';
+import { LockedAgentReferenceField } from '../components/common';
+import { EnvironmentSelectField } from '../environments/EnvironmentSelectField';
 import { BudgetField } from '../resources/budget-field';
 import { entityBudgetUsdInput } from '../resources/budget';
 import { budgetErrorMessage } from '../resources/budget-errors';
@@ -161,7 +162,7 @@ export function SessionCreateDialog({
                       onChange={(agentId) => patch({ agentId })}
                     />
                   )}
-                  <ManagedSelectField
+                  <EnvironmentSelectField
                     label={msg('managedAgents.environments.kindTitle', 'Environment')}
                     manageHref={`/workspaces/${encodeURIComponent(workspaceId)}/environments`}
                     manageLabel={msg('managedAgents.environments.manage', 'Manage environments')}

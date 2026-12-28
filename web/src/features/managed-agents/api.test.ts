@@ -5,6 +5,7 @@ import { type SessionDetailEventCache } from './types';
 import {
   addSessionFileResource,
   postSessionToolConfirmation,
+  listEnvironmentOptions,
   listMemoryStoreOptions,
   listSessionFileOptions,
   listSessionFiles,
@@ -1276,6 +1277,34 @@ describe('managed agents API', () => {
     expect(page.next_page).toBeNull();
   });
 
+  test('loads every environment page for reference options', async () => {
+    const firstPage = Array.from({ length: 100 }, (_, index) => environment(index));
+    const extraEnvironment = environment(100);
+    const requestedPages: Array<string | null> = [];
+    const requestedLimits: string[] = [];
+    globalThis.fetch = (async (input) => {
+      const url = new URL(requestURL(input), 'http://127.0.0.1');
+      requestedPages.push(url.searchParams.get('page'));
+      requestedLimits.push(url.searchParams.get('limit') ?? '');
+      const response = url.searchParams.get('page')
+        ? { data: [extraEnvironment], next_page: null }
+        : { data: firstPage, next_page: 'environment_100' };
+      return new Response(JSON.stringify(response), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+    setAnthropicClientForTest(null);
+
+    const page = await listEnvironmentOptions('workspace_123');
+
+    expect(requestedLimits).toEqual(['100', '100']);
+    expect(requestedPages).toEqual([null, 'environment_100']);
+    expect(page.data).toHaveLength(101);
+    expect(page.data.at(-1)?.id).toBe('env_100');
+    expect(page.next_page).toBeNull();
+  });
+
   test('adds a file through the session resource endpoint', async () => {
     let capturedInput: RequestInfo | URL = '';
     let capturedInit: RequestInit | undefined;
@@ -1323,6 +1352,21 @@ function fileMetadata(index: number) {
     mime_type: 'text/plain',
     size_bytes: index,
     type: 'file' as const,
+  };
+}
+
+function environment(index: number) {
+  return {
+    id: `env_${index}`,
+    archived_at: null,
+    config: { type: 'cloud' },
+    created_at: '2026-08-24T00:00:00Z',
+    description: `Environment ${index}`,
+    name: `Environment ${index}`,
+    scope: 'workspace',
+    state: 'active',
+    type: 'environment' as const,
+    updated_at: '2026-08-24T00:00:00Z',
   };
 }
 

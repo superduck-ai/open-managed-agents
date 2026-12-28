@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
-import { SessionId, SessionSeq, appendPluginRecord } from "@deepseek-ai/dsh-session";
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq, appendPluginRecord } from "@deepseek-ai/dsh-session";
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
 import { createOmaSession } from "../src/oma-session.ts";
@@ -437,4 +437,66 @@ test("root announcement failure preserves its error and allows session cleanup",
   expect(session.abort.signal.aborted).toBe(true);
   expect(ctx.agents.get(SessionId(session.id))).toBeUndefined();
   await expect(session.close()).resolves.toBeUndefined();
+});
+
+test("invalid subagent cwd reports expected sandbox directory without persisting orphan dsh_log or breaking reload", async () => {
+  const b = new Backend();
+  b.a.launch.work_dir = "/workspace/project";
+  const f = await fixture(b);
+  await expect(
+    executeTool(f.session, "subagent", { cwd: "/workspace", description: "wrong cwd", prompt: "Inspect" }),
+  ).rejects.toThrow("OMA subagents must share the configured sandbox working directory (/workspace/project)");
+  await f.ctx.ccrReplication.flush(f.session.id);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(f.session.subagents.threads).toHaveLength(0);
+  expect(f.b.privateAgentIds.size).toBe(0);
+  await f.close();
+
+  const restored = await fixture(b);
+  expect(restored.session.subagents.threads).toEqual([]);
+  expect(restored.b.privateAgentIds.size).toBe(0);
+  b.onModel = async () => textEvents("valid child report");
+  const child = await executeTool(restored.session, "subagent", { description: "valid cwd", prompt: "Inspect" });
+  await settle(restored);
+  await restored.ctx.ccrReplication.flush(restored.session.id);
+  expect(restored.session.subagents.threads.map(thread => thread.id)).toEqual([child.subagentId]);
+  expect([...b.privateAgentIds.values()]).toContain(child.subagentId);
+});
+
+test("restoreThreads cleanly skips remote orphan subagent dsh_log without turns when server returns 404", async () => {
+  const b = new Backend();
+  const orphanId = SessionId(`sthr_orphan_${crypto.randomUUID()}`);
+  const parentId = SessionId(b.a.session_id);
+  b.privateLog.set("orphan-header", {
+    type: "dsh_log",
+    uuid: "orphan-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: orphanId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("orphan-header", orphanId);
+  b.privateLog.set("orphan-descriptor", {
+    type: "dsh_log",
+    uuid: "orphan-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "orphan" },
+    },
+  });
+  b.privateAgentIds.set("orphan-descriptor", orphanId);
+
+  const restored = await fixture(b);
+  expect(restored.session.subagents.threads).toEqual([]);
+  b.onModel = async () => textEvents("recovered");
+  await restored.session.receive("after-orphan", { content: "Continue" });
+  expect(b.processed).toContain("after-orphan");
 });

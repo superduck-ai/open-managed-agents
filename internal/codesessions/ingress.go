@@ -727,9 +727,10 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		h.writeIngressLoadError(w, r, err)
 		return
 	}
-	record, err = h.runtimeSessionToolContext(r.Context(), record, strings.TrimSpace(r.Header.Get(runtimeThreadHeader)))
+	threadID := strings.TrimSpace(r.Header.Get(runtimeThreadHeader))
+	record, err = h.runtimeSessionToolContext(r.Context(), record, threadID)
 	if err != nil {
-		h.writeIngressLoadError(w, r, err)
+		h.writeIngressLoadError(w, r, mapSessionToolContextLoadError(err, codeSessionID, threadID))
 		return
 	}
 	sessionContext, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{
@@ -930,8 +931,29 @@ func arrayConfigValue(value any) []any {
 	return items
 }
 
+func (h *Handler) getCodeSession(ctx context.Context, codeSessionID string) (db.CodeSession, bool, error) {
+	if h.loadCodeSession != nil {
+		return h.loadCodeSession(ctx, codeSessionID)
+	}
+	return h.db.GetCodeSession(ctx, codeSessionID)
+}
+
+func (h *Handler) getSessionThread(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (db.SessionThread, error) {
+	if h.loadSessionThread != nil {
+		return h.loadSessionThread(ctx, workspaceUUID, sessionExternalID, threadExternalID)
+	}
+	return h.db.GetSessionThread(ctx, workspaceUUID, sessionExternalID, threadExternalID)
+}
+
+func (h *Handler) getSessionCore(ctx context.Context, workspaceUUID, sessionExternalID string) (db.Session, bool, error) {
+	if h.loadSessionCore != nil {
+		return h.loadSessionCore(ctx, workspaceUUID, sessionExternalID)
+	}
+	return h.db.GetSessionCore(ctx, workspaceUUID, sessionExternalID)
+}
+
 func (h *Handler) requireCodeSession(ctx context.Context, codeSessionID string) (db.CodeSession, error) {
-	record, found, err := h.db.GetCodeSession(ctx, codeSessionID)
+	record, found, err := h.getCodeSession(ctx, codeSessionID)
 	if err != nil {
 		return db.CodeSession{}, mapCodeSessionLoadError(err, codeSessionID)
 	}

@@ -80,7 +80,7 @@ export class CcrReplication extends Service {
       return undefined;
     });
     ctx.on("session/created", session => {
-      if (session.header.origin === "subagent" && session.header.parentSession) {
+      if (session.header.origin === "subagent" && session.header.parentSession && this.parents.has(session.id)) {
         this.recordLocalSubagent(session.header.parentSession, session.id);
       }
       if (this.stopped || this.forgotten.has(session.id)) return;
@@ -100,7 +100,7 @@ export class CcrReplication extends Service {
         if (event.seq === owner.local.events.length) owner.local.events.push(event);
         else if (!sameJson(owner.local.events[event.seq], event)) owner.captureError = new Error("Conflicting live transcript event");
       }
-      this.schedule(session.id);
+      if (this.shouldReplicate(session)) this.schedule(session.id);
     });
     ctx.on("session/disposed", session => {
       const owner = this.jobs.get(session.id);
@@ -108,15 +108,22 @@ export class CcrReplication extends Service {
         owner.live = undefined;
         owner.revision = undefined;
       }
+      if (session.header?.origin === "subagent" && !this.parents.has(session.id)) {
+        this.jobs.delete(session.id);
+      }
     });
     ctx.on("session/flush", session => {
-      if (!this.jobs.get(session.id)?.flushing) this.schedule(session.id);
+      if (!this.jobs.get(session.id)?.flushing && this.shouldReplicate(session)) this.schedule(session.id);
     });
     ctx.effect(() => async () => {
       this.stopped = true;
       for (const job of this.jobs.values()) if (job.timer) clearTimeout(job.timer);
       await Promise.all([...this.jobs.values()].map(job => job.chain));
     });
+  }
+
+  private shouldReplicate(session: Session): boolean {
+    return session.header?.origin !== "subagent" || this.parents.has(session.id);
   }
 
   bindThread(id: string, parent: string): void {
@@ -126,6 +133,12 @@ export class CcrReplication extends Service {
     if (previous && previous !== parentId) throw new Error("Thread belongs to another session");
     this.parents.set(childId, parentId);
     this.recordLocalSubagent(parentId, childId);
+    const existing = this.jobs.get(childId);
+    const inherited = this.jobs.get(parentId);
+    if (existing && inherited) {
+      if (inherited.terminal && !existing.terminal) existing.terminal = inherited.terminal;
+      if (inherited.paused) existing.paused = true;
+    }
   }
 
   private recordLocalSubagent(parent: SessionId, child: SessionId): void {
@@ -285,6 +298,7 @@ export class CcrReplication extends Service {
     if (job?.timer) clearTimeout(job.timer);
     this.jobs.delete(id);
     this.records.delete(id);
+    this.parents.delete(id);
     this.forgotten.add(id);
   }
 

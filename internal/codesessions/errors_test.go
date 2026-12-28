@@ -67,6 +67,33 @@ func TestSessionContextFailures(t *testing.T) {
 	}
 }
 
+func TestMapSubagentThreadLoadError(t *testing.T) {
+	tests := []struct {
+		name    string
+		cause   error
+		kind    apperr.Kind
+		message string
+	}{
+		{name: "not found", cause: db.ErrNotFound, kind: apperr.NotFound, message: "Subagent thread not found"},
+		{name: "unexpected failure", cause: errors.New("database failed"), kind: apperr.Internal, message: "Could not load subagent thread"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mapped := mapSubagentThreadLoadError(test.cause, "sthr_test")
+			appErr, ok := errors.AsType[*apperr.Error](mapped)
+			if !ok {
+				t.Fatalf("error type = %T, want *apperr.Error", mapped)
+			}
+			if appErr.Kind != test.kind || appErr.PublicMessage != test.message {
+				t.Fatalf("error = (%v, %q), want (%v, %q)", appErr.Kind, appErr.PublicMessage, test.kind, test.message)
+			}
+			if !errors.Is(mapped, test.cause) {
+				t.Fatalf("errors.Is(%v, cause) = false", mapped)
+			}
+		})
+	}
+}
+
 func TestWebToolContextErrors(t *testing.T) {
 	for _, tc := range []struct {
 		cause  error

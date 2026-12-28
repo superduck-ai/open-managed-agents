@@ -175,6 +175,27 @@ func mapCodeSessionLoadError(err error, codeSessionID string) error {
 	)
 }
 
+func subagentThreadNotFound(cause error) error {
+	return apperr.New(apperr.NotFound, "Subagent thread not found", cause)
+}
+
+func mapSubagentThreadLoadError(err error, threadID string) error {
+	if errors.Is(err, db.ErrNotFound) {
+		return subagentThreadNotFound(err)
+	}
+	return internalError(
+		"Could not load subagent thread",
+		fmt.Errorf("load subagent thread %q: %w", threadID, err),
+	)
+}
+
+func mapSessionToolContextLoadError(err error, codeSessionID, threadID string) error {
+	if threadID != "" {
+		return mapSubagentThreadLoadError(err, threadID)
+	}
+	return mapCodeSessionLoadError(err, codeSessionID)
+}
+
 func invalidWorkerPayload(message string, cause error) error {
 	return &workerPayloadError{message: message, cause: cause}
 }

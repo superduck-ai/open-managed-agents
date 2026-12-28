@@ -59,7 +59,10 @@ export class CcrSubagentBridge implements SubagentBridge {
       let state;
       try { state = await this.session.backend.getSubagentThread(this.session.id, id, this.session.abort.signal); }
       catch (error) {
-        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) continue;
+        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) {
+          this.session.ctx.ccrReplication.forget(id);
+          continue;
+        }
         throw error;
       }
       if (state.id !== id) throw new Error("Invalid authoritative subagent thread identity");

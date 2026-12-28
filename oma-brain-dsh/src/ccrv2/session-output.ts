@@ -1,5 +1,6 @@
 import { pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
+import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { isShutdownCancel } from "../runtime/contracts.ts";
 import { assistantMessages, type AssistantBlockOutput } from "./assistant.ts";
 import type { Payload } from "./protocol.ts";
@@ -43,6 +44,9 @@ export function completionOutput(inputId: string, outcome: InputOutcome): Payloa
 export function turnOutcome(reason: Extract<SessionEvent, { type: "turn/end" }>["data"]["reason"]): InputOutcome {
   if (reason.kind === "error" && reason.error.code === "SESSION_BUDGET_REACHED") return { kind: "budget_paused" };
   if (reason.kind === "error" && reason.error.code === "MODEL_PRICE_UNAVAILABLE") return { kind: "failed", text: "Model pricing is unavailable. Retry after pricing recovers." };
+  if (reason.kind === "error" && reason.error.code === UNSUPPORTED_EFFORT_CODE) {
+    return { kind: "failed", text: reason.error.message || "The model rejected the configured thinking effort." };
+  }
   if (reason.kind === "completed" || (reason.kind === "aborted" && reason.reason.kind === "user")) return { kind: "success" };
   const recovery = reason.kind === "interrupted";
   const quota = reason.kind === "error" && [QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE].includes(reason.error.code);

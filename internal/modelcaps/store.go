@@ -21,16 +21,21 @@ const (
 	reloadInterval      = 10 * time.Second
 )
 
-type snapshot struct {
+type catalogSnapshot struct {
 	models []Model
 	index  map[string]Capabilities
+}
+
+type Snapshot struct {
+	data   *catalogSnapshot
+	prices *pricing.Store
 }
 
 type Store struct {
 	prices  *pricing.Store
 	path    string
 	logger  *slog.Logger
-	current atomic.Pointer[snapshot]
+	current atomic.Pointer[catalogSnapshot]
 	mu      sync.Mutex
 	digest  [sha256.Size]byte
 }
@@ -51,6 +56,13 @@ func (s *Store) UseOpenRouter(prices *pricing.Store) {
 	s.prices = prices
 }
 
+func (s *Store) Snapshot() Snapshot {
+	if s == nil {
+		return Snapshot{}
+	}
+	return Snapshot{data: s.current.Load(), prices: s.prices}
+}
+
 func (s *Store) Lookup(modelID string) (Capabilities, bool) {
 	if s == nil {
 		return Capabilities{}, false
@@ -69,21 +81,35 @@ func (m Missing) needsCapacity(manual Capabilities) bool {
 }
 
 func (s *Store) ForModel(id string, missing Missing) Capabilities {
-	if s == nil {
+	return s.Snapshot().ForModel(id, missing)
+}
+
+func (s Snapshot) ForModel(id string, missing Missing) Capabilities {
+	if s.data == nil {
 		return Capabilities{}
 	}
-	current := s.current.Load()
-	manual := current.index[id]
+	manual := s.data.index[id]
 	if missing.needsCapacity(manual) {
 		s.prices.RequestCapacity(id)
 	} else if !missing.Inputs || manual.InputModalities != nil {
 		return manual.clone()
 	}
-	c, _ := current.lookup(id, s.prices.Recommendations())
+	c, _ := s.data.lookup(id, s.prices.Recommendations())
 	return c
 }
 
-func (s *snapshot) lookup(id string, fallback pricing.Recommendations) (Capabilities, bool) {
+func (s Snapshot) EffortsFor(modelID, backend string) []string {
+	if s.data == nil {
+		return nil
+	}
+	capabilities, ok := s.data.index[modelID]
+	if !ok {
+		return nil
+	}
+	return slices.Clone(capabilities.EffortsFor(backend))
+}
+
+func (s *catalogSnapshot) lookup(id string, fallback pricing.Recommendations) (Capabilities, bool) {
 	configured, ok := s.index[id]
 	c := configured.clone()
 	m, found := fallback.Lookup(id)
@@ -195,17 +221,16 @@ func readCatalogFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func newSnapshot(models []Model) *snapshot {
+func newSnapshot(models []Model) *catalogSnapshot {
 	index := make(map[string]Capabilities, len(models))
 	for _, model := range models {
 		index[model.ID] = model.Capabilities
 	}
-	return &snapshot{models: models, index: index}
+	return &catalogSnapshot{models: models, index: index}
 }
 
-func (s *Store) SupportsEffort(modelID, backend, level string) bool {
-	capabilities, ok := s.Lookup(modelID)
-	return ok && slices.Contains(capabilities.EffortsFor(backend), level)
+func (s *Store) EffortsFor(modelID, backend string) []string {
+	return s.Snapshot().EffortsFor(modelID, backend)
 }
 
 func (c Capabilities) clone() Capabilities {

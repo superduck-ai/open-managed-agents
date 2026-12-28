@@ -106,6 +106,7 @@ export class CcrSubagentBridge implements SubagentBridge {
     return archived;
   }
   threads(): SubagentThread[] { return this.retained; }
+  consumeThreadError(threadId: string): string | undefined { return this.session.consumeThreadError(threadId); }
   bindPersistence(threadId: string): void {
     this.session.ctx.ccrReplication.bindThread(threadId, this.session.id);
   }
@@ -124,11 +125,20 @@ export class CcrSubagentBridge implements SubagentBridge {
         break;
       case "running":
         this.recoveredCompletions.delete(thread.id);
+        this.session.consumeThreadError(thread.id);
         fields = { type: "session.thread_status_running" }; break;
       case "terminated": fields = { type: "session.thread_status_terminated" }; break;
       case "idle": {
         const completed = this.recoveredCompletions.get(thread.id) ?? event.completed;
         this.recoveredCompletions.delete(thread.id);
+        if (event.errorText && !completed) {
+          this.session.pendingEvents.push({
+            type: "system.message",
+            session_thread_id: thread.id,
+            uuid: crypto.randomUUID(),
+            content: [{ type: "text", text: event.errorText }],
+          });
+        }
         fields = { type: "session.thread_status_idle", stop_reason: { type: this.session.consumeInterruptedApproval(thread.id) || completed ? "end_turn" : "interrupted" } }; break;
       }
       case "message-sent":

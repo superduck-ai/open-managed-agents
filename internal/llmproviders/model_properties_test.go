@@ -36,7 +36,11 @@ func FuzzRuntimeModelsAgreeWithLookup(f *testing.F) {
 					ref, err := catalog.Lookup(id)
 					if err == nil {
 						index := slices.Index(ref.Provider.Models.IDs(), ref.UpstreamModelID)
-						expected[id] = RuntimeModel{LLMModel: ref.Provider.Models[index], APIBackend: ref.Provider.APIBackend}
+						expected[id] = RuntimeModel{
+							LLMModel:   ref.Provider.Models[index],
+							APIBackend: ref.Provider.APIBackend,
+							Efforts:    ResolveModelEffort(ref.UpstreamModelID, ref.Provider.APIBackend, nil).AllowedLevels(),
+						}
 					}
 				}
 			}

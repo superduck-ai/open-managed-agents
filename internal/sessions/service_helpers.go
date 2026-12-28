@@ -63,7 +63,9 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	}
 	var agent db.Agent
 	var err error
-	if version > 0 {
+	if h.loadAgent != nil {
+		agent, err = h.loadAgent(r.Context(), principal.WorkspaceUUID, agentID, version)
+	} else if version > 0 {
 		agent, err = h.db.GetAgentVersion(r.Context(), principal.WorkspaceUUID, agentID, version)
 	} else {
 		agent, err = h.db.GetAgent(r.Context(), principal.WorkspaceUUID, agentID)

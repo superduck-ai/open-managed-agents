@@ -34,8 +34,10 @@ export class CcrSubagentBridge implements SubagentBridge {
     const payloads = await this.session.backend.privateEvents(this.session.id, { subagents: true, signal: this.session.abort.signal });
     for (const payload of payloads) {
       assertPersistenceFormat(payload, this.session.id);
-      if (payload.type === "dsh_log" && payload.data?.origin === "subagent" && payload.data.parentSession === this.session.id)
-        ids.add(SessionId(payload.data.id));
+      if (payload.type === "dsh_log" && payload.data?.origin === "subagent" && payload.data.parentSession === this.session.id) {
+        const childId = SessionId(payload.data.id);
+        if (!this.session.ctx.ccrReplication.isEvictedOrphan(childId)) ids.add(childId);
+      }
     }
     for (const id of ids) {
       this.bindPersistence(id);
@@ -59,7 +61,12 @@ export class CcrSubagentBridge implements SubagentBridge {
       let state;
       try { state = await this.session.backend.getSubagentThread(this.session.id, id, this.session.abort.signal); }
       catch (error) {
-        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) continue;
+        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) {
+          this.recoveredCompletions.delete(id);
+          if (!dshConfig) this.session.ctx.ccrReplication.evictOrphanSubagent(id);
+          else this.session.ctx.ccrReplication.forget(id);
+          continue;
+        }
         throw error;
       }
       if (state.id !== id) throw new Error("Invalid authoritative subagent thread identity");

@@ -33,14 +33,15 @@ func (h *Handler) handleGetCodeSessionSubagentThread(w http.ResponseWriter, r *h
 		h.writeIngressLoadError(w, r, err)
 		return
 	}
-	thread, err := h.db.GetSessionThread(r.Context(), record.WorkspaceUUID, record.SessionExternalID, chi.URLParam(r, "thread_id"))
+	threadID := chi.URLParam(r, "thread_id")
+	thread, err := h.getSessionThread(r.Context(), record.WorkspaceUUID, record.SessionExternalID, threadID)
 	if err != nil {
-		h.writeIngressLoadError(w, r, err)
+		h.writeIngressLoadError(w, r, mapSubagentThreadLoadError(err, threadID))
 		return
 	}
 	state, err := scopedSubagentThreadState(record, thread)
 	if err != nil {
-		h.writeIngressLoadError(w, r, err)
+		h.writeIngressLoadError(w, r, mapSubagentThreadLoadError(err, threadID))
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

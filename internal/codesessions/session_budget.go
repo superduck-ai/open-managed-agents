@@ -9,13 +9,14 @@ import (
 const SessionBudgetHeader = "X-Oma-Session-Budget"
 
 func (h *Handler) handleSessionBudget(w http.ResponseWriter, r *http.Request) {
-	claims, ok := h.authorizeSessionIngressClaims(w, r, chi.URLParam(r, "code_session_id"))
+	codeSessionID := chi.URLParam(r, "code_session_id")
+	claims, ok := h.authorizeSessionIngressClaims(w, r, codeSessionID)
 	if !ok {
 		return
 	}
-	session, found, err := h.db.GetSessionCore(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
+	session, found, err := h.getSessionCore(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
 	if err != nil {
-		h.writeIngressLoadError(w, r, err)
+		h.writeIngressLoadError(w, r, mapCodeSessionLoadError(err, codeSessionID))
 		return
 	}
 	if !found || session.ArchivedAt != nil || session.Status == "terminated" {

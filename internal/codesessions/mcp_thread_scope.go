@@ -34,7 +34,7 @@ func (h *Handler) loadMCPThreadSnapshot(ctx context.Context, record db.CodeSessi
 	if record.SessionExternalID == "" {
 		return nil, db.ErrNotFound
 	}
-	thread, err := h.db.GetSessionThread(ctx, record.WorkspaceUUID, record.SessionExternalID, threadID)
+	thread, err := h.getSessionThread(ctx, record.WorkspaceUUID, record.SessionExternalID, threadID)
 	if err != nil {
 		return nil, err
 	}

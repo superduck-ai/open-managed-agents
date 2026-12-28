@@ -76,7 +76,8 @@ export async function mountDshSubagents(ctx: Context): Promise<void> {
         },
         async set(agent: Agent, path: string, signal?: AbortSignal) {
           signal?.throwIfAborted();
-          if (path !== this.get(agent.session)) throw new Error("OMA subagents must share the configured sandbox working directory");
+          const expected = this.get(agent.session);
+          if (path !== expected) throw new Error(`OMA subagents must share the configured sandbox working directory (${expected})`);
           return path;
         },
       });
@@ -103,13 +104,11 @@ export class DshSubagents {
   ) {
     this.manager = parent.ctx.get("subagents")!;
     this.provider = `oma-spawn:${parent.config.id}`;
-    this.disposers.push(parent.ctx.on("session/created", session => {
-      if (session.header.parentSession === parent.config.id && session.header.origin === "subagent") bridge.bindPersistence(session.id);
-    }));
     this.disposers.push(parent.ctx.on("agent/created", async ({ agent, signal }) => {
       if (this.recovering || agent.session.header.parentSession !== parent.config.id) return;
       const descriptor = foldSubagentDescriptor(agent.session.snapshotEvents());
       if (!descriptor || descriptor.mode !== "continuable") return;
+      signal?.throwIfAborted();
       let thread = bridge.threads().find(thread => thread.id === agent.id);
       const created = !thread;
       if (!thread) {
@@ -125,15 +124,16 @@ export class DshSubagents {
       }
       const current = thread;
       try {
-        if (created) await bridge.emit({ kind: "created", thread });
-        const unbind = parent.config.bindThread?.(thread.id);
-        agent.ctx.effect(() => () => { this.runtimes.delete(current.id); unbind?.(); });
-        signal?.throwIfAborted();
         if (!dshThreadConfig(agent.session.snapshotEvents())) appendPluginRecord(agent.session, "plugin:oma/subagent-config", {
           version: 1, name: thread.name, inline: thread.inline, systemPrompt: thread.systemPrompt, model: thread.model,
           ...(thread.effort ? { effort: thread.effort } : {}),
           ...(thread.tools ? { tools: [...thread.tools] } : {}),
         });
+        bridge.bindPersistence(thread.id);
+        if (created) await bridge.emit({ kind: "created", thread });
+        const unbind = parent.config.bindThread?.(thread.id);
+        agent.ctx.effect(() => () => { this.runtimes.delete(current.id); unbind?.(); });
+        signal?.throwIfAborted();
         const runtime = await createRuntime(thread);
         await runtime.attach(agent);
         this.runtimes.set(thread.id, runtime);

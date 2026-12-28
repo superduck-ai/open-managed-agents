@@ -11,11 +11,11 @@ Create Agent 的 Multiagent 区域只开放 Subagents，Workflows、Advisor 暂�
 
 DSH 入口必须保留缺失 subagents 的关闭语义，不能通过空对象回退重新开启。关闭时不注册委派及控制工具，模型提示词明确禁止委派，直接执行官方委派工具同样失败；服务端沿用 delegationToolPermission 对关闭状态的拒绝。开启且禁止临时定义时，只允许固定专家或已有线程的后续消息。本次不扩展 Claude Code 路径，不实现 Workflows 或 Advisor 的执行。
 
-DSH 新建子线程时，必须先发布并确认 session.thread_created，让后端持久化子线程及 Agent 快照，再通过 X-OMA-Session-Thread-ID 获取该线程的工具/MCP 上下文，最后打开子运行时并执行任务。工具上下文读取不能早于线程登记，即使 Agent 未配置 MCP 也要遵守此顺序。回归测试让进程内后端拒绝未登记线程的上下文请求，覆盖临时子 Agent 的完整初始化。
+DSH 新建子线程时，通过工作目录校验并进入 `agent/created` 后，先追加 `plugin:oma/subagent-config` 并绑定复制，再通过 checkpoint 将私密创建前缀（`subagent/descriptor` 与 `plugin:oma/subagent-config`）持久化到远端，随后发布并确认 `session.thread_created` 让后端持久化子线程及 Agent 快照，再通过 X-OMA-Session-Thread-ID 获取该线程的工具/MCP 上下文，最后打开子运行时并执行任务。工具上下文读取不能早于线程登记，即使 Agent 未配置 MCP 也要遵守此顺序。回归测试让进程内后端拒绝未登记线程的上下文请求，覆盖临时子 Agent 的完整初始化。
 
 线程登记后的初始化失败必须闭合生命周期。`createRuntime` 或 `attach` 失败时，线程进入 terminated 并发布 `session.thread_status_terminated`，不发布 idle、不允许向该线程继续投递，也不占活跃线程名额；按名称重试创建独立的新线程。失败记录保留为明确终止的历史线程，不删除已发布的创建事件。
 
-初始化失败时，OMA 发布终止状态，DSH 负责释放失败 activation 的 agent scope 和句柄，scope 清理解除模型线程绑定。发布失败的终止事件保留在既有持久 outbox 中，后续发布重试不改写其事件身份。恢复时，只有权威状态已终止或归档、没有执行回合且缺少 OMA 原生子线程配置的初始化残留可以跳过；仍活跃或已有执行回合但缺少配置的日志继续报错，不能静默忽略。
+初始化失败时，OMA 发布终止状态，DSH 负责释放失败 activation 的 agent scope 和句柄，scope 清理解除模型线程绑定。发布失败的终止事件保留在既有持久 outbox 中，后续发布重试不改写其事件身份。恢复时，若权威线程查询返回 `404` 且日志尚无执行回合（`!hasTurns`），跳过该线程并停止上传其本地前缀：缺少 `plugin:oma/subagent-config` 的不完整孤儿从父索引与进程内再发现中驱逐，已写入配置的线程仅执行普通 `forget` 以便公开 `session.thread_created` 延迟可见后于后续认领恢复；已有执行回合却返回 `404` 必须拒绝恢复。只有权威状态已终止或归档、没有执行回合且缺少 OMA 原生子线程配置的初始化残留可以跳过；仍活跃或已有执行回合但缺少配置的日志继续报错，不能静默忽略。
 
 回归覆盖前端开关、受限空名单、配置 Raw 往返和旧引用兼容，以及 DSH 模型请求的工具清单、禁用提示词和直接委派拒绝。普通单测使用进程内后端；真实 Runner/模型执行需另行显式运行 verify-be。
 

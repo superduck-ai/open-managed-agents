@@ -46,6 +46,9 @@ type Handler struct {
 	loadMCPPolicyContext      func(ctx context.Context, identity upstreamProxyIdentity) (mcpProxyPolicyContext, error)
 	loadMemoryToolMounts      func(context.Context, db.CodeSession) ([]db.SessionMemoryMount, error)
 	loadMemoryToolVersion     func(context.Context, db.CodeSession, string, string) (memoryToolVersion, error)
+	loadCodeSession           func(ctx context.Context, codeSessionID string) (db.CodeSession, bool, error)
+	loadSessionThread         func(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (db.SessionThread, error)
+	loadSessionCore           func(ctx context.Context, workspaceUUID, sessionExternalID string) (db.Session, bool, error)
 	otlpSink                  otlpSink
 	otlpAdmission             *otlpAdmission
 	traceExporter             *telemetryexport.Exporter

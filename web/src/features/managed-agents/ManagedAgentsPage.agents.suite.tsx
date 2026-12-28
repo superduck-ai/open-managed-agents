@@ -1056,9 +1056,15 @@ export function registerManagedAgentsAgentsTests() {
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
     const dialog = screen.getByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
+    expect(api.requests.filter((request) => request.url.startsWith('/v1/skills?')).length).toBe(0);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add skill' }));
 
-    expect(await screen.findByRole('option', { name: /Paged skill 6/ })).toBeTruthy();
+    expect(await screen.findByRole('option', { name: /Paged skill 1/ })).toBeTruthy();
+    expect(api.requests.filter((request) => request.url.startsWith('/v1/skills?')).length).toBe(1);
+    for (let page = 2; page <= 6; page += 1) {
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      expect(await screen.findByRole('option', { name: new RegExp(`Paged skill ${page}`) })).toBeTruthy();
+    }
     expect(api.requests.filter((request) => request.url.startsWith('/v1/skills?')).length).toBe(6);
   });
 

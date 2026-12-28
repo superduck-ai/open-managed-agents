@@ -625,3 +625,53 @@ func TestFileMapperMountedSourceReferenceContract(t *testing.T) {
 		},
 	})
 }
+
+func TestListConsoleFilesPageSearchAndPagination(t *testing.T) {
+	createdAt := time.Date(2026, time.August, 5, 10, 0, 0, 0, time.UTC)
+	searchParams := fileMapperListParams{
+		WorkspaceUUID:   "workspace-uuid",
+		SearchPattern:   likeContainsPattern(`report_50%\final`),
+		HasCursor:       true,
+		CursorCreatedAt: createdAt,
+		CursorUUID:      "cursor-uuid",
+		Limit:           21,
+	}
+	bound := buildFileMapperListFilesPage(yourbatis.DialectPostgres, searchParams)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         fileMapperListFilesPageStatement,
+		bound:             bound,
+		wantID:            "FileMapper.ListFilesPage",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SearchPattern", "params.SearchPattern", "params.CursorCreatedAt", "params.CursorCreatedAt", "params.CursorUUID", "params.Limit"},
+		wantSQLFragments:  []string{"workspace_uuid = $1", "deleted_at IS NULL", `filename ILIKE $2 ESCAPE '\'`, `external_id ILIKE $3 ESCAPE '\'`, "created_at < $4", "uuid < $6", "ORDER BY created_at DESC, uuid DESC", "LIMIT $7"},
+	})
+	if got := bound.Args[1].Value; got != `%report\_50\%\\final%` {
+		t.Fatalf("search pattern arg = %v, want %%report\\_50\\%%\\\\final%%", got)
+	}
+
+	executor := newMapperTestExecutor(t, mapperTestResponse{
+		columns: []string{
+			"uuid", "external_id", "workspace_uuid", "filename", "mime_type", "size_bytes", "sha256",
+			"s3_bucket", "s3_key", "downloadable", "scope_type", "scope_id", "created_by_api_key_uuid", "created_at",
+		},
+		rows: [][]driver.Value{
+			{"00000000-0000-4000-8000-000000000001", "file_1", "workspace-uuid", "report_1.csv", "text/csv", int64(10), "sha1", "files", "k1", true, nil, nil, nil, createdAt},
+			{"00000000-0000-4000-8000-000000000002", "file_2", "workspace-uuid", "report_2.csv", "text/csv", int64(20), "sha2", "files", "k2", false, nil, nil, nil, createdAt.Add(-time.Minute)},
+		},
+	})
+	files, hasMore, err := listConsoleFilesPage(context.Background(), executor, ListConsoleFilesPageParams{
+		WorkspaceUUID: "workspace-uuid",
+		Search:        "report_%",
+		Limit:         1,
+		Cursor:        &FilePageCursor{CreatedAt: createdAt.Add(time.Minute), UUID: "00000000-0000-4000-8000-000000000009"},
+	})
+	if err != nil {
+		t.Fatalf("listConsoleFilesPage() error = %v", err)
+	}
+	if !hasMore || len(files) != 1 || files[0].ExternalID != "file_1" {
+		t.Fatalf("listConsoleFilesPage() = (%+v, hasMore=%t), want 1 file and hasMore=true", files, hasMore)
+	}
+	if len(executor.bound.Args) != 7 || executor.bound.Args[1].Value != `%report\_\%%` || executor.bound.Args[6].Value != 2 {
+		t.Fatalf("unexpected bound args: %#v", executor.bound.Args)
+	}
+}

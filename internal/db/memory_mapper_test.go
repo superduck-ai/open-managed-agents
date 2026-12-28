@@ -128,6 +128,39 @@ func TestMemoryStoreMapperBuilderContracts(t *testing.T) {
 			t.Fatalf("ListPage() includes archived filter: %q", bound.SQL)
 		}
 	})
+
+	t.Run("search pattern with escaped wildcards", func(t *testing.T) {
+		searchParams := listMemoryStoresParams{
+			WorkspaceUUID:   "workspace-uuid",
+			SearchPattern:   likeContainsPattern(`50%_path\key`),
+			Limit:           21,
+			HasCursor:       true,
+			CursorCreatedAt: now,
+			CursorUUID:      "cursor-uuid",
+		}
+		bound := buildMemoryStoreMapperListPage(yourbatis.DialectPostgres, searchParams)
+		assertMemoryMapperContract(t, memoryMapperContract{
+			statement: memoryStoreMapperListPageStatement,
+			bound:     bound,
+			id:        "MemoryStoreMapper.ListPage",
+			kind:      yourbatis.StatementSelect,
+			argumentNames: []string{
+				"params.WorkspaceUUID", "params.SearchPattern", "params.SearchPattern", "params.SearchPattern",
+				"params.CursorCreatedAt", "params.CursorCreatedAt", "params.CursorUUID", "params.Limit",
+			},
+			fragments: []string{
+				"archived_at IS NULL",
+				`name ILIKE $2 ESCAPE '\'`,
+				`description ILIKE $3 ESCAPE '\'`,
+				`external_id ILIKE $4 ESCAPE '\'`,
+				"uuid < $7",
+				"LIMIT $8",
+			},
+		})
+		if got := bound.Args[1].Value; got != `%50\%\_path\\key%` {
+			t.Fatalf("search pattern arg = %v, want %%50\\%%\\_path\\\\key%%", got)
+		}
+	})
 }
 
 func TestMemoryMapperBuilderContracts(t *testing.T) {

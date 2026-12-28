@@ -54,4 +54,22 @@ func TestVaultMapperBuilders(t *testing.T) {
 	if strings.Contains(withoutCursor.SQL, "EXISTS") || strings.Contains(withoutCursor.SQL, "archived_at IS NULL") {
 		t.Fatal("first include-archived page retained a cursor or archive predicate")
 	}
+
+	withSearch := buildVaultMapperListPage(yourbatis.DialectPostgres, listVaultsMapperParams{
+		WorkspaceUUID: "workspace",
+		SearchPattern: likeContainsPattern(`100%_a\b`),
+		Limit:         21,
+		Cursor:        cursor,
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         vaultMapperListPageStatement,
+		bound:             withSearch,
+		wantID:            "VaultMapper.ListPage",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SearchPattern", "params.SearchPattern", "params.Cursor.CreatedAt", "params.Cursor.UUID", "params.WorkspaceUUID", "params.Cursor.UUID", "params.Cursor.CreatedAt", "params.Limit"},
+		wantSQLFragments:  []string{"archived_at IS NULL", `display_name ILIKE $2 ESCAPE '\'`, `external_id ILIKE $3 ESCAPE '\'`, "(created_at, uuid) < ($4, $5)", "LIMIT $9"},
+	})
+	if got := withSearch.Args[1].Value; got != `%100\%\_a\\b%` {
+		t.Fatalf("search pattern arg = %v, want %%100\\%%\\_a\\\\b%%", got)
+	}
 }

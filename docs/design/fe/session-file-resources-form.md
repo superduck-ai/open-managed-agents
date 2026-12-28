@@ -69,7 +69,7 @@ X-Workspace-ID: <当前 Workspace>
 
 ## Create Session 表单
 
-Resources 区域可以添加多张 File 卡片。每张卡片包含 File 选择器、可选 Mount path、`Manage files` 链接和删除按钮。File 选择器通过 `GET /v1/files?beta=true&limit=1000` 查询当前 Workspace 的文件元数据；响应存在 `has_more` 时使用 `last_id` 作为 `after_id` 继续查询，直至加载完整列表。选择器支持按文件名或 File ID 过滤，并以“文件名（可读大小）”展示选项；提交时仍只写入所选文件的 `file_id`，不改变现有 Session API 合同。加载中、加载失败和空列表均在选择器弹层中给出明确状态。
+Resources 区域可以添加多张 File 卡片。每张卡片包含 File 选择器、可选 Mount path、`Manage files` 链接和删除按钮。File 选择器在展开时按页（每页 20 条）通过 `GET /v1/files?beta=true&limit=20` 懒加载当前 Workspace 的文件元数据，不再全量预加载；输入搜索词时走控制台接口 `GET /api/console/organizations/{orgUuid}/workspaces/{workspaceId}/files?search=...&limit=20`（按文件名与 external ID 做转义 `ILIKE` 服务端游标分页搜索），保持公开 `/v1/files` 与 CMA/Anthropic Files API 契约一致。选择器以“文件名（可读大小）”展示选项；提交时仍只写入所选文件的 `file_id`，不改变现有 Session API 合同。加载中、加载失败和空列表均在选择器弹层中给出明确状态。
 
 前端、API 与 Sandbox 使用三种路径表示：
 

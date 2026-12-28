@@ -235,6 +235,17 @@ func (h *Handler) createStore(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) listStores(w http.ResponseWriter, r *http.Request) {
 	principal, _ := auth.PrincipalFromContext(r.Context())
+	h.writeStorePage(w, r, h.db, principal.WorkspaceUUID, "", true)
+}
+
+func (h *Handler) writeStorePage(
+	w http.ResponseWriter,
+	r *http.Request,
+	store consoleMemoryStoreLister,
+	workspaceUUID string,
+	search string,
+	allowCreatedAtFilter bool,
+) {
 	limit, err := parseLimit(r, 100)
 	if err != nil {
 		writeBadRequest(w, r, err)
@@ -245,23 +256,27 @@ func (h *Handler) listStores(w http.ResponseWriter, r *http.Request) {
 		writeBadRequest(w, r, err)
 		return
 	}
-	createdAtGTE, err := parseOptionalTime(r, "created_at[gte]")
-	if err != nil {
-		writeBadRequest(w, r, err)
-		return
-	}
-	createdAtLTE, err := parseOptionalTime(r, "created_at[lte]")
-	if err != nil {
-		writeBadRequest(w, r, err)
-		return
+	var createdAtGTE, createdAtLTE *time.Time
+	if allowCreatedAtFilter {
+		createdAtGTE, err = parseOptionalTime(r, "created_at[gte]")
+		if err != nil {
+			writeBadRequest(w, r, err)
+			return
+		}
+		createdAtLTE, err = parseOptionalTime(r, "created_at[lte]")
+		if err != nil {
+			writeBadRequest(w, r, err)
+			return
+		}
 	}
 	includeArchived, err := parseOptionalBool(r, "include_archived")
 	if err != nil {
 		writeBadRequest(w, r, err)
 		return
 	}
-	records, hasMore, err := h.db.ListMemoryStoresPage(r.Context(), db.ListMemoryStoresPageParams{
-		WorkspaceUUID:   principal.WorkspaceUUID,
+	records, hasMore, err := store.ListMemoryStoresPage(r.Context(), db.ListMemoryStoresPageParams{
+		WorkspaceUUID:   workspaceUUID,
+		Search:          search,
 		Limit:           limit,
 		Cursor:          cursor,
 		IncludeArchived: includeArchived,

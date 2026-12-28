@@ -4,6 +4,11 @@ import { useCallback, useMemo, useState } from 'react';
 
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
+  consolePickerScopeKey,
+  resolveConsoleOrganizationUuid,
+  searchConsoleVaults,
+} from '../../../shared/api/console-selector-search';
+import {
   type AsyncResourcePage,
   RESOURCE_ID_PATTERNS,
   useAsyncResourcePicker,
@@ -16,6 +21,7 @@ import { Checkbox } from '../../../shared/ui/checkbox';
 import { Label } from '../../../shared/ui/label';
 import { Popover, PopoverContent, PopoverTrigger } from '../../../shared/ui/popover';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../../../shared/ui/tooltip';
+import { useWorkspace } from '../../../shared/workspaces/context';
 import { DeploymentFieldHeader } from '../components/common';
 import type { EntityOption, PageResponse, VaultApiResponse } from '../types';
 import { vaultCreatedAbsoluteLabel, vaultCreatedLabel, vaultSelectionEquals } from './model';
@@ -134,6 +140,8 @@ function InteractiveVaultSelectField({
 }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
+  const { orgUuid: workspaceOrgUuid } = useWorkspace();
+  const orgUuid = resolveConsoleOrganizationUuid(undefined, workspaceOrgUuid);
   const [open, setOpen] = useState(false);
   const id = vaultSelectFieldId(label);
   const ackId = `${id}-ack`;
@@ -147,18 +155,28 @@ function InteractiveVaultSelectField({
     },
     [fallbackOptions, workspaceId],
   );
+  const defaultSearchPage = useMemo(() => {
+    if (fallbackOptions || !orgUuid) return undefined;
+    return (search: string, page: string | null) =>
+      searchConsoleVaults<VaultApiResponse>(orgUuid, workspaceId, {
+        search,
+        page,
+        limit: VAULT_PICKER_PAGE_LIMIT,
+        includeArchived: false,
+      });
+  }, [fallbackOptions, orgUuid, workspaceId]);
   const retrieveById = useCallback(
     (vaultId: string) => anthropicBetaApi.vaults.retrieve<VaultApiResponse>(vaultId, workspaceId),
     [workspaceId],
   );
 
   const picker = useAsyncResourcePicker({
-    scopeKey: fallbackOptions ? `static:${workspaceId}` : workspaceId,
+    scopeKey: fallbackOptions ? `static:${workspaceId}` : consolePickerScopeKey(orgUuid, workspaceId),
     queryKeyPrefix: ['vault-picker'],
     enabled: open,
     selectedIds,
     listPage,
-    searchPage,
+    searchPage: searchPage ?? defaultSearchPage,
     retrieveById: fallbackOptions ? undefined : retrieveById,
     exactIdPattern: RESOURCE_ID_PATTERNS.vault,
     getId: getVaultId,

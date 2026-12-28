@@ -253,3 +253,11 @@ func invalidVaultCreateMetadata() error {
 func disabledOAuthProvider() error {
 	return apperr.New(apperr.InvalidArgument, "OAuth provider is disabled for new credentials", nil)
 }
+
+func consoleSessionRequired() error {
+	return apperr.New(apperr.PermissionDenied, "Console session required", nil)
+}
+
+func searchTooLong() error {
+	return errors.New("search must be at most 256 characters")
+}

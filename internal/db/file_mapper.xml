@@ -209,6 +209,12 @@
             <if test="params.HasScope">
                 AND scope_id = #{params.ScopeID}
             </if>
+            <if test="params.SearchPattern != ''">
+                AND (
+                    filename ILIKE #{params.SearchPattern} ESCAPE '\'
+                    OR external_id ILIKE #{params.SearchPattern} ESCAPE '\'
+                )
+            </if>
             <if test="params.HasCursor">
                 AND (
                 <choose>

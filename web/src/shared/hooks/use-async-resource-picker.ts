@@ -13,12 +13,16 @@ export const RESOURCE_ID_PATTERNS = {
   environment: /^env_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
   vault: /^vlt_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
   memoryStore: /^(?:memstore|mstr)_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
+  file: /^file_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
+  skill: /^skill_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
   deployment: /^(?:depl|dep)_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
   session: /^sesn_(?:staging_|local_)?[0-9a-zA-Z]{20,}$/i,
 } as const;
 
 const SECRET_KEY_PATTERN = /^(?:Bearer\s+)?sk-(?:ant-[0-9a-zA-Z_-]{20,}|[0-9a-zA-Z_-]{24,})$/i;
 const MAX_LOCAL_SEARCH_AUTO_PAGES = 5;
+const EMPTY_ITEMS: never[] = [];
+const EMPTY_MAP: ReadonlyMap<string, never> = new Map<string, never>();
 
 export function looksLikeSecretKey(query: string): boolean {
   return SECRET_KEY_PATTERN.test(query.trim());
@@ -313,12 +317,50 @@ function resolveActiveFlags(args: {
   return args.infinite;
 }
 
-function buildKnownMap<TItem>(groups: TItem[][], getId: (item: TItem) => string): ReadonlyMap<string, TItem> {
-  const map = new Map<string, TItem>();
+function buildKnownMap<TItem>(
+  base: ReadonlyMap<string, TItem>,
+  groups: TItem[][],
+  getId: (item: TItem) => string,
+): ReadonlyMap<string, TItem> {
+  const map = new Map<string, TItem>(base);
   for (const group of groups) {
     for (const item of group) map.set(getId(item), item);
   }
   return map;
+}
+
+function useRememberedItems<TItem>(
+  scopeKey: string,
+  listItems: TItem[],
+  remoteSearchItems: TItem[],
+  exactItems: TItem[],
+  getId: (item: TItem) => string,
+): ReadonlyMap<string, TItem> {
+  const [state, setState] = useState<{ scopeKey: string; map: Map<string, TItem> }>(() => ({
+    scopeKey,
+    map: new Map(),
+  }));
+  useEffect(() => {
+    setState((prev) => {
+      const base = prev.scopeKey === scopeKey ? prev.map : new Map<string, TItem>();
+      const next = new Map<string, TItem>(base);
+      for (const group of [listItems, remoteSearchItems, exactItems]) {
+        for (const item of group) next.set(getId(item), item);
+      }
+      if (prev.scopeKey === scopeKey && next.size === base.size) {
+        let same = true;
+        for (const [id, item] of next) {
+          if (base.get(id) !== item) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return prev;
+      }
+      return { scopeKey, map: next };
+    });
+  }, [scopeKey, listItems, remoteSearchItems, exactItems, getId]);
+  return state.scopeKey === scopeKey ? state.map : EMPTY_MAP;
 }
 
 function derivePickerMode(args: {
@@ -444,7 +486,7 @@ export function useAsyncResourcePicker<TItem>({
 
   const listItems = useMemo(() => flattenPages(listQuery.data?.pages, getId), [listQuery.data, getId]);
   const remoteSearchItems = useMemo(() => flattenPages(searchQuery.data?.pages, getId), [searchQuery.data, getId]);
-  const exactItems = exactIdQuery.data ?? [];
+  const exactItems = exactIdQuery.data ?? EMPTY_ITEMS;
   const localFilteredItems = useMemo(
     () => filterItemsLocally(listItems, mode.trimmedSearch, getId, getLabel, localMatch),
     [listItems, mode.trimmedSearch, getId, getLabel, localMatch],
@@ -467,9 +509,10 @@ export function useAsyncResourcePicker<TItem>({
     localFilteredItems,
   });
 
+  const rememberedMap = useRememberedItems(scopeKey, listItems, remoteSearchItems, exactItems, getId);
   const knownMap = useMemo(
-    () => buildKnownMap([listItems, remoteSearchItems, exactItems], getId),
-    [listItems, remoteSearchItems, exactItems, getId],
+    () => buildKnownMap(rememberedMap, [listItems, remoteSearchItems, exactItems], getId),
+    [rememberedMap, listItems, remoteSearchItems, exactItems, getId],
   );
   const resolvedSelectedMap = useSelectedResourceMap({
     scopeKey,

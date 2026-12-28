@@ -1,14 +1,12 @@
 import { documentationHref } from '../../../shared/documentation';
 import { useQuery } from '@tanstack/react-query';
-import { Check, ChevronDown, ChevronRight, ExternalLink, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
 import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { AuthContext } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { listAllWorkspaceMCPServers } from '../../../shared/api/workspaceMCPServers';
 import { cn } from '../../../shared/lib/utils';
-import { skillSourceLabel } from '../../../shared/lib/skill-source';
-import { Badge } from '../../../shared/ui/badge';
 import { Button } from '../../../shared/ui/button';
 import {
   Command,
@@ -25,14 +23,9 @@ import { Separator } from '../../../shared/ui/separator';
 import { Textarea } from '../../../shared/ui/textarea';
 import { type CreateAgentInput } from '../types';
 import { listMcpTunnels, probeMcpTunnel } from '../../mcp-tunnels/api';
-import { listCreateAgentSkills, loadMcpDirectoryServers } from './create-dialog-api';
-import {
-  MAX_AGENT_SKILLS,
-  type AgentModelOption,
-  selectedSkillReferences,
-  toggleSkill,
-  updateDraftModelID,
-} from './create-dialog-model';
+import { AgentSkillPickerField } from './AgentSkillPickerField';
+import { loadMcpDirectoryServers } from './create-dialog-api';
+import { type AgentModelOption, selectedSkillReferences, updateDraftModelID } from './create-dialog-model';
 import {
   agentEffortLevel,
   agentModelEffort,
@@ -44,7 +37,6 @@ import {
   type AgentEffortLevel,
   type AgentModelEffort,
 } from './model-effort';
-import { CreateDialogPicker } from './create-dialog-picker';
 import { CreateDialogToolsEditor } from './create-dialog-tools-editor';
 import { CreatePageSection } from './create-page-section';
 import { SubagentsEditor } from './subagents-editor';
@@ -75,11 +67,6 @@ export function AgentConfigRenderedEditor({
   const systemPromptId = useId();
   const presentation = renderedEditorPresentation(compact === true);
   const csrfToken = useContext(AuthContext)?.csrfToken;
-  const skillsQuery = useQuery({
-    queryKey: ['skills', workspaceId, 'agent-config-picker'],
-    queryFn: () => listCreateAgentSkills(workspaceId),
-    retry: false,
-  });
   const directoryQuery = useQuery({
     queryKey: ['managed-agents', 'mcp-directory', 'agent-config'],
     queryFn: loadMcpDirectoryServers,
@@ -97,27 +84,17 @@ export function AgentConfigRenderedEditor({
     enabled: Boolean(orgUuid && workspaceId),
     retry: false,
   });
-  const refetchSkills = skillsQuery.refetch;
   const refetchWorkspaceServers = workspaceServersQuery.refetch;
 
   useEffect(() => {
     const refresh = () => {
-      void refetchSkills();
       void refetchWorkspaceServers();
     };
     window.addEventListener('focus', refresh);
     return () => window.removeEventListener('focus', refresh);
-  }, [refetchSkills, refetchWorkspaceServers]);
+  }, [refetchWorkspaceServers]);
 
   const selectedSkills = selectedSkillReferences(draft);
-  const skillOptions = skillsQuery.data ?? [];
-  const skillPickerOptions = skillOptions.map((skill) => ({
-    id: skill.id,
-    label: skill.displayTitle,
-    description: `${skillSourceLabel(skill.source, msg) ?? skill.source}  ${skill.id}`,
-    disabled:
-      selectedSkills.length >= MAX_AGENT_SKILLS && !selectedSkills.some((reference) => reference.skill_id === skill.id),
-  }));
   const mcpServers = [
     ...(tunnelsQuery.data ?? []).map((tunnel) => ({
       slug: tunnel.id,
@@ -222,43 +199,12 @@ export function AgentConfigRenderedEditor({
         )}
         learnMore={documentationHref('skills', locale)}
       >
-        <SelectedPills
-          items={selectedSkills.map((reference) => {
-            const skill = skillOptions.find((candidate) => candidate.id === reference.skill_id);
-            const label = skill?.displayTitle
-              ? skill.displayTitle
-              : skillsQuery.isSuccess
-                ? `${reference.skill_id} (${msg('managedAgents.agents.detail.skillUnavailableBadge', 'Unavailable')})`
-                : reference.skill_id;
-            return { id: reference.skill_id, label };
-          })}
-          onRemove={(id) => {
-            const skill = skillOptions.find((candidate) => candidate.id === id);
-            if (skill) {
-              onChange(toggleSkill(draft, skill));
-            } else {
-              onChange({ ...draft, skills: selectedSkills.filter((reference) => reference.skill_id !== id) });
-            }
-          }}
-        />
-        <CreateDialogPicker
-          label={msg('managedAgents.agents.createDialog.addSkill', 'Add skill')}
-          placeholder={msg('managedAgents.agents.createDialog.addSkill', 'Add skill')}
-          searchPlaceholder={msg('managedAgents.agents.createDialog.searchSkills', 'Search skills...')}
-          emptyLabel={msg('managedAgents.agents.createDialog.noSkills', 'No skills found.')}
-          options={skillPickerOptions}
-          selectedIds={selectedSkills.map((reference) => reference.skill_id)}
-          loading={skillsQuery.isLoading}
-          error={skillsQuery.isError}
-          onRetry={() => void skillsQuery.refetch()}
-          onToggle={(id) => {
-            const skill = skillOptions.find((candidate) => candidate.id === id);
-            if (skill) {
-              onChange(toggleSkill(draft, skill));
-            }
-          }}
-          createLabel={msg('skills.create', 'Create skill')}
-          onCreate={() => openInNewTab(skillCreateHref(workspaceId))}
+        <AgentSkillPickerField
+          orgUuid={orgUuid}
+          workspaceId={workspaceId}
+          draft={draft}
+          onChange={onChange}
+          onCreateSkill={() => openInNewTab(skillCreateHref(workspaceId))}
         />
       </CreateDialogSection>
 
@@ -748,38 +694,6 @@ function ModelEffortChoice({
       <Check className={cn('size-4', selected ? 'opacity-100' : 'opacity-0')} aria-hidden />
       <span>{label}</span>
     </RadioGroupItem>
-  );
-}
-
-function SelectedPills({
-  items,
-  onRemove,
-}: {
-  items: Array<{ id: string; label: string }>;
-  onRemove: (id: string) => void;
-}) {
-  const { msg } = useI18n();
-  if (!items.length) {
-    return null;
-  }
-  return (
-    <div className="mb-2 flex flex-wrap gap-2">
-      {items.map((item) => (
-        <Badge key={item.id} variant="secondary" className="gap-1.5 py-1 pl-2.5 pr-1">
-          <span className="max-w-64 truncate">{item.label}</span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon-sm"
-            className="size-5 rounded-full"
-            aria-label={msg('managedAgents.agents.createDialog.removeItem', 'Remove {name}', { name: item.label })}
-            onClick={() => onRemove(item.id)}
-          >
-            <X className="size-3" aria-hidden />
-          </Button>
-        </Badge>
-      ))}
-    </div>
   );
 }
 

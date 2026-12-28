@@ -121,6 +121,13 @@
             <if test="!params.IncludeArchived">
                 AND archived_at IS NULL
             </if>
+            <if test="params.SearchPattern != ''">
+                AND (
+                    name ILIKE #{params.SearchPattern} ESCAPE '\'
+                    OR description ILIKE #{params.SearchPattern} ESCAPE '\'
+                    OR external_id ILIKE #{params.SearchPattern} ESCAPE '\'
+                )
+            </if>
             <if test="params.HasCreatedAtGTE">
                 AND created_at &gt;= #{params.CreatedAtGTE}
             </if>

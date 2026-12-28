@@ -47,6 +47,7 @@ type updateVaultParams struct {
 
 type listVaultsMapperParams struct {
 	WorkspaceUUID   string
+	SearchPattern   string
 	Limit           int
 	Cursor          *VaultPageCursor
 	IncludeArchived bool

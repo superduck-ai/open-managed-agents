@@ -54,6 +54,7 @@ type fileMapperRecordParams struct {
 type fileMapperListParams struct {
 	WorkspaceUUID    string
 	ScopeID          string
+	SearchPattern    string
 	CursorExternalID string
 	CursorUUID       string
 	CursorCreatedAt  time.Time

@@ -26,6 +26,18 @@ type FileRecord struct {
 	CreatedAt           time.Time
 }
 
+type FilePageCursor struct {
+	CreatedAt time.Time
+	UUID      string
+}
+
+type ListConsoleFilesPageParams struct {
+	WorkspaceUUID string
+	Search        string
+	Limit         int
+	Cursor        *FilePageCursor
+}
+
 type ListFilesPageParams struct {
 	WorkspaceUUID string
 	ScopeID       string
@@ -97,6 +109,10 @@ func (d *DB) ListFiles(ctx context.Context, workspaceUUID string, scopeID string
 
 func (d *DB) ListFilesPage(ctx context.Context, params ListFilesPageParams) ([]FileRecord, bool, error) {
 	return listFilesPage(ctx, d.mapperDB, params)
+}
+
+func (d *DB) ListConsoleFilesPage(ctx context.Context, params ListConsoleFilesPageParams) ([]FileRecord, bool, error) {
+	return listConsoleFilesPage(ctx, d.mapperDB, params)
 }
 
 func (d *DB) SoftDeleteFile(ctx context.Context, workspaceUUID string, fileExternalID string) error {
@@ -195,6 +211,35 @@ func listFilesPage(
 	}
 	if params.BeforeID != "" {
 		slices.Reverse(files)
+	}
+	return files, hasMore, nil
+}
+
+func listConsoleFilesPage(
+	ctx context.Context,
+	database yourbatis.Executor,
+	params ListConsoleFilesPageParams,
+) ([]FileRecord, bool, error) {
+	if params.Limit <= 0 {
+		params.Limit = 20
+	}
+	mapper := NewFileMapper(database)
+	mapperParams := newFileMapperListParams(params.WorkspaceUUID, "")
+	mapperParams.SearchPattern = likeContainsPattern(params.Search)
+	mapperParams.Limit = params.Limit + 1
+	if params.Cursor != nil {
+		mapperParams.HasCursor = true
+		mapperParams.CursorCreatedAt = params.Cursor.CreatedAt
+		mapperParams.CursorUUID = params.Cursor.UUID
+	}
+	rows, err := mapper.ListFilesPage(ctx, mapperParams)
+	files, err := fileRecordsFromMapperRows(rows, err)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(files) > params.Limit
+	if hasMore {
+		files = files[:params.Limit]
 	}
 	return files, hasMore, nil
 }

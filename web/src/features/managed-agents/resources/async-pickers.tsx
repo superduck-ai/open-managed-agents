@@ -3,6 +3,11 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
+  consolePickerScopeKey,
+  resolveConsoleOrganizationUuid,
+  searchConsoleMemoryStores,
+} from '../../../shared/api/console-selector-search';
+import {
   type AsyncResourcePage,
   RESOURCE_ID_PATTERNS,
   useAsyncResourcePicker,
@@ -10,6 +15,7 @@ import {
 import { useI18n } from '../../../shared/i18n';
 import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
 import { Label } from '../../../shared/ui/label';
+import { useWorkspace } from '../../../shared/workspaces/context';
 import { listAgents, retrieveAgent, searchAgentsByNamePage } from '../api';
 import { DeploymentFieldHeader } from '../components/common';
 import type { AgentApiResponse, EnvironmentApiResponse, MemoryStoreApiResponse, PageResponse } from '../types';
@@ -194,12 +200,24 @@ export function MemoryStoreSelectField({
   searchPage?: (search: string, page: string | null) => Promise<AsyncResourcePage<MemoryStoreApiResponse>>;
 }) {
   const { msg } = useI18n();
+  const { orgUuid: workspaceOrgUuid } = useWorkspace();
+  const orgUuid = resolveConsoleOrganizationUuid(undefined, workspaceOrgUuid);
   const generatedId = useId();
   const id = providedId ?? generatedId;
   const [open, setOpen] = useState(false);
   const selectedIds = useMemo(() => (value ? [value] : []), [value]);
 
   const listPage = useCallback((page: string | null) => listMemoryStoresPickerPage(workspaceId, page), [workspaceId]);
+  const defaultSearchPage = useMemo(() => {
+    if (!orgUuid) return undefined;
+    return (search: string, page: string | null) =>
+      searchConsoleMemoryStores<MemoryStoreApiResponse>(orgUuid, workspaceId, {
+        search,
+        page,
+        limit: PICKER_PAGE_LIMIT,
+        includeArchived: false,
+      });
+  }, [orgUuid, workspaceId]);
   const retrieveById = useCallback(
     (memoryStoreId: string) =>
       anthropicBetaApi.memoryStores.retrieve<MemoryStoreApiResponse>(memoryStoreId, workspaceId),
@@ -207,12 +225,12 @@ export function MemoryStoreSelectField({
   );
 
   const rawPicker = useAsyncResourcePicker({
-    scopeKey: workspaceId,
+    scopeKey: consolePickerScopeKey(orgUuid, workspaceId),
     queryKeyPrefix: ['memory-store-picker'],
     enabled: open,
     selectedIds,
     listPage,
-    searchPage,
+    searchPage: searchPage ?? defaultSearchPage,
     retrieveById,
     exactIdPattern: RESOURCE_ID_PATTERNS.memoryStore,
     getId: getMemoryStoreId,

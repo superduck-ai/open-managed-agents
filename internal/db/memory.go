@@ -116,6 +116,7 @@ type MemoryVersionPageCursor struct {
 
 type ListMemoryStoresPageParams struct {
 	WorkspaceUUID   string
+	Search          string
 	Limit           int
 	Cursor          *MemoryStorePageCursor
 	IncludeArchived bool
@@ -323,6 +324,7 @@ func (d *DB) ListMemoryStoresPage(ctx context.Context, params ListMemoryStoresPa
 	}
 	filter := listMemoryStoresParams{
 		WorkspaceUUID:   params.WorkspaceUUID,
+		SearchPattern:   likeContainsPattern(params.Search),
 		Limit:           params.Limit + 1,
 		IncludeArchived: params.IncludeArchived,
 	}

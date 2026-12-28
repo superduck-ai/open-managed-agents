@@ -220,7 +220,11 @@ test('preserves measured flyout placement when moving pointer onto the open flyo
     expect(Number.parseFloat(flyout.style.top)).toBe(642);
   } finally {
     if (heightDescriptor) Object.defineProperty(window, 'innerHeight', heightDescriptor);
-    if (scrollHeightDescriptor) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDescriptor);
+    if (scrollHeightDescriptor) {
+      Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDescriptor);
+    } else {
+      Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight');
+    }
   }
 });
 

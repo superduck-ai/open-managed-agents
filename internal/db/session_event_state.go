@@ -61,7 +61,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 	}
 	if status == "idle" {
-		reason, apply, err := resolveIdleStopReasonTx(ctx, executor, session, thread, &source, payload.StopReason)
+		reason, apply, err := resolveIdleStopReasonTx(ctx, executor, session, thread, worker.ExternalID, &source, payload.StopReason)
 		if err != nil || !apply {
 			return nil, err
 		}
@@ -163,12 +163,18 @@ func clearStoppedToolRequestsTx(ctx context.Context, executor yourbatis.Executor
 	return nil
 }
 
-func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, source *SessionEvent, reason *sessionStopReason) (*sessionStopReason, bool, error) {
+func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, codeSessionID string, source *SessionEvent, reason *sessionStopReason) (*sessionStopReason, bool, error) {
 	if reason != nil && reason.Type != "end_turn" && reason.Type != "retries_exhausted" {
 		return reason, true, nil
 	}
 	mapper := NewSessionEventMapper(executor)
 	if reason != nil && reason.Type == "retries_exhausted" {
+		if source.EventType == "session.status_idle" {
+			fresh, err := mapper.HasInputAfterClaimExhaustion(ctx, session.WorkspaceUUID, session.UUID, thread.UUID, codeSessionID)
+			if err != nil || fresh {
+				return nil, false, err
+			}
+		}
 		start, found, err := mapper.FindLatestTurnStart(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID)
 		if err != nil || (found && start.ProcessedAt != nil && source.ProcessedAt.Before(*start.ProcessedAt)) {
 			return nil, false, err

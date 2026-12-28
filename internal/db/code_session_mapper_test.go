@@ -177,10 +177,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionMapper.UpdateWorkerState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
 				"params.WorkerStatus", "params.Now", "params.WorkerStatus", "params.TurnStarted", "params.RequiresActionDetails", "params.ExternalMetadata",
-				"params.Now", "params.Now", "params.Now", "params.UUID",
+				"params.Now", "params.Now", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.Now", "params.UUID",
 			},
 			wantSensitiveArgumentNames: []string{"params.RequiresActionDetails", "params.ExternalMetadata"},
-			wantSQLFragments:           []string{"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)", "RETURNING uuid"},
+			wantSQLFragments: []string{
+				"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)",
+				"WHEN worker_turn_started OR $9 OR $10 THEN 0 ELSE worker_claim_attempts END",
+				"WHEN $11 OR $12 THEN NULL ELSE worker_claim_requested_at END", "RETURNING uuid",
+			},
 		}},
 	}
 	for _, test := range tests {

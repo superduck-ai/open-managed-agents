@@ -864,6 +864,14 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 }
 
 func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID string, sessionExternalID string, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil)
+}
+
+func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim)
+}
+
+func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -873,6 +881,15 @@ func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID stri
 		}
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
+		}
+		if claim != nil {
+			held, err := NewCodeSessionClaimMapper(executor).LockExhausted(ctx, workspaceUUID, session.UUID, claim.CodeSessionUUID, claim.WorkerEpoch)
+			if err != nil {
+				return err
+			}
+			if !held {
+				return ErrPreconditionFailed
+			}
 		}
 		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {

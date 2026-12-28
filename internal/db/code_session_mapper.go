@@ -95,6 +95,7 @@ type updateCodeSessionWorkerStateParams struct {
 	UUID                  string
 	WorkerStatus          string
 	TurnStarted           bool
+	RequiresAction        bool
 	RequiresActionDetails []byte
 	ExternalMetadata      []byte
 	Now                   time.Time

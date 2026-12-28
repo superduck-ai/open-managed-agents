@@ -95,6 +95,8 @@ func (s *Service) DispatchWorker(ctx context.Context, session db.Session, codeSe
 
 func (s *Service) notifyBrainWork(ctx context.Context, codeSessionID string) {
 	if signal := s.brainWorkSignal(); signal != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), brainClaimPollInterval)
+		defer cancel()
 		if err := signal.NotifyBrainWork(ctx); err != nil {
 			s.logger.WarnContext(ctx, "notify brain workers", "code_session_id", codeSessionID, "error", err)
 		}
@@ -226,6 +228,8 @@ func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string, dea
 }
 
 func (s *Service) failExhaustedBrainClaim(ctx context.Context, claim db.CodeSessionClaim) {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), claim.ClaimExpiresAt)
+	defer cancel()
 	now := formatTime(time.Now().UTC())
 	seed := "brain-claim-exhausted:" + strconv.FormatInt(claim.WorkerEpoch, 10)
 	payloads := make([]json.RawMessage, 0, 2)
@@ -245,7 +249,14 @@ func (s *Service) failExhaustedBrainClaim(ctx context.Context, claim db.CodeSess
 		}
 		payloads = append(payloads, encoded)
 	}
-	if err := s.publishPublicPayloads(ctx, claim.CodeSessionExternalID, payloads); err != nil {
+	if s.sink == nil {
+		s.logger.ErrorContext(ctx, "brain claim failure has no event sink", "code_session_id", claim.CodeSessionExternalID)
+		return
+	}
+	if err := s.sink.PublishBrainClaimFailure(ctx, claim, payloads); err != nil {
+		if errors.Is(err, db.ErrPreconditionFailed) {
+			return
+		}
 		s.logger.ErrorContext(ctx, "publish brain claim failure", "code_session_id", claim.CodeSessionExternalID, "error", err)
 		return
 	}

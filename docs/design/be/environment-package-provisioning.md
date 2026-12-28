@@ -242,7 +242,7 @@ stateDiagram-v2
 
 每个 CubeSandbox 模板会在每台计算节点上缓存 4–8 GiB 的 rootfs。OMA 通过 `environment_prebuild_templates` 账本记录自己创建的每个预构建模板，并在模板不再被引用后经 E2B 兼容接口 `DELETE {e2b.api_url}/templates/{templateID}?sync=true` 回收。OMA 从不列举集群模板，也不直接操作 CubeMaster 或节点文件；无法从本地账本恢复的残留由运维脚本 `cubesandbox-ops/scripts/template-cleanup.py` 负责。
 
-账本由迁移 `00187_environment_prebuild_templates.sql` 创建：`id` 只作内部主键，`uuid` 是稳定标识，租户与环境通过 `organization_uuid`、`workspace_uuid`、`environment_uuid` 引用，`build_job_id` 对应 River job，`template_id` 唯一。`api_url` 保存创建时规范化后的 `e2b.api_url`（`config.NormalizeEndpointURL`：小写 scheme/host、去掉默认端口时保留 IPv6 字面量的方括号、去掉末尾 `/`；模板构建请求与删除请求使用同一个规范化地址），迁移回填的历史行与滚动窗口内采纳的行为空字符串。`unreferenced_at` 记录模板失去引用的事实时间，保留期在扫描与认领时按固定的 1 小时计算；`next_attempt_at` 依状态分别表示重试退避、归档解绑围栏或 `deleting` 租约。迁移不创建外键，并对已有 `resolved_build_job_id` 非空的环境按模板去重回填（活动环境优先，归档或删除环境的模板直接进入 `pending_delete`）。
+账本由迁移 `00189_environment_prebuild_templates.sql` 创建：`id` 只作内部主键，`uuid` 是稳定标识，租户与环境通过 `organization_uuid`、`workspace_uuid`、`environment_uuid` 引用，`build_job_id` 对应 River job，`template_id` 唯一。`api_url` 保存创建时规范化后的 `e2b.api_url`（`config.NormalizeEndpointURL`：小写 scheme/host、去掉默认端口时保留 IPv6 字面量的方括号、去掉末尾 `/`；模板构建请求与删除请求使用同一个规范化地址），迁移回填的历史行与滚动窗口内采纳的行为空字符串。`unreferenced_at` 记录模板失去引用的事实时间，保留期在扫描与认领时按固定的 1 小时计算；`next_attempt_at` 依状态分别表示重试退避、归档解绑围栏或 `deleting` 租约。迁移不创建外键，并对已有 `resolved_build_job_id` 非空的环境按模板去重回填（活动环境优先，归档或删除环境的模板直接进入 `pending_delete`）。
 
 ```mermaid
 stateDiagram-v2
@@ -285,7 +285,7 @@ stateDiagram-v2
 | 每次扫描入队上限 | `20` |
 | 扫描周期 | `*/5 * * * *`（UTC） |
 
-可回收端点集合固定为 `[规范化后的 e2b.api_url, '']`：当前端点创建的模板，以及迁移 `00187` 回填和滚动窗口内采纳的 `api_url=''` 行默认都会回收；`api_url` 为其他非空端点的行始终跳过，既不删除也不计入积压告警。`e2b.api_url` 为空时集合为空，扫描、统计与删除都不执行。
+可回收端点集合固定为 `[规范化后的 e2b.api_url, '']`：当前端点创建的模板，以及迁移 `00189` 回填和滚动窗口内采纳的 `api_url=''` 行默认都会回收；`api_url` 为其他非空端点的行始终跳过，既不删除也不计入积压告警。`e2b.api_url` 为空时集合为空，扫描、统计与删除都不执行。
 
 River 周期任务 `environment_template_gc_sweep`（队列 `environment_template_gc`，持久化调度）在回收开启时执行：
 

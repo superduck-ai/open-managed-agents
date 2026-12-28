@@ -14,15 +14,20 @@ const workerPublicationTimeout = time.Minute
 // attempted 划分已尝试发布（PubAck 可能丢失）与确定未发布的对象。
 // 清理必须在调用方退出行锁事务之后执行；已尝试的对象依赖原定到期任务兜底。
 type inboundPublicationBatch struct {
-	service   *Service
-	events    []preparedInboundEvent
-	attempted int
+	service        *Service
+	events         []preparedInboundEvent
+	attempted      int
+	brainUserInput bool
 }
 
 func (b *inboundPublicationBatch) publish(ctx context.Context) error {
 	for _, event := range b.events {
 		b.attempted++
-		if err := b.service.publishPreparedInboundEvent(ctx, event); err != nil {
+		err := b.service.publishPreparedInboundEvent(ctx, event)
+		if err != nil && b.brainUserInput && event.envelope.EventType == "user" && ctx.Err() == nil {
+			err = b.service.publishPreparedInboundEvent(ctx, event)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -54,7 +59,7 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 	}
 	batch := &inboundPublicationBatch{service: s, events: []preparedInboundEvent{prepared}}
 	defer batch.cleanupUnpublished(ctx)
-	return s.publishToolHandoff(ctx, codeSession, completedToolID, wake, func(locked db.CodeSession) error {
+	return s.publishInboundHandoff(ctx, codeSession, completedToolID, wake, func(locked db.CodeSession) error {
 		if workerEpoch > 0 && locked.CurrentWorkerEpoch != workerEpoch {
 			return db.ErrWorkerEpochMismatch
 		}
@@ -62,7 +67,7 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 	})
 }
 
-func (s *Service) publishToolHandoff(ctx context.Context, code db.CodeSession, completedToolID string, wake bool, publish func(db.CodeSession) error) error {
+func (s *Service) publishInboundHandoff(ctx context.Context, code db.CodeSession, completedToolID string, wake bool, publish func(db.CodeSession) error) error {
 	var workerTraceParent *string
 	if wake && usesBrainClaimTransport(code) {
 		workerTraceParent = new(telemetry.TraceParent(ctx))

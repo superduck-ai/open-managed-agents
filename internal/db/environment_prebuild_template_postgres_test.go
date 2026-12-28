@@ -143,7 +143,7 @@ func TestEnvironmentPrebuildTemplateMigrationPostgres(t *testing.T) {
 		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
 	}
 	ctx, database, migrations := newIsolatedMigrationTestDatabase(t, address)
-	if _, err := migrations.UpTo(ctx, 186); err != nil {
+	if _, err := migrations.UpTo(ctx, 188); err != nil {
 		t.Fatal(err)
 	}
 	s := gcTestStore{ctx: ctx, database: database, store: &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}}
@@ -154,7 +154,7 @@ func TestEnvironmentPrebuildTemplateMigrationPostgres(t *testing.T) {
 	s.seedEnvironment(t, gcTestWorkspace, gcSharedArchived, "tpl-shared", 15, 15, true, false)
 	s.seedEnvironment(t, gcTestWorkspace, gcDefaultEnv, "managed-agent-sandbox", nil, nil, false, false)
 	s.seedEnvironment(t, gcTestWorkspace, gcCustomBaseEnv, "tpl-base", nil, 17, false, false)
-	if _, err := migrations.UpTo(ctx, 187); err != nil {
+	if _, err := migrations.UpTo(ctx, 189); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -186,7 +186,7 @@ func TestEnvironmentPrebuildTemplateMigrationPostgres(t *testing.T) {
 		WHERE c.contype = 'f' AND r.relname = 'environment_prebuild_templates'`).Scan(&foreignKeys); err != nil || foreignKeys != 0 {
 		t.Fatalf("foreign keys = %d, %v", foreignKeys, err)
 	}
-	if _, err := migrations.DownTo(ctx, 186); err != nil {
+	if _, err := migrations.DownTo(ctx, 188); err != nil {
 		t.Fatal(err)
 	}
 	var exists bool

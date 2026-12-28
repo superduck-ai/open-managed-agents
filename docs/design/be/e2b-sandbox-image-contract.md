@@ -136,7 +136,7 @@ ready 后镜像内必须呈现：
 /mnt/session/outputs         # symlink to /mnt/user-data/outputs
 /mnt/session/uploads         # readonly
 /mnt/transcripts             # readonly
-/mnt/user-data/tool_results  # readonly
+/mnt/user-data/tool_results  # read-write
 /root/.claude/skills         # readonly virtual archive tree
 /mnt/memory                  # local disk when N>0; not a FUSE mount
 /mnt/memory/MEMORY.md        # session-local index written after ready

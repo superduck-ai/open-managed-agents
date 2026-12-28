@@ -174,6 +174,14 @@ func CollectControlStatus(ctx context.Context, cwd, targetWorktree string) (Cont
 }
 
 func collectEnvironmentStatus(ctx context.Context, env controlEnvironment) (ControlStatusReport, error) {
+	return collectEnvironmentStatusWithOptions(ctx, env, true)
+}
+
+func collectServiceStatus(ctx context.Context, env controlEnvironment) (ControlStatusReport, error) {
+	return collectEnvironmentStatusWithOptions(ctx, env, false)
+}
+
+func collectEnvironmentStatusWithOptions(ctx context.Context, env controlEnvironment, includeSandboxes bool) (ControlStatusReport, error) {
 	procs, err := scanWorktreeProcesses(ctx, env.root)
 	if err != nil {
 		return ControlStatusReport{}, err
@@ -193,9 +201,11 @@ func collectEnvironmentStatus(ctx context.Context, env controlEnvironment) (Cont
 			report.LBPort = env.state.Runtime.APIPort
 			report.LBHealthy = caddyHealthy(ctx, report.LBPort) == nil
 		}
-		sandboxes, sbxErr := inspectEnvironmentSandboxes(ctx, env)
-		if sbxErr == nil {
-			report.Sandboxes = sandboxes
+		if includeSandboxes {
+			sandboxes, sbxErr := inspectEnvironmentSandboxes(ctx, env)
+			if sbxErr == nil {
+				report.Sandboxes = sandboxes
+			}
 		}
 	}
 	report.Servers = assembleServerStatuses(ctx, env, procs, panes)

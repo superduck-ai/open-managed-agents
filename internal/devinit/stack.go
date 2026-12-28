@@ -58,7 +58,7 @@ func EnsureStack(ctx context.Context, repoRoot string, binding EnvBinding, previ
 	if err != nil {
 		return StackPorts{}, err
 	}
-	ports, err := reconcileStack(ctx, repoRoot, binding, previous)
+	ports, err := reconcileStackWithSpec(ctx, repoRoot, binding, previous, spec)
 	if err == nil && spec.LocalOpenObserve {
 		ports.OpenObservePort, err = ensureLocalOpenObserve(ctx, repoRoot, binding)
 	}
@@ -70,13 +70,17 @@ func EnsureStack(ctx context.Context, repoRoot string, binding EnvBinding, previ
 }
 
 func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, previous *StackPorts) (StackPorts, error) {
+	return reconcileStackWithSpec(ctx, repoRoot, binding, previous, Spec{})
+}
+
+func reconcileStackWithSpec(ctx context.Context, repoRoot string, binding EnvBinding, previous *StackPorts, spec Spec) (StackPorts, error) {
 	if adopted, ok := adoptStackPorts(ctx, repoRoot, binding); ok {
 		mergePreviousAPIPorts(&adopted, previous)
 		if healthy, err := stackHealthy(ctx, repoRoot, binding, adopted); err == nil && healthy {
 			if err := ensureAPIServerPorts(binding, &adopted); err != nil {
 				return StackPorts{}, err
 			}
-			return refreshHealthyStack(ctx, repoRoot, binding, adopted)
+			return refreshHealthyStackWithSpec(ctx, repoRoot, binding, adopted, spec)
 		}
 		previous = &adopted
 	} else if previous != nil {
@@ -86,7 +90,7 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 			if err := ensureAPIServerPorts(binding, &candidate); err != nil {
 				return StackPorts{}, err
 			}
-			return refreshHealthyStack(ctx, repoRoot, binding, candidate)
+			return refreshHealthyStackWithSpec(ctx, repoRoot, binding, candidate, spec)
 		}
 	}
 	var lastErr error
@@ -102,7 +106,7 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 		if err := fillStackPorts(binding, &ports); err != nil {
 			return StackPorts{}, err
 		}
-		if err := writeStackFiles(ctx, repoRoot, binding, ports); err != nil {
+		if err := writeStackFilesForSpec(ctx, repoRoot, binding, ports, spec); err != nil {
 			return StackPorts{}, err
 		}
 		command := composeCommand(ctx, repoRoot, binding, "up", "--detach")
@@ -110,7 +114,7 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 		if err != nil {
 			lastErr = fmt.Errorf("compose up for %s: %s: %w", binding.Name, strings.TrimSpace(string(output)), err)
 		} else if err := awaitStack(ctx, repoRoot, binding, ports); err == nil {
-			if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+			if err := syncManagerArtifactForSpec(ctx, repoRoot, binding, spec); err != nil {
 				return StackPorts{}, err
 			}
 			return ports, nil
@@ -269,6 +273,10 @@ func composeCommand(ctx context.Context, repoRoot string, binding EnvBinding, ar
 }
 
 func writeStackFiles(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts) error {
+	return writeStackFilesForSpec(ctx, repoRoot, binding, ports, Spec{})
+}
+
+func writeStackFilesForSpec(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts, spec Spec) error {
 	images, err := loadImagesConfig()
 	if err != nil {
 		return err
@@ -303,7 +311,7 @@ OMA_ENV_ID=%s
 	if err := renderCaddyConfig(caddyDir, ports); err != nil {
 		return err
 	}
-	return renderE2BConfig(ctx, repoRoot, binding.Name, ports.E2BPort)
+	return renderE2BConfigForSpec(ctx, repoRoot, binding.Name, ports.E2BPort, spec)
 }
 
 func renderCaddyConfig(caddyDir string, ports StackPorts) error {
@@ -355,7 +363,15 @@ const (
 	managerArtifactStampFile      = "manager-volume.sha256"
 )
 
-func renderE2BConfig(ctx context.Context, repoRoot, name string, e2bPort int) error {
+func renderE2BConfigForSpec(ctx context.Context, repoRoot, name string, e2bPort int, spec Spec) error {
+	if spec.E2BBackend == "sandboxd" {
+		vmIP, err := resolveSandboxdVMIP(ctx, spec.SandboxdVM)
+		if err != nil {
+			return err
+		}
+		rendered := renderE2BSandboxdConfig(e2bPort, vmIP)
+		return os.WriteFile(filepath.Join(generatedDir(repoRoot), "e2b-local.yaml"), []byte(rendered), 0o600)
+	}
 	template, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "docker-compose", "e2b-local.yaml"))
 	if err != nil {
 		return err
@@ -394,6 +410,13 @@ func appendManagerExtraMount(rendered, name string) string {
 		base += "\n"
 	}
 	return base + fmt.Sprintf("  extra_mounts:\n    - volume: %q\n      target: %q\n      read_only: true\n", managerVolumeName(name), managerArtifactReadOnlyTarget)
+}
+
+func syncManagerArtifactForSpec(ctx context.Context, repoRoot string, binding EnvBinding, spec Spec) error {
+	if spec.E2BBackend == "sandboxd" {
+		return syncManagerArtifactSandboxd(ctx, repoRoot, spec.SandboxdVM)
+	}
+	return syncManagerArtifactVolume(ctx, repoRoot, binding)
 }
 
 func syncManagerArtifactVolume(ctx context.Context, repoRoot string, binding EnvBinding) error {
@@ -706,6 +729,10 @@ func restoreOptionalFile(path string, data []byte) error {
 }
 
 func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts) (StackPorts, error) {
+	return refreshHealthyStackWithSpec(ctx, repoRoot, binding, ports, Spec{})
+}
+
+func refreshHealthyStackWithSpec(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts, spec Spec) (StackPorts, error) {
 	stateDir := generatedDir(repoRoot)
 	e2bPath := filepath.Join(stateDir, "e2b-local.yaml")
 	previousE2B, err := os.ReadFile(e2bPath)
@@ -722,7 +749,7 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 	if err != nil {
 		return StackPorts{}, err
 	}
-	if err := writeStackFiles(ctx, repoRoot, binding, ports); err != nil {
+	if err := writeStackFilesForSpec(ctx, repoRoot, binding, ports, spec); err != nil {
 		return StackPorts{}, err
 	}
 	currentE2B, err := os.ReadFile(e2bPath)
@@ -741,7 +768,7 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 	e2bChanged := envChanged || string(previousE2B) != string(currentE2B)
 	caddyChanged := envChanged || string(previousCaddy) != string(currentCaddy)
 	if !e2bChanged && !caddyChanged {
-		if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+		if err := syncManagerArtifactForSpec(ctx, repoRoot, binding, spec); err != nil {
 			return StackPorts{}, err
 		}
 		return ports, nil
@@ -754,7 +781,7 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 			restoreOptionalFile(caddyPath, previousCaddy),
 		)
 	}
-	if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+	if err := syncManagerArtifactForSpec(ctx, repoRoot, binding, spec); err != nil {
 		return StackPorts{}, err
 	}
 	return ports, nil

@@ -47,7 +47,11 @@ func (s *filestoreToolSpillStore) SaveText(ctx context.Context, input toolpolicy
 	if s == nil || s.attachments == nil {
 		return toolpolicy.SpillRef{}, errors.New("filestore spill store is not configured")
 	}
-	filename := spillToolResultFilename(input.Source.ToolName, input.Source.CallID, input.Content)
+	ext, hint := toolpolicy.TextFormat(input.Content)
+	if hint == "" {
+		hint = spillToolResultRetrievalHint
+	}
+	filename := spillToolResultFilename(input.Source.ToolName, input.Source.CallID, input.Content) + ext
 	namespacePath := sandboxmount.ToolResultsRoot + "/" + filename
 	target := filestore.SessionAttachmentTarget{
 		WorkspaceUUID:     s.workspaceUUID,
@@ -68,7 +72,7 @@ func (s *filestoreToolSpillStore) SaveText(ctx context.Context, input toolpolicy
 	return toolpolicy.SpillRef{
 		Locator:       sandboxmount.SandboxPath(namespacePath),
 		Bytes:         len(input.Content),
-		RetrievalHint: spillToolResultRetrievalHint,
+		RetrievalHint: hint,
 	}, nil
 }
 
@@ -82,7 +86,7 @@ func spillToolResultFilename(toolName, callID, content string) string {
 		sum := sha256.Sum256([]byte(content))
 		idPart = hex.EncodeToString(sum[:8])
 	}
-	return toolPart + "-" + idPart + ".txt"
+	return toolPart + "-" + idPart
 }
 
 func sanitizeSpillSegment(raw string, maxBytes int) string {
@@ -124,7 +128,7 @@ func HarnessSnapshotCanReadSpill(snapshot json.RawMessage) bool {
 	return false
 }
 
-func spillHarnessToolOutput(ctx context.Context, toolName, callID, text string, spillStore toolpolicy.SpillStore, sessionExternalID string) (string, bool) {
+func SpillHarnessToolPreview(ctx context.Context, toolName, callID, text string, spillStore toolpolicy.SpillStore, sessionExternalID string, budget int) (string, bool) {
 	if strings.EqualFold(toolName, "read") {
 		return "", false
 	}
@@ -148,14 +152,14 @@ func spillHarnessToolOutput(ctx context.Context, toolName, callID, text string, 
 	if err != nil {
 		return "", false
 	}
-	return toolpolicy.FormatSpilledText(text, sessioncontract.HarnessToolResultSpillPreviewMaxBytes, ref)
+	return toolpolicy.FormatSpilledText(text, budget, ref)
 }
 
 func applyHarnessToolOutputLimit(ctx context.Context, toolName, callID, text string, spillStore toolpolicy.SpillStore, sessionExternalID string) string {
 	if len(text) <= sessioncontract.HarnessToolResultMaxBytes {
 		return text
 	}
-	if spilled, ok := spillHarnessToolOutput(ctx, toolName, callID, text, spillStore, sessionExternalID); ok {
+	if spilled, ok := SpillHarnessToolPreview(ctx, toolName, callID, text, spillStore, sessionExternalID, sessioncontract.HarnessToolResultSpillPreviewMaxBytes); ok {
 		return spilled
 	}
 	return toolpolicy.TruncateToolOutput(text, sessioncontract.HarnessToolResultMaxBytes, 0, "\n[Tool result truncated]")

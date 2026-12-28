@@ -20,7 +20,7 @@ type harnessBlockingTool struct {
 	event SessionEvent
 }
 
-func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session *Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	if len(tools) == 0 {
 		return nil, ErrInvalidState
 	}
@@ -36,13 +36,13 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 	if err != nil {
 		return nil, err
 	}
-	if err := saveHarnessQuestions(ctx, executor, session, lease, blocking); err != nil {
+	if err := saveHarnessQuestions(ctx, executor, *session, lease, blocking); err != nil {
 		return nil, err
 	}
 	if err := checkpointHarnessTool(ctx, NewCloudHarnessMapper(executor), lease, tools[0], HarnessWaitingChoice); err != nil {
 		return nil, err
 	}
-	if err := setHarnessChoiceMetadata(ctx, executor, session, childThreadID, blocking); err != nil {
+	if err := setHarnessChoiceMetadata(ctx, executor, *session, childThreadID, blocking); err != nil {
 		return nil, err
 	}
 	eventIDs := make([]string, 0, len(blocking))

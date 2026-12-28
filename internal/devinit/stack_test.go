@@ -173,3 +173,29 @@ func TestE2BServiceReusableTreatsPausedContainerAsPreserved(t *testing.T) {
 		t.Fatal("expected exited e2b-local not to be treated as reusable")
 	}
 }
+
+func TestRenderE2BSandboxdConfig(t *testing.T) {
+	rendered := renderE2BSandboxdConfig(43199, "192.168.139.158")
+	for _, want := range []string{
+		`addr: "0.0.0.0:43199"`,
+		`type: "sandboxd"`,
+		`endpoint: "http://192.168.139.158:19090"`,
+		`proxy_addr: "192.168.139.158:19091"`,
+		"published_ports: [3001]",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered sandboxd config missing %q:\n%s", want, rendered)
+		}
+	}
+	root := t.TempDir()
+	gen := generatedDir(root)
+	if err := os.MkdirAll(gen, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(gen, "e2b-local.yaml"), []byte(rendered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !isSandboxdE2BConfig(root) {
+		t.Fatal("expected isSandboxdE2BConfig to detect sandboxd runtime")
+	}
+}

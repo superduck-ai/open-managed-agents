@@ -740,6 +740,7 @@ type CloudHarnessMapper interface {
 	ToolBatchStatus(ctx context.Context, ref HarnessTurnRef, taskUUID string) (harnessToolBatchStatus, bool, error)
 	ListToolBatch(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]harnessToolRow, error)
 	ListToolBatchWithCount(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]harnessToolRow, error)
+	CountBatchTools(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int, error)
 	CountExecutionTools(ctx context.Context, ref HarnessTurnRef) (int, error)
 	DecideTool(ctx context.Context, params harnessToolDecisionParams) (int64, error)
 	MarkToolDelegated(ctx context.Context, ref HarnessTurnRef, toolUUID, subagentThreadUUID string) (int64, error)

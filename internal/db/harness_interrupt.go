@@ -161,7 +161,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		return events, nil, err
 	}
 	if decision.Action == harness.TurnActionCancelQueued {
-		stopped, err := cancelQueuedHarnessTurnTx(ctx, executor, *session, event.ProcessedAt, usdPerHour)
+		stopped, err := cancelQueuedHarnessTurnTx(ctx, executor, session, event.ProcessedAt, usdPerHour)
 		var signal *HarnessControlSignal
 		if hadActiveChildren || len(childSpans) > 0 {
 			signal = &HarnessControlSignal{
@@ -174,7 +174,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		}
 		return orderHarnessInterruptEvents(write.Event, childStopped, stopped), signal, err
 	}
-	stopped, rootSpan, err := tx.interruptPrimaryHarnessTurnTx(ctx, executor, *session, primary, code, worker, row, event.HarnessInterruptedText, event.ProcessedAt, usdPerHour)
+	stopped, rootSpan, err := tx.interruptPrimaryHarnessTurnTx(ctx, executor, session, primary, code, worker, row, event.HarnessInterruptedText, event.ProcessedAt, usdPerHour)
 	var interrupted []HarnessInterruptedTurnSpan
 	if rootSpan != nil {
 		interrupted = append(interrupted, *rootSpan)
@@ -367,20 +367,20 @@ func (tx *harnessInterrupt) interruptActiveChildTurnTx(ctx context.Context, exec
 	}
 	var events []SessionEvent
 	if len(cancelledEvents) > 0 {
-		batch, err := insertInterruptedHistoryTx(ctx, executor, session, child, cancelledEvents, usdPerHour)
+		batch, err := insertInterruptedHistoryTx(ctx, executor, &session, child, cancelledEvents, usdPerHour)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, batch.Events...)
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, worker, parentRef, *row.DelegationToolUUID, sessioncontract.InterruptedSubagent(harness.ToolOutcomeUnknownText), decision.WakeParent, at, usdPerHour)
+	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, &session, code, primary, child, worker, parentRef, *row.DelegationToolUUID, sessioncontract.InterruptedSubagent(harness.ToolOutcomeUnknownText), decision.WakeParent, at, usdPerHour)
 	if err != nil {
 		return nil, err
 	}
 	events = append(events, reportEvents...)
 	if decision.SettleWaitingParent {
-		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, session, parentRef, *row.DelegationToolUUID, at, usdPerHour)
+		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, &session, parentRef, *row.DelegationToolUUID, at, usdPerHour)
 		if settleErr != nil {
 			return nil, settleErr
 		}
@@ -389,7 +389,7 @@ func (tx *harnessInterrupt) interruptActiveChildTurnTx(ctx context.Context, exec
 	return events, nil
 }
 
-func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, parentRef HarnessTurnRef, toolUUID string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session *Session, parentRef HarnessTurnRef, toolUUID string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil || !parentFound || parentRow.State != HarnessWaitingSubagent {
 		return nil, err
@@ -422,11 +422,11 @@ func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *queued.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, nil, parentRef, *queued.DelegationToolUUID, sessioncontract.InterruptedSubagent(harness.ToolAbortedBeforeDispatchText), wakeParent, at, usdPerHour)
+	return settleParentDelegationTx(ctx, executor, mapper, &session, code, primary, child, nil, parentRef, *queued.DelegationToolUUID, sessioncontract.InterruptedSubagent(harness.ToolAbortedBeforeDispatchText), wakeParent, at, usdPerHour)
 }
 
-func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
-	ref := harnessTurnRef(session, "")
+func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session *Session, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+	ref := harnessTurnRef(*session, "")
 	mapper := NewHarnessTurnMapper(executor)
 	turnUUID, exists, err := mapper.FindFirstPending(ctx, ref)
 	if err != nil || !exists {
@@ -439,11 +439,11 @@ func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor,
 	return settleHarnessTurnTx(ctx, executor, session, turnUUID, HarnessInterrupted, at, usdPerHour)
 }
 
-func (tx *harnessInterrupt) interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, code CodeSession, worker *codeSessionInputStateRow, row harnessTurnRow, preview *HarnessInterruptedPreview, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, *HarnessInterruptedTurnSpan, error) {
+func (tx *harnessInterrupt) interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, code CodeSession, worker *codeSessionInputStateRow, row harnessTurnRow, preview *HarnessInterruptedPreview, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, *HarnessInterruptedTurnSpan, error) {
 	mapper := NewCloudHarnessMapper(executor)
-	ref := row.reference(harnessTurnRef(session, ""))
+	ref := row.reference(harnessTurnRef(*session, ""))
 
-	events, interruptedTools, err := tx.settleInterruptedModelTx(ctx, executor, session, primary, code, ref, row, nil, preview, at)
+	events, interruptedTools, err := tx.settleInterruptedModelTx(ctx, executor, *session, primary, code, ref, row, nil, preview, at)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -452,7 +452,7 @@ func (tx *harnessInterrupt) interruptPrimaryHarnessTurnTx(ctx context.Context, e
 		return nil, nil, err
 	}
 	events = append(events, toolEvents...)
-	if err := clearHarnessInterruptChoices(ctx, executor, session, primary, worker); err != nil {
+	if err := clearHarnessInterruptChoices(ctx, executor, *session, primary, worker); err != nil {
 		return nil, nil, err
 	}
 	if err := requireHarnessLease(mapper.InterruptTurn(ctx, harnessInterruptParams{Ref: ref, State: HarnessInterrupted})); err != nil {
@@ -463,7 +463,7 @@ func (tx *harnessInterrupt) interruptPrimaryHarnessTurnTx(ctx context.Context, e
 		return nil, nil, err
 	}
 	final, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, HarnessInterrupted, at, usdPerHour)
-	return append(batch.Events, final...), interruptedTurnSpan(session, code, nil, row, at), err
+	return append(batch.Events, final...), interruptedTurnSpan(*session, code, nil, row, at), err
 }
 
 func interruptedTurnSpan(session Session, code CodeSession, child *SessionThread, row harnessTurnRow, at time.Time) *HarnessInterruptedTurnSpan {
@@ -745,14 +745,14 @@ func (tx *harnessInterrupt) stopHarnessPendingTools(ctx context.Context, executo
 	return results, interrupted, err
 }
 
-func insertInterruptedHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, owner SessionThread, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
+func insertInterruptedHistoryTx(ctx context.Context, executor yourbatis.Executor, session *Session, owner SessionThread, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	if len(events) == 0 {
 		return sessionEventBatchResult{}, nil
 	}
-	if !canBatchInterruptedTools(session, owner, events) {
+	if !canBatchInterruptedTools(*session, owner, events) {
 		return insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	}
-	return insertSimpleEventBatchTx(ctx, executor, &session, owner, events, usdPerHour)
+	return insertSimpleEventBatchTx(ctx, executor, session, owner, events, usdPerHour)
 }
 
 func canBatchInterruptedTools(session Session, owner SessionThread, events []SessionEvent) bool {

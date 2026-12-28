@@ -373,7 +373,7 @@ Regression TestBrainSandboxUsesEnvironmentLifecycle covers lazy and prewarm sess
 
 ## 外部 MCP 大结果落盘
 
-外部 MCP 执行成功返回后，Brain 按 Unicode 码点计算文本输出字符数。超过 100,000 字符时，通过本 Session 已绑定的 SandboxExecutor 将完整文本写入 `/tmp/tool-outputs/mcp_<随机ID>.txt`，再向模型和 CCRv2 工具结果发布含真实路径的头尾预览。恰好 100,000 字符保持内联；文件使用同一会话沙箱，随沙箱替换而失效。内部落盘不向模型注册或执行额外的用户 Write 工具，也不制造公开工具调用事件；后续 Read 仍经过正常工具权限和执行路径。
+外部 MCP 执行成功返回后，Brain 按 Unicode 码点计算文本输出字符数。超过 100,000 字符时，通过本 Session 已绑定的 SandboxExecutor 优先将完整文本写入持久化挂载 `/mnt/user-data/tool_results/mcp_<随机ID>.txt`（Filestore `/tool_results/`）；仅当 Filestore 写入失败时，才显式降级写入沙箱本地 `/tmp/tool-outputs/mcp_<随机ID>.txt`，并在预览文案中明确告知 Filestore 上传失败、该路径为临时路径且沙箱替换后会失效。恰好 100,000 字符保持内联。内部落盘不向模型注册或执行额外的用户 Write 工具，也不制造公开工具调用事件；后续 Read 仍经过正常工具权限和执行路径。
 
 落盘是外部调用完成后的本地结果处理，不重试外部 MCP。保存失败返回明确的工具错误，不宣称文件已保存，不把完整输出重新塞回模型上下文。保留原 MCP 业务错误状态；取消继续遵循原执行取消流程。回归覆盖阈值与 Unicode、原文精确保留、独立文件名、写失败和取消，以及生产 Session 作用域中 MCP 结果经过沙箱保存后才进入下一次模型请求。真实 MCP RUN004 验证隐藏在预览之外的标记由实际 Read 读取。
 

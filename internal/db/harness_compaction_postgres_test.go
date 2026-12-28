@@ -36,6 +36,63 @@ func claimNextHarnessTask(t *testing.T, store *DB, ref HarnessTurnRef, wantKind 
 	return claim
 }
 
+func TestHarnessCompactionFallbackPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		phase HarnessModelPhase
+		state string
+	}{
+		{HarnessModelTerminalError, "failed"},
+		{HarnessModelEnd, "completed"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			ctx, _, store, initial := newHarnessControlTurn(t)
+			ref := initial.Lease.Ref
+			record := func(claim HarnessTurnClaim, phase HarnessModelPhase, completion *HarnessModelCompletion) {
+				t.Helper()
+				var events []SessionEvent
+				if phase != HarnessModelStart {
+					now := time.Now().UTC()
+					events = []SessionEvent{{
+						UUID: uuid.NewString(), ExternalID: "sevt_" + uuid.NewString(), EventType: "span.model_request_end",
+						Payload: json.RawMessage(`{"type":"span.model_request_end"}`), CreatedAt: now, ProcessedAt: now,
+					}}
+				}
+				if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, phase, events, completion); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record(initial, HarnessModelStart, nil)
+			record(initial, HarnessModelEnd, &HarnessModelCompletion{
+				Message: historyAssistant("Reply"), UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
+			})
+			primary := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+			record(primary, HarnessModelStart, nil)
+			retry := HarnessLLMRetryState{
+				TurnUUID: ref.UUID, TaskUUID: primary.Task.UUID, StepNumber: primary.StepNumber,
+				Provider: "test", PolicyKey: "compaction_summary_fallback", RetryID: primary.Task.UUID, Retry: 1,
+			}
+			record(primary, HarnessModelDeferRetry, &HarnessModelCompletion{DeferredRetry: &retry})
+			fallback := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+			if fallback.Lease.Epoch <= primary.Lease.Epoch || fallback.LLMRetry == nil || *fallback.LLMRetry != retry {
+				t.Fatalf("fallback epoch=%d retry=%+v", fallback.Lease.Epoch, fallback.LLMRetry)
+			}
+			record(fallback, HarnessModelStart, nil)
+			completion := &HarnessModelCompletion{ErrorType: "model_request_failed_error"}
+			if tc.phase == HarnessModelEnd {
+				completion = &HarnessModelCompletion{CompactedThroughSeq: fallback.Watermark.TailSeq, CompactionSummary: "Reply delivered"}
+			}
+			record(fallback, tc.phase, completion)
+			if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != tc.state {
+				t.Fatalf("fallback turn state = %q, %v", state, err)
+			}
+			history, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
+			if err != nil || (cutoff != nil) != (tc.phase == HarnessModelEnd) || (cutoff == nil && len(history) != 2) {
+				t.Fatalf("history length=%d cutoff=%v err=%v", len(history), cutoff, err)
+			}
+		})
+	}
+}
+
 func TestHarnessCompactionAfterFinalTextPostgres(t *testing.T) {
 	ctx, _, store, initial := newHarnessControlTurn(t)
 	ref := initial.Lease.Ref

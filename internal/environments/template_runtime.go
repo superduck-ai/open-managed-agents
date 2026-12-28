@@ -36,3 +36,23 @@ func (r *Runner) reportTemplateSource(ctx context.Context, run *runnerRun, env d
 		"work_id", work.ExternalID, "session_id", work.SessionExternalID,
 		"template", template, "template_source", string(choice.source), "template_fallback", string(choice.fallback))
 }
+
+func sandboxManagerVariables(env db.Environment, placeholders map[string]string) (map[string]string, error) {
+	if len(env.Config) == 0 {
+		return placeholders, nil
+	}
+	variables, err := environmentVariablesFromConfig(env.Config)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]string, len(placeholders)+2)
+	for _, key := range []string{"OMA_BASH_INLINE_BYTES", "OMA_BASH_PREVIEW_BYTES"} {
+		if value, ok := variables[key]; ok {
+			result[key] = value
+		}
+	}
+	for key, value := range placeholders {
+		result[key] = value
+	}
+	return result, nil
+}

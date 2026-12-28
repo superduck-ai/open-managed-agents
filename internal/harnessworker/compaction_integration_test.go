@@ -574,15 +574,13 @@ func TestWorkerCompactionConfigValidationAndOutputBudgetHelper(t *testing.T) {
 
 type inStepCompactionStarter struct {
 	*recordingTurnStarter
-	mu          sync.Mutex
-	inStepCalls int
-	inStepSess  *recordingTurnSession
+	mu                sync.Mutex
+	sessionsByAttempt []*recordingTurnSession
 }
 
 func (s *inStepCompactionStarter) StartInStepCompaction(_ context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.inStepCalls++
 	sess := &recordingTurnSession{
 		request: &codesessions.ModelRequest{
 			StartID:       "sevt_instep_compaction",
@@ -590,7 +588,7 @@ func (s *inStepCompactionStarter) StartInStepCompaction(_ context.Context, claim
 			Model:         qualifiedModelID,
 		},
 	}
-	s.inStepSess = sess
+	s.sessionsByAttempt = append(s.sessionsByAttempt, sess)
 	return sess, nil
 }
 
@@ -628,10 +626,10 @@ func TestSummarizeCompactionRegionOpensAndFinishesInStepModelSpan(t *testing.T) 
 	if err != nil || !strings.Contains(res.Summary, "Compacted summary.") {
 		t.Fatalf("summarizeCompactionRegion = (%+v, %v)", res, err)
 	}
-	if starter.inStepCalls != 1 || starter.inStepSess == nil {
-		t.Fatalf("expected 1 StartInStepCompaction call, got %d", starter.inStepCalls)
+	if len(starter.sessionsByAttempt) != 1 {
+		t.Fatalf("expected 1 StartInStepCompaction call, got %d", len(starter.sessionsByAttempt))
 	}
-	frames := starter.inStepSess.snapshot()
+	frames := starter.sessionsByAttempt[0].snapshot()
 	if len(frames) != 1 || frames[0].Type != codesessions.HarnessModelFinish || frames[0].Result == nil || frames[0].Result.Next != codesessions.HarnessModelCompacted {
 		t.Fatalf("unexpected in-step compaction frames: %+v", frames)
 	}

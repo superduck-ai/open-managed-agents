@@ -101,7 +101,7 @@ func effectiveStartTimeout(opts ControlOptions) time.Duration {
 }
 
 func runServerControl(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
-	status, err := collectEnvironmentStatus(ctx, env)
+	status, err := collectServiceStatus(ctx, env)
 	if err != nil {
 		return nil, "", err
 	}
@@ -130,7 +130,7 @@ func runServerControl(ctx context.Context, env controlEnvironment, opts ControlO
 			return nil, "", stopErr
 		}
 		prevPIDs := mapPreviousPIDs(stopped)
-		fresh, statusErr := collectEnvironmentStatus(ctx, env)
+		fresh, statusErr := collectServiceStatus(ctx, env)
 		if statusErr != nil {
 			return nil, "", statusErr
 		}
@@ -304,7 +304,7 @@ func shouldInitServerCluster(env controlEnvironment, replicaCount int, opts Cont
 func awaitServerReplicaReady(ctx context.Context, env controlEnvironment, instance, previousPID int, timeout time.Duration, logLabel string) (ServerReplicaStatus, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		status, err := collectEnvironmentStatus(ctx, env)
+		status, err := collectServiceStatus(ctx, env)
 		if err == nil && instance <= len(status.Servers) {
 			srv := status.Servers[instance-1]
 			lbOK := !env.bound || status.LBHealthy
@@ -333,7 +333,7 @@ func runToolWorkerControl(ctx context.Context, env controlEnvironment, opts Cont
 }
 
 func runManagedWorkerControl(ctx context.Context, env controlEnvironment, opts ControlOptions, toolWorker bool) ([]ControlTargetResult, string, error) {
-	status, err := collectEnvironmentStatus(ctx, env)
+	status, err := collectServiceStatus(ctx, env)
 	if err != nil {
 		return nil, "", err
 	}
@@ -366,7 +366,7 @@ func runManagedWorkerControl(ctx context.Context, env controlEnvironment, opts C
 			return nil, "", stopErr
 		}
 		prevPIDs := mapPreviousPIDs(stopped)
-		fresh, statusErr := collectEnvironmentStatus(ctx, env)
+		fresh, statusErr := collectServiceStatus(ctx, env)
 		if statusErr != nil {
 			return nil, "", statusErr
 		}
@@ -531,7 +531,7 @@ func workerLaunchSpec(env controlEnvironment, wrk WorkerReplicaStatus, idx int, 
 func awaitWorkerReplicaReady(ctx context.Context, env controlEnvironment, instance, previousPID int, timeout time.Duration, logLabel string, toolWorker bool) (WorkerReplicaStatus, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		status, err := collectEnvironmentStatus(ctx, env)
+		status, err := collectServiceStatus(ctx, env)
 		if err == nil {
 			list := status.Workers
 			if toolWorker {

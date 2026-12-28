@@ -996,6 +996,27 @@ func (m *fakePromptModel) CompletePrompt(_ context.Context, req harness.ModelReq
 	}, nil
 }
 
+func TestSummaryTextRejectsUnusableOutput(t *testing.T) {
+	text := harness.TextAssistantMessage("partial")
+	mixed := harness.NewAssistantMessage([]harness.AssistantBlock{
+		harness.TextAssistantBlock("partial"),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "call", Name: "Read", Arguments: "{}"}),
+	})
+	for _, tc := range []struct {
+		response harness.ModelCompleted
+		want     error
+	}{
+		{harness.ModelCompleted{Message: text, FinishReason: harness.FinishReasonMaxTokens}, basic.ErrTruncatedSummary},
+		{harness.ModelCompleted{Message: text, FinishReason: harness.FinishReasonToolCalls}, basic.ErrSummaryToolCall},
+		{harness.ModelCompleted{Message: mixed}, basic.ErrSummaryToolCall},
+		{harness.ModelCompleted{Message: harness.TextAssistantMessage(" \n ")}, basic.ErrEmptySummary},
+	} {
+		if _, err := basic.SummaryText(tc.response); !errors.Is(err, tc.want) {
+			t.Fatalf("expected %v, got %v", tc.want, err)
+		}
+	}
+}
+
 func TestBasicModelSummarizerAutoFalseZeroOverflowAndAdapterDefaultReserve(t *testing.T) {
 	pm := &fakePromptModel{reply: "handoff summary"}
 	summarizer := basic.NewModelSummarizer(pm)

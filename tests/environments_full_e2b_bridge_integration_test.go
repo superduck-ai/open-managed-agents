@@ -242,10 +242,11 @@ test ! -e /tmp/rclone-mount-config.json
 test "$(cat /mnt/session/uploads/config.example.yaml)" = "value=41"
 printf 'output-ok\n' > /mnt/user-data/outputs/e2b-output.txt
 test "$(cat /mnt/user-data/outputs/e2b-output.txt)" = "output-ok"
+printf 'tool-result-ok\n' > /mnt/user-data/tool_results/e2b-tool-result.txt
+test "$(cat /mnt/user-data/tool_results/e2b-tool-result.txt)" = "tool-result-ok"
 for target in \
 	/mnt/session/uploads/e2b-readonly-test \
 	/mnt/transcripts/e2b-readonly-test \
-	/mnt/user-data/tool_results/e2b-readonly-test \
 	/mnt/session/uploads/config.example.yaml
 do
 	if printf 'must-fail\n' > "$target"; then

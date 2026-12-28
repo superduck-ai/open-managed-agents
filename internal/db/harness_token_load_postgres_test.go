@@ -308,7 +308,7 @@ func (r tokenLoad) request(ctx context.Context) (s tokenTiming) {
 		if r.ledger {
 			end.ledgerAttemptUUID = a.UUID
 		}
-		_, err = insertSessionHistoryTx(ctx, tx, session, []SessionEvent{end}, nil)
+		_, err = insertSessionHistoryTx(ctx, tx, &session, []SessionEvent{end}, nil)
 		return err
 	})
 	s.settle = time.Since(written)

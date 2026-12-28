@@ -3,7 +3,6 @@ package harnessworker
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -345,31 +344,7 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, exec *stepExecut
 	summaryCfg := params.model
 	summaryCfg.maxOutputTokens = effectiveCompactionMaxOutputTokens(params.model.maxOutputTokens, int64(input.MaxTokens))
 
-	var client *http.Client
-	var call *messages.DirectCall
-	var direct *directModelRun
-	if run, runErr := w.beginInStepCompactionCall(params.claim, summaryCfg); runErr == nil && run != nil {
-		direct = run
-		client = run.client
-		call = run.call
-		watcher := controlWatcherFromContext(ctx)
-		defer func() {
-			if !watcher.cancelled() {
-				direct.closeIfUnfinished(ctx)
-			}
-		}()
-	} else {
-		client, call = w.directModels.NewClient(messages.DirectScope{
-			Lease:                   params.claim.Lease,
-			OrganizationUUID:        params.claim.Lease.Ref.OrganizationUUID,
-			WorkspaceUUID:           params.claim.Lease.Ref.WorkspaceUUID,
-			PublicSessionUUID:       params.claim.Lease.Ref.SessionUUID,
-			PublicSessionExternalID: params.claim.CodeSession.SessionExternalID,
-			CodeSessionExternalID:   params.claim.CodeSession.ExternalID,
-			SelectedModel:           summaryCfg.selected,
-		})
-	}
-	res, err := w.executeCompactionModelCall(ctx, compactionModelCall{
+	spec := compactionModelCall{
 		claim:              params.claim,
 		session:            params.session,
 		config:             summaryCfg,
@@ -377,20 +352,15 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, exec *stepExecut
 		tools:              cachedPrefix.tools,
 		history:            summaryMessages,
 		purpose:            "in_step_compaction",
-		client:             client,
-		call:               call,
-		direct:             direct,
 		imageOffloadSource: input.Messages,
-		propagateDeferred:  false,
-		finishOnError: func(finishCtx context.Context, facts codesessions.HarnessModelFacts, defaultErrType string) error {
-			return w.finishInStepCompactionRun(finishCtx, direct, facts, defaultErrType)
-		},
-	})
+	}
+	res, err := w.runInStepSummary(ctx, spec)
+	if res.retry && ctx.Err() == nil {
+		spec.fallback = true
+		res, err = w.runInStepSummary(ctx, spec)
+	}
 	if err != nil {
 		return compactionbasic.SummaryResult{}, err
-	}
-	if finishErr := w.finishInStepCompactionRun(ctx, direct, res.facts, ""); finishErr != nil {
-		return compactionbasic.SummaryResult{}, finishErr
 	}
 	return compactionbasic.SummaryResult{
 		Summary:   res.summary,
@@ -400,6 +370,37 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, exec *stepExecut
 		MaxTokens: int(summaryCfg.maxOutputTokens),
 		Usage:     res.usage,
 	}, nil
+}
+
+func (w *Worker) runInStepSummary(ctx context.Context, spec compactionModelCall) (compactionModelResult, error) {
+	direct, err := w.beginInStepCompactionCall(spec.claim, spec.config)
+	if err != nil {
+		return compactionModelResult{}, err
+	}
+	if direct != nil {
+		spec.direct, spec.client, spec.call = direct, direct.client, direct.call
+		watcher := controlWatcherFromContext(ctx)
+		defer func() {
+			if !watcher.cancelled() {
+				direct.closeIfUnfinished(ctx)
+			}
+		}()
+	} else {
+		spec.client, spec.call = w.directModels.NewClient(messages.DirectScope{
+			Lease:                   spec.claim.Lease,
+			OrganizationUUID:        spec.claim.Lease.Ref.OrganizationUUID,
+			WorkspaceUUID:           spec.claim.Lease.Ref.WorkspaceUUID,
+			PublicSessionUUID:       spec.claim.Lease.Ref.SessionUUID,
+			PublicSessionExternalID: spec.claim.CodeSession.SessionExternalID,
+			CodeSessionExternalID:   spec.claim.CodeSession.ExternalID,
+			SelectedModel:           spec.config.selected,
+		})
+	}
+	res, err := w.executeCompactionModelCall(ctx, spec)
+	if err != nil {
+		return res, err
+	}
+	return res, w.finishInStepCompactionRun(ctx, direct, res.facts, "")
 }
 
 func (w *Worker) finishInStepCompactionRun(ctx context.Context, direct *directModelRun, facts codesessions.HarnessModelFacts, errType string) error {

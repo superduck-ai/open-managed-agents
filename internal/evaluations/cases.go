@@ -148,6 +148,9 @@ func normalizeTrace(raw json.RawMessage) (json.RawMessage, error) {
 	if len(trimmed) > maxTraceLength {
 		return nil, invalidArgument(traceTooLongMessage, nil)
 	}
+	if err := validateToolRule(trimmed); err != nil {
+		return nil, err
+	}
 	var value any
 	if err := json.Unmarshal(trimmed, &value); err != nil {
 		return nil, invalidArgument(traceInvalidMessage, err)

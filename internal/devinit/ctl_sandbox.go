@@ -43,6 +43,9 @@ func inspectEnvironmentSandboxes(ctx context.Context, env controlEnvironment) ([
 	if !env.bound {
 		return nil, fmt.Errorf("sandbox inspection requires a bound environment")
 	}
+	if isSandboxdE2BConfig(env.layout.RepoRoot) {
+		return inspectEnvironmentSandboxesViaAPI(ctx, env)
+	}
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, err
 	}
@@ -198,6 +201,7 @@ func runSandboxControl(ctx context.Context, env controlEnvironment, opts Control
 	if err != nil {
 		return nil, "", err
 	}
+	useAPI := isSandboxdE2BConfig(env.layout.RepoRoot)
 	prefix := sandboxContainerPrefix(env.binding.Name)
 	var signalName string
 	if opts.Action == "kill" {
@@ -209,10 +213,15 @@ func runSandboxControl(ctx context.Context, env controlEnvironment, opts Control
 	}
 	results := make([]ControlTargetResult, 0, len(targets))
 	for _, sbx := range targets {
-		if !strings.HasPrefix(sbx.ContainerName, prefix) {
+		if !useAPI && !strings.HasPrefix(sbx.ContainerName, prefix) {
 			return nil, "", fmt.Errorf("refusing to operate on foreign container %s", sbx.ContainerName)
 		}
-		nextState, err := executeSandboxAction(ctx, env, sbx, opts, signalName)
+		var nextState string
+		if useAPI {
+			nextState, err = executeSandboxActionViaAPI(ctx, env, sbx, opts)
+		} else {
+			nextState, err = executeSandboxAction(ctx, env, sbx, opts, signalName)
+		}
 		if err != nil {
 			return nil, "", err
 		}
@@ -261,24 +270,137 @@ func executeSandboxAction(ctx context.Context, env controlEnvironment, sbx Sandb
 type partialE2BKeyConfig struct {
 	E2B struct {
 		APIKey string `yaml:"api_key"`
+		APIURL string `yaml:"api_url"`
 	} `yaml:"e2b"`
 }
 
-func deleteSandboxFromLocalGateway(ctx context.Context, env controlEnvironment, sandboxID string) {
-	if env.state.Runtime == nil || env.state.Runtime.E2BPort <= 0 || sandboxID == "" {
-		return
-	}
+func resolveControlE2BEndpointAndKey(env controlEnvironment) (string, string) {
 	apiKey := "e2b_0000000000000000000000000000000000000000"
+	endpoint := ""
 	if raw, err := os.ReadFile(env.configPath); err == nil {
 		var parsed partialE2BKeyConfig
-		if yaml.Unmarshal(raw, &parsed) == nil && parsed.E2B.APIKey != "" {
-			apiKey = parsed.E2B.APIKey
+		if yaml.Unmarshal(raw, &parsed) == nil {
+			if parsed.E2B.APIKey != "" {
+				apiKey = parsed.E2B.APIKey
+			}
+			if parsed.E2B.APIURL != "" {
+				endpoint = strings.TrimRight(parsed.E2B.APIURL, "/")
+			}
 		}
+	}
+	if endpoint == "" && env.state.Runtime != nil && env.state.Runtime.E2BPort > 0 {
+		endpoint = fmt.Sprintf("http://127.0.0.1:%d", env.state.Runtime.E2BPort)
+	}
+	return endpoint, apiKey
+}
+
+func inspectEnvironmentSandboxesViaAPI(ctx context.Context, env controlEnvironment) ([]SandboxStatus, error) {
+	endpoint, apiKey := resolveControlE2BEndpointAndKey(env)
+	if endpoint == "" {
+		return nil, fmt.Errorf("sandboxd e2b api endpoint is unavailable")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint+"/v2/sandboxes", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list sandboxes via e2b api: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list sandboxes via e2b api returned status %d", resp.StatusCode)
+	}
+	var items []struct {
+		SandboxID string            `json:"sandboxID"`
+		State     string            `json:"state"`
+		Metadata  map[string]string `json:"metadata"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&items); err != nil {
+		return nil, fmt.Errorf("decode e2b sandboxes list: %w", err)
+	}
+	sandboxes := make([]SandboxStatus, 0, len(items))
+	sandboxUUIDs := make([]string, 0, len(items))
+	for _, item := range items {
+		sandboxes = append(sandboxes, SandboxStatus{
+			SandboxID:     item.SandboxID,
+			ContainerID:   item.SandboxID,
+			ContainerName: item.SandboxID,
+			State:         item.State,
+			EnvironmentID: item.Metadata["environment_id"],
+			WorkID:        item.Metadata["work_id"],
+			WorkspaceID:   item.Metadata["workspace_id"],
+		})
+		sandboxUUIDs = append(sandboxUUIDs, item.Metadata["oma_sandbox_uuid"])
+	}
+	enrichSandboxSessions(ctx, env, sandboxes, sandboxUUIDs)
+	slices.SortFunc(sandboxes, func(a, b SandboxStatus) int {
+		return strings.Compare(a.SandboxID, b.SandboxID)
+	})
+	return sandboxes, nil
+}
+
+func executeSandboxActionViaAPI(ctx context.Context, env controlEnvironment, sbx SandboxStatus, opts ControlOptions) (string, error) {
+	endpoint, apiKey := resolveControlE2BEndpointAndKey(env)
+	targetEndpoint := endpoint
+	sendAPIKey := true
+	var method, path, nextState string
+	switch opts.Action {
+	case "kill":
+		method, path, nextState = http.MethodDelete, "/sandboxes/"+sbx.SandboxID, "removed"
+	case "pause":
+		method, path, nextState = http.MethodPost, "/sandboxes/"+sbx.SandboxID+"/pause", "paused"
+		if sandboxdEndpoint := resolveSandboxdEndpoint(env.layout.RepoRoot); sandboxdEndpoint != "" {
+			targetEndpoint = sandboxdEndpoint
+			sendAPIKey = false
+		}
+	case "unpause":
+		method, path, nextState = http.MethodPost, "/sandboxes/"+sbx.SandboxID+"/resume", "running"
+		if sandboxdEndpoint := resolveSandboxdEndpoint(env.layout.RepoRoot); sandboxdEndpoint != "" {
+			targetEndpoint = sandboxdEndpoint
+			sendAPIKey = false
+		}
+	default:
+		return "", fmt.Errorf("unsupported sandbox action %q", opts.Action)
+	}
+	if targetEndpoint == "" {
+		return "", fmt.Errorf("sandboxd e2b api endpoint is unavailable")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, method, targetEndpoint+path, nil)
+	if err != nil {
+		return "", err
+	}
+	if sendAPIKey {
+		req.Header.Set("X-API-Key", apiKey)
+	}
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return "", fmt.Errorf("e2b api %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return nextState, nil
+	}
+	if opts.Action == "kill" && resp.StatusCode == http.StatusNotFound {
+		return nextState, nil
+	}
+	return "", fmt.Errorf("e2b api %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+func deleteSandboxFromLocalGateway(ctx context.Context, env controlEnvironment, sandboxID string) {
+	endpoint, apiKey := resolveControlE2BEndpointAndKey(env)
+	if endpoint == "" || sandboxID == "" {
+		return
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/sandboxes/%s", env.state.Runtime.E2BPort, sandboxID)
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, endpoint, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, endpoint+"/sandboxes/"+sandboxID, nil)
 	if err != nil {
 		return
 	}

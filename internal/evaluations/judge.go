@@ -58,6 +58,9 @@ func (r *TaskRunner) scoreItem(ctx context.Context, task db.EvaluationTask, item
 	if err != nil {
 		return err
 	}
+	if isToolEvaluation(item.ExpectedToolTrace) {
+		return r.scoreTools(ctx, score, item, events)
+	}
 	evidence := evidenceFromEvents(events)
 	score.Answer = evidence.answer
 	score.JudgeSystem = scoringSystem(task.RubricBody)

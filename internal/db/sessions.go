@@ -317,7 +317,7 @@ func (d *DB) CreateSessionWithEvents(ctx context.Context, input CreateSessionInp
 		if txErr != nil || len(events) == 0 {
 			return txErr
 		}
-		batch, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
+		batch, txErr := insertSessionHistoryTx(ctx, executor, &session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
@@ -985,7 +985,7 @@ func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID stri
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
 		}
-		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
+		result, txErr := insertSessionHistoryTx(ctx, executor, &session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}

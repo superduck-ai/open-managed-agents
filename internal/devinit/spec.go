@@ -29,6 +29,8 @@ const (
 // Spec is the strict dev-init.yaml contract.
 type Spec struct {
 	LocalE2BAPIURL   string
+	E2BBackend       string
+	SandboxdVM       string
 	LocalOpenObserve bool
 	Version          int
 	FixedSecretsDir  string
@@ -212,6 +214,8 @@ func rejectUnknownNestedYAMLFields(node *yaml.Node, fieldType reflect.Type, path
 
 type rawSpec struct {
 	LocalE2BAPIURL   string `yaml:"local_e2b_api_url"`
+	E2BBackend       string `yaml:"e2b_backend"`
+	SandboxdVM       string `yaml:"sandboxd_vm"`
 	LocalOpenObserve bool   `yaml:"local_openobserve"`
 	Version          int    `yaml:"version"`
 	FixedSecretsDir  string `yaml:"fixed_secrets_dir"`
@@ -246,6 +250,8 @@ func LoadSpec(path string) (Spec, error) {
 	}
 	spec := Spec{
 		LocalE2BAPIURL:   strings.TrimSpace(raw.LocalE2BAPIURL),
+		E2BBackend:       strings.ToLower(strings.TrimSpace(raw.E2BBackend)),
+		SandboxdVM:       strings.TrimSpace(raw.SandboxdVM),
 		LocalOpenObserve: raw.LocalOpenObserve,
 		Version:          raw.Version,
 		FixedSecretsDir:  raw.FixedSecretsDir,
@@ -254,6 +260,9 @@ func LoadSpec(path string) (Spec, error) {
 		UserName:         raw.User.Name,
 		UserRole:         raw.User.Role,
 		ModelProviders:   raw.ModelProvidersFile,
+	}
+	if spec.E2BBackend == "sandboxd" && spec.SandboxdVM == "" {
+		spec.SandboxdVM = defaultSandboxdVM
 	}
 	for _, workspace := range raw.Workspaces {
 		keys := make([]APIKeySpec, 0, len(workspace.APIKeys))
@@ -283,11 +292,13 @@ func (s Spec) validate() error {
 	if s.Version != specVersion {
 		return fmt.Errorf("version must be %d", specVersion)
 	}
-	if s.LocalE2BAPIURL != "" {
-		endpoint, err := url.Parse(s.LocalE2BAPIURL)
-		if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
-			return errors.New("local_e2b_api_url 必须是不含凭据、查询参数或片段的 HTTP(S) 完整地址")
-		}
+	if err := validateLocalE2BAPIURL(s.LocalE2BAPIURL); err != nil {
+		return err
+	}
+	switch s.E2BBackend {
+	case "", "docker", "sandboxd":
+	default:
+		return fmt.Errorf("e2b_backend must be \"docker\" or \"sandboxd\", got %q", s.E2BBackend)
 	}
 	if strings.TrimSpace(s.FixedSecretsDir) == "" {
 		return errors.New("fixed_secrets_dir is required")
@@ -307,49 +318,75 @@ func (s Spec) validate() error {
 	if len(s.Workspaces) != workspaceCount {
 		return fmt.Errorf("workspaces must contain exactly %d entries", workspaceCount)
 	}
-	refs := map[string]bool{}
-	names := map[string]bool{}
-	defaults := 0
-	for _, workspace := range s.Workspaces {
-		if strings.TrimSpace(workspace.Ref) == "" {
-			return errors.New("workspace ref is required")
-		}
-		if refs[workspace.Ref] {
-			return fmt.Errorf("workspace ref %q is duplicated", workspace.Ref)
-		}
-		refs[workspace.Ref] = true
-		if strings.TrimSpace(workspace.Name) == "" {
-			return fmt.Errorf("workspace %q: name is required", workspace.Ref)
-		}
-		if names[workspace.Name] {
-			return fmt.Errorf("workspace name %q is duplicated", workspace.Name)
-		}
-		names[workspace.Name] = true
-		if workspace.IsDefault {
-			defaults++
-		}
-		if len(workspace.APIKeys) != apiKeysPerWorkspace {
-			return fmt.Errorf("workspace %q: api_keys must contain exactly %d entries", workspace.Ref, apiKeysPerWorkspace)
-		}
-		keyRefs := map[string]bool{}
-		for _, key := range workspace.APIKeys {
-			if strings.TrimSpace(key.Ref) == "" {
-				return fmt.Errorf("workspace %q: api key ref is required", workspace.Ref)
-			}
-			if keyRefs[key.Ref] {
-				return fmt.Errorf("workspace %q: api key ref %q is duplicated", workspace.Ref, key.Ref)
-			}
-			keyRefs[key.Ref] = true
-			if strings.TrimSpace(key.Name) == "" {
-				return fmt.Errorf("workspace %q: api key %q: name is required", workspace.Ref, key.Ref)
-			}
-		}
+	defaults, err := validateWorkspaces(s.Workspaces)
+	if err != nil {
+		return err
 	}
 	if defaults != 1 {
 		return fmt.Errorf("workspaces must declare exactly one default workspace")
 	}
 	if strings.TrimSpace(s.ModelProviders) == "" {
 		return errors.New("model_providers_file is required")
+	}
+	return nil
+}
+
+func validateLocalE2BAPIURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.Hostname() == "" || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+		return errors.New("local_e2b_api_url 必须是不含凭据、查询参数或片段的 HTTP(S) 完整地址")
+	}
+	return nil
+}
+
+func validateWorkspaces(workspaces []WorkspaceSpec) (int, error) {
+	refs := map[string]bool{}
+	names := map[string]bool{}
+	defaults := 0
+	for _, workspace := range workspaces {
+		if err := validateWorkspace(workspace, refs, names); err != nil {
+			return 0, err
+		}
+		if workspace.IsDefault {
+			defaults++
+		}
+	}
+	return defaults, nil
+}
+
+func validateWorkspace(workspace WorkspaceSpec, refs, names map[string]bool) error {
+	if strings.TrimSpace(workspace.Ref) == "" {
+		return errors.New("workspace ref is required")
+	}
+	if refs[workspace.Ref] {
+		return fmt.Errorf("workspace ref %q is duplicated", workspace.Ref)
+	}
+	refs[workspace.Ref] = true
+	if strings.TrimSpace(workspace.Name) == "" {
+		return fmt.Errorf("workspace %q: name is required", workspace.Ref)
+	}
+	if names[workspace.Name] {
+		return fmt.Errorf("workspace name %q is duplicated", workspace.Name)
+	}
+	names[workspace.Name] = true
+	if len(workspace.APIKeys) != apiKeysPerWorkspace {
+		return fmt.Errorf("workspace %q: api_keys must contain exactly %d entries", workspace.Ref, apiKeysPerWorkspace)
+	}
+	keyRefs := map[string]bool{}
+	for _, key := range workspace.APIKeys {
+		if strings.TrimSpace(key.Ref) == "" {
+			return fmt.Errorf("workspace %q: api key ref is required", workspace.Ref)
+		}
+		if keyRefs[key.Ref] {
+			return fmt.Errorf("workspace %q: api key ref %q is duplicated", workspace.Ref, key.Ref)
+		}
+		keyRefs[key.Ref] = true
+		if strings.TrimSpace(key.Name) == "" {
+			return fmt.Errorf("workspace %q: api key %q: name is required", workspace.Ref, key.Ref)
+		}
 	}
 	return nil
 }

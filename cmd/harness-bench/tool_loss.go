@@ -15,7 +15,7 @@ const toolWorkerPath = "internal/mcpworker/worker.go"
 var toolLossCases = []string{"tool-disconnect", "tool-before-save", "tool-after-save", "F09", "F09-idempotent"}
 
 func toolLossEdits(edits map[string]string) {
-	start := "w.completeCall(ctx, item, target.ServerName, w.callThroughProxy(callCtx, item, target, onDelta), canSpill)"
+	start := "outcome := w.callThroughProxy(callCtx, item, target, onDelta)"
 	edits[start] = `probe.ToolPoint("tool-start",item,"")
  ` + start
 	save := "updated, err := w.database.CompleteHarnessMCPToolCall(writeCtx, db.HarnessMCPToolCallCompletion{"

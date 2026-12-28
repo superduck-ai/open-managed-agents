@@ -186,3 +186,16 @@ func TestLoadSpecRejectsInvalidLocalE2BAPIURL(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadSpecE2BBackendSandboxd(t *testing.T) {
+	spec, err := LoadSpec(writeSpecFile(t, validSpec+"\ne2b_backend: sandboxd\n"))
+	if err != nil {
+		t.Fatalf("LoadSpec sandboxd failed: %v", err)
+	}
+	if spec.E2BBackend != "sandboxd" || spec.SandboxdVM != defaultSandboxdVM {
+		t.Fatalf("unexpected spec: backend=%q vm=%q", spec.E2BBackend, spec.SandboxdVM)
+	}
+	if _, err := LoadSpec(writeSpecFile(t, validSpec+"\ne2b_backend: invalid\n")); err == nil {
+		t.Fatal("expected invalid e2b_backend to be rejected")
+	}
+}

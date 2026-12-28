@@ -46,7 +46,7 @@ func emitHarnessThreadStatusTx(ctx context.Context, executor yourbatis.Executor,
 		CreatedAt:        now,
 		ProcessedAt:      now,
 	}
-	res, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{event}, nil)
+	res, err := insertSessionHistoryTx(ctx, executor, &session, []SessionEvent{event}, nil)
 	if err != nil {
 		return nil, err
 	}

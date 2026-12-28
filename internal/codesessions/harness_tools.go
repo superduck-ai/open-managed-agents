@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -234,7 +236,7 @@ func (h *Handler) executeHarnessToolCompletion(
 		res, err := h.harnessWebToolOutcome(ctx, code, scope, tool)
 		return res, false, err
 	default:
-		res, err := h.harnessToolOutcome(ctx, code, scope, tool)
+		res, err := h.harnessToolOutcome(ctx, code, scope, tool, lease.Ref)
 		return res, false, err
 	}
 }
@@ -329,7 +331,7 @@ func extractHarnessImageBlock(block harnessRawContentBlock) (sessioncontract.Har
 	}, true
 }
 
-func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, scope db.SandboxToolCallScope, tool db.HarnessTool) (sessioncontract.HarnessToolResult, error) {
+func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, scope db.SandboxToolCallScope, tool db.HarnessTool, ref db.HarnessTurnRef) (sessioncontract.HarnessToolResult, error) {
 	if tool.Decision == "deny" {
 		message := "The user denied this tool call."
 		if tool.DenyMessage != "" {
@@ -357,7 +359,7 @@ func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, s
 	if err := h.restoreToolCallResult(ctx, &call); err != nil {
 		return sessioncontract.HarnessToolResult{}, err
 	}
-	return harnessSandboxResultWithSpill(ctx, call, h.toolSpillStore(code), code.SessionExternalID), nil
+	return h.sandboxBatchResult(ctx, call, code, ref, tool.UUID), nil
 }
 
 func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
@@ -365,6 +367,14 @@ func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolRe
 }
 
 func harnessSandboxResultWithSpill(ctx context.Context, call db.SandboxToolCall, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
+	return sandboxBudgetResult(ctx, call, spillStore, sessionExternalID, 0, nil)
+}
+
+func (h *Handler) sandboxBatchResult(ctx context.Context, call db.SandboxToolCall, code db.CodeSession, ref db.HarnessTurnRef, id string) sessioncontract.HarnessToolResult {
+	return sandboxBudgetResult(ctx, call, h.toolSpillStore(code), code.SessionExternalID, ToolBatchShare(ctx, h.db, ref, id, len(call.Result)), h.logger)
+}
+
+func sandboxBudgetResult(ctx context.Context, call db.SandboxToolCall, spillStore toolpolicy.SpillStore, sessionExternalID string, budget int, logger *slog.Logger) sessioncontract.HarnessToolResult {
 	result := sessioncontract.HarnessToolResult{Failed: true}
 	switch call.State {
 	case "expired":
@@ -380,9 +390,38 @@ func harnessSandboxResultWithSpill(ctx context.Context, call db.SandboxToolCall,
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		normalized := normalizeSandboxToolResult(call)
-		normalized.Text = applyHarnessToolOutputLimit(ctx, call.ToolName, call.UUID, sandboxResultText(normalized.Text), spillStore, sessionExternalID)
-		return normalized
+		output, summary, ok := parseSandboxToolRawOutput(call.Result)
+		if !ok {
+			result.Text = "The sandbox result could not be read. Verify external state before repeating operations with side effects."
+			return result
+		}
+		projected := projectSandboxToolOutput(call, output, summary, false)
+		text := projected.Body
+		if text != "" {
+			text = sandboxResultText(text)
+			if projected.Failed || len(projected.Media) > 0 || summary.Status == "running" {
+				budget = 0
+			}
+			if call.ToolName == "bash" && summary.isExecutionSummary() {
+				text = limitBashBody(ctx, call, summary, text, spillStore, sessionExternalID, budget)
+			} else {
+				text = limitBatchText(ctx, call.ToolName, call.UUID, text, spillStore, sessionExternalID, budget)
+			}
+		}
+		for _, footer := range projected.Footers {
+			text = appendSandboxFooterLine(text, sandboxResultText(footer))
+		}
+		if text == "" && len(projected.Media) == 0 && !projected.PreserveEmptyOutput {
+			text = "(no output)"
+			if projected.Failed {
+				text = "The sandbox tool failed."
+			}
+		}
+		text = appendSlowToolWallTime(text, sandboxExecutionElapsed(call, summary))
+		if logger != nil && call.ToolName == "bash" && summary.isExecutionSummary() {
+			logger.InfoContext(ctx, "harness bash output", "call_uuid", call.UUID, "session_id", sessionExternalID, "original_bytes", summary.StdoutBytes+summary.StderrBytes, "manager_preview_bytes", len(projected.Body), "visible_bytes", len(text), "preview_bytes", summary.PreviewBytes, "inline_bytes", summary.InlineBytes, "batch_share_bytes", budget, "retained", summary.OutputFile != "", "elapsed_ms", sandboxExecutionElapsed(call, summary).Milliseconds())
+		}
+		return sessioncontract.HarnessToolResult{Text: text, Media: projected.Media, Failed: projected.Failed}
 	}
 	return result
 }
@@ -391,45 +430,151 @@ func harnessSandboxContent(call db.SandboxToolCall) sessioncontract.HarnessToolR
 	return harnessSandboxResultWithSpill(context.Background(), call, nil, "")
 }
 
-func normalizeSandboxToolResult(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
-	var output struct {
-		Content           []harnessRawContentBlock `json:"content"`
-		StructuredContent json.RawMessage          `json:"structuredContent"`
-		IsError           bool                     `json:"isError"`
+type sandboxToolRawOutput struct {
+	Content           []harnessRawContentBlock `json:"content"`
+	StructuredContent json.RawMessage          `json:"structuredContent"`
+	IsError           bool                     `json:"isError"`
+}
+
+type sandboxBashSummary struct {
+	OutputFile     string `json:"output_file"`
+	StdoutFile     string `json:"stdout_file"`
+	StderrFile     string `json:"stderr_file"`
+	Signal         string `json:"signal"`
+	StdoutBytes    int    `json:"stdout_bytes"`
+	StderrBytes    int    `json:"stderr_bytes"`
+	InlineBytes    int    `json:"inline_bytes"`
+	PreviewBytes   int    `json:"preview_bytes"`
+	CombinedBase64 string `json:"combined_base64"`
+
+	Stdout          *string  `json:"stdout"`
+	Stderr          *string  `json:"stderr"`
+	ExitCode        *int     `json:"exit_code"`
+	Status          string   `json:"status"`
+	DurationMS      *float64 `json:"duration_ms"`
+	TimedOut        *bool    `json:"timed_out"`
+	Cancelled       *bool    `json:"cancelled"`
+	StdoutTruncated *bool    `json:"stdout_truncated"`
+	StderrTruncated *bool    `json:"stderr_truncated"`
+	StdoutError     string   `json:"stdout_error"`
+	StderrError     string   `json:"stderr_error"`
+	Error           string   `json:"error"`
+	RawOutput       *string  `json:"rawOutput"`
+}
+
+func (s sandboxBashSummary) isExecutionSummary() bool {
+	return s.Stdout != nil && s.Status != ""
+}
+
+func (s sandboxBashSummary) isCleanSuccess() bool {
+	if !s.isExecutionSummary() || s.Status != "completed" || s.ExitCode == nil || *s.ExitCode != 0 {
+		return false
 	}
-	if len(call.Result) > 0 && json.Unmarshal(call.Result, &output) != nil {
-		return sessioncontract.HarnessToolResult{
-			Text:   "The sandbox result could not be read. Verify external state before repeating operations with side effects.",
-			Failed: true,
+	if s.Stderr == nil || *s.Stderr != "" || s.StdoutError != "" || s.StderrError != "" || s.Error != "" || s.RawOutput != nil {
+		return false
+	}
+	for _, flag := range []*bool{s.TimedOut, s.Cancelled, s.StdoutTruncated, s.StderrTruncated} {
+		if flag == nil || *flag {
+			return false
 		}
 	}
-	failed := call.State != "succeeded" || output.IsError
-	if call.ToolName == "bash" && !failed {
-		textBlocks := make([]ModelRequestContent, len(output.Content))
-		for i, block := range output.Content {
-			textBlocks[i] = ModelRequestContent{Type: block.Type, Text: block.Text}
+	return true
+}
+
+type projectedSandboxOutput struct {
+	Body                string
+	Media               []sessioncontract.HarnessToolMedia
+	Footers             []string
+	Failed              bool
+	PreserveEmptyOutput bool
+}
+
+func parseSandboxToolRawOutput(raw json.RawMessage) (sandboxToolRawOutput, sandboxBashSummary, bool) {
+	var output sandboxToolRawOutput
+	var summary sandboxBashSummary
+	if len(raw) == 0 {
+		return output, summary, true
+	}
+	if json.Unmarshal(raw, &output) != nil {
+		return output, summary, false
+	}
+	if len(output.StructuredContent) > 0 {
+		_ = json.Unmarshal(output.StructuredContent, &summary)
+	}
+	return output, summary, true
+}
+
+func projectSandboxToolOutput(call db.SandboxToolCall, output sandboxToolRawOutput, summary sandboxBashSummary, deadline bool) projectedSandboxOutput {
+	failed := deadline || call.State != "succeeded" || output.IsError
+	blocks := output.Content
+	stripped := false
+	isBashSummary := call.ToolName == "bash" && summary.isExecutionSummary() && summary.RawOutput == nil
+	if isBashSummary {
+		blocks, stripped = filterSandboxBashSummaryBlocks(output.Content, output.StructuredContent)
+	}
+	textBlocks, media, contentErr := extractSandboxContent(blocks, deadline)
+	if contentErr != "" {
+		return projectedSandboxOutput{Body: contentErr, Failed: true}
+	}
+	pureStdoutPreview := isBashSummary && len(textBlocks) > 0 && isPureStdoutPreview(textBlocks[0], *summary.Stdout)
+	if !failed && summary.isCleanSuccess() && len(media) == 0 && len(textBlocks) == 1 && pureStdoutPreview && *summary.Stdout == "" {
+		return projectedSandboxOutput{Body: "", PreserveEmptyOutput: true}
+	}
+	if stripped && pureStdoutPreview {
+		body := *summary.Stdout
+		if summary.Stderr != nil && *summary.Stderr != "" {
+			body = appendSandboxSection(body, "stderr:\n"+*summary.Stderr)
 		}
-		if stdout, ok := successfulSandboxBashStdout(textBlocks, output.StructuredContent); ok {
-			return sessioncontract.HarnessToolResult{Text: stdout}
+		for _, extra := range textBlocks[1:] {
+			body = appendSandboxFooterLine(body, extra)
+		}
+		extraText := strings.Join(textBlocks[1:], "\n")
+		return projectedSandboxOutput{
+			Body:    body,
+			Media:   media,
+			Footers: collectSandboxBashFooters(summary, extraText, true, deadline),
+			Failed:  failed,
 		}
 	}
-	blocks, stripped := filterSandboxBashSummaryBlocks(call.ToolName, output.Content, output.StructuredContent)
-	var text strings.Builder
+	body := strings.Join(textBlocks, "\n")
+	if deadline && body == "" && summary.isExecutionSummary() {
+		body = *summary.Stdout
+		if summary.Stderr != nil && *summary.Stderr != "" {
+			body = appendSandboxSection(body, "stderr:\n"+*summary.Stderr)
+		}
+	}
+	var footers []string
+	if stripped {
+		footers = collectSandboxBashFooters(summary, body, false, deadline)
+	}
+	return projectedSandboxOutput{
+		Body:    body,
+		Media:   media,
+		Footers: footers,
+		Failed:  failed,
+	}
+}
+
+func extractSandboxContent(blocks []harnessRawContentBlock, deadline bool) ([]string, []sessioncontract.HarnessToolMedia, string) {
+	var textBlocks []string
 	var media []sessioncontract.HarnessToolMedia
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
 			if block.Text == nil {
-				return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
+				if deadline {
+					continue
+				}
+				return nil, nil, "The tool returned content that this session cannot read."
 			}
-			if text.Len() > 0 {
-				text.WriteByte('\n')
-			}
-			text.WriteString(*block.Text)
+			textBlocks = append(textBlocks, *block.Text)
 		case messagemedia.BlockImage:
+			if deadline {
+				continue
+			}
 			image, ok := extractHarnessImageBlock(block)
 			if !ok {
-				return sessioncontract.HarnessToolResult{Text: "The tool returned an invalid or unsupported image.", Failed: true}
+				return nil, nil, "The tool returned an invalid or unsupported image."
 			}
 			media = append(media, sessioncontract.HarnessToolMedia{
 				MediaType: image.MediaType,
@@ -439,32 +584,47 @@ func normalizeSandboxToolResult(call db.SandboxToolCall) sessioncontract.Harness
 				Height:    image.Height,
 			})
 		default:
-			return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
+			if deadline {
+				continue
+			}
+			return nil, nil, "The tool returned content that this session cannot read."
 		}
 	}
-	value := text.String()
-	if stripped {
-		value = appendMissingSandboxBashDiagnostics(value, output.StructuredContent)
-	}
-	if value == "" && len(media) == 0 {
-		value = "(no output)"
-		if failed {
-			value = "The sandbox tool failed."
-		}
-	}
-	return sessioncontract.HarnessToolResult{Text: value, Media: media, Failed: failed}
+	return textBlocks, media, ""
 }
 
-func isSandboxBashExecutionSummary(structured json.RawMessage) bool {
-	var summary struct {
-		Stdout *string `json:"stdout"`
-		Status string  `json:"status"`
-	}
-	return json.Unmarshal(structured, &summary) == nil && summary.Stdout != nil && summary.Status != ""
+func isPureStdoutPreview(preview, stdout string) bool {
+	return preview == stdout || (stdout == "" && preview == "(no output)")
 }
 
-func filterSandboxBashSummaryBlocks(toolName string, blocks []harnessRawContentBlock, structured json.RawMessage) ([]harnessRawContentBlock, bool) {
-	if toolName != "bash" || len(blocks) < 2 || !isSandboxBashExecutionSummary(structured) {
+func appendSandboxSection(base, section string) string {
+	if section == "" {
+		return base
+	}
+	if base == "" {
+		return section
+	}
+	if strings.HasSuffix(base, "\n\n") {
+		return base + section
+	}
+	if strings.HasSuffix(base, "\n") {
+		return base + "\n" + section
+	}
+	return base + "\n\n" + section
+}
+
+func appendSandboxFooterLine(base, line string) string {
+	if line == "" {
+		return base
+	}
+	if base == "" {
+		return line
+	}
+	return base + "\n" + line
+}
+
+func filterSandboxBashSummaryBlocks(blocks []harnessRawContentBlock, structured json.RawMessage) ([]harnessRawContentBlock, bool) {
+	if len(blocks) < 2 {
 		return blocks, false
 	}
 	filtered := make([]harnessRawContentBlock, 0, len(blocks))
@@ -490,62 +650,41 @@ func harnessSandboxDeadlineResult(ctx context.Context, call db.SandboxToolCall, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	partial := extractSandboxPartialText(call)
-	if partial != "" {
-		partial = applyHarnessToolOutputLimit(ctx, call.ToolName, call.UUID, sandboxResultText(partial), spillStore, sessionExternalID)
+	var projected projectedSandboxOutput
+	if output, summary, ok := parseSandboxToolRawOutput(call.Result); ok {
+		projected = projectSandboxToolOutput(call, output, summary, true)
 	}
-	elapsed := sandboxCallElapsed(call)
-	limitSeconds := sandboxTimeoutLimitSeconds(call)
-	notice := formatSandboxTimeoutNotice(call.ToolName, elapsed, limitSeconds)
-	if partial == "" {
-		return sessioncontract.HarnessToolResult{Text: notice, Failed: true}
+	text := projected.Body
+	if text != "" {
+		text = applyHarnessToolOutputLimit(ctx, call.ToolName, call.UUID, sandboxResultText(text), spillStore, sessionExternalID)
 	}
-	return sessioncontract.HarnessToolResult{Text: partial + "\n" + notice, Failed: true}
+	for _, footer := range projected.Footers {
+		text = appendSandboxFooterLine(text, sandboxResultText(footer))
+	}
+	notice := formatSandboxTimeoutNotice(call.ToolName, sandboxCallElapsed(call), sandboxTimeoutLimitSeconds(call))
+	return sessioncontract.HarnessToolResult{Text: appendSandboxFooterLine(text, notice), Failed: true}
 }
 
-func extractSandboxPartialText(call db.SandboxToolCall) string {
-	if len(call.Result) == 0 {
-		return ""
+const slowToolWallTimeThreshold = 30 * time.Second
+
+func sandboxExecutionElapsed(call db.SandboxToolCall, summary sandboxBashSummary) time.Duration {
+	if summary.DurationMS != nil && *summary.DurationMS > 0 {
+		return time.Duration(math.Round(*summary.DurationMS)) * time.Millisecond
 	}
-	var output struct {
-		Content           []harnessRawContentBlock `json:"content"`
-		StructuredContent json.RawMessage          `json:"structuredContent"`
+	return sandboxCallElapsed(call)
+}
+
+func appendSlowToolWallTime(text string, elapsed time.Duration) string {
+	if elapsed < slowToolWallTimeThreshold {
+		return text
 	}
-	if json.Unmarshal(call.Result, &output) != nil {
-		return ""
+	if strings.Contains(text, "[wall_time:") ||
+		strings.Contains(text, "timed out after ") ||
+		strings.Contains(text, "expired before completion after ") ||
+		strings.Contains(text, "[execution timed out;") {
+		return text
 	}
-	blocks, stripped := filterSandboxBashSummaryBlocks(call.ToolName, output.Content, output.StructuredContent)
-	var text strings.Builder
-	for _, block := range blocks {
-		if block.Type != "text" || block.Text == nil {
-			continue
-		}
-		if text.Len() > 0 {
-			text.WriteByte('\n')
-		}
-		text.WriteString(*block.Text)
-	}
-	value := text.String()
-	if stripped {
-		value = appendMissingSandboxBashDiagnostics(value, output.StructuredContent)
-	}
-	if value == "" && isSandboxBashExecutionSummary(output.StructuredContent) {
-		var summary struct {
-			Stdout string `json:"stdout"`
-			Stderr string `json:"stderr"`
-		}
-		if json.Unmarshal(output.StructuredContent, &summary) == nil {
-			parts := make([]string, 0, 2)
-			if summary.Stdout != "" {
-				parts = append(parts, summary.Stdout)
-			}
-			if summary.Stderr != "" {
-				parts = append(parts, summary.Stderr)
-			}
-			value = strings.Join(parts, "\n")
-		}
-	}
-	return value
+	return appendSandboxFooterLine(text, "[wall_time: "+formatElapsedDuration(elapsed)+"]")
 }
 
 func sandboxCallElapsed(call db.SandboxToolCall) time.Duration {
@@ -609,72 +748,58 @@ func formatElapsedDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%.1fs", minutes, rem.Seconds())
 }
 
-func appendMissingSandboxBashDiagnostics(text string, structured json.RawMessage) string {
-	var diagnostics struct {
-		Error       string `json:"error"`
-		StdoutError string `json:"stdout_error"`
-		StderrError string `json:"stderr_error"`
-		TimedOut    bool   `json:"timed_out"`
-	}
-	if json.Unmarshal(structured, &diagnostics) != nil {
-		return text
-	}
-	for _, msg := range []string{diagnostics.Error, diagnostics.StdoutError, diagnostics.StderrError} {
-		if msg == "" || strings.Contains(text, msg) {
-			continue
-		}
-		if text != "" {
-			text += "\n"
-		}
-		text += "[execution error: " + msg + "]"
-	}
-	if diagnostics.TimedOut && !strings.Contains(text, "timed out") && !strings.Contains(text, "on_timeout") {
-		if text != "" {
-			text += "\n"
-		}
-		text += `[execution timed out; pass a larger timeout (up to 600s) or on_timeout="background" for long commands]`
-	}
-	return text
+var sandboxExitCodePrefixes = []string{
+	"exit code: ",
+	"exit code ",
+	"exit_code: ",
+	"exit_code=",
+	"exited with code ",
+	"exited with status ",
+	"exit status ",
 }
 
-func successfulSandboxBashStdout(content []ModelRequestContent, structured json.RawMessage) (string, bool) {
-	if len(content) < 1 || len(content) > 2 || content[0].Type != "text" || content[0].Text == nil {
-		return "", false
-	}
-	var summary struct {
-		Stdout          *string `json:"stdout"`
-		Stderr          *string `json:"stderr"`
-		ExitCode        *int    `json:"exit_code"`
-		Status          string  `json:"status"`
-		TimedOut        *bool   `json:"timed_out"`
-		Cancelled       *bool   `json:"cancelled"`
-		StdoutTruncated *bool   `json:"stdout_truncated"`
-		StderrTruncated *bool   `json:"stderr_truncated"`
-		StdoutError     string  `json:"stdout_error"`
-		StderrError     string  `json:"stderr_error"`
-		Error           string  `json:"error"`
-		RawOutput       *string `json:"rawOutput"`
-	}
-	if json.Unmarshal(structured, &summary) != nil || summary.Stdout == nil || summary.Stderr == nil || summary.ExitCode == nil {
-		return "", false
-	}
-	if summary.Status != "completed" || *summary.ExitCode != 0 || *summary.Stderr != "" || summary.StdoutError != "" ||
-		summary.StderrError != "" || summary.Error != "" || summary.RawOutput != nil {
-		return "", false
-	}
-	for _, flag := range []*bool{summary.TimedOut, summary.Cancelled, summary.StdoutTruncated, summary.StderrTruncated} {
-		if flag == nil || *flag {
-			return "", false
+func sandboxTextHasExitCode(text string, code int) bool {
+	lower := strings.ToLower(text)
+	target := fmt.Sprintf("%d", code)
+	for _, prefix := range sandboxExitCodePrefixes {
+		needle := prefix + target
+		offset := 0
+		for {
+			idx := strings.Index(lower[offset:], needle)
+			if idx < 0 {
+				break
+			}
+			end := offset + idx + len(needle)
+			if end == len(lower) || lower[end] < '0' || lower[end] > '9' {
+				return true
+			}
+			offset = end
 		}
 	}
-	stdout, preview := *summary.Stdout, *content[0].Text
-	if preview != stdout && !(stdout == "" && preview == "(no output)") {
-		return "", false
+	return false
+}
+
+func collectSandboxBashFooters(summary sandboxBashSummary, existing string, pureStdout bool, deadline bool) []string {
+	var footers []string
+	var seen []string
+	for _, msg := range []string{summary.Error, summary.StdoutError, summary.StderrError} {
+		if msg == "" || strings.Contains(existing, msg) || slices.Contains(seen, msg) {
+			continue
+		}
+		seen = append(seen, msg)
+		footers = append(footers, "[execution error: "+msg+"]")
 	}
-	if len(content) == 2 && !matchesSandboxExecutionSummary(content[1], structured) {
-		return "", false
+	if !deadline && summary.ExitCode != nil && *summary.ExitCode != 0 {
+		if pureStdout || !sandboxTextHasExitCode(existing, *summary.ExitCode) {
+			footers = append(footers, fmt.Sprintf("[Exit code: %d]", *summary.ExitCode))
+		}
 	}
-	return stdout, true
+	if !deadline && summary.TimedOut != nil && *summary.TimedOut {
+		if !strings.Contains(existing, "timed out") && !strings.Contains(existing, "on_timeout") {
+			footers = append(footers, `[execution timed out; pass a larger timeout (up to 600s) or on_timeout="background" for long commands]`)
+		}
+	}
+	return footers
 }
 
 func matchesSandboxExecutionSummary(block ModelRequestContent, structured json.RawMessage) bool {

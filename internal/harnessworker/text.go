@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
@@ -295,7 +294,6 @@ func (w *Worker) buildCallRequest(
 		ModelID:           config.id,
 		Effort:            config.effort,
 		Purpose:           purpose,
-		DisableReasoning:  purpose == "compaction" && !slices.Contains(w.inheritSummaryEffort, config.id),
 		Prompt:            prompt,
 		Tools:             tools,
 		MaxOutputTokens:   &maxTokens,

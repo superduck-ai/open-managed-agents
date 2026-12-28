@@ -197,6 +197,8 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 	worker, starter := newDirectTestWorker(server.URL)
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		Task:        db.HarnessTask{UUID: "task", Kind: db.HarnessCompactionTask},
+		StepNumber:  2,
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
 	}
 	summaryPrompt, err := codesessions.HarnessSummaryPrompt()
@@ -213,16 +215,30 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 	if frames := starter.latestFrames(); len(frames) != 2 || frames[1].Result.Summary != "" || frames[1].Result.Facts.ErrorType != "compaction_truncated" {
 		t.Fatalf("truncated frames: %+v", frames)
 	}
-	if capturedReq.Thinking.Type != "disabled" {
+	if capturedReq.Thinking.Type != "" {
 		t.Fatalf("thinking = %q", capturedReq.Thinking.Type)
+	}
+	claim.LLMRetry = starter.latestFrames()[1].Result.DeferredRetry
+	if retry := claim.LLMRetry; retry == nil || retry.TaskUUID != claim.Task.UUID || retry.TurnUUID != claim.Lease.Ref.UUID || retry.StepNumber != claim.StepNumber || retry.PolicyKey != compactionFallbackPolicy || retry.Retry != 1 {
+		t.Fatal("truncated standalone summary did not schedule a separate fallback")
+	}
+	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); !errors.Is(err, compactionbasic.ErrTruncatedSummary) {
+		t.Fatalf("expected fallback truncation, got %v", err)
+	}
+	if failed := starter.latestFrames()[1].Result; failed.DeferredRetry != nil || !failed.TerminalError || failed.Summary != "" {
+		t.Fatalf("fallback must end on a second truncation: %+v", failed)
 	}
 	stop = "end_turn"
 	capturedReq.Messages = nil
+	capturedReq.Thinking.Type = ""
 	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); err != nil {
 		t.Fatal(err)
 	}
 	if leakedPurpose != "" {
 		t.Fatalf("internal X-OMA-Model-Purpose leaked to upstream: %q", leakedPurpose)
+	}
+	if capturedReq.Thinking.Type != "disabled" {
+		t.Fatalf("fallback thinking = %q", capturedReq.Thinking.Type)
 	}
 	session := starter.latestSession()
 	if session == nil || !session.request.SuppressPublicOutput {

@@ -170,6 +170,9 @@ func FormatHarnessMCPResultWithTiming(ctx context.Context, state string, rawJSON
 	if shouldTruncate {
 		result.Text = applyHarnessToolOutputLimit(ctx, toolName, callID, result.Text, spillStore, sessionExternalID)
 	}
+	if state == db.HarnessMCPCallStateSucceeded || state == db.HarnessMCPCallStateFailed {
+		result.Text = appendSlowToolWallTime(result.Text, elapsed)
+	}
 	return result
 }
 

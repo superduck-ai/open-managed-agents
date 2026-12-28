@@ -151,10 +151,11 @@ func startHarnessCompactionTx(ctx context.Context, mapper CloudHarnessMapper, pa
 	return requireHarnessLease(mapper.StartCompaction(ctx, params))
 }
 
-func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session *Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	decision, err := reduceHarnessTurn(row.turnState(true), harness.CompactionOutcomeEvent{
 		Succeeded:   phase == HarnessModelEnd,
+		Terminal:    phase == HarnessModelTerminalError,
 		Attempts:    row.Attempts,
 		MaxAttempts: HarnessModelAttempts,
 	})
@@ -254,8 +255,8 @@ func loadCompactionSubagentReport(ctx context.Context, executor yourbatis.Execut
 	return assistant.TextContent("\n"), nil
 }
 
-func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
-	threadID, err := harnessCompactedThreadExternalID(ctx, executor, session, ref, row)
+func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+	threadID, err := harnessCompactedThreadExternalID(ctx, executor, *session, ref, row)
 	if err != nil {
 		return nil, err
 	}

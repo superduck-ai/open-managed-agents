@@ -154,7 +154,8 @@ func (r *TaskRunner) startItem(ctx context.Context, principal auth.Principal, ta
 
 func sessionInput(principal auth.Principal, task db.EvaluationTask, item db.EvaluationTaskItem) SessionInput {
 	return SessionInput{
-		Principal: principal, AgentExternalID: task.AgentExternalID, AgentVersion: task.AgentVersion,
+		CloudHarness: isToolEvaluation(item.ExpectedToolTrace),
+		Principal:    principal, AgentExternalID: task.AgentExternalID, AgentVersion: task.AgentVersion,
 		EnvironmentExternalID: task.EnvironmentExternalID, Resources: task.Resources, VaultIDs: vaultList(task.VaultIDs),
 		Query: item.Query, Content: item.Inputs, Title: clip(task.Name+" #"+strconv.Itoa(item.Position), 120),
 		Metadata: map[string]string{"evaluation_task_id": task.ExternalID, "evaluation_item_id": item.ExternalID},

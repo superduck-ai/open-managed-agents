@@ -52,6 +52,7 @@ type Store interface {
 }
 
 type SessionInput struct {
+	CloudHarness          bool
 	Principal             auth.Principal
 	AgentExternalID       string
 	AgentVersion          int

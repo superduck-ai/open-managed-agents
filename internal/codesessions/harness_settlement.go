@@ -91,7 +91,7 @@ func (h *Handler) settleSandboxEvent(ctx context.Context, sink harnessToolEventS
 		if err := h.restoreToolCallResult(c, &call); err != nil {
 			return sessioncontract.HarnessToolResult{}, err
 		}
-		return harnessSandboxResultWithSpill(c, call, h.toolSpillStore(code), code.SessionExternalID), nil
+		return h.sandboxBatchResult(c, call, code, inspection.Turn, inspection.Tool.UUID), nil
 	}, func(c context.Context, result sessioncontract.HarnessToolResult) (db.HarnessToolEventSettlement, error) {
 		return sink.SettleWaitingHarnessTool(c, code, inspection.Turn, newHarnessToolOutcome(call.ThreadID, inspection.Tool, result))
 	})

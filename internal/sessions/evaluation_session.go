@@ -11,6 +11,7 @@ import (
 )
 
 type EvaluationSessionSpec struct {
+	CloudHarness          bool
 	AgentExternalID       string
 	AgentVersion          int
 	EnvironmentExternalID string
@@ -73,6 +74,9 @@ func evaluationSessionRequest(spec EvaluationSessionSpec) (sessionCreateRequest,
 		EnvironmentID: environment,
 		Metadata:      metadataJSON,
 	}, InitialEvents: events}
+	if spec.CloudHarness {
+		request.ExecutionRuntime = json.RawMessage(`"cloud_harness"`)
+	}
 	if title := strings.TrimSpace(spec.Title); title != "" {
 		encoded, err := json.Marshal(title)
 		if err != nil {

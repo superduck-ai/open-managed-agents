@@ -333,7 +333,16 @@ func (w *Worker) formatCallResult(ctx context.Context, item db.HarnessToolExecut
 		defer cancel()
 		spillStore = codesessions.NewFilestoreToolSpillStore(w.attachments, item.Turn.WorkspaceUUID, item.SessionExternalID, w.logger)
 	}
-	return codesessions.FormatHarnessMCPResultWithTiming(callCtx, outcome.State, outcome.Result, outcome.ErrorMessage, item.ToolName, item.ToolUUID, spillStore, item.SessionExternalID, elapsed, defaultCallTimeout)
+	result := codesessions.FormatHarnessMCPResultWithTiming(callCtx, outcome.State, outcome.Result, outcome.ErrorMessage, item.ToolName, item.ToolUUID, spillStore, item.SessionExternalID, elapsed, defaultCallTimeout)
+	if spillStore != nil && !result.Failed && len(result.Media) == 0 && !toolpolicy.HasSpillNotice(result.Text) {
+		budget := codesessions.ToolBatchShare(callCtx, w.database, item.Turn, item.ToolUUID, len(result.Text))
+		if budget > 0 && len(result.Text) > budget {
+			if preview, ok := codesessions.SpillHarnessToolPreview(callCtx, item.ToolName, item.ToolUUID, result.Text, spillStore, item.SessionExternalID, budget); ok {
+				result.Text = preview
+			}
+		}
+	}
+	return result
 }
 
 func (w *Worker) completeCall(ctx context.Context, item db.HarnessToolExecution, serverName string, outcome mcpclient.CallOutcome, canSpill bool, elapsed time.Duration) {

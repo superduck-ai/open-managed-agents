@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql/driver"
 	"reflect"
 	"testing"
 	"time"
@@ -712,5 +713,32 @@ func TestHarnessRecoveryReleaseBindings(t *testing.T) {
 			contract.wantSQLAbsent = []string{"attempts ="}
 		}
 		assertMapperBuilderContract(t, contract)
+	}
+}
+
+func TestBatchBudgetCount(t *testing.T) {
+	ref := HarnessTurnRef{OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread", UUID: "input"}
+	const id = "CloudHarnessMapper.CountBatchTools"
+	assertMapperExecutionError(t, mapperExecutionErrorContract{statementID: id, kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+		_, err := NewCloudHarnessMapper(executor).CountBatchTools(t.Context(), ref, "tool")
+		return err
+	}})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperCountBatchToolsStatement, bound: buildCloudHarnessMapperCountBatchTools(yourbatis.DialectPostgres, ref, "tool"),
+		wantID: id, wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID", "ref.OrganizationUUID", "ref.WorkspaceUUID"},
+		wantSQLFragments:  []string{"SELECT COUNT(*) AS batch_size", "tc.message_id = anchor.message_id", "anchor.session_uuid = $1", "anchor.thread_uuid = $2", "anchor.execution_turn_uuid = $3", "anchor.uuid = $4", "s.organization_uuid = $5", "s.workspace_uuid = $6"},
+		wantSQLAbsent:     []string{"result_text", "result_media", "arguments"},
+	})
+	for _, tc := range []struct {
+		value driver.Value
+		want  int
+		bad   bool
+	}{{"bad", 0, true}, {int64(0), 0, false}, {int64(5), 5, false}} {
+		e := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"batch_size"}, rows: [][]driver.Value{{tc.value}}})
+		got, err := NewCloudHarnessMapper(e).CountBatchTools(t.Context(), ref, "tool")
+		if (err != nil) != tc.bad || got != tc.want {
+			t.Fatalf("got %d, %v", got, err)
+		}
 	}
 }

@@ -22,6 +22,7 @@ const (
 	queryTooLongMessage           = "query must be at most 16000 characters"
 	answerTooLongMessage          = "expected answer must be at most 16000 characters"
 	acceptanceTooLongMessage      = "acceptance must be at most 4000 characters"
+	toolRuleInvalidMessage        = "invalid oma.tool.v1 evaluation rule"
 	traceInvalidMessage           = "expected tool trace must be a JSON value"
 	traceTooLongMessage           = "expected tool trace is too large"
 	polarityInvalidMessage        = "polarity must be positive or negative"

@@ -893,7 +893,11 @@ func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
-		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
+		variables, err := sandboxManagerVariables(env, preparation.EnvPlaceholders)
+		if err != nil {
+			return managedAgentRuntimeLaunch{}, err
+		}
+		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, variables, token, preparation.RuntimeSources)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}

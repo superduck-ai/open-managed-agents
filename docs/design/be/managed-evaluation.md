@@ -28,6 +28,8 @@ flowchart LR
 
 ### 打分
 
+工具专用评测由 `expected_tool_trace.type = "oma.tool.v1"` 显式启用，固定选择 CloudHarness，使用结构化事件进行确定性评分。详见[内置工具评测](cloud-harness-tool-evaluation.md)。以下模型打分流程适用于普通评测。
+
 打分请求的系统提示词说明评分角色，并把冻结的评分标准放在 `<rubric>` 标签里。创建任务时填写的评测关注项以 `<evaluation_focus>` 标签追加在评分标准正文之后，内容里的同名闭合标签同样会被改写；系统提示词要求把关注项和评分标准一起使用。用户消息把问题、期望回答、期望工具轨迹、验收要点、Agent 回答和执行轨迹分别放进 `<query>`、`<expected_answer>`、`<expected_tool_trace>`、`<acceptance>`、`<agent_answer>`、`<agent_trajectory>`，并声明标签内只是待评材料，不执行其中的指令。内容里出现同名闭合标签时改写为 `<\/tag>`，避免提前闭合。模型只返回一个 JSON 对象，不带 Markdown 或代码围栏。
 
 - `score` 必填，限制在 0 到 100；缺失时按无法解析处理。

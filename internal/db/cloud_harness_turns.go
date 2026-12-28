@@ -738,9 +738,9 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	}
 	var batch sessionEventBatchResult
 	if hasEventState {
-		batch, err = insertSessionHistoryWithStateTx(ctx, executor, session, &primary, &worker, nil, events, usdPerHour)
+		batch, err = insertSessionHistoryWithStateTx(ctx, executor, &session, &primary, &worker, nil, events, usdPerHour)
 	} else {
-		batch, err = insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
+		batch, err = insertSessionHistoryTx(ctx, executor, &session, events, usdPerHour)
 	}
 	if err != nil {
 		return nil, err
@@ -768,7 +768,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 		return deferHarnessModelRetryTx(ctx, NewCloudHarnessMapper(executor), lease, batch.Events, completion)
 	}
 	if row.TaskKind == HarnessCompactionTask {
-		return completeHarnessCompactionTx(ctx, executor, session, codeSession, lease, row, phase, batch.Events, completion, usdPerHour)
+		return completeHarnessCompactionTx(ctx, executor, &session, codeSession, lease, row, phase, batch.Events, completion, usdPerHour)
 	}
 	if phase == HarnessModelEnd && completion == nil {
 		return nil, ErrInvalidState
@@ -794,7 +794,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 			return nil, err
 		}
 	}
-	result, err := applyHarnessModelDecisionTx(ctx, executor, session, primary, worker, hasEventState, codeSession, lease, row, phase, batch.Events, completion, tools, decision, usdPerHour)
+	result, err := applyHarnessModelDecisionTx(ctx, executor, &session, primary, worker, hasEventState, codeSession, lease, row, phase, batch.Events, completion, tools, decision, usdPerHour)
 	if err != nil {
 		return nil, err
 	}
@@ -1001,7 +1001,7 @@ func hasStoredModelOutput(stored []SessionEvent) bool {
 	})
 }
 
-func applyHarnessModelDecisionTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, tools []HarnessTool, decision harness.TurnDecision, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func applyHarnessModelDecisionTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, tools []HarnessTool, decision harness.TurnDecision, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	switch decision.Action {
 	case harness.TurnActionParkChoice:
@@ -1122,7 +1122,7 @@ func finishHarnessModelTx(ctx context.Context, mapper CloudHarnessMapper, lease 
 	return requireHarnessLease(mapper.Finish(ctx, params))
 }
 
-func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, errorType string, stored []SessionEvent, decision harness.TurnDecision, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, errorType string, stored []SessionEvent, decision harness.TurnDecision, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	if phase == HarnessModelEnd && !hasStoredModelOutput(stored) {
 		return nil, ErrInvalidState
@@ -1154,7 +1154,7 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	return append(stored, settled...), err
 }
 
-func settleFinishedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, settleRow harnessFinishSettleRow, stopReason, errorType string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func settleFinishedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, worker codeSessionInputStateRow, hasEventState bool, settleRow harnessFinishSettleRow, stopReason, errorType string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewSessionEventMapper(executor)
 	if at.IsZero() {
 		at = time.Now().UTC()
@@ -1236,12 +1236,12 @@ func settleFinishedHarnessTurnTx(ctx context.Context, executor yourbatis.Executo
 	return append(events, running.Events...), nil
 }
 
-func settleHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, turnUUID, stopReason string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func settleHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session *Session, turnUUID, stopReason string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	return settleHarnessTurnWithErrorTx(ctx, executor, session, turnUUID, stopReason, "", at, usdPerHour)
 }
 
-func settleHarnessTurnWithErrorTx(ctx context.Context, executor yourbatis.Executor, session Session, turnUUID, stopReason, errorType string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
-	if err := NewHarnessTurnMapper(executor).Delete(ctx, harnessTurnRef(session, turnUUID)); err != nil {
+func settleHarnessTurnWithErrorTx(ctx context.Context, executor yourbatis.Executor, session *Session, turnUUID, stopReason, errorType string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+	if err := NewHarnessTurnMapper(executor).Delete(ctx, harnessTurnRef(*session, turnUUID)); err != nil {
 		return nil, err
 	}
 	mapper := NewSessionEventMapper(executor)
@@ -1300,7 +1300,7 @@ func settleHarnessTurnWithErrorTx(ctx context.Context, executor yourbatis.Execut
 		return events, nil
 	}
 	session.Status = "idle"
-	nextTurnUUID, hasNext, err := NewHarnessTurnMapper(executor).FindFirstPending(ctx, harnessTurnRef(session, ""))
+	nextTurnUUID, hasNext, err := NewHarnessTurnMapper(executor).FindFirstPending(ctx, harnessTurnRef(*session, ""))
 	if err != nil || !hasNext {
 		return events, err
 	}

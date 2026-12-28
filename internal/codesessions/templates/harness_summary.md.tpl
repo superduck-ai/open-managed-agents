@@ -45,4 +45,4 @@ Be specific. Don't write "implement authentication" - write:
 
 **Tone**: Write as if briefing a teammate taking over mid-task. Include everything they'd need to continue without asking questions. No emojis ever.
 
-**Length**: No limit. Err on the side of too much detail rather than too little. Critical context is worth the tokens.
+Return only a complete, concise text checkpoint. Preserve exact identifiers and actionable details. Omit drafts, repeated material and long quotations. Do not call tools.

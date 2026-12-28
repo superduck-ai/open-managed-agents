@@ -343,7 +343,7 @@ func TestHarnessSettlementLockPostgres(t *testing.T) {
 		}
 		event := end
 		event.ledgerAttemptUUID = a.UUID
-		_, err = insertSessionHistoryTx(ctx, tx, s, []SessionEvent{event}, nil)
+		_, err = insertSessionHistoryTx(ctx, tx, &s, []SessionEvent{event}, nil)
 		return err
 	}
 	check := func(want int) {

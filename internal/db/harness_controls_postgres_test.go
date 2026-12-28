@@ -660,3 +660,96 @@ func TestHarnessOrphanWakePostgres(t *testing.T) {
 	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET execution_state='interrupted' WHERE session_uuid=$1`, ref.SessionUUID)
 	check(0)
 }
+
+func TestRecordHarnessModelEventsIdleUsageIncludesCurrentTurnTokensPostgres(t *testing.T) {
+	ctx, database, store, claim := newHarnessControlTurn(t)
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	inputTokens := int64(237)
+	outputTokens := int64(40)
+	cacheReadTokens := int64(3328)
+	cache5mTokens := int64(12)
+	msg := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_usage_msg",
+		EventType:   "agent.message",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"done"}]}`),
+	}
+	end := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_usage_end",
+		EventType:   "span.model_request_end",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"type":"span.model_request_end","model_usage":{"input_tokens":237,"output_tokens":40,"cache_read_input_tokens":3328,"cache_creation":{"ephemeral_5m_input_tokens":12,"ephemeral_1h_input_tokens":0}}}`),
+		UsageIncrement: &SessionUsageIncrement{
+			InputTokens:                &inputTokens,
+			OutputTokens:               &outputTokens,
+			CacheReadInputTokens:       &cacheReadTokens,
+			CacheCreation5mInputTokens: &cache5mTokens,
+		},
+	}
+	completion := &HarnessModelCompletion{
+		UserText: "Start",
+		Message:  historyAssistant("done"),
+	}
+	emitted, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{msg, end}, completion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var usageEvent *SessionEvent
+	for i := range emitted {
+		if emitted[i].EventType == "session.usage" {
+			usageEvent = &emitted[i]
+			break
+		}
+	}
+	if usageEvent == nil {
+		t.Fatalf("missing session.usage event in emitted events: %+v", emitted)
+	}
+	var decoded struct {
+		Usage struct {
+			InputTokens          int64 `json:"input_tokens"`
+			OutputTokens         int64 `json:"output_tokens"`
+			CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+			CacheCreation        struct {
+				Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+			} `json:"cache_creation"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(usageEvent.Payload, &decoded); err != nil {
+		t.Fatalf("decode session.usage: %v (%s)", err, usageEvent.Payload)
+	}
+	if decoded.Usage.InputTokens != 237 || decoded.Usage.OutputTokens != 40 || decoded.Usage.CacheReadInputTokens != 3328 || decoded.Usage.CacheCreation.Ephemeral5mInputTokens != 12 {
+		t.Fatalf("session.usage mismatch: %+v", decoded.Usage)
+	}
+	totals, err := store.SumSessionUsageTotals(ctx, claim.Lease.Ref.WorkspaceUUID, harnessControlSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totals.InputTokens != decoded.Usage.InputTokens || totals.OutputTokens != decoded.Usage.OutputTokens || totals.CacheReadInputTokens != decoded.Usage.CacheReadInputTokens || totals.CacheWrite5mTokens != decoded.Usage.CacheCreation.Ephemeral5mInputTokens {
+		t.Fatalf("totals %+v != session.usage %+v", totals, decoded.Usage)
+	}
+	var storedRaw []byte
+	if err := database.QueryRowContext(ctx, `SELECT usage FROM sessions WHERE uuid = $1`, claim.Lease.Ref.SessionUUID).Scan(&storedRaw); err != nil {
+		t.Fatal(err)
+	}
+	var stored struct {
+		InputTokens          int64 `json:"input_tokens"`
+		OutputTokens         int64 `json:"output_tokens"`
+		CacheReadInputTokens int64 `json:"cache_read_input_tokens"`
+		CacheCreation        struct {
+			Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+		} `json:"cache_creation"`
+	}
+	if err := json.Unmarshal(storedRaw, &stored); err != nil {
+		t.Fatalf("decode sessions.usage: %v (%s)", err, storedRaw)
+	}
+	if stored.InputTokens != 237 || stored.OutputTokens != 40 || stored.CacheReadInputTokens != 3328 || stored.CacheCreation.Ephemeral5mInputTokens != 12 {
+		t.Fatalf("sessions.usage lost tokens: %+v", stored)
+	}
+}

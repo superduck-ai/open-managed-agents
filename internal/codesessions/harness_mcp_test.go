@@ -238,8 +238,28 @@ func TestFormatHarnessMCPResultAndMarshalPayload(t *testing.T) {
 	}
 
 	expiredTimed := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateExpired, nil, "", "mcp__demo__slow", "call-1", nil, "", 185200*time.Millisecond, 185*time.Second)
-	if !expiredTimed.Failed || !strings.Contains(expiredTimed.Text, "after 3m5.2s (limit 185s)") || !strings.Contains(expiredTimed.Text, "outcome is unknown") {
+	if !expiredTimed.Failed || !strings.Contains(expiredTimed.Text, "after 3m5.2s (limit 185s)") || !strings.Contains(expiredTimed.Text, "outcome is unknown") || strings.Contains(expiredTimed.Text, "[wall_time:") {
 		t.Fatalf("expiredTimed = %+v", expiredTimed)
+	}
+
+	mcpFast := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`), "", "mcp__demo__fast", "call-2", nil, "", 29999*time.Millisecond, 185*time.Second)
+	if mcpFast.Failed || mcpFast.Text != "ok" {
+		t.Fatalf("mcpFast = %+v", mcpFast)
+	}
+
+	mcpSlowOK := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`), "", "mcp__demo__slow", "call-3", nil, "", 35400*time.Millisecond, 185*time.Second)
+	if mcpSlowOK.Failed || mcpSlowOK.Text != "ok\n[wall_time: 35.4s]" {
+		t.Fatalf("mcpSlowOK = %+v", mcpSlowOK)
+	}
+
+	mcpSlowFail := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateFailed, json.RawMessage(`{"content":[{"type":"text","text":"boom"}],"isError":true}`), "", "mcp__demo__slow", "call-4", nil, "", 62000*time.Millisecond, 185*time.Second)
+	if !mcpSlowFail.Failed || mcpSlowFail.Text != "boom\n[wall_time: 1m2.0s]" {
+		t.Fatalf("mcpSlowFail = %+v", mcpSlowFail)
+	}
+
+	mcpSlowHuge := FormatHarnessMCPResultWithTiming(t.Context(), db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"`+strings.Repeat("z", sessioncontract.HarnessToolResultMaxBytes+1024)+`"}]}`), "", "mcp__demo__huge", "call-5", nil, "", 40*time.Second, 185*time.Second)
+	if mcpSlowHuge.Failed || !strings.Contains(mcpSlowHuge.Text, "[Tool result truncated]") || !strings.HasSuffix(mcpSlowHuge.Text, "\n[wall_time: 40.0s]") {
+		t.Fatalf("mcpSlowHuge tail = %q", mcpSlowHuge.Text[max(0, len(mcpSlowHuge.Text)-80):])
 	}
 
 	nulText := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"NUL-HEAD\u0000NUL-TAIL"}]}`), "")

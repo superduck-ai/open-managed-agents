@@ -173,6 +173,7 @@ func drawToolBatchEvent(t *rapid.T) ToolBatchEvent {
 
 func drawCompactionOutcomeEvent(t *rapid.T) CompactionOutcomeEvent {
 	return CompactionOutcomeEvent{
+		Terminal:    rapid.Bool().Draw(t, "terminal"),
 		Succeeded:   rapid.Bool().Draw(t, "succeeded"),
 		Attempts:    rapid.IntRange(0, 6).Draw(t, "attempts"),
 		MaxAttempts: rapid.IntRange(0, 6).Draw(t, "max_attempts"),
@@ -375,7 +376,7 @@ func assertCompactionOutcomeInvariants(t *rapid.T, state TurnState, ev Compactio
 		t.Fatalf("unexpected error for valid CompactionOutcomeEvent: %v", err)
 	}
 	if !ev.Succeeded {
-		if ev.Attempts < ev.MaxAttempts {
+		if !ev.Terminal && ev.Attempts < ev.MaxAttempts {
 			if dec.Action != TurnActionRetryTurn {
 				t.Fatalf("failed compaction with budget must retry, got %+v", dec)
 			}

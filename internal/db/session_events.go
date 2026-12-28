@@ -239,22 +239,22 @@ func sessionHistoryNeedsWorkerLock(runtime string, events []SessionEvent) bool {
 	return false
 }
 
-func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
+func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session *Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	if len(events) == 0 {
 		return sessionEventBatchResult{}, nil
 	}
-	primary, worker, err := lockSessionEventStateTx(ctx, executor, session, sessionHistoryNeedsWorkerLock(session.ExecutionRuntime, events))
+	primary, worker, err := lockSessionEventStateTx(ctx, executor, *session, sessionHistoryNeedsWorkerLock(session.ExecutionRuntime, events))
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
 	return insertSessionHistoryWithStateTx(ctx, executor, session, &primary, &worker, nil, events, usdPerHour)
 }
 
-func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Executor, session Session, primary *SessionThread, worker *codeSessionInputStateRow, child *SessionThread, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
+func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary *SessionThread, worker *codeSessionInputStateRow, child *SessionThread, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	if len(events) == 0 {
 		return sessionEventBatchResult{}, nil
 	}
-	if batched, ok, err := tryInsertSimpleEventBatchTx(ctx, executor, &session, *primary, events, usdPerHour); err != nil {
+	if batched, ok, err := tryInsertSimpleEventBatchTx(ctx, executor, session, *primary, events, usdPerHour); err != nil {
 		return sessionEventBatchResult{}, err
 	} else if ok {
 		return batched, nil
@@ -264,7 +264,7 @@ func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Exe
 	// committed source at a time, even when they arrive on different API instances.
 	echoKeys := make(map[string]map[string]int)
 	for index, event := range events {
-		dupEcho, err := isDuplicateAssistantEchoTx(ctx, executor, session, event, echoKeys)
+		dupEcho, err := isDuplicateAssistantEchoTx(ctx, executor, *session, event, echoKeys)
 		if err != nil {
 			return sessionEventBatchResult{}, err
 		}
@@ -274,7 +274,7 @@ func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Exe
 		if eventNeedsExistingCheck(event.EventType) {
 			existing, err := NewSessionEventMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, event.ExternalID)
 			if err == nil {
-				updated, applied, err := processExistingSessionInputTx(ctx, executor, session, existing, event)
+				updated, applied, err := processExistingSessionInputTx(ctx, executor, *session, existing, event)
 				if err != nil {
 					return sessionEventBatchResult{}, err
 				}
@@ -291,18 +291,18 @@ func insertSessionHistoryWithStateTx(ctx context.Context, executor yourbatis.Exe
 		if index == 0 {
 			checks.child = child
 		}
-		batch, err := checks.sessionEventBatchTx(ctx, executor, session, *primary, worker, event)
+		batch, err := checks.sessionEventBatchTx(ctx, executor, *session, *primary, worker, event)
 		if err != nil {
 			return sessionEventBatchResult{}, err
 		}
-		if settled, ok, err := tryInsertIdleSettlementBatchTx(ctx, executor, &session, primary, &checks, batch, usdPerHour); err != nil {
+		if settled, ok, err := tryInsertIdleSettlementBatchTx(ctx, executor, session, primary, &checks, batch, usdPerHour); err != nil {
 			return sessionEventBatchResult{}, err
 		} else if ok {
 			result.Events = append(result.Events, settled...)
 			continue
 		}
 		for _, next := range batch {
-			write, err := checks.insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
+			write, err := checks.insertSessionEventIfAbsentTx(ctx, executor, session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}

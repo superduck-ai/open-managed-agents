@@ -179,3 +179,20 @@ func BenchmarkDetect(b *testing.B) {
 		})
 	}
 }
+
+func TestDetectIgnoresWallTimeFooter(t *testing.T) {
+	history := []h.Message{h.NewUserMessage("poll", nil)}
+	history = appendCall(history, "Bash", `{"command":"python run.py"}`, "still waiting\n[wall_time: 35.1s]")
+	history = appendCall(history, "Bash", `{"command":"python run.py"}`, "still waiting\n[wall_time: 35.4s]")
+	history = appendCall(history, "Bash", `{"command":"python run.py"}`, "still waiting\n[wall_time: 35.2s]")
+	match := detect(history)
+	if match == nil || match.level != h.RepeatReuse {
+		t.Fatalf("expected RepeatReuse ignoring wall_time footer, got %+v", match)
+	}
+	if stripWallTimeFooter("[wall_time: 30.0s]") != "" {
+		t.Fatal("expected standalone wall_time footer stripped to empty")
+	}
+	if stripWallTimeFooter("ok\n[wall_time: 1.0s]\nmore") != "ok\n[wall_time: 1.0s]\nmore" {
+		t.Fatal("expected non-trailing wall_time text preserved")
+	}
+}

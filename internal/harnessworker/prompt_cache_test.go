@@ -548,8 +548,6 @@ func TestHarnessCompactionKVCacheGaps(t *testing.T) {
 
 	workerA, starterA := newDirectTestWorker(server.URL)
 	workerB, _ := newDirectTestWorker(server.URL)
-	workerA.inheritSummaryEffort = []string{"claude-sonnet-4-6"}
-	workerB.inheritSummaryEffort = []string{"claude-sonnet-4-6"}
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-gap", SessionUUID: "sess-gap"}},
 		CodeSession: db.CodeSession{ExternalID: "cs-gap", Model: "claude-sonnet-4-6"},
@@ -620,7 +618,12 @@ func TestHarnessCompactionKVCacheGaps(t *testing.T) {
 		}
 	})
 
-	t.Run("configured_compaction_preserves_effort_and_tool_choice_for_message_prefix_cache", func(t *testing.T) {
+	t.Run("default_compaction_preserves_effort_and_tool_choice_for_message_prefix_cache", func(t *testing.T) {
+		for _, req := range []anthropicWireRequest{inStepCompactionReq, crossWorkerStandaloneReq} {
+			if canonicalJSONWithoutCacheControl(t, req.Thinking) != canonicalJSONWithoutCacheControl(t, mainReq.Thinking) {
+				t.Errorf("compaction changed thinking: got %v, want %v", req.Thinking, mainReq.Thinking)
+			}
+		}
 		if got, want := canonicalJSONWithoutCacheControl(t, inStepCompactionReq.OutputConfig), canonicalJSONWithoutCacheControl(t, mainReq.OutputConfig); got != want {
 			t.Errorf("in-step compaction changed output_config (effort): got %s, want %s", got, want)
 		}

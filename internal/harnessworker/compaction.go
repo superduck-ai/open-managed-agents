@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
@@ -31,11 +31,12 @@ type compactionModelCall struct {
 	call               *messages.DirectCall
 	direct             *directModelRun
 	imageOffloadSource []cloudharness.Message
-	propagateDeferred  bool
-	finishOnError      func(ctx context.Context, facts codesessions.HarnessModelFacts, defaultErrType string) error
+	standalone         bool
+	fallback           bool
 }
 
 type compactionModelResult struct {
+	retry   bool
 	summary string
 	output  []cloudharness.AssistantBlock
 	facts   codesessions.HarnessModelFacts
@@ -163,7 +164,12 @@ func (w *Worker) executeCompactionModelCall(ctx context.Context, spec compaction
 	if err != nil {
 		return compactionModelResult{}, err
 	}
+	if spec.fallback {
+		spec.tools = nil
+		spec.history = fallbackHistory(spec.history)
+	}
 	callReq := w.buildCallRequest(spec.config, spec.prompt, spec.tools, spec.client, "compaction", true)
+	callReq.DisableReasoning = spec.fallback && !slices.Contains(w.inheritSummaryEffort, spec.config.id)
 	callReq.ThreadID = string(threadID)
 	callReq.History = spec.history
 
@@ -194,18 +200,18 @@ func (w *Worker) executeCompactionModelCall(ctx context.Context, spec compaction
 			}
 		}
 		facts, hasFacts = attemptFacts, attemptHasFacts
-		w.emitCompactionModelSpan(attemptCtx, spec.claim, session, spec.config, spec.purpose, attemptFacts, completed.Usage, modelErr)
+		if modelErr == nil && attemptHasFacts && attemptFacts.ErrorType != "" {
+			modelErr = fmt.Errorf("model gateway reported %s", attemptFacts.ErrorType)
+		}
+		if modelErr == nil && spec.direct != nil && !attemptHasFacts {
+			modelErr = errors.New("model upstream did not return completion facts")
+		}
 		if modelErr != nil {
+			w.emitCompactionModelSpan(attemptCtx, spec.claim, session, spec.config, spec.purpose, attemptFacts, completed.Usage, modelErr)
 			return cloudharness.ModelAttemptResult{
 				ErrorType:          cmp.Or(attemptFacts.ErrorType, string(llm.CodeOf(modelErr))),
 				RequiresSettlement: requiresAttemptSettlement(attemptFacts),
 			}, modelErr
-		}
-		if attemptHasFacts && attemptFacts.ErrorType != "" {
-			return cloudharness.ModelAttemptResult{}, fmt.Errorf("model gateway reported %s", attemptFacts.ErrorType)
-		}
-		if spec.direct != nil && !attemptHasFacts {
-			return cloudharness.ModelAttemptResult{}, errors.New("model upstream did not return completion facts")
 		}
 		return cloudharness.ModelAttemptResult{Completed: completed}, nil
 	})
@@ -213,12 +219,14 @@ func (w *Worker) executeCompactionModelCall(ctx context.Context, spec compaction
 		return compactionModelResult{}, spec.direct.admissionFailure(ctx)
 	}
 	if execErr != nil {
-		return compactionModelResult{}, handleCompactionCallError(ctx, spec, facts, hasFacts, execErr)
+		return compactionModelResult{}, w.handleCompactionCallError(ctx, spec, facts, hasFacts, execErr)
 	}
-	return validateCompactionModelOutcome(ctx, spec, outcome.Completed, facts, hasFacts)
+	result, err := w.validateCompactionModelOutcome(ctx, spec, outcome.Completed, facts, hasFacts)
+	w.emitCompactionModelSpan(ctx, spec.claim, session, spec.config, spec.purpose, result.facts, outcome.Completed.Usage, err)
+	return result, err
 }
 
-func handleCompactionCallError(
+func (w *Worker) handleCompactionCallError(
 	ctx context.Context,
 	spec compactionModelCall,
 	facts codesessions.HarnessModelFacts,
@@ -226,7 +234,7 @@ func handleCompactionCallError(
 	execErr error,
 ) error {
 	err := execErr
-	if !spec.propagateDeferred {
+	if !spec.standalone {
 		var deferred *llmretry.DeferredRetryError
 		if errors.As(execErr, &deferred) && deferred.Cause != nil {
 			err = deferred.Cause
@@ -238,10 +246,7 @@ func handleCompactionCallError(
 	} else if facts.ErrorType == "" {
 		defaultErrType = "invalid_response"
 	}
-	var finishErr error
-	if spec.finishOnError != nil {
-		finishErr = spec.finishOnError(ctx, facts, defaultErrType)
-	}
+	finishErr := w.finishCompactionFailure(ctx, spec, facts, defaultErrType, false)
 	if len(spec.imageOffloadSource) > 0 && isRequestBodyTooLargeError(err) && countRetainedHistoryImages(spec.imageOffloadSource) > 0 {
 		return &imageoffload.RequiredError{
 			Message:       errors.Join(err, finishErr).Error(),
@@ -249,49 +254,6 @@ func handleCompactionCallError(
 		}
 	}
 	return errors.Join(err, finishErr)
-}
-
-func validateCompactionModelOutcome(
-	ctx context.Context,
-	spec compactionModelCall,
-	completed cloudharness.ModelCompleted,
-	facts codesessions.HarnessModelFacts,
-	hasFacts bool,
-) (compactionModelResult, error) {
-	if hasFacts {
-		completed.Usage = effectiveUsage(facts.Usage, completed.Usage)
-	}
-	if completed.FinishReason == cloudharness.FinishReasonMaxTokens {
-		var finishErr error
-		if spec.finishOnError != nil {
-			finishErr = spec.finishOnError(ctx, facts, "compaction_truncated")
-		}
-		return compactionModelResult{}, errors.Join(compactionbasic.ErrTruncatedSummary, finishErr)
-	}
-	if toolCalls := completed.Message.ToolCalls(); len(toolCalls) > 0 {
-		var finishErr error
-		if spec.finishOnError != nil {
-			finishErr = spec.finishOnError(ctx, facts, "invalid_response")
-		}
-		return compactionModelResult{}, errors.Join(
-			fmt.Errorf("compaction returned unexpected tool calls (%d)", len(toolCalls)),
-			finishErr,
-		)
-	}
-	summaryText := completed.Message.TextContent("\n")
-	if err := compactionbasic.ValidateSummaryText(summaryText); err != nil {
-		var finishErr error
-		if spec.finishOnError != nil {
-			finishErr = spec.finishOnError(ctx, facts, "invalid_response")
-		}
-		return compactionModelResult{}, errors.Join(err, finishErr)
-	}
-	return compactionModelResult{
-		summary: summaryText,
-		output:  completed.Message.ContentBlocks(),
-		facts:   facts,
-		usage:   completed.Usage,
-	}, nil
 }
 
 func (w *Worker) runCompactionStream(ctx context.Context, step *stepExecution, claim db.HarnessTurnClaim, session db.Session, config modelConfig, history []cloudharness.Message, throughSeq int64) error {
@@ -321,26 +283,18 @@ func (w *Worker) runCompactionStream(ctx context.Context, step *stepExecution, c
 		prompt.System = cachedPrefix.system
 	}
 	res, err := w.executeCompactionModelCall(ctx, compactionModelCall{
-		claim:             claim,
-		session:           session,
-		config:            config,
-		prompt:            prompt,
-		tools:             cachedPrefix.tools,
-		history:           history,
-		purpose:           "compaction",
-		client:            direct.client,
-		call:              direct.call,
-		direct:            direct,
-		propagateDeferred: true,
-		finishOnError: func(finishCtx context.Context, facts codesessions.HarnessModelFacts, defaultErrType string) error {
-			if finishCtx.Err() != nil || !direct.opened() {
-				return nil
-			}
-			if facts.ErrorType == "" {
-				facts.ErrorType = defaultErrType
-			}
-			return direct.finish(finishCtx, codesessions.HarnessModelFinal{Facts: facts})
-		},
+		claim:      claim,
+		session:    session,
+		config:     config,
+		prompt:     prompt,
+		tools:      cachedPrefix.tools,
+		history:    history,
+		purpose:    "compaction",
+		client:     direct.client,
+		call:       direct.call,
+		direct:     direct,
+		standalone: true,
+		fallback:   claim.LLMRetry != nil && claim.LLMRetry.PolicyKey == compactionFallbackPolicy,
 	})
 	if err != nil {
 		return fmt.Errorf("harness compaction stream: %w", err)

@@ -20,6 +20,7 @@ const CompactionInstruction = "You are performing a CONTEXT CHECKPOINT COMPACTIO
 	"- If the conversation contains an earlier " + compaction.SummaryOpenTag + " block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.\n"
 
 var (
+	ErrSummaryToolCall    = errors.New("compaction returned unexpected tool calls")
 	ErrTruncatedSummary   = errors.New("summarization truncated at the token limit")
 	ErrEmptySummary       = errors.New("summarization produced no text summary content")
 	ErrSummaryNotSmaller  = errors.New("summary is not smaller than the shadowed content")
@@ -53,6 +54,20 @@ type SummarizerFunc func(ctx context.Context, input SummarizationInput) (Summary
 
 func (f SummarizerFunc) Summarize(ctx context.Context, input SummarizationInput) (SummaryResult, error) {
 	return f(ctx, input)
+}
+
+func SummaryText(completed harness.ModelCompleted) (string, error) {
+	if completed.FinishReason == harness.FinishReasonMaxTokens {
+		return "", ErrTruncatedSummary
+	}
+	if completed.FinishReason == harness.FinishReasonToolCalls || len(completed.Message.ToolCalls()) > 0 {
+		return "", ErrSummaryToolCall
+	}
+	text := completed.Message.TextContent("\n")
+	if err := ValidateSummaryText(text); err != nil {
+		return "", err
+	}
+	return text, nil
 }
 
 func ValidateSummaryText(summary string) error {
@@ -91,11 +106,8 @@ func NewModelSummarizer(model harness.Model) Summarizer {
 		if err != nil {
 			return SummaryResult{}, err
 		}
-		if completed.FinishReason == harness.FinishReasonMaxTokens {
-			return SummaryResult{}, ErrTruncatedSummary
-		}
-		summaryText := completed.Message.TextContent("\n")
-		if err := ValidateSummaryText(summaryText); err != nil {
+		summaryText, err := SummaryText(completed)
+		if err != nil {
 			return SummaryResult{}, err
 		}
 		return SummaryResult{

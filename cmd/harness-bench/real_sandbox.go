@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	e2b "github.com/superduck-ai/e2b-go-sdk"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"go.yaml.in/yaml/v3"
 )
@@ -393,6 +394,88 @@ func dockerExecShell(ctx context.Context, container, script string) (string, err
 	return strings.TrimSpace(string(out)), err
 }
 
+func e2bSandboxExists(ctx context.Context, e2bURL, apiKey, sandboxID string) (bool, error) {
+	if sandboxID == "" || e2bURL == "" {
+		return false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(e2bURL, "/")+"/sandboxes/"+sandboxID, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil
+	}
+	if resp.StatusCode == http.StatusOK {
+		return true, nil
+	}
+	return false, fmt.Errorf("e2b GET /sandboxes/%s status %d", sandboxID, resp.StatusCode)
+}
+
+func sandboxExecShell(ctx context.Context, e2bURL, apiKey, sandboxID, containerName, script string) (string, error) {
+	if containerName != "" {
+		return dockerExecShell(ctx, containerName, script)
+	}
+	debugFalse := false
+	reqTimeoutMs := 30000
+	sbx, err := e2b.Connect(ctx, sandboxID, &e2b.SandboxConnectOpts{
+		ConnectionOpts: e2b.ConnectionOpts{
+			ApiKey:           apiKey,
+			ApiUrl:           e2bURL,
+			SandboxUrl:       e2bURL,
+			Debug:            &debugFalse,
+			RequestTimeoutMs: &reqTimeoutMs,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("e2b connect %s: %w", sandboxID, err)
+	}
+	out, err := sbx.Commands.Run(ctx, script, nil)
+	if err != nil {
+		return "", fmt.Errorf("e2b exec %s: %w", sandboxID, err)
+	}
+	cr, ok := out.(*e2b.CommandResult)
+	if !ok {
+		return "", fmt.Errorf("unexpected e2b command result type %T", out)
+	}
+	combined := strings.TrimSpace(cr.Stdout)
+	if cr.ExitCode != 0 {
+		if combined == "" {
+			combined = strings.TrimSpace(cr.Stderr)
+		}
+		return combined, fmt.Errorf("exit status %d: %s", cr.ExitCode, strings.TrimSpace(cr.Stderr))
+	}
+	return combined, nil
+}
+
+func killSandboxAbruptly(ctx context.Context, e2bURL, apiKey, sandboxID, containerName string) (string, error) {
+	if containerName != "" {
+		if out, rmErr := exec.CommandContext(ctx, "docker", "rm", "-f", containerName).CombinedOutput(); rmErr != nil {
+			return "", fmt.Errorf("docker rm -f %s: %w: %s", containerName, rmErr, strings.TrimSpace(string(out)))
+		}
+		return "docker rm -f " + containerName, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, strings.TrimRight(e2bURL, "/")+"/sandboxes/"+sandboxID, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return "", fmt.Errorf("e2b delete %s: %w", sandboxID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		return "e2b DELETE /sandboxes/" + sandboxID, nil
+	}
+	return "", fmt.Errorf("e2b delete %s status %d", sandboxID, resp.StatusCode)
+}
+
 func cleanupE2BSandboxes(e2bURL, apiKey string, sandboxIDs []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -445,7 +528,7 @@ func (b *bench) pollSessionIdle(ctx context.Context, extID string, limit time.Du
 	})
 }
 
-func (b *bench) activeSandboxContainer(ctx context.Context, sess db.Session, excludeID string) (db.EnvironmentSandbox, string, error) {
+func (b *bench) activeSandboxContainer(ctx context.Context, e2bURL, e2bKey string, sess db.Session, excludeID string) (db.EnvironmentSandbox, string, error) {
 	code, err := b.database.GetCodeSessionBySessionExternalID(ctx, sess.WorkspaceUUID, sess.ExternalID)
 	if err != nil {
 		return db.EnvironmentSandbox{}, "", err
@@ -457,25 +540,34 @@ func (b *bench) activeSandboxContainer(ctx context.Context, sess db.Session, exc
 	if sbx.ProviderSandboxID == nil || *sbx.ProviderSandboxID == "" || *sbx.ProviderSandboxID == excludeID {
 		return db.EnvironmentSandbox{}, "", errors.New("waiting for new provider sandbox")
 	}
-	names, err := findDockerContainersBySandbox(ctx, *sbx.ProviderSandboxID)
-	if err != nil || len(names) == 0 {
-		return db.EnvironmentSandbox{}, "", errors.Join(err, errors.New("sandbox docker container not visible"))
+	if names, dErr := findDockerContainersBySandbox(ctx, *sbx.ProviderSandboxID); dErr == nil && len(names) > 0 {
+		return sbx, names[0], nil
 	}
-	return sbx, names[0], nil
+	exists, apiErr := e2bSandboxExists(ctx, e2bURL, e2bKey, *sbx.ProviderSandboxID)
+	if apiErr != nil {
+		return db.EnvironmentSandbox{}, "", apiErr
+	}
+	if !exists {
+		return db.EnvironmentSandbox{}, "", errors.New("sandbox not visible via docker or e2b api")
+	}
+	return sbx, "", nil
 }
 
-func (b *bench) archiveAndWaitReclaim(ctx context.Context, sess db.Session, sandboxID string) (bool, error) {
+func (b *bench) archiveAndWaitReclaim(ctx context.Context, e2bURL, e2bKey string, sess db.Session, sandboxID string) (bool, error) {
 	if _, err := b.call(ctx, "/v1/sessions/"+sess.ExternalID+"/archive", "", map[string]any{}); err != nil {
 		return false, err
 	}
 	err := poll(ctx, 30*time.Second, func() (bool, error) {
-		names, e := findDockerContainersBySandbox(ctx, sandboxID)
-		return e == nil && len(names) == 0, nil
+		if names, e := findDockerContainersBySandbox(ctx, sandboxID); e == nil && len(names) > 0 {
+			return false, nil
+		}
+		exists, e := e2bSandboxExists(ctx, e2bURL, e2bKey, sandboxID)
+		return e == nil && !exists, nil
 	})
 	return err == nil, err
 }
 
-func (b *bench) runRealSandboxLifecycle(ctx context.Context, idPrefix string, proof *realSandboxProof, track func(string)) error {
+func (b *bench) runRealSandboxLifecycle(ctx context.Context, e2bURL, e2bKey, idPrefix string, proof *realSandboxProof, track func(string)) error {
 	p := task(idPrefix+"1", realSandboxLifecycleFault, 2)
 	sess, err := b.session(ctx, b.agent, "")
 	if err != nil {
@@ -497,14 +589,14 @@ func (b *bench) runRealSandboxLifecycle(ctx context.Context, idPrefix string, pr
 	if err = b.pollSessionIdle(ctx, sess.ExternalID, 120*time.Second); err != nil {
 		return fmt.Errorf("lifecycle turn 1 idle: %w", err)
 	}
-	sbx1, container1, err := b.activeSandboxContainer(ctx, sess, "")
+	sbx1, container1, err := b.activeSandboxContainer(ctx, e2bURL, e2bKey, sess, "")
 	if err != nil {
 		return fmt.Errorf("lifecycle sandbox lookup: %w", err)
 	}
 	track(*sbx1.ProviderSandboxID)
 	proof.LifecycleSandboxID = *sbx1.ProviderSandboxID
 
-	out, err := dockerExecShell(ctx, container1, fmt.Sprintf("wc -l < /tmp/v372-%s.log && cat /tmp/v372-%s.txt", p.ID, p.ID))
+	out, err := sandboxExecShell(ctx, e2bURL, e2bKey, *sbx1.ProviderSandboxID, container1, fmt.Sprintf("wc -l < /tmp/v372-%s.log && cat /tmp/v372-%s.txt", p.ID, p.ID))
 	if err != nil || !strings.Contains(out, "1") || !strings.Contains(out, "payload-"+p.ID) {
 		return fmt.Errorf("lifecycle container verify failed: out=%q err=%v", out, err)
 	}
@@ -517,14 +609,14 @@ func (b *bench) runRealSandboxLifecycle(ctx context.Context, idPrefix string, pr
 	if err = b.verify(ctx, tr, sess, []string{id1, id2}); err != nil {
 		return err
 	}
-	sbx2, _, err := b.activeSandboxContainer(ctx, sess, "")
+	sbx2, _, err := b.activeSandboxContainer(ctx, e2bURL, e2bKey, sess, "")
 	if err != nil {
 		return err
 	}
 	proof.LifecycleSandboxReused = sbx2.ProviderSandboxID != nil && *sbx2.ProviderSandboxID == *sbx1.ProviderSandboxID
 	proof.LifecycleToolCalls = int(st.calls.Load())
 
-	reclaimed, err := b.archiveAndWaitReclaim(ctx, sess, *sbx1.ProviderSandboxID)
+	reclaimed, err := b.archiveAndWaitReclaim(ctx, e2bURL, e2bKey, sess, *sbx1.ProviderSandboxID)
 	if err != nil {
 		return fmt.Errorf("lifecycle archive reclaim: %w", err)
 	}
@@ -532,7 +624,7 @@ func (b *bench) runRealSandboxLifecycle(ctx context.Context, idPrefix string, pr
 	return nil
 }
 
-func (b *bench) runRealSandboxWorkerCrash(ctx context.Context, idPrefix string, proof *realSandboxProof, track func(string)) error {
+func (b *bench) runRealSandboxWorkerCrash(ctx context.Context, e2bURL, e2bKey, idPrefix string, proof *realSandboxProof, track func(string)) error {
 	p := task(idPrefix+"2", realSandboxWorkerCrashFault, 1)
 	sess, err := b.session(ctx, b.agent, "")
 	if err != nil {
@@ -562,11 +654,11 @@ func (b *bench) runRealSandboxWorkerCrash(ctx context.Context, idPrefix string, 
 	var container string
 	if err = poll(ctx, 60*time.Second, func() (bool, error) {
 		var lookupErr error
-		sbx, container, lookupErr = b.activeSandboxContainer(ctx, sess, "")
+		sbx, container, lookupErr = b.activeSandboxContainer(ctx, e2bURL, e2bKey, sess, "")
 		if lookupErr != nil {
 			return false, nil
 		}
-		out, execErr := dockerExecShell(ctx, container, fmt.Sprintf("cat /tmp/v372-crash-%s.log", p.ID))
+		out, execErr := sandboxExecShell(ctx, e2bURL, e2bKey, *sbx.ProviderSandboxID, container, fmt.Sprintf("cat /tmp/v372-crash-%s.log", p.ID))
 		return execErr == nil && strings.Contains(out, "run"), nil
 	}); err != nil {
 		return fmt.Errorf("worker crash pre-kill container check: %w", err)
@@ -595,7 +687,7 @@ func (b *bench) runRealSandboxWorkerCrash(ctx context.Context, idPrefix string, 
 	if err = b.membership(ctx, 3); err != nil {
 		return err
 	}
-	out, err := dockerExecShell(ctx, container, fmt.Sprintf("wc -l < /tmp/v372-crash-%s.log", p.ID))
+	out, err := sandboxExecShell(ctx, e2bURL, e2bKey, *sbx.ProviderSandboxID, container, fmt.Sprintf("wc -l < /tmp/v372-crash-%s.log", p.ID))
 	if err != nil {
 		return err
 	}
@@ -625,7 +717,7 @@ func (b *bench) runRealSandboxWorkerCrash(ctx context.Context, idPrefix string, 
 		return getErr
 	}
 	proof.WorkerCrashAttempt = call.Attempt
-	_, err = b.archiveAndWaitReclaim(ctx, sess, *sbx.ProviderSandboxID)
+	_, err = b.archiveAndWaitReclaim(ctx, e2bURL, e2bKey, sess, *sbx.ProviderSandboxID)
 	return err
 }
 
@@ -640,7 +732,7 @@ func (b *bench) findReplacementClaim(tr *trial, deadPID int) (int, int64) {
 	return 0, 0
 }
 
-func (b *bench) runRealSandboxContainerKill(ctx context.Context, idPrefix string, proof *realSandboxProof, track func(string)) error {
+func (b *bench) runRealSandboxContainerKill(ctx context.Context, e2bURL, e2bKey, idPrefix string, proof *realSandboxProof, track func(string)) error {
 	p := task(idPrefix+"3", realSandboxContainerKillFault, 2)
 	sess, err := b.session(ctx, b.agent, "")
 	if err != nil {
@@ -663,11 +755,11 @@ func (b *bench) runRealSandboxContainerKill(ctx context.Context, idPrefix string
 	var deadContainer string
 	if err = poll(ctx, 60*time.Second, func() (bool, error) {
 		var lookupErr error
-		sbx1, deadContainer, lookupErr = b.activeSandboxContainer(ctx, sess, "")
+		sbx1, deadContainer, lookupErr = b.activeSandboxContainer(ctx, e2bURL, e2bKey, sess, "")
 		if lookupErr != nil {
 			return false, nil
 		}
-		out, execErr := dockerExecShell(ctx, deadContainer, fmt.Sprintf("cat /tmp/v372-kill-%s.log", p.ID))
+		out, execErr := sandboxExecShell(ctx, e2bURL, e2bKey, *sbx1.ProviderSandboxID, deadContainer, fmt.Sprintf("cat /tmp/v372-kill-%s.log", p.ID))
 		return execErr == nil && strings.Contains(out, "started"), nil
 	}); err != nil {
 		return fmt.Errorf("container kill pre-kill check: %w", err)
@@ -679,10 +771,11 @@ func (b *bench) runRealSandboxContainerKill(ctx context.Context, idPrefix string
 	st.mu.Lock()
 	st.killAt = time.Now()
 	st.mu.Unlock()
-	if out, rmErr := exec.CommandContext(ctx, "docker", "rm", "-f", deadContainer).CombinedOutput(); rmErr != nil {
-		return fmt.Errorf("docker rm -f %s: %w: %s", deadContainer, rmErr, strings.TrimSpace(string(out)))
+	killDesc, killErr := killSandboxAbruptly(ctx, e2bURL, e2bKey, deadID, deadContainer)
+	if killErr != nil {
+		return killErr
 	}
-	b.sim.log.add("faults", p.ID, "docker rm -f "+deadContainer)
+	b.sim.log.add("faults", p.ID, killDesc)
 
 	if err = b.pollSessionIdle(ctx, sess.ExternalID, 150*time.Second); err != nil {
 		return fmt.Errorf("container kill turn 1 idle: %w", err)
@@ -697,7 +790,7 @@ func (b *bench) runRealSandboxContainerKill(ctx context.Context, idPrefix string
 	if err = b.verify(ctx, tr, sess, []string{id1, id2}); err != nil {
 		return err
 	}
-	sbx2, newContainer, err := b.activeSandboxContainer(ctx, sess, deadID)
+	sbx2, newContainer, err := b.activeSandboxContainer(ctx, e2bURL, e2bKey, sess, deadID)
 	if err != nil {
 		return fmt.Errorf("container kill reprovision lookup: %w", err)
 	}
@@ -706,13 +799,13 @@ func (b *bench) runRealSandboxContainerKill(ctx context.Context, idPrefix string
 	proof.ContainerKillNewID = newID
 	proof.ContainerKillReprovision = newID != deadID
 
-	out, err := dockerExecShell(ctx, newContainer, fmt.Sprintf("cat /tmp/v372-rec-%s.txt", p.ID))
+	out, err := sandboxExecShell(ctx, e2bURL, e2bKey, newID, newContainer, fmt.Sprintf("cat /tmp/v372-rec-%s.txt", p.ID))
 	if err != nil || !strings.Contains(out, "recovered-"+p.ID) {
 		return fmt.Errorf("container kill recovered file check failed: out=%q err=%v", out, err)
 	}
 	proof.ContainerKillNewContentOK = true
 
-	_, err = b.archiveAndWaitReclaim(ctx, sess, newID)
+	_, err = b.archiveAndWaitReclaim(ctx, e2bURL, e2bKey, sess, newID)
 	return err
 }
 
@@ -753,12 +846,12 @@ func (b *bench) runRealSandbox(ctx context.Context, s *suite) error {
 
 	prefix := p.ID[:min(12, len(p.ID))]
 	start := time.Now()
-	runErr := b.runRealSandboxLifecycle(ctx, prefix, proof, track)
+	runErr := b.runRealSandboxLifecycle(ctx, e2bURL, e2bKey, prefix, proof, track)
 	if runErr == nil {
-		runErr = b.runRealSandboxWorkerCrash(ctx, prefix, proof, track)
+		runErr = b.runRealSandboxWorkerCrash(ctx, e2bURL, e2bKey, prefix, proof, track)
 	}
 	if runErr == nil {
-		runErr = b.runRealSandboxContainerKill(ctx, prefix, proof, track)
+		runErr = b.runRealSandboxContainerKill(ctx, e2bURL, e2bKey, prefix, proof, track)
 	}
 	if runErr == nil {
 		canaryTrial := newTrial(p)
@@ -773,8 +866,12 @@ func (b *bench) runRealSandbox(ctx context.Context, s *suite) error {
 	ids := slices.Clone(created)
 	createdMu.Unlock()
 	for _, sbxID := range ids {
-		if names, err := findDockerContainersBySandbox(ctx, sbxID); err == nil {
+		if names, err := findDockerContainersBySandbox(ctx, sbxID); err == nil && len(names) > 0 {
 			proof.OrphanContainers += len(names)
+			continue
+		}
+		if exists, err := e2bSandboxExists(ctx, e2bURL, e2bKey, sbxID); err == nil && exists {
+			proof.OrphanContainers++
 		}
 	}
 	sampleErr := b.sample(ctx, s, p.ID)

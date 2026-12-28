@@ -246,6 +246,10 @@ func (d *DB) ListHarnessTools(ctx context.Context, ref HarnessTurnRef) ([]Harnes
 	return result, nil
 }
 
+func (d *DB) CountHarnessBatchTools(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int, error) {
+	return NewCloudHarnessMapper(d.mapperDB).CountBatchTools(ctx, ref.normalized(), toolUUID)
+}
+
 func (d *DB) LoadHarnessToolContinuation(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]HarnessTool, int, error) {
 	ref = ref.normalized()
 	mapper := NewCloudHarnessMapper(d.mapperDB)
@@ -318,7 +322,7 @@ func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease Harn
 		if err := clampHarnessSettledEventTimesTx(ctx, executor, session, events); err != nil {
 			return err
 		}
-		batch, err := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
+		batch, err := insertSessionHistoryTx(ctx, executor, &session, events, d.RuntimeUSDPerHour())
 		stored = batch.Events
 		return err
 	})

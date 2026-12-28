@@ -919,7 +919,7 @@ test("large external MCP results persist once in the session sandbox before publ
  f.p.output(text);
  f.b.onTool = async params => {
   expect(params.name).toBe("write");
-  expect(params.arguments.file_path).toMatch(/^\/tmp\/tool-outputs\/mcp_[a-f0-9-]+\.txt$/);
+  expect(params.arguments.file_path).toMatch(/^\/mnt\/user-data\/tool_results\/mcp_[a-f0-9-]+\.txt$/);
   files.set(params.arguments.file_path, params.arguments.content);
   return { content: [{type:"text",text:"File written"}] };
  };

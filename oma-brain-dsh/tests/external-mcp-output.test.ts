@@ -35,7 +35,37 @@ test("Unicode large output saves exact content, preserves error and hides rawOut
 test("failed persistence reports a known failure without full output or a false saved path",async()=>{
  const {files,executor}=storage(true);const text="private-".repeat(15000);
  const result=await persistToolOutput({content:[{type:"text",text}]},executor,new AbortController().signal);
- expect(result.isError).toBe(true);expect(JSON.stringify(result)).not.toContain("/tmp/tool-outputs/");expect(JSON.stringify(result)).not.toContain(text);expect(files.size).toBe(0);
+ expect(result.isError).toBe(true);expect(JSON.stringify(result)).not.toContain("/mnt/user-data/tool_results/");expect(JSON.stringify(result)).not.toContain("/tmp/tool-outputs/");expect(JSON.stringify(result)).not.toContain(text);expect(files.size).toBe(0);
+});
+test("filestore write failure falls back to temporary local path with explicit warning",async()=>{
+ const files=new Map<string,string>();
+ const executor:SandboxExecutor={
+  async provision(){},
+  async call(tool,args){
+   expect(tool.remoteName).toBe("write");
+   if(String(args.file_path).startsWith("/mnt/user-data/tool_results/"))return {isError:true,content:[{type:"text",text:"mount unavailable"}]};
+   files.set(args.file_path,args.content);
+   return {content:[{type:"text",text:"written"}]};
+  },
+ };
+ const text="z".repeat(100001);
+ const result=await persistToolOutput({content:[{type:"text",text}]},executor,new AbortController().signal);
+ expect(result.isError).not.toBe(true);
+ const path=[...files.keys()][0]!;
+ expect(path).toMatch(/^\/tmp\/tool-outputs\/mcp_[a-f0-9-]+\.txt$/);
+ expect(result.content[0].text).toContain("Filestore upload failed");
+ expect(result.content[0].text).toContain("temporary");
+ expect(result.content[0].text).toContain("sandbox is replaced");
+ expect(result.content[0].text).toContain(path);
+});
+test("filestore write succeeds without temporary warning",async()=>{
+ const {files,executor}=storage();
+ const text="a".repeat(100001);
+ const result=await persistToolOutput({content:[{type:"text",text}]},executor,new AbortController().signal);
+ const path=[...files.keys()][0]!;
+ expect(path).toMatch(/^\/mnt\/user-data\/tool_results\/mcp_[a-f0-9-]+\.txt$/);
+ expect(result.content[0].text).toContain(path);
+ expect(result.content[0].text).not.toContain("temporary");
 });
 test("cancelled persistence does not publish a successful file preview",async()=>{
  const {executor}=storage();const abort=new AbortController();abort.abort();

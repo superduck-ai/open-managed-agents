@@ -2,6 +2,7 @@ package cloudharness
 
 type CompactionOutcomeEvent struct {
 	Succeeded   bool
+	Terminal    bool
 	Attempts    int
 	MaxAttempts int
 }
@@ -13,7 +14,7 @@ func reduceCompactionOutcome(state TurnState, event CompactionOutcomeEvent) (Tur
 		return TurnDecision{}, ErrUnexpectedEvent
 	}
 	if !event.Succeeded {
-		if event.Attempts < event.MaxAttempts {
+		if !event.Terminal && event.Attempts < event.MaxAttempts {
 			return TurnDecision{
 				Action:    TurnActionRetryTurn,
 				NextPhase: TurnPhasePending,

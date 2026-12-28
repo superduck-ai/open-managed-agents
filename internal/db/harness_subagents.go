@@ -191,7 +191,7 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 	if err != nil {
 		return nil, err
 	}
-	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
+	batch, err := insertSessionHistoryTx(ctx, executor, &session, events, usdPerHour)
 	return batch.Events, err
 }
 
@@ -298,7 +298,7 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 	return child, nil
 }
 
-func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session *Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	child, err := harnessSubagentThread(ctx, executor, lease.Ref, row)
 	if err != nil || child == nil || !row.validDelegation() {
 		return nil, errors.Join(err, ErrInvalidState)
@@ -334,11 +334,11 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 	if err := NewHarnessTurnMapper(executor).Delete(ctx, lease.Ref); err != nil {
 		return nil, err
 	}
-	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
+	parentRef := harnessTurnRef(*session, *row.ParentTurnUUID)
 	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, nil, parentRef, *row.DelegationToolUUID, report, true, time.Now().UTC(), usdPerHour)
 }
 
-func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, worker *codeSessionInputStateRow, parentRef HarnessTurnRef, delegationToolUUID string, report sessioncontract.SubagentReport, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session *Session, code CodeSession, primary, child SessionThread, worker *codeSessionInputStateRow, parentRef HarnessTurnRef, delegationToolUUID string, report sessioncontract.SubagentReport, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil {
 		return nil, err

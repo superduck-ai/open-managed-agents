@@ -1738,6 +1738,17 @@
           AND anchor.execution_turn_uuid = #{ref.UUID} AND anchor.uuid = #{toolUUID}
         ORDER BY tc.call_index
     </select>
+    <select id="CountBatchTools" result="scalar">
+        SELECT COUNT(*) AS batch_size
+        FROM harness_tool_calls anchor
+        JOIN sessions s ON s.uuid = anchor.session_uuid
+        JOIN harness_tool_calls tc
+          ON tc.session_uuid = anchor.session_uuid AND tc.thread_uuid = anchor.thread_uuid
+         AND tc.execution_turn_uuid = anchor.execution_turn_uuid AND tc.message_id = anchor.message_id
+        WHERE anchor.session_uuid = #{ref.SessionUUID} AND anchor.thread_uuid = #{ref.ThreadUUID}
+          AND anchor.execution_turn_uuid = #{ref.UUID} AND anchor.uuid = #{toolUUID}
+          AND s.organization_uuid = #{ref.OrganizationUUID} AND s.workspace_uuid = #{ref.WorkspaceUUID}
+    </select>
     <select id="CountExecutionTools" result="scalar">
         SELECT COUNT(*) FROM harness_tool_calls tc
         WHERE <include refid="scopedTool"/>

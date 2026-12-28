@@ -17,6 +17,7 @@ func (s evaluationSessionControl) Start(ctx context.Context, input evaluations.S
 	created, err := s.sessions.CreateEvaluationSession(ctx, input.Principal, sessionsapi.EvaluationSessionSpec{
 		AgentExternalID:       input.AgentExternalID,
 		AgentVersion:          input.AgentVersion,
+		CloudHarness:          input.CloudHarness,
 		EnvironmentExternalID: input.EnvironmentExternalID,
 		Resources:             input.Resources,
 		VaultIDs:              input.VaultIDs,

@@ -36,7 +36,7 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 			t.Fatalf("mount %d = %+v", index, mount)
 		}
 		wantCacheMode := "full"
-		if index == 0 {
+		if index == 0 || index == 3 {
 			wantCacheMode = "writes"
 		}
 		if mount.FilesystemID != filesystemID || mount.UID != 999 || mount.GID != 1000 ||
@@ -44,9 +44,9 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 			mount.VFSCacheMode != wantCacheMode || mount.VFSCacheMaxSize != "1G" {
 			t.Fatalf("mount %d has unexpected fixed settings: %+v", index, mount)
 		}
-		wantReadonly := index != 0
+		wantReadonly := index != 0 && index != 3
 		wantToken := readonly
-		if index == 0 {
+		if index == 0 || index == 3 {
 			wantToken = readWrite
 		}
 		if mount.Readonly != wantReadonly || mount.AuthToken != wantToken {

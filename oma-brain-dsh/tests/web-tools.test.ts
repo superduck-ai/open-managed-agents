@@ -245,7 +245,7 @@ test("parallel root and child Fetch persistence uses each caller's Write policy"
   expect(child!.isError).not.toBe(true);
   expect(childPage.storage_error).toContain("only the preview");
   expect(childPage.output_file).toBeUndefined();
-  expect(JSON.parse(root!.content[0].text).output_file).toStartWith("/tmp/tool-outputs/");
+  expect(JSON.parse(root!.content[0].text).output_file).toStartWith("/mnt/user-data/tool_results/");
   expect(writes).toContain("child-denied");
   expect(writes).toContain(null);
  } finally { await sandbox.close(); }

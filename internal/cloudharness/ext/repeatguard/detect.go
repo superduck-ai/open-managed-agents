@@ -173,22 +173,38 @@ func pairBatch(a h.AssistantMessage, results []h.Message, records []observation,
 	return records
 }
 
+func stripWallTimeFooter(text string) string {
+	if !strings.HasSuffix(text, "]") {
+		return text
+	}
+	if idx := strings.LastIndex(text, "\n[wall_time: "); idx >= 0 && !strings.ContainsRune(text[idx+1:], '\n') {
+		return text[:idx]
+	}
+	if strings.HasPrefix(text, "[wall_time: ") && !strings.ContainsRune(text, '\n') {
+		return ""
+	}
+	return text
+}
+
 func (o *observation) eligible() bool {
 	switch o.call.Name {
 	case "", "TaskOutput", "TaskStop", "TodoRead", "list_agents", "wait_agent":
 		return false
 	}
+	text := stripWallTimeFooter(o.result.Text)
 	return len(o.call.Arguments) <= maxArgBytes && len(o.result.Media) == 0 &&
-		o.result.Text != "" && len(o.result.Text) <= maxResultBytes &&
-		!strings.Contains(o.result.Text, pruner.Marker) && !toolpolicy.HasSpillNotice(o.result.Text)
+		text != "" && len(text) <= maxResultBytes &&
+		!strings.Contains(text, pruner.Marker) && !toolpolicy.HasSpillNotice(text)
 }
 
 func (o *observation) matches(p *observation, canonical *jsontext.Value, budget *int) bool {
-	if p.call.Name != o.call.Name || p.result.Failed != o.result.Failed || len(p.result.Media) != 0 || len(p.result.Text) != len(o.result.Text) || len(p.call.Arguments) > maxArgBytes {
+	ownText := stripWallTimeFooter(o.result.Text)
+	peerText := stripWallTimeFooter(p.result.Text)
+	if p.call.Name != o.call.Name || p.result.Failed != o.result.Failed || len(p.result.Media) != 0 || len(peerText) != len(ownText) || len(p.call.Arguments) > maxArgBytes {
 		return false
 	}
-	*budget -= len(p.result.Text) + len(o.call.Arguments) + len(p.call.Arguments)
-	if *budget < 0 || p.result.Text != o.result.Text {
+	*budget -= len(peerText) + len(o.call.Arguments) + len(p.call.Arguments)
+	if *budget < 0 || peerText != ownText {
 		return false
 	}
 	if o.call.Arguments == p.call.Arguments {

@@ -1,0 +1,4 @@
+# Go adaptations
+
+- [AgentEvals](https://github.com/langchain-ai/agentevals/tree/946ad15b9f2ce9bc9843edd2bb773bd07d78ca7e/python/agentevals/trajectory) (LangChain, MIT, [license](licenses/AgentEvals.txt)). Adapted match, strict, subset, superset, unordered and utils to Go in match.go. Strict compares the ordered OMA call projection. Matching uses distinct occurrences and augmenting paths, with actual arguments always on the left. Missing selected keys fail.
+- [Harbor](https://github.com/harbor-framework/harbor/tree/40e942491c849dadf9316b6e8ea66e7735ab33ad) (Harbor contributors, Apache-2.0, [license](licenses/Harbor.txt)). Adapted src/harbor/verifier/verifier.py reward readers and packages/rewardkit/src/rewardkit/criteria trajectory_tool_used, trajectory_tool_not_used and file_matches to Go. OMA checks exact file bytes, including whitespace, and does not run uploaded scripts.

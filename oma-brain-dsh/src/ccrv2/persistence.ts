@@ -55,6 +55,7 @@ export class CcrReplication extends Service {
   static inject = ["sessionPersistence", "sessions"];
   private readonly parents = new Map<SessionId, SessionId>();
   private readonly localSubagentIndex = new Map<SessionId, Set<SessionId>>();
+  private readonly evictedOrphans = new Set<SessionId>();
   private localSubagentScan?: Promise<void>;
   private readonly records = new Map<SessionId, Stored | undefined>();
   private readonly jobs = new Map<SessionId, Replication>();
@@ -80,9 +81,6 @@ export class CcrReplication extends Service {
       return undefined;
     });
     ctx.on("session/created", session => {
-      if (session.header.origin === "subagent" && session.header.parentSession && this.parents.has(session.id)) {
-        this.recordLocalSubagent(session.header.parentSession, session.id);
-      }
       if (this.stopped || this.forgotten.has(session.id)) return;
       const previous = this.jobs.get(session.id);
       if (previous?.paused || previous?.terminal || previous?.live === session) return;
@@ -142,6 +140,7 @@ export class CcrReplication extends Service {
   }
 
   private recordLocalSubagent(parent: SessionId, child: SessionId): void {
+    if (this.evictedOrphans.has(child)) return;
     let children = this.localSubagentIndex.get(parent);
     if (!children) {
       children = new Set<SessionId>();
@@ -291,6 +290,22 @@ export class CcrReplication extends Service {
       this.forgetOne(child);
       this.parents.delete(child);
     }
+  }
+
+  evictOrphanSubagent(value: string): void {
+    const id = SessionId(value);
+    const parent = this.parents.get(id);
+    this.evictedOrphans.add(id);
+    this.forget(id);
+    if (parent) {
+      const children = this.localSubagentIndex.get(parent);
+      children?.delete(id);
+      if (children?.size === 0) this.localSubagentIndex.delete(parent);
+    }
+  }
+
+  isEvictedOrphan(value: string): boolean {
+    return this.evictedOrphans.has(SessionId(value));
   }
 
   private forgetOne(id: SessionId): void {

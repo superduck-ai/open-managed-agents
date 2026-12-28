@@ -8,11 +8,7 @@ import {
   resolveConsoleOrganizationUuid,
   searchConsoleResourcePage,
 } from '../../../shared/api/console-selector-search';
-import {
-  type AsyncResourcePage,
-  RESOURCE_ID_PATTERNS,
-  useAsyncResourcePicker,
-} from '../../../shared/hooks/use-async-resource-picker';
+import { type AsyncResourcePage, useAsyncResourcePicker } from '../../../shared/hooks/use-async-resource-picker';
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { cn } from '../../../shared/lib/utils';
 import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
@@ -178,7 +174,6 @@ function InteractiveVaultSelectField({
     listPage,
     searchPage: searchPage ?? defaultSearchPage,
     retrieveById: fallbackOptions ? undefined : retrieveById,
-    exactIdPattern: RESOURCE_ID_PATTERNS.vault,
     getId: getVaultId,
     getLabel: getVaultLabel,
     isArchived: isVaultArchived,

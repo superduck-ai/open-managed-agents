@@ -31,6 +31,8 @@ const (
 	selectorTestWsBUUID    = "30000000-0000-4000-8000-000000000002"
 	selectorTestWsBExtID   = "wrkspc_01selector0000000002"
 	selectorTestSessionKey = "selector-route-test-session"
+	selectorTestAPIKeyUUID = "70000000-0000-4000-8000-000000000001"
+	selectorTestAPIKeyExt  = "apikey_01selector0000000001"
 )
 
 type capturedSQLQuery struct {
@@ -71,6 +73,11 @@ func (s *selectorRouteStub) QueryContext(_ context.Context, query string, args [
 	now := time.Date(2026, time.August, 5, 12, 0, 0, 0, time.UTC)
 	upper := strings.ToUpper(query)
 	switch {
+	case strings.Contains(upper, "FROM API_KEYS"):
+		return &stubDriverRows{
+			cols: []string{"uuid", "external_id", "organization_uuid", "workspace_uuid", "workspace_external_id", "runtime_user_uuid"},
+			rows: [][]driver.Value{{selectorTestAPIKeyUUID, selectorTestAPIKeyExt, selectorTestOrgUUID, selectorTestWsAUUID, selectorTestWsAExtID, selectorTestUserUUID}},
+		}, nil
 	case strings.Contains(upper, "FROM USERS"):
 		return &stubDriverRows{
 			cols: []string{"uuid", "external_id", "organization_uuid", "email", "name", "role", "added_at"},
@@ -209,7 +216,7 @@ func newSelectorRouteTestServer(t *testing.T, stub *selectorRouteStub) *Server {
 		t.Fatalf("create filestore credentials: %v", err)
 	}
 	return NewServer(ServerDeps{
-		DB:                     db.NewFromSQLDB(sqlDB),
+		DB:                     db.NewForTestWithSQLDB(sqlDB),
 		PlatformStore:          store,
 		CodeSessionCredentials: credentials,
 		FilestoreCredentials:   filestoreCredentials,
@@ -330,29 +337,48 @@ func TestPublicV1ListRoutesIgnoreUnknownSearchParam(t *testing.T) {
 		{path: "/v1/files?beta=true&search=Shared&limit=5", betaHeader: "files-api-2025-04-14"},
 		{path: "/v1/skills?beta=true&search=Shared&limit=5", betaHeader: "skills-2025-10-02"},
 	}
+	authModes := []struct {
+		name  string
+		apply func(*http.Request)
+	}{
+		{
+			name: "session",
+			apply: func(req *http.Request) {
+				req.AddCookie(&http.Cookie{Name: "sessionKey", Value: selectorTestSessionKey})
+			},
+		},
+		{
+			name: "api_key",
+			apply: func(req *http.Request) {
+				req.Header.Set("x-api-key", "sk-ant-selector-route-test")
+			},
+		},
+	}
 	for _, route := range routes {
-		t.Run(route.path, func(t *testing.T) {
-			stub.reset()
-			req := httptest.NewRequest(http.MethodGet, route.path, nil)
-			req.AddCookie(&http.Cookie{Name: "sessionKey", Value: selectorTestSessionKey})
-			if route.betaHeader != "" {
-				req.Header.Set("anthropic-beta", route.betaHeader)
-			}
-			recorder := httptest.NewRecorder()
-			server.ServeHTTP(recorder, req)
-			if recorder.Code != http.StatusOK {
-				t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
-			}
-			for _, q := range stub.snapshot() {
-				if strings.Contains(strings.ToUpper(q.SQL), "ILIKE") {
-					t.Fatalf("public route %s executed ILIKE query: %s", route.path, q.SQL)
+		for _, mode := range authModes {
+			t.Run(mode.name+" "+route.path, func(t *testing.T) {
+				stub.reset()
+				req := httptest.NewRequest(http.MethodGet, route.path, nil)
+				mode.apply(req)
+				if route.betaHeader != "" {
+					req.Header.Set("anthropic-beta", route.betaHeader)
 				}
-				for _, arg := range q.Args {
-					if value, ok := arg.Value.(string); ok && strings.Contains(value, "Shared") {
-						t.Fatalf("public route %s bound search arg %q", route.path, value)
+				recorder := httptest.NewRecorder()
+				server.ServeHTTP(recorder, req)
+				if recorder.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+				}
+				for _, q := range stub.snapshot() {
+					if strings.Contains(strings.ToUpper(q.SQL), "ILIKE") {
+						t.Fatalf("public route %s executed ILIKE query: %s", route.path, q.SQL)
+					}
+					for _, arg := range q.Args {
+						if value, ok := arg.Value.(string); ok && strings.Contains(value, "Shared") {
+							t.Fatalf("public route %s bound search arg %q", route.path, value)
+						}
 					}
 				}
-			}
-		})
+			})
+		}
 	}
 }

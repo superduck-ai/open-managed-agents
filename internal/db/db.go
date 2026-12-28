@@ -57,7 +57,7 @@ type DB struct {
 	runtimeUSDPerHour *big.Rat
 }
 
-func NewFromSQLDB(database *sql.DB) *DB {
+func NewForTestWithSQLDB(database *sql.DB) *DB {
 	return &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
 }
 

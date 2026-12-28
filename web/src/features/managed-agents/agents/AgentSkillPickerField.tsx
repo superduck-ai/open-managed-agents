@@ -1,7 +1,6 @@
-import { useQuery } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronsUpDown, ExternalLink, Plus, X } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
-import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
   consolePickerScopeKey,
   resolveConsoleOrganizationUuid,
@@ -18,56 +17,44 @@ import { useWorkspace } from '../../../shared/workspaces/context';
 import { retrieveAgentSkill } from '../api';
 import type { CreateAgentInput } from '../types';
 import { toRecord } from '../utils';
-import { mapAgentSkillOptions, type RawSkillItem, toAgentSkillOption } from './create-dialog-api';
+import {
+  listAgentSkillsPage,
+  mapAgentSkillOptions,
+  type RawSkillItem,
+  toAgentSkillOption,
+  walkAgentSkillsCatalog,
+} from './create-dialog-api';
 import { type AgentSkillOption, MAX_AGENT_SKILLS, selectedSkillReferences, toggleSkill } from './create-dialog-model';
 
 const SKILL_PICKER_PAGE_LIMIT = 20;
 const BULK_SKILL_HYDRATION_THRESHOLD = 8;
 const BULK_SKILL_HYDRATION_PAGE_LIMIT = 100;
 
-type RawSkillsPage = {
-  data?: RawSkillItem[];
-  next_page?: string | null;
-};
-
-async function listSkillsPickerPage(
-  workspaceId: string,
-  page: string | null,
-): Promise<AsyncResourcePage<AgentSkillOption>> {
-  const response = (await anthropicBetaApi.skills.list(
-    { limit: SKILL_PICKER_PAGE_LIMIT, ...(page ? { page } : {}) },
-    workspaceId,
-  )) as RawSkillsPage;
-  return {
-    data: mapAgentSkillOptions(response.data),
-    next_page: response.next_page ?? null,
-  };
-}
-
 async function hydrateSkillCatalogSelection(
+  queryClient: QueryClient,
+  scopeKey: string,
   workspaceId: string,
   targetIds: readonly string[],
 ): Promise<ReadonlyMap<string, AgentSkillOption>> {
   const remaining = new Set(targetIds);
   const resolved = new Map<string, AgentSkillOption>();
-  let page: string | undefined;
-  const seenPages = new Set<string>();
-  while (remaining.size > 0) {
-    const response = (await anthropicBetaApi.skills.list(
-      { limit: BULK_SKILL_HYDRATION_PAGE_LIMIT, ...(page ? { page } : {}) },
-      workspaceId,
-    )) as RawSkillsPage;
-    for (const option of mapAgentSkillOptions(response.data)) {
-      resolved.set(option.id, option);
-      remaining.delete(option.id);
-    }
-    const nextPage = response.next_page || undefined;
-    if (!nextPage || seenPages.has(nextPage)) {
-      break;
-    }
-    seenPages.add(nextPage);
-    page = nextPage;
-  }
+  await walkAgentSkillsCatalog(workspaceId, {
+    fetchPage: (cursor) =>
+      queryClient.fetchQuery({
+        queryKey: ['skill-picker', 'catalog-page', scopeKey, cursor ?? ''],
+        queryFn: () => listAgentSkillsPage(workspaceId, cursor, BULK_SKILL_HYDRATION_PAGE_LIMIT),
+        staleTime: 60_000,
+      }),
+    onPage: (items) => {
+      for (const option of items) {
+        if (remaining.delete(option.id)) {
+          resolved.set(option.id, option);
+          queryClient.setQueryData(['skill-picker', 'selected', scopeKey, option.id], option);
+        }
+      }
+      return remaining.size === 0;
+    },
+  });
   return resolved;
 }
 
@@ -93,6 +80,7 @@ export function AgentSkillPickerField({
   onCreateSkill: () => void;
 }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
   const { orgUuid: workspaceOrgUuid } = useWorkspace();
   const orgUuid = resolveConsoleOrganizationUuid(explicitOrgUuid, workspaceOrgUuid);
   const [open, setOpen] = useState(false);
@@ -101,21 +89,24 @@ export function AgentSkillPickerField({
   const selectedSkills = selectedSkillReferences(draft);
   const selectedIds = useMemo(() => selectedSkills.map((reference) => reference.skill_id), [selectedSkills]);
   const useBulkHydration = selectedIds.length > BULK_SKILL_HYDRATION_THRESHOLD;
+  const bulkKey = useMemo(() => [...selectedIds].sort().join(','), [selectedIds]);
   const bulkHydrationQuery = useQuery({
-    queryKey: ['skill-picker', 'bulk-selected', scopeKey],
-    queryFn: () => hydrateSkillCatalogSelection(workspaceId, selectedIds),
+    queryKey: ['skill-picker', 'bulk-selected', scopeKey, bulkKey],
+    queryFn: () => hydrateSkillCatalogSelection(queryClient, scopeKey, workspaceId, selectedIds),
     enabled: Boolean(workspaceId) && useBulkHydration,
     staleTime: 60_000,
     retry: false,
   });
-  const bulkHydratedMap = bulkHydrationQuery.data;
+  const activeBulkMap = useBulkHydration ? bulkHydrationQuery.data : undefined;
   const unresolvedSelectedIds = useMemo(() => {
-    if (!useBulkHydration) return selectedIds;
-    if (!bulkHydratedMap) return [] as string[];
-    return selectedIds.filter((id) => !bulkHydratedMap.has(id));
-  }, [useBulkHydration, selectedIds, bulkHydratedMap]);
+    if (!activeBulkMap) return selectedIds;
+    return selectedIds.filter((id) => !activeBulkMap.has(id));
+  }, [activeBulkMap, selectedIds]);
 
-  const listPage = useCallback((page: string | null) => listSkillsPickerPage(workspaceId, page), [workspaceId]);
+  const listPage = useCallback(
+    (page: string | null) => listAgentSkillsPage(workspaceId, page, SKILL_PICKER_PAGE_LIMIT),
+    [workspaceId],
+  );
   const searchPage = useMemo(() => {
     if (!orgUuid) return undefined;
     return async (query: string, page: string | null): Promise<AsyncResourcePage<AgentSkillOption>> => {
@@ -137,7 +128,7 @@ export function AgentSkillPickerField({
     queryKeyPrefix: ['skill-picker'],
     enabled: open,
     selectedIds: unresolvedSelectedIds,
-    hydrateSelected: !useBulkHydration || bulkHydrationQuery.isFetched,
+    hydrateSelected: !useBulkHydration || !bulkHydrationQuery.isPending,
     listPage,
     searchPage,
     retrieveById,
@@ -150,7 +141,7 @@ export function AgentSkillPickerField({
   const handleToggle = (skillId: string) => {
     const skill =
       picker.items.find((candidate) => candidate.id === skillId) ??
-      bulkHydratedMap?.get(skillId) ??
+      activeBulkMap?.get(skillId) ??
       picker.resolvedSelectedMap.get(skillId);
     if (skill) {
       onChange(toggleSkill(draft, skill));
@@ -167,7 +158,7 @@ export function AgentSkillPickerField({
         <div className="mb-2 flex flex-wrap gap-2">
           {selectedSkills.map((reference) => {
             const resolved =
-              bulkHydratedMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id);
+              activeBulkMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id);
             const label = resolved?.displayTitle
               ? resolved.displayTitle
               : picker.unavailableSelectedIds.has(reference.skill_id)

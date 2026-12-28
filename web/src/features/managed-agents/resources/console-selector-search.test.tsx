@@ -12,7 +12,7 @@ import { SessionFileResourcesField } from '../sessions/SessionFileResourcesField
 import { MemoryStoreSelectField } from './async-pickers';
 import { ManagedVaultSelectField } from './vault-select-field';
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 const clients: QueryClient[] = [];
 
@@ -723,4 +723,313 @@ test('MemoryStoreSelectField displays empty state when excludeIds filters out th
     target: { value: 'Excluded Only' },
   });
   expect(await screen.findByText('No memory stores found')).toBeTruthy();
+});
+
+test('AgentSkillPickerField preserves page-1 names and falls back to per-ID hydration when bulk page 2 fails, and keeps 8 cached names on 8->9 transition', async () => {
+  const detailCalls: string[] = [];
+  const firstEight = Array.from({ length: 8 }, (_, idx) => `skill_bulkerr${String(idx + 1).padStart(16, '0')}`);
+  const ninthId = 'skill_bulkerr0000000000000009';
+  let releaseBulkPage1: ((res: Response) => void) | null = null;
+  let holdBulkPage1 = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/skills') {
+      if (url.searchParams.get('page') === 'cursor_page_2') {
+        return Response.json({ error: { type: 'api_error', message: 'page 2 down' } }, { status: 500 });
+      }
+      const response = Response.json({
+        data: firstEight.map((id, idx) => ({
+          id,
+          display_title: `Skill ${idx + 1}`,
+          latest_version: '1',
+          source: 'custom',
+        })),
+        next_page: 'cursor_page_2',
+      });
+      if (holdBulkPage1) {
+        return await new Promise<Response>((resolve) => {
+          releaseBulkPage1 = resolve;
+        });
+      }
+      return response;
+    }
+    if (url.pathname.startsWith('/v1/skills/')) {
+      const id = url.pathname.slice('/v1/skills/'.length);
+      detailCalls.push(id);
+      const index = id === ninthId ? 9 : firstEight.indexOf(id) + 1;
+      return Response.json({
+        id,
+        display_title: `Skill ${index}`,
+        latest_version: '1',
+        source: 'custom',
+      });
+    }
+    return Response.json({ data: [], next_page: null });
+  }) as typeof fetch;
+
+  let setSelectedIdsExternal: ((ids: string[]) => void) | null = null;
+
+  function Harness() {
+    const [ids, setIds] = useState(firstEight);
+    setSelectedIdsExternal = setIds;
+    const draft = {
+      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
+      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
+    };
+    return (
+      <AgentSkillPickerField
+        orgUuid="org_test"
+        workspaceId="ws_test"
+        draft={draft}
+        onChange={() => undefined}
+        onCreateSkill={() => undefined}
+      />
+    );
+  }
+
+  render(
+    <QueryClientProvider client={createClient()}>
+      <I18nProvider initialLocale="en">
+        <Harness />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText('Skill 8')).toBeTruthy();
+  expect(detailCalls).toHaveLength(8);
+  detailCalls.length = 0;
+
+  holdBulkPage1 = true;
+  act(() => setSelectedIdsExternal?.([...firstEight, ninthId]));
+  await waitFor(() => expect(releaseBulkPage1).not.toBeNull());
+  expect(screen.getByText('Skill 1')).toBeTruthy();
+  expect(screen.getByText('Skill 8')).toBeTruthy();
+  expect(detailCalls).toHaveLength(0);
+
+  releaseBulkPage1?.(
+    Response.json({
+      data: firstEight.map((id, idx) => ({
+        id,
+        display_title: `Skill ${idx + 1}`,
+        latest_version: '1',
+        source: 'custom',
+      })),
+      next_page: 'cursor_page_2',
+    }),
+  );
+
+  expect(await screen.findByText('Skill 9')).toBeTruthy();
+  expect(screen.getByText('Skill 1')).toBeTruthy();
+  expect(detailCalls).toEqual([ninthId]);
+});
+
+test('AgentSkillPickerField ignores disabled bulk cache and shows Unavailable on fresh 404 when dropping from 9 to 1 skill', async () => {
+  const client = createClient();
+  const nineIds = Array.from({ length: 9 }, (_, idx) => `skill_drop404${String(idx + 1).padStart(16, '0')}`);
+  const survivingId = nineIds[0]!;
+  let deleted = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/skills') {
+      return Response.json({
+        data: nineIds.map((id, idx) => ({
+          id,
+          display_title: `Bulk Nine ${idx + 1}`,
+          latest_version: '1',
+          source: 'custom',
+        })),
+        next_page: null,
+      });
+    }
+    if (url.pathname === `/v1/skills/${survivingId}`) {
+      if (deleted) {
+        return Response.json({ error: { type: 'not_found_error', message: 'gone' } }, { status: 404 });
+      }
+      return Response.json({ id: survivingId, display_title: 'Bulk Nine 1', latest_version: '1', source: 'custom' });
+    }
+    return Response.json({ data: [], next_page: null });
+  }) as typeof fetch;
+
+  let setIdsExternal: ((ids: string[]) => void) | null = null;
+
+  function Harness() {
+    const [ids, setIds] = useState(nineIds);
+    setIdsExternal = setIds;
+    const draft = {
+      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
+      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
+    };
+    return (
+      <AgentSkillPickerField
+        orgUuid="org_test"
+        workspaceId="ws_test"
+        draft={draft}
+        onChange={() => undefined}
+        onCreateSkill={() => undefined}
+      />
+    );
+  }
+
+  render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <Harness />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText('Bulk Nine 9')).toBeTruthy();
+
+  deleted = true;
+  act(() => setIdsExternal?.([survivingId]));
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['skill-picker', 'selected'] });
+  });
+
+  expect(await screen.findByText(`${survivingId} (Unavailable)`)).toBeTruthy();
+  expect(screen.queryByText('Bulk Nine 1')).toBeNull();
+});
+
+test('AgentSkillPickerField reuses cached catalog pages across consecutive drafts without firing per-ID detail storm', async () => {
+  const client = createClient();
+  const listCursors: Array<string | null> = [];
+  const detailCalls: string[] = [];
+
+  const pageItems = (pageIndex: number) =>
+    Array.from({ length: 100 }, (_, offset) => {
+      const globalNum = pageIndex * 100 + offset + 1;
+      return {
+        id: `skill_cat${String(globalNum).padStart(20, '0')}`,
+        display_title: `Catalog Skill ${globalNum}`,
+        latest_version: '1',
+        source: 'custom',
+      };
+    });
+
+  const draftAIds = pageItems(0)
+    .slice(0, 9)
+    .map((item) => item.id);
+  const draftBIds = [1, 2, 3, 4, 5].flatMap((pageIndex) => pageItems(pageIndex).map((item) => item.id));
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/skills') {
+      const cursor = url.searchParams.get('page');
+      listCursors.push(cursor);
+      const pageIndex = cursor ? Number(cursor.replace('p', '')) : 0;
+      return Response.json({
+        data: pageItems(pageIndex),
+        next_page: pageIndex < 5 ? `p${pageIndex + 1}` : null,
+      });
+    }
+    if (url.pathname.startsWith('/v1/skills/')) {
+      detailCalls.push(url.pathname);
+    }
+    return Response.json({ error: { type: 'not_found_error', message: 'unexpected' } }, { status: 404 });
+  }) as typeof fetch;
+
+  let setDraftIds: ((ids: string[]) => void) | null = null;
+
+  function Harness() {
+    const [ids, setIds] = useState(draftAIds);
+    setDraftIds = setIds;
+    const draft = {
+      ...createDialogAgentConfig(blankAgentTemplate, 'en'),
+      skills: ids.map((skillId) => ({ type: 'custom', skill_id: skillId })),
+    };
+    return (
+      <AgentSkillPickerField
+        orgUuid="org_test"
+        workspaceId="ws_test"
+        draft={draft}
+        onChange={() => undefined}
+        onCreateSkill={() => undefined}
+      />
+    );
+  }
+
+  render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <Harness />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  expect(await screen.findByText('Catalog Skill 9')).toBeTruthy();
+  expect(listCursors).toEqual([null]);
+  expect(detailCalls).toEqual([]);
+
+  listCursors.length = 0;
+  act(() => setDraftIds?.(draftBIds));
+
+  expect(await screen.findByText('Catalog Skill 101')).toBeTruthy();
+  expect(await screen.findByText('Catalog Skill 600')).toBeTruthy();
+  expect(listCursors).toEqual(['p1', 'p2', 'p3', 'p4', 'p5']);
+  expect(detailCalls).toEqual([]);
+});
+
+test('Vault and Memory Store pickers route 23-char partial IDs to console search instead of exact 404 lookup', async () => {
+  const fullVaultId = 'vlt_012345678901234567890123';
+  const partialVaultId = 'vlt_01234567890123456789012';
+  const fullStoreId = 'memstore_012345678901234567890123';
+  const partialStoreId = 'memstore_01234567890123456789012';
+  const requests: URL[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    requests.push(url);
+    if (url.pathname === '/api/console/organizations/org_test/workspaces/ws_test/vaults') {
+      const q = url.searchParams.get('search') ?? '';
+      return Response.json({
+        data: fullVaultId.includes(q)
+          ? [{ id: fullVaultId, type: 'vault', display_name: 'Matched Vault 23', archived_at: null }]
+          : [],
+        next_page: null,
+      });
+    }
+    if (url.pathname === '/api/console/organizations/org_test/workspaces/ws_test/memory_stores') {
+      const q = url.searchParams.get('search') ?? '';
+      return Response.json({
+        data: fullStoreId.includes(q) ? [{ id: fullStoreId, name: 'Matched Store 23', archived_at: null }] : [],
+        next_page: null,
+      });
+    }
+    if (url.pathname === '/v1/vaults' || url.pathname === '/v1/memory_stores') {
+      return Response.json({ data: [], next_page: null });
+    }
+    return Response.json({ error: { type: 'not_found_error', message: 'not found' } }, { status: 404 });
+  }) as typeof fetch;
+
+  render(
+    <QueryClientProvider client={createClient()}>
+      <I18nProvider initialLocale="en">
+        <ManagedVaultSelectField
+          label="Credential vaults"
+          workspaceId="ws_test"
+          selectedIds={[]}
+          onChange={() => undefined}
+        />
+        <MemoryStoreSelectField workspaceId="ws_test" value="" label="Memory store" onChange={() => undefined} />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Credential vaults' }));
+  fireEvent.change(await screen.findByRole('combobox', { name: 'Search vaults by name or exact ID' }), {
+    target: { value: partialVaultId },
+  });
+  expect(await screen.findByRole('option', { name: 'Matched Vault 23' })).toBeTruthy();
+  expect(
+    requests.some((u) => u.pathname === `/v1/vaults/${partialVaultId}` || u.pathname === `/v1/vaults/${fullVaultId}`),
+  ).toBe(false);
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Memory store' }));
+  fireEvent.change(await screen.findByRole('combobox', { name: 'Search options...' }), {
+    target: { value: partialStoreId },
+  });
+  expect(await screen.findByRole('option', { name: 'Matched Store 23' })).toBeTruthy();
+  expect(requests.some((u) => u.pathname.startsWith('/v1/memory_stores/'))).toBe(false);
 });

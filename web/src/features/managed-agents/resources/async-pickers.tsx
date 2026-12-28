@@ -233,7 +233,6 @@ export function MemoryStoreSelectField({
     listPage,
     searchPage: searchPage ?? defaultSearchPage,
     retrieveById,
-    exactIdPattern: RESOURCE_ID_PATTERNS.memoryStore,
     getId: getMemoryStoreId,
     getLabel: getMemoryStoreLabel,
     isArchived: isMemoryStoreArchived,

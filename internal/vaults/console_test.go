@@ -2,11 +2,8 @@ package vaults
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,7 +12,6 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
-	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -150,58 +146,3 @@ func TestConsoleListVaultsSearchPaginationAndRunes(t *testing.T) {
 		t.Fatalf("256-rune search mismatch: len=%d", len(runeStore.gotParams.Search))
 	}
 }
-
-func TestPublicListVaultsRouteIgnoresSearchQueryParam(t *testing.T) {
-	var capturedSQL string
-	var capturedArgs []driver.NamedValue
-	sqlDB := sql.OpenDB(&vaultQueryCaptureConnector{
-		onQuery: func(query string, args []driver.NamedValue) {
-			capturedSQL = query
-			capturedArgs = append([]driver.NamedValue(nil), args...)
-		},
-	})
-	t.Cleanup(func() { _ = sqlDB.Close() })
-
-	handler := NewHandler(config.Config{}, db.NewFromSQLDB(sqlDB), nil, nil, nil)
-	principal := auth.Principal{
-		CredentialType: auth.CredentialTypeAPIKey,
-		WorkspaceUUID:  "11111111-1111-4111-8111-111111111111",
-	}
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, consoleVaultRequest("/?search=ignored&limit=5", &principal))
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
-	}
-	if strings.Contains(strings.ToUpper(capturedSQL), "ILIKE") {
-		t.Fatalf("public /v1/vaults SQL unexpectedly filtered by search: %s", capturedSQL)
-	}
-	for _, arg := range capturedArgs {
-		if value, ok := arg.Value.(string); ok && strings.Contains(value, "ignored") {
-			t.Fatalf("public /v1/vaults bound search argument %q", value)
-		}
-	}
-}
-
-type vaultQueryCaptureConnector struct {
-	onQuery func(string, []driver.NamedValue)
-}
-
-func (c *vaultQueryCaptureConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
-func (c *vaultQueryCaptureConnector) Driver() driver.Driver                        { return nil }
-func (c *vaultQueryCaptureConnector) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("unused")
-}
-func (c *vaultQueryCaptureConnector) Close() error              { return nil }
-func (c *vaultQueryCaptureConnector) Begin() (driver.Tx, error) { return nil, errors.New("unused") }
-func (c *vaultQueryCaptureConnector) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	c.onQuery(query, args)
-	return emptyVaultRows{}, nil
-}
-
-type emptyVaultRows struct{}
-
-func (emptyVaultRows) Columns() []string {
-	return []string{"uuid", "external_id", "organization_uuid", "workspace_uuid", "created_by_api_key_uuid", "display_name", "metadata", "created_at", "updated_at", "archived_at", "deleted_at"}
-}
-func (emptyVaultRows) Close() error              { return nil }
-func (emptyVaultRows) Next([]driver.Value) error { return io.EOF }

@@ -16,7 +16,7 @@ export type RawSkillItem = {
   source?: string;
 };
 
-type SkillsResponse = {
+export type RawSkillsPage = {
   data?: RawSkillItem[];
   next_page?: string | null;
 };
@@ -57,17 +57,39 @@ export async function listCreateAgentModels(workspaceId: string): Promise<AgentM
   });
 }
 
-export async function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+export async function listAgentSkillsPage(
+  workspaceId: string,
+  page: string | null,
+  limit = 100,
+): Promise<{ data: AgentSkillOption[]; next_page: string | null }> {
+  const response = (await anthropicBetaApi.skills.list(
+    { limit, ...(page ? { page } : {}) },
+    workspaceId,
+  )) as RawSkillsPage;
+  return {
+    data: mapAgentSkillOptions(response.data),
+    next_page: response.next_page ?? null,
+  };
+}
+
+export async function walkAgentSkillsCatalog(
+  workspaceId: string,
+  options?: {
+    fetchPage?: (page: string | null) => Promise<{ data: AgentSkillOption[]; next_page: string | null }>;
+    onPage?: (items: AgentSkillOption[]) => boolean | void;
+  },
+): Promise<AgentSkillOption[]> {
   const rows: AgentSkillOption[] = [];
-  let page: string | undefined;
+  const fetchPage = options?.fetchPage ?? ((cursor: string | null) => listAgentSkillsPage(workspaceId, cursor, 100));
+  let page: string | null = null;
   const seenPages = new Set<string>();
   while (true) {
-    const response = (await anthropicBetaApi.skills.list(
-      { limit: 100, ...(page ? { page } : {}) },
-      workspaceId,
-    )) as SkillsResponse;
-    rows.push(...mapAgentSkillOptions(response.data));
-    const nextPage = response.next_page || undefined;
+    const response = await fetchPage(page);
+    rows.push(...response.data);
+    if (options?.onPage?.(response.data)) {
+      break;
+    }
+    const nextPage = response.next_page || null;
     if (!nextPage) {
       break;
     }
@@ -78,6 +100,10 @@ export async function listCreateAgentSkills(workspaceId: string): Promise<AgentS
     page = nextPage;
   }
   return rows;
+}
+
+export function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+  return walkAgentSkillsCatalog(workspaceId);
 }
 
 export async function searchCreateAgentSubagents(workspaceId: string, query: string): Promise<AgentApiResponse[]> {

@@ -210,11 +210,13 @@ function useSelectedResourceMap<TItem>({
     const unavailableSelectedIds = new Set<string>();
     for (let index = 0; index < missingSelectedIds.length; index += 1) {
       const query = selectedQueries[index];
+      if (query?.isError && isNotFoundError(query.error)) {
+        unavailableSelectedIds.add(missingSelectedIds[index]!);
+        continue;
+      }
       const data = query?.data;
       if (data) {
         resolvedSelectedMap.set(getId(data), data);
-      } else if (query?.isError && isNotFoundError(query.error)) {
-        unavailableSelectedIds.add(missingSelectedIds[index]!);
       }
     }
     return { resolvedSelectedMap, unavailableSelectedIds };

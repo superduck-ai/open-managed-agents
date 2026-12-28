@@ -401,3 +401,47 @@ test('bounds concurrent selected-ID detail hydration requests to 4 in flight', a
   expect(peak).toBeGreaterThan(0);
   expect(peak).toBeLessThanOrEqual(4);
 });
+
+test('marks selected item unavailable when a stale cached item refetches with 404', async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+  let deleted = false;
+  const targetId = 'skill_01stale0000000000000001';
+
+  try {
+    const { result } = renderHook(
+      () =>
+        useAsyncResourcePicker<MockItem>({
+          scopeKey: 'ws_stale_404',
+          queryKeyPrefix: ['test-stale-404'],
+          enabled: false,
+          selectedIds: [targetId],
+          listPage: async () => ({ data: [], next_page: null }),
+          retrieveById: async (id) => {
+            if (deleted) {
+              throw Object.assign(new Error('not found'), { status: 404 });
+            }
+            return { id, name: 'Cached Skill Name' };
+          },
+          getId: (item) => item.id,
+          getLabel: (item) => item.name,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.resolvedSelectedMap.get(targetId)?.name).toBe('Cached Skill Name'));
+    expect(result.current.unavailableSelectedIds.has(targetId)).toBe(false);
+
+    deleted = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['test-stale-404', 'selected'] });
+    });
+
+    await waitFor(() => expect(result.current.unavailableSelectedIds.has(targetId)).toBe(true));
+    expect(result.current.resolvedSelectedMap.has(targetId)).toBe(false);
+  } finally {
+    queryClient.clear();
+  }
+});

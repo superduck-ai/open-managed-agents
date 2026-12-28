@@ -3,6 +3,8 @@ package feishu
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -11,6 +13,18 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 )
+
+const (
+	feishuCompactToolLimit = 20
+	feishuTruncatedNotice  = "\n\n…（内容过长已截断，完整内容请在 OMA 会话中查看）"
+)
+
+type renderedCard struct {
+	json            string
+	layoutKey       string
+	streamElementID string
+	streamText      string
+}
 
 func Render(r contracts.Reply) string {
 	content, _ := RenderWithMeta(r)
@@ -89,13 +103,41 @@ func renderNativeCard(r contracts.Reply, card *cardDocument, index int, abnormal
 }
 
 func RenderFallback(r contracts.Reply) string {
+	return buildCard(r, false).json
+}
+
+func buildCard(r contracts.Reply, streaming bool) renderedCard {
+	card := renderCardWithLimits(r, streaming, 0, 0)
+	if len(card.json) <= maxCardBytes || len(r.Blocks) <= 1 {
+		return card
+	}
+	card = renderCardWithLimits(r, streaming, feishuCompactToolLimit, 0)
+	if len(card.json) <= maxCardBytes {
+		return card
+	}
+	for _, limit := range []int{6000, 3000, 1500, 600} {
+		card = renderCardWithLimits(r, streaming, 5, limit)
+		if len(card.json) <= maxCardBytes {
+			return card
+		}
+	}
+	return renderCardWithLimits(r, streaming, 1, 200)
+}
+
+func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRunes int) renderedCard {
 	elements := make([]map[string]any, 0, len(r.Blocks)+2)
+	textBlocks := make([]int, 0, len(r.Blocks))
 	for i := 0; i < len(r.Blocks); {
 		block := r.Blocks[i]
 		if block.Tool == nil {
 			text := block.Text
 			if text != "" {
-				elements = append(elements, map[string]any{"tag": "markdown", "content": text})
+				textBlocks = append(textBlocks, len(elements))
+				elements = append(elements, map[string]any{
+					"tag":        "markdown",
+					"element_id": fmt.Sprintf("md_%d", len(textBlocks)-1),
+					"content":    text,
+				})
 			}
 			i++
 			continue
@@ -105,7 +147,10 @@ func RenderFallback(r contracts.Reply) string {
 			tools = append(tools, r.Blocks[i].Tool)
 			i++
 		}
-		elements = append(elements, ToolGroup(tools, r.Ended)...)
+		elements = append(elements, renderToolGroup(tools, r.Ended, maxTools)...)
+	}
+	if maxTextRunes > 0 && len(textBlocks) > 0 {
+		elements = trimMarkdownElements(elements, textBlocks, maxTextRunes)
 	}
 	active := !r.Ended && !r.Interrupted
 	controls, stop := replyControls(r)
@@ -114,7 +159,7 @@ func RenderFallback(r contracts.Reply) string {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": "_🧠 正在思考…_", "text_size": "notation"})
 	}
 	if len(elements) == 0 {
-		elements = append(elements, map[string]any{"tag": "markdown", "content": "_正在处理…_"})
+		elements = append(elements, map[string]any{"tag": "markdown", "element_id": "md_0", "content": "_正在处理…_"})
 	}
 	if stop != nil {
 		elements = append(elements, stop)
@@ -143,9 +188,100 @@ func RenderFallback(r contracts.Reply) string {
 	case "连接失效", "授权已过期":
 		color = "red"
 	}
-	card := map[string]any{"schema": "2.0", "config": map[string]any{"update_multi": true, "summary": map[string]string{"content": status}}, "header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}, "body": map[string]any{"elements": elements}}
+	config := map[string]any{"update_multi": true, "summary": map[string]string{"content": status}}
+	if streaming {
+		config["streaming_mode"] = true
+		config["streaming_config"] = map[string]any{
+			"print_frequency_ms": map[string]int{"default": 30},
+			"print_step":         map[string]int{"default": 2},
+			"print_strategy":     "fast",
+		}
+	}
+	card := map[string]any{"schema": "2.0", "config": config, "header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}, "body": map[string]any{"elements": elements}}
 	encoded, _ := json.Marshal(card)
-	return string(encoded)
+	streamIdx, streamID, streamText := detectStreamTarget(elements, active, r.Thinking, len(r.Interactions) > 0)
+	layoutKey := cardLayoutKey(config, title, color, elements, streamIdx)
+	return renderedCard{
+		json:            string(encoded),
+		layoutKey:       layoutKey,
+		streamElementID: streamID,
+		streamText:      streamText,
+	}
+}
+
+func detectStreamTarget(elements []map[string]any, active, thinking, hasInteractions bool) (int, string, string) {
+	if !active || thinking || hasInteractions {
+		return -1, "", ""
+	}
+	lastIdx := len(elements) - 1
+	if lastIdx >= 0 && elements[lastIdx]["tag"] == "button" {
+		lastIdx--
+	}
+	if lastIdx < 0 {
+		return -1, "", ""
+	}
+	el := elements[lastIdx]
+	id, _ := el["element_id"].(string)
+	content, _ := el["content"].(string)
+	if el["tag"] != "markdown" || id == "" || content == "" {
+		return -1, "", ""
+	}
+	return lastIdx, id, content
+}
+
+func cardLayoutKey(config map[string]any, title, color string, elements []map[string]any, streamIdx int) string {
+	skeleton := make([]map[string]any, len(elements))
+	for i, el := range elements {
+		if i == streamIdx {
+			skeleton[i] = map[string]any{"tag": el["tag"], "element_id": el["element_id"]}
+			continue
+		}
+		skeleton[i] = el
+	}
+	encoded, _ := json.Marshal(map[string]any{"config": config, "title": title, "color": color, "elements": skeleton}, json.Deterministic(true))
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func trimMarkdownElements(elements []map[string]any, textIndices []int, budget int) []map[string]any {
+	remaining := budget
+	kept := make(map[int]string, len(textIndices))
+	for i := len(textIndices) - 1; i >= 0; i-- {
+		idx := textIndices[i]
+		content, _ := elements[idx]["content"].(string)
+		runes := []rune(content)
+		if remaining <= 0 {
+			continue
+		}
+		if len(runes) <= remaining {
+			kept[idx] = content
+			remaining -= len(runes)
+			continue
+		}
+		kept[idx] = string(runes[len(runes)-remaining:])
+		remaining = 0
+	}
+	out := make([]map[string]any, 0, len(elements)+1)
+	omitted := false
+	for i, el := range elements {
+		if _, isText := kept[i]; isText {
+			item := map[string]any{"tag": "markdown", "content": kept[i]}
+			if id, ok := el["element_id"].(string); ok && id != "" {
+				item["element_id"] = id
+			}
+			out = append(out, item)
+			continue
+		}
+		if el["tag"] == "markdown" {
+			omitted = true
+			continue
+		}
+		out = append(out, el)
+	}
+	if omitted || remaining == 0 {
+		out = append(out, map[string]any{"tag": "markdown", "content": strings.TrimSpace(feishuTruncatedNotice), "text_size": "notation"})
+	}
+	return out
 }
 
 func replyControls(r contracts.Reply) ([]map[string]any, map[string]any) {
@@ -172,6 +308,10 @@ func Card(text string, thinking bool) string {
 }
 
 func ToolGroup(tools []*contracts.ReplyTool, finished bool) []map[string]any {
+	return renderToolGroup(tools, finished, 0)
+}
+
+func renderToolGroup(tools []*contracts.ReplyTool, finished bool, maxListed int) []map[string]any {
 	if len(tools) < 3 {
 		panels := make([]map[string]any, 0, len(tools))
 		for _, tool := range tools {
@@ -183,8 +323,17 @@ func ToolGroup(tools []*contracts.ReplyTool, finished bool) []map[string]any {
 	if !finished {
 		prior = tools[:len(tools)-1]
 	}
-	headers := make([]string, 0, len(prior))
-	for _, tool := range prior {
+	listed := prior
+	omitted := 0
+	if maxListed > 0 && len(prior) > maxListed {
+		omitted = len(prior) - maxListed
+		listed = prior[omitted:]
+	}
+	headers := make([]string, 0, len(listed)+1)
+	if omitted > 0 {
+		headers = append(headers, fmt.Sprintf("- _已省略前 %d 个工具调用_", omitted))
+	}
+	for _, tool := range listed {
 		headers = append(headers, "- "+toolTitle(tool))
 	}
 	title := fmt.Sprintf("☕ **%d 个工具调用**", len(prior))

@@ -13,17 +13,19 @@ import (
 )
 
 type replyRunner struct {
-	worker       *channelWorker
-	presentation db.ChannelRecord
-	task         *channelReplyTask
-	msg          *channelMessage
-	reply        channelReply
-	stream       channelReplyStream
-	seen         map[string]struct{}
-	closed       bool
-	oauthCards   map[string]string
-	previewDirty bool
-	lastUpdate   time.Time
+	worker         *channelWorker
+	presentation   db.ChannelRecord
+	task           *channelReplyTask
+	msg            *channelMessage
+	reply          channelReply
+	stream         channelReplyStream
+	seen           map[string]struct{}
+	closed         bool
+	oauthCards     map[string]string
+	dirty          bool
+	lastUpdate     time.Time
+	nextUpdateAt   time.Time
+	updateFailures int
 }
 
 func newReplyRunner(worker *channelWorker, task *channelReplyTask, msg *channelMessage) *replyRunner {
@@ -93,10 +95,8 @@ func (r *replyRunner) receiveSubscription(ctx context.Context, sub SessionEventS
 	for {
 		event, err := sub.ReceiveUntil(ctx, ticker.C)
 		if errors.Is(err, sessions.ErrStreamHeartbeat) {
-			if r.previewDirty && r.stream != nil {
-				if err := r.update(ctx); err != nil {
-					return false, cursor, started, err
-				}
+			if err := r.flushHeartbeat(ctx); err != nil {
+				return false, cursor, started, err
 			}
 			if time.Since(lastMaintenance) < channelReplyMaintenanceInterval {
 				continue
@@ -147,7 +147,7 @@ func (r *replyRunner) receiveSubscription(ctx context.Context, sub SessionEventS
 			started = true
 			continue
 		}
-		done, err := r.consumeEvent(ctx, value)
+		done, err := r.consumeEventWithReplay(ctx, value, event.Replaying)
 		if err != nil || done {
 			return done, cursor, started, err
 		}
@@ -180,6 +180,9 @@ func (r *replyRunner) open(ctx context.Context) error {
 		r.presentation.IncludeThinking = r.task.delivery.IncludeThinking
 		r.presentation.IncludeToolCalls = r.task.delivery.IncludeToolCalls
 	}
+	if r.task.resumed && !r.dirty {
+		return nil
+	}
 	return r.update(ctx)
 }
 
@@ -192,6 +195,10 @@ func (r *replyRunner) close(ctx context.Context) error {
 }
 
 func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, error) {
+	return r.consumeEventWithReplay(ctx, event, false)
+}
+
+func (r *replyRunner) consumeEventWithReplay(ctx context.Context, event omaEvent, replaying bool) (bool, error) {
 	if r.task.inputEventID != "" && event.Type == "user.message" {
 		if event.ID == r.task.inputEventID {
 			return false, nil
@@ -233,7 +240,7 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
 	}
-	if err := r.write(ctx, event); err != nil {
+	if err := r.writeEvent(ctx, event, replaying); err != nil {
 		return false, err
 	}
 	if terminalEvent(event) {
@@ -245,6 +252,10 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 }
 
 func (r *replyRunner) write(ctx context.Context, event omaEvent) error {
+	return r.writeEvent(ctx, event, false)
+}
+
+func (r *replyRunner) writeEvent(ctx context.Context, event omaEvent, replaying bool) error {
 	switch event.Type {
 	case "agent.tool_use", "agent.mcp_tool_use", "agent.custom_tool_use":
 		r.task.usedTools = true
@@ -256,10 +267,64 @@ func (r *replyRunner) write(ctx context.Context, event omaEvent) error {
 	if !changed {
 		return nil
 	}
-	if err := r.open(ctx); err != nil {
+	r.dirty = true
+	mustFlush := terminalEvent(event) || (!replaying && (event.Type == "user.interrupt" || len(r.reply.interactions) > 0))
+	if mustFlush {
+		if err := r.open(ctx); err != nil {
+			return err
+		}
+		return r.update(ctx)
+	}
+	if replaying {
+		return nil
+	}
+	if r.stream == nil {
+		return r.open(ctx)
+	}
+	return r.maybeUpdate(ctx)
+}
+
+func (r *replyRunner) flushHeartbeat(ctx context.Context) error {
+	if !r.dirty {
+		return nil
+	}
+	if r.stream == nil {
+		return r.open(ctx)
+	}
+	if r.reply.ended || len(r.reply.interactions) > 0 {
+		return r.update(ctx)
+	}
+	return r.maybeUpdate(ctx)
+}
+
+func (r *replyRunner) maybeUpdate(ctx context.Context) error {
+	if !r.dirty || r.stream == nil {
+		return nil
+	}
+	if !r.lastUpdate.IsZero() && time.Since(r.lastUpdate) < channelPreviewUpdateInterval {
+		return nil
+	}
+	if r.updateFailures > 0 && time.Now().Before(r.nextUpdateAt) {
+		return nil
+	}
+	return r.tryUpdate(ctx)
+}
+
+func (r *replyRunner) tryUpdate(ctx context.Context) error {
+	view := r.reply.view()
+	if err := r.detachOAuthCard(ctx, &view); err != nil {
 		return err
 	}
-	return r.update(ctx)
+	if err := r.stream.Update(ctx, view); err != nil {
+		if ctx.Err() != nil || errors.Is(err, db.ErrInvalidState) {
+			return err
+		}
+		r.updateFailures++
+		r.nextUpdateAt = time.Now().Add(intermediateUpdateBackoff(r.updateFailures))
+		return nil
+	}
+	r.markUpdated()
+	return nil
 }
 
 func (r *replyRunner) update(ctx context.Context) error {
@@ -270,9 +335,22 @@ func (r *replyRunner) update(ctx context.Context) error {
 	if err := updateChannelReply(ctx, r.stream, view); err != nil {
 		return err
 	}
-	r.lastUpdate = time.Now()
-	r.previewDirty = false
+	r.markUpdated()
 	return nil
+}
+
+func (r *replyRunner) markUpdated() {
+	now := time.Now()
+	r.lastUpdate = now
+	r.nextUpdateAt = now.Add(channelPreviewUpdateInterval)
+	r.updateFailures = 0
+	r.dirty = false
+}
+
+func intermediateUpdateBackoff(failures int) time.Duration {
+	shift := min(max(failures-1, 0), 4)
+	delay := time.Second << shift
+	return min(delay, 10*time.Second)
 }
 
 func updateChannelReply(ctx context.Context, stream channelReplyStream, view contracts.Reply) error {
@@ -280,6 +358,9 @@ func updateChannelReply(ctx context.Context, stream channelReplyStream, view con
 		err := stream.Update(ctx, view)
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || errors.Is(err, db.ErrInvalidState) {
+			return err
 		}
 		if attempt == channelAskAttempts-1 {
 			return err
@@ -315,7 +396,7 @@ func (r *replyRunner) consumeHistory(ctx context.Context, events []omaEvent) (bo
 			}
 			continue
 		}
-		done, err := r.consumeEvent(ctx, event)
+		done, err := r.consumeEventWithReplay(ctx, event, true)
 		if err != nil || done {
 			return done, err
 		}

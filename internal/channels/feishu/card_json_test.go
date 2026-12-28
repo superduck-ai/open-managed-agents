@@ -156,6 +156,8 @@ func TestNativeCardPatch(t *testing.T) {
 					t.Error(err)
 				}
 				switch {
+				case r.Method == "POST" && r.URL.Path == "/open-apis/cardkit/v1/cards":
+					_, _ = w.Write([]byte(`{"code":99991672,"msg":"no cardkit permission"}`))
 				case r.Method == "POST" && r.URL.Path == "/open-apis/im/v1/messages/om_input/reply" && body.Thread && body.Type == "interactive":
 					replies++
 					_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_test"}}`))

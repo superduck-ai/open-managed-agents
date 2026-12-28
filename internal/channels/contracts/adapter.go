@@ -82,10 +82,23 @@ type Question struct {
 	MultiSelect bool             `json:"multi_select"`
 }
 
+type ReplyStreamState struct {
+	CardID   string `json:"card_id,omitempty"`
+	Sequence int    `json:"sequence,omitempty"`
+}
+
 type ReplyStream interface {
 	Receipt() string
 	Update(context.Context, Reply) error
 	Close(context.Context) error
+}
+
+type StatefulReplyStream interface {
+	StreamState() ReplyStreamState
+}
+
+type StatefulReplyResumer interface {
+	ResumeReplyWithState(string, ReplyStreamState) ReplyStream
 }
 type Adapter interface {
 	OAuthProvider() vaults.EnvOAuthProviderSnapshot

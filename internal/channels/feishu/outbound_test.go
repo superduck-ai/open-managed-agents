@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,5 +80,59 @@ func TestThreadReplyTargetUsesRestoredTarget(t *testing.T) {
 	}
 	if got := adapter.threadReplyTarget(&contracts.Message{ChatType: "group", MessageID: "om_direct"}); got != "om_direct" {
 		t.Fatalf("普通群消息回退目标错误: %q", got)
+	}
+}
+
+func TestRenderBoundsCardJSONSize(t *testing.T) {
+	blocks := make([]contracts.ReplyBlock, 0, 160)
+	for i := range 150 {
+		blocks = append(blocks, contracts.ReplyBlock{
+			Tool: &contracts.ReplyTool{
+				ID:     "tool",
+				Name:   "Bash",
+				Input:  `{"command":"python3 /root/very/long/script/path/check_scheduler.py --step=` + strings.Repeat("x", 60) + `"}`,
+				Output: strings.Repeat("output ", 200),
+				Status: "done",
+			},
+		})
+		if i == 100 {
+			blocks = append(blocks, contracts.ReplyBlock{Text: strings.Repeat("很长的中间分析正文内容。", 1200)})
+		}
+	}
+	blocks = append(blocks, contracts.ReplyBlock{Text: "最终核实结论：德国调度已切换完成"})
+	rendered := Render(contracts.Reply{Ended: true, Status: "已完成", Blocks: blocks})
+	if len(rendered) > maxCardBytes {
+		t.Fatalf("卡片 JSON 超过体积上限: got=%d max=%d", len(rendered), maxCardBytes)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(rendered), &parsed); err != nil {
+		t.Fatalf("截断后卡片不是合法 JSON: %v", err)
+	}
+	if !strings.Contains(rendered, "最终核实结论：德国调度已切换完成") {
+		t.Fatalf("截断后应保留最终结论正文: %s", rendered)
+	}
+}
+
+func TestPatchClassifiesPermanentFeishuErrors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"token","expire":7200}`))
+		case r.URL.Path == "/open-apis/im/v1/messages/om_deleted":
+			_, _ = w.Write([]byte(`{"code":230011,"msg":"message withdrawn"}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":230020,"msg":"rate limit"}`))
+		}
+	}))
+	defer server.Close()
+	client := lark.NewClient("cli_test", "secret", lark.WithOpenBaseUrl(server.URL))
+	deleted := &ReplyStream{Client: client, messageID: "om_deleted"}
+	if err := deleted.Update(t.Context(), contracts.Reply{Ended: true}); !errors.Is(err, contracts.ErrReplyUpdatePermanent) {
+		t.Fatalf("消息撤回错误应标记为不可重试: %v", err)
+	}
+	limited := &ReplyStream{Client: client, messageID: "om_limited"}
+	if err := limited.Update(t.Context(), contracts.Reply{Ended: true}); err == nil || errors.Is(err, contracts.ErrReplyUpdatePermanent) {
+		t.Fatalf("限频错误应保持可重试: %v", err)
 	}
 }

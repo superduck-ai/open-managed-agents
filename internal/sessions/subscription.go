@@ -107,6 +107,7 @@ func (s *EventSubscription) receive(ctx context.Context, heartbeat <-chan time.T
 		if len(s.replay) > 0 {
 			event := s.replay[0]
 			s.replay = s.replay[1:]
+			event.Replaying = len(s.replay) > 0
 			if s.connection.accepts(event) {
 				return event, nil
 			}

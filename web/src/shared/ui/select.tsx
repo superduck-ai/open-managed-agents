@@ -21,6 +21,9 @@ const SelectContext = React.createContext<{
   value: string | null;
   disabled: boolean;
   open: boolean;
+  search: string;
+  setSearch: (value: string) => void;
+  searchable?: boolean;
   emptyLabel?: React.ReactNode;
   labels: ReadonlyMap<string, React.ReactNode>;
   select: (value: string) => void;
@@ -42,6 +45,7 @@ function Select<Value extends string = string>({
   open,
   onOpenChange,
   emptyLabel,
+  searchable,
 }: {
   children?: React.ReactNode;
   value?: Value | null;
@@ -52,14 +56,20 @@ function Select<Value extends string = string>({
   open?: boolean;
   onOpenChange?: (open: boolean, details?: SelectOpenChangeDetails) => void;
   emptyLabel?: React.ReactNode;
+  searchable?: boolean;
 }) {
   const [internalValue, setInternalValue] = React.useState<Value | null>(defaultValue);
   const [internalOpen, setInternalOpen] = React.useState(false);
+  const [search, setSearch] = React.useState('');
   const isOpen = open ?? internalOpen;
   const changeOpen = (next: boolean, details?: SelectOpenChangeDetails) => {
     setInternalOpen(next);
+    if (!next) setSearch('');
     onOpenChange?.(next, details);
   };
+  React.useEffect(() => {
+    if (!isOpen) setSearch('');
+  }, [isOpen]);
   const selectedValue = value === undefined ? internalValue : value;
   const labels = new Map<string, React.ReactNode>(items?.map((item) => [item.value, item.label]));
   const select = (next: string) => {
@@ -68,7 +78,19 @@ function Select<Value extends string = string>({
     changeOpen(false);
   };
   return (
-    <SelectContext.Provider value={{ value: selectedValue, disabled, open: isOpen, labels, select, emptyLabel }}>
+    <SelectContext.Provider
+      value={{
+        value: selectedValue,
+        disabled,
+        open: isOpen,
+        search,
+        setSearch,
+        searchable,
+        labels,
+        select,
+        emptyLabel,
+      }}
+    >
       <Popover open={isOpen} onOpenChange={changeOpen}>
         {children}
       </Popover>
@@ -138,25 +160,46 @@ function SelectContent({
   align = 'start',
   alignItemWithTrigger = false,
   customContent,
+  searchable,
   ...props
 }: React.ComponentProps<typeof PopoverContent> & {
   alignItemWithTrigger?: boolean;
   customContent?: React.ReactNode;
+  searchable?: boolean;
 }) {
   const { msg } = useI18n();
-  const { value, emptyLabel } = useSelect();
+  const { value, emptyLabel, open, search, setSearch, searchable: contextSearchable } = useSelect();
   const searchLabel = msg('select.search', 'Search options...');
+  const showSearch = searchable ?? contextSearchable ?? true;
+  const commandRef = React.useRef<HTMLDivElement>(null);
+
+  React.useEffect(() => {
+    if (open && !showSearch) {
+      commandRef.current?.focus();
+    }
+  }, [open, showSearch]);
+
   return (
     <PopoverContent
       data-slot="select-content"
       data-align-trigger={alignItemWithTrigger}
       align={align}
+      initialFocus={showSearch ? undefined : commandRef}
       className={cn('w-(--anchor-width) min-w-48 gap-0 overflow-hidden p-0', className)}
       {...props}
     >
       {customContent ?? (
-        <Command label={searchLabel} defaultValue={value === null ? undefined : JSON.stringify(value)}>
-          <CommandInput autoFocus placeholder={searchLabel} />
+        <Command
+          ref={commandRef}
+          tabIndex={showSearch ? undefined : -1}
+          shouldFilter={false}
+          label={searchLabel}
+          defaultValue={value === null ? undefined : JSON.stringify(value)}
+          className={cn(!showSearch && 'outline-hidden')}
+        >
+          {showSearch ? (
+            <CommandInput autoFocus placeholder={searchLabel} value={search} onValueChange={setSearch} />
+          ) : null}
           <CommandList className="max-h-72 p-1 [&_[cmdk-group]]:p-0">
             <CommandEmpty>{emptyLabel ?? msg('select.empty', 'No matching options.')}</CommandEmpty>
             {children}
@@ -196,11 +239,15 @@ function SelectItem({
   label?: string;
 }) {
   const context = useSelect();
+  const visibleText = label ?? optionText(children);
+  const needle = context.search.trim().toLowerCase();
+  if (needle && !visibleText.toLowerCase().includes(needle)) {
+    return null;
+  }
   return (
     <CommandItem
       data-slot="select-item"
       value={JSON.stringify(value)}
-      keywords={[value, label ?? optionText(children)]}
       className={cn('w-full min-w-0', className)}
       onSelect={() => context.select(value)}
       {...props}

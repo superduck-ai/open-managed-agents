@@ -39,6 +39,82 @@ function OptionItem({ option, selected, onSelect }: { option: ScopeOption; selec
   );
 }
 
+function filterLocalScopeOptions(options: ScopeOption[], query: string, remote: boolean): ScopeOption[] {
+  const needle = query.trim().toLowerCase();
+  if (remote || !needle) return options;
+  return options.filter((option) =>
+    [option.label, option.description].some((field) => field?.toLowerCase().includes(needle)),
+  );
+}
+
+function ScopeComboboxBody({
+  loading,
+  emptyLabel,
+  remote,
+  custom,
+  offerCustom,
+  showAllOption,
+  allLabel,
+  value,
+  options,
+  onChoose,
+}: {
+  loading?: boolean;
+  emptyLabel: string;
+  remote: boolean;
+  custom: string;
+  offerCustom: boolean;
+  showAllOption: boolean;
+  allLabel: string;
+  value: string;
+  options: ScopeOption[];
+  onChoose: (next: string) => void;
+}) {
+  const { msg } = useI18n();
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
+        <Loader2 className="size-4 animate-spin" aria-hidden />
+        {msg('common.loading', 'Loading...')}
+      </div>
+    );
+  }
+  return (
+    <>
+      <CommandEmpty>{emptyLabel}</CommandEmpty>
+      {remote && custom && !options.length ? (
+        <p role="status" className="py-6 text-center text-sm text-muted-foreground">
+          {emptyLabel}
+        </p>
+      ) : null}
+      <CommandGroup>
+        {offerCustom ? (
+          <CommandItem value={custom} onSelect={() => onChoose(custom)}>
+            <Check className="size-3.5 opacity-0" aria-hidden />
+            <span className="min-w-0 flex-1 truncate">
+              {msg('observability.useCustomValue', 'Use {value}', { value: custom })}
+            </span>
+          </CommandItem>
+        ) : null}
+        {showAllOption ? (
+          <CommandItem value={ALL_VALUE} onSelect={() => onChoose('')}>
+            <Check className={cn('size-3.5', value ? 'opacity-0' : 'opacity-100')} aria-hidden />
+            <span className="truncate">{allLabel}</span>
+          </CommandItem>
+        ) : null}
+        {options.map((option) => (
+          <OptionItem
+            key={option.value}
+            option={option}
+            selected={value === option.value}
+            onSelect={() => onChoose(option.value)}
+          />
+        ))}
+      </CommandGroup>
+    </>
+  );
+}
+
 export function ScopeCombobox({
   label,
   value,
@@ -70,8 +146,11 @@ export function ScopeCombobox({
   const selected = options.find((option) => option.value === value) ?? selectedOption;
   const triggerLabel = value ? (selected?.label ?? value) : allLabel;
   const custom = search.trim();
+  const remote = Boolean(onSearchChange);
+  const visibleOptions = filterLocalScopeOptions(options, search, remote);
+  const showAllOption = remote || !custom || allLabel.toLowerCase().includes(custom.toLowerCase());
   const offerCustom =
-    !!customPrefix && custom.startsWith(customPrefix) && !options.some((option) => option.value === custom);
+    Boolean(customPrefix) && custom.startsWith(customPrefix!) && !options.some((option) => option.value === custom);
   const changeSearch = (next: string) => {
     setSearch(next);
     onSearchChange?.(next);
@@ -113,48 +192,23 @@ export function ScopeCombobox({
             defaultValue={value || ALL_VALUE}
             label={searchPlaceholder}
             loop
-            shouldFilter={!onSearchChange}
+            shouldFilter={false}
             className="rounded-none bg-transparent"
           >
             <CommandInput placeholder={searchPlaceholder} value={search} onValueChange={changeSearch} />
             <CommandList className="subtle-scrollbar max-h-72">
-              {loading ? (
-                <div className="flex items-center justify-center gap-2 py-6 text-sm text-muted-foreground">
-                  <Loader2 className="size-4 animate-spin" aria-hidden />
-                  {msg('common.loading', 'Loading...')}
-                </div>
-              ) : (
-                <>
-                  <CommandEmpty>{emptyLabel}</CommandEmpty>
-                  {onSearchChange && custom && !options.length ? (
-                    <p role="status" className="py-6 text-center text-sm text-muted-foreground">
-                      {emptyLabel}
-                    </p>
-                  ) : null}
-                  <CommandGroup>
-                    {offerCustom ? (
-                      <CommandItem value={custom} onSelect={() => choose(custom)}>
-                        <Check className="size-3.5 opacity-0" aria-hidden />
-                        <span className="min-w-0 flex-1 truncate">
-                          {msg('observability.useCustomValue', 'Use {value}', { value: custom })}
-                        </span>
-                      </CommandItem>
-                    ) : null}
-                    <CommandItem value={ALL_VALUE} keywords={[allLabel]} onSelect={() => choose('')}>
-                      <Check className={cn('size-3.5', value ? 'opacity-0' : 'opacity-100')} aria-hidden />
-                      <span className="truncate">{allLabel}</span>
-                    </CommandItem>
-                    {options.map((option) => (
-                      <OptionItem
-                        key={option.value}
-                        option={option}
-                        selected={value === option.value}
-                        onSelect={() => choose(option.value)}
-                      />
-                    ))}
-                  </CommandGroup>
-                </>
-              )}
+              <ScopeComboboxBody
+                loading={loading}
+                emptyLabel={emptyLabel}
+                remote={remote}
+                custom={custom}
+                offerCustom={offerCustom}
+                showAllOption={showAllOption}
+                allLabel={allLabel}
+                value={value}
+                options={visibleOptions}
+                onChoose={choose}
+              />
             </CommandList>
           </Command>
         </PopoverContent>

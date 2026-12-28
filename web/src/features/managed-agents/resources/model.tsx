@@ -1212,8 +1212,10 @@ export function vaultCredentialSummariesForWorkspace(
 export function vaultCredentialSummaryPendingIds(
   vaultIds: string[],
   summaries: Record<string, VaultCredentialSummaryLoadState | undefined>,
+  inFlightIds?: ReadonlySet<string>,
 ): string[] {
   return vaultIds.filter((vaultId) => {
+    if (inFlightIds?.has(vaultId)) return false;
     const current = summaries[vaultId];
     return !current || current.status !== 'ready';
   });

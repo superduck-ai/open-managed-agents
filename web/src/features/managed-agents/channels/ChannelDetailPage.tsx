@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate, useParams } from '@tanstack/react-router';
 import { ArrowLeft, Pencil } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
@@ -17,8 +17,9 @@ import { PairingsDialog } from './PairingsDialog';
 import { channelDetailPath, channelEditPath, channelSessionsTabPath, channelsListPath } from './paths';
 
 import { ChannelSessionsPanel } from './ChannelSessionsPanel';
-import { listChannelEnvironments } from './channelEnvironments';
-import { useChannelResources } from './channelResources';
+import { anthropicBetaApi } from '../../../shared/api/anthropic';
+import { useEnvironment } from '../environments/data';
+import type { MemoryStoreApiResponse, VaultApiResponse } from '../types';
 import { listWorkspaceChannels } from './workspaceChannels';
 import feishuLogo from './feishu.ico';
 
@@ -98,12 +99,8 @@ export function ChannelDetailContent({
     refetchInterval: 10000,
   });
   const channel = query.data;
-  const environments = useQuery({
-    queryKey: ['channel-environment-options', workspaceId],
-    queryFn: () => listChannelEnvironments(workspaceId),
-    enabled: Boolean(channel?.environmentId),
-  });
-  const environmentName = environments.data?.find((item) => item.id === channel?.environmentId)?.name;
+  const environmentQuery = useEnvironment(workspaceId, channel?.environmentId ?? undefined);
+  const environmentName = environmentQuery.data?.name;
   const toggle = useMutation({
     mutationFn: ({ agentId, enabled }: { agentId: string; enabled: boolean }) =>
       channelApi<Channel>(agentId, workspaceId, `/${channelId}`, 'POST', { enabled }),
@@ -341,19 +338,32 @@ function DetailRow({ label, children }: { label: string; children: ReactNode }) 
 
 function ChannelMountedResources({ workspaceId, channel }: { workspaceId: string; channel: Channel }) {
   const { msg } = useI18n();
-  const resources = useChannelResources(workspaceId);
   const none = msg('managedAgents.channels.notMounted', '不挂载');
+  const memoryQuery = useQuery({
+    queryKey: ['memory-store-picker', 'selected', workspaceId, channel.memory_store_id ?? ''],
+    queryFn: () =>
+      anthropicBetaApi.memoryStores.retrieve<MemoryStoreApiResponse>(channel.memory_store_id!, workspaceId),
+    enabled: Boolean(workspaceId && channel.memory_store_id),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const vaultIds = channelVaultIds(channel);
+  const vaultQueries = useQueries({
+    queries: vaultIds.map((vaultId) => ({
+      queryKey: ['vault-picker', 'selected', workspaceId, vaultId],
+      queryFn: () => anthropicBetaApi.vaults.retrieve<VaultApiResponse>(vaultId, workspaceId),
+      enabled: Boolean(workspaceId && vaultId),
+      staleTime: 60_000,
+      retry: false,
+    })),
+  });
   return (
     <>
       <DetailRow label={msg('managedAgents.channels.mountedMemory', '挂载 Memory')}>
-        {resources.data?.memoryStores.find((item) => item.id === channel.memory_store_id)?.label ||
-          channel.memory_store_id ||
-          none}
+        {memoryQuery.data?.name || channel.memory_store_id || none}
       </DetailRow>
       <DetailRow label={msg('managedAgents.channels.mountedVault', '挂载 Vault')}>
-        {channelVaultIds(channel)
-          .map((id) => resources.data?.vaults.find((item) => item.id === id)?.label || id)
-          .join('、') || none}
+        {vaultIds.map((id, index) => vaultQueries[index]?.data?.display_name || id).join('、') || none}
       </DetailRow>
       <DetailRow label={msg('managedAgents.channels.mountedFiles', '挂载文件')}>
         {channelResourceValues(channel)

@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
+
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button } from '../../../shared/ui/button';
@@ -14,14 +15,14 @@ import {
 import { Input } from '../../../shared/ui/input';
 import { Label } from '../../../shared/ui/label';
 import { AgentSelectField } from '../agents/AgentSelectField';
-import { LockedAgentReferenceField, ManagedSelectField } from '../components/common';
+import { LockedAgentReferenceField } from '../components/common';
+import { EnvironmentSelectField } from '../resources/async-pickers';
 import { BudgetField } from '../resources/budget-field';
 import { entityBudgetUsdInput } from '../resources/budget';
 import { budgetErrorMessage } from '../resources/budget-errors';
 import { ManagedResourceFields } from '../resources/ManagedResourceFields';
 import { managedEntityDialogCanSubmit } from '../resources/entity-dialog-ready';
 import { initialFormValues } from '../resources/model';
-import { useManagedReferenceOptions } from '../resources/useManagedReferenceOptions';
 import { ManagedVaultSelectField } from '../resources/vault-select-field';
 import type { AgentApiResponse, ManagedEntityFormValues, SessionApiResponse } from '../types';
 import { errorMessage } from '../utils';
@@ -48,25 +49,22 @@ export function SessionCreateDialog({
     ...(lockedAgent ? { agentId: lockedAgent.id } : {}),
   }));
   const editing = Boolean(entity);
-  const references = useManagedReferenceOptions(workspaceId, !editing || values.vaultIds.length > 0);
-  const referenceError = editing ? null : references.error;
   const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  useEffect(() => {
-    const firstEnvironmentId = references.environments[0]?.id;
-    if (firstEnvironmentId)
-      setValues((current) => (current.environmentId ? current : { ...current, environmentId: firstEnvironmentId }));
-  }, [references.environments]);
-  const patch = (changes: Partial<ManagedEntityFormValues>) => setValues((current) => ({ ...current, ...changes }));
+  const patch = useCallback(
+    (changes: Partial<ManagedEntityFormValues>) => setValues((current) => ({ ...current, ...changes })),
+    [],
+  );
+  const handleAgentChange = useCallback((agentId: string) => patch({ agentId }), [patch]);
+  const handleEnvironmentChange = useCallback((environmentId: string) => patch({ environmentId }), [patch]);
   const titleTooLong = values.name !== values.originalSessionTitle && Array.from(values.name.trim()).length > 500;
   const canSubmit =
-    !referenceError &&
     !titleTooLong &&
     managedEntityDialogCanSubmit('sessions', values, {
       submitting,
-      loadingOptions: references.loading,
+      loadingOptions: false,
       editing,
       vaultAcknowledged: acknowledged,
     });
@@ -158,21 +156,17 @@ export function SessionCreateDialog({
                       defaultFirst
                       manage
                       showEmptyHint
-                      onChange={(agentId) => patch({ agentId })}
+                      onChange={handleAgentChange}
                     />
                   )}
-                  <ManagedSelectField
+                  <EnvironmentSelectField
+                    workspaceId={workspaceId}
                     label={msg('managedAgents.environments.kindTitle', 'Environment')}
                     manageHref={`/workspaces/${encodeURIComponent(workspaceId)}/environments`}
                     manageLabel={msg('managedAgents.environments.manage', 'Manage environments')}
                     value={values.environmentId}
-                    options={references.environments}
-                    placeholder={
-                      references.loading
-                        ? msg('managedAgents.environments.loading', 'Loading environments...')
-                        : msg('managedAgents.quickstart.selectEnvironment', 'Select an environment')
-                    }
-                    onChange={(environmentId) => patch({ environmentId })}
+                    defaultFirst
+                    onChange={handleEnvironmentChange}
                   />
                 </>
               )}
@@ -183,7 +177,6 @@ export function SessionCreateDialog({
                 readOnly={editing}
                 workspaceId={workspaceId}
                 selectedIds={values.vaultIds}
-                options={references.vaults}
                 manageHref={`/workspaces/${encodeURIComponent(workspaceId)}/vaults`}
                 manageLabel={msg('managedAgents.credentialVaults.manage', 'Manage credential vaults')}
                 acknowledged={acknowledged}
@@ -195,21 +188,11 @@ export function SessionCreateDialog({
                   values={values}
                   onChange={setValues}
                   workspaceId={workspaceId}
-                  memoryStores={references.memoryStores}
+                  allowMemoryStores
                 />
               )}
               {!entity || entityBudgetUsdInput(entity) ? <BudgetField values={values} onChange={patch} /> : null}
             </fieldset>
-            {referenceError ? (
-              <Alert variant="destructive">
-                <AlertDescription>
-                  <p>{referenceError}</p>
-                  <Button type="button" variant="outline" size="sm" className="mt-2" onClick={references.retry}>
-                    {msg('common.retry', 'Retry')}
-                  </Button>
-                </AlertDescription>
-              </Alert>
-            ) : null}
             {submitError && (
               <SessionSubmitError message={submitError} workspaceId={workspaceId} agentId={values.agentId} />
             )}

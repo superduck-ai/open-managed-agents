@@ -140,28 +140,39 @@ func TestIntermediateUpdateFailureBacksOffWithoutAbortingStream(t *testing.T) {
 	store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_1"}}
 	worker, _ := testWorker(t, store, "http://unused")
 	worker.record.IncludeToolCalls = true
+	intermediateFailures := 0
 	stream := &countingReplyStream{
 		receipt: "card_live",
 		failFunc: func(_ int, reply contracts.Reply) error {
 			if !reply.Ended && len(reply.Blocks) > 0 {
+				intermediateFailures++
 				return errors.New("飞书更新卡片失败: 230020 rate limit")
 			}
 			return nil
 		},
 	}
-	worker.adapter = &countingAdapter{channelAdapter: worker.adapter, stream: stream}
-	events := []omaEvent{
-		{ID: "input_live", Type: "user.message"},
-		{ID: "tool_1", Type: "agent.tool_use", Name: "Bash", Input: []byte(`{"command":"ls"}`)},
-		{ID: "res_1", Type: "agent.tool_result", ToolUseID: "tool_1", Content: []byte(`"ok"`)},
-		{ID: "msg_1", Type: "agent.message", Content: []byte(`"中间限频后的最终结果"`)},
-		{ID: "done", Type: "session.status_idle", StopReason: []byte(`"end_turn"`)},
-	}
-	worker.supervisor.subscribeEvents = testEventSubscriber(t, func() []omaEvent { return events })
-	started := time.Now()
 	task := &channelReplyTask{ctx: t.Context(), scopeKey: "chat:oc_1", sessionID: "sesn_1", inputEventID: "input_live"}
-	if err := worker.streamReply(t.Context(), task, &channelMessage{MessageID: "msg_1", ChatID: "oc_1", ChatType: "p2p", UserID: "actor"}, "key"); err != nil {
-		t.Fatalf("中间态更新失败不应中止流式回复: %v", err)
+	runner := newReplyRunner(worker, task, &channelMessage{MessageID: "msg_1", ChatID: "oc_1", ChatType: "p2p", UserID: "actor"})
+	runner.stream = stream
+	runner.lastUpdate = time.Now().Add(-time.Second)
+	started := time.Now()
+	if done, err := runner.consumeEvent(t.Context(), omaEvent{ID: "tool_1", Type: "agent.tool_use", Name: "Bash", Input: []byte(`{"command":"ls"}`)}); err != nil || done {
+		t.Fatalf("中间态更新失败不应中止流式回复: done=%v err=%v", done, err)
+	}
+	if intermediateFailures != 1 || runner.updateFailures != 1 {
+		t.Fatalf("应实际触发 1 次中间态更新失败: failures=%d runner=%d", intermediateFailures, runner.updateFailures)
+	}
+	if done, err := runner.consumeEvent(t.Context(), omaEvent{ID: "res_1", Type: "agent.tool_result", ToolUseID: "tool_1", Content: []byte(`"ok"`)}); err != nil || done {
+		t.Fatalf("退避窗口内消费后续事件不应失败: done=%v err=%v", done, err)
+	}
+	if intermediateFailures != 1 {
+		t.Fatalf("退避窗口内不得继续提交中间态更新: failures=%d", intermediateFailures)
+	}
+	if done, err := runner.consumeEvent(t.Context(), omaEvent{ID: "msg_1", Type: "agent.message", Content: []byte(`"中间限频后的最终结果"`)}); err != nil || done {
+		t.Fatalf("消费正文不应失败: done=%v err=%v", done, err)
+	}
+	if done, err := runner.consumeEvent(t.Context(), omaEvent{ID: "done", Type: "session.status_idle", StopReason: []byte(`"end_turn"`)}); err != nil || !done {
+		t.Fatalf("终态应强制刷新并收敛: done=%v err=%v", done, err)
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("中间态失败不应阻塞长退避重试: elapsed=%s", elapsed)
@@ -174,6 +185,48 @@ func TestIntermediateUpdateFailureBacksOffWithoutAbortingStream(t *testing.T) {
 	last := stream.updates[len(stream.updates)-1]
 	if !last.Ended || !strings.Contains(last.Text, "中间限频后的最终结果") {
 		t.Fatalf("终态卡片未刷新最终结果: ended=%v text=%q", last.Ended, last.Text)
+	}
+}
+
+func TestIntermediatePermanentErrorStopsRunner(t *testing.T) {
+	store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_1"}}
+	worker, _ := testWorker(t, store, "http://unused")
+	stream := &countingReplyStream{
+		receipt: "card_deleted",
+		failFunc: func(int, contracts.Reply) error {
+			return fmt.Errorf("%w: 230011", contracts.ErrReplyUpdatePermanent)
+		},
+	}
+	runner := newReplyRunner(worker, &channelReplyTask{ctx: t.Context(), scopeKey: "chat:oc_1", sessionID: "sesn_1"}, &channelMessage{})
+	runner.stream = stream
+	runner.lastUpdate = time.Now().Add(-time.Second)
+	_, err := runner.consumeEvent(t.Context(), omaEvent{ID: "msg_1", Type: "agent.message", Content: []byte(`"中间更新"`)})
+	if !errors.Is(err, contracts.ErrReplyUpdatePermanent) {
+		t.Fatalf("中间态永久错误应立即传播，实际: %v", err)
+	}
+	if len(stream.updates) != 1 {
+		t.Fatalf("中间态永久错误不得重试: attempts=%d", len(stream.updates))
+	}
+}
+
+func TestFailedFinalCardUpdateDoesNotMarkCardCompleted(t *testing.T) {
+	worker, store, _, _, task, _ := artifactDeliveryFixture(t)
+	inner := &countingReplyStream{
+		receipt: "card",
+		failFunc: func(int, contracts.Reply) error {
+			return errors.New("final update failed")
+		},
+	}
+	durable := &durableReplyStream{worker: worker, task: task, stream: inner}
+	if err := durable.Update(t.Context(), contracts.Reply{Ended: true, Status: "已完成"}); err == nil {
+		t.Fatal("终态更新应失败")
+	}
+	if err := durable.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	state := decodeArtifactDelivery(t, store.deliveries["chnl_1:input"])
+	if state.CardCompleted {
+		t.Fatal("终态卡片更新失败时不得写入 CardCompleted")
 	}
 }
 

@@ -43,7 +43,7 @@ func RenderWithMeta(r contracts.Reply) (string, bool) {
 			if rendered, ok := renderNativeCard(r, card, i, abnormal); ok {
 				return rendered, true
 			}
-			fallback := RenderFallback(r)
+			fallback := renderCardWithLimits(r, false, 0, 0).json
 			if len(fallback) > maxCardBytes {
 				r.Blocks = slices.Clone(r.Blocks)
 				r.Blocks[i].Text = "卡片内容过长，请在 OMA 会话中查看完整报告。"
@@ -108,7 +108,7 @@ func RenderFallback(r contracts.Reply) string {
 
 func buildCard(r contracts.Reply, streaming bool) renderedCard {
 	card := renderCardWithLimits(r, streaming, 0, 0)
-	if len(card.json) <= maxCardBytes || len(r.Blocks) <= 1 {
+	if len(card.json) <= maxCardBytes {
 		return card
 	}
 	card = renderCardWithLimits(r, streaming, feishuCompactToolLimit, 0)

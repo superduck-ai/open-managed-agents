@@ -103,7 +103,11 @@ func TestNativeCardLimits(t *testing.T) {
 		`{"tag":"collapsible_panel","elements":[` + repeated(chart, 6) + `]}`, repeated(`{"tag":"hr"}`, 191),
 	} {
 		r := nativeReply(wrap(elements))
-		if got, ok := RenderWithMeta(r); ok || !hasMarkdown(got, wrap(elements)) {
+		got, ok := RenderWithMeta(r)
+		if ok || len(got) > maxCardBytes {
+			t.Fatalf("unexpected card %.100s", elements)
+		}
+		if len(wrap(elements)) <= maxCardBytes-2048 && !hasMarkdown(got, wrap(elements)) {
 			t.Fatalf("unexpected card %.100s", elements)
 		}
 	}

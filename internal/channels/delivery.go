@@ -11,9 +11,10 @@ import (
 )
 
 type durableReplyStream struct {
-	worker *channelWorker
-	task   *channelReplyTask
-	stream channelReplyStream
+	worker        *channelWorker
+	task          *channelReplyTask
+	stream        channelReplyStream
+	finalAccepted bool
 }
 
 func (s *durableReplyStream) Receipt() string { return s.stream.Receipt() }
@@ -23,6 +24,9 @@ func (s *durableReplyStream) Update(ctx context.Context, reply contracts.Reply) 
 	}
 	if err := s.stream.Update(ctx, reply); err != nil {
 		return err
+	}
+	if reply.Ended {
+		s.finalAccepted = true
 	}
 	s.persistCardState(ctx)
 	return nil
@@ -62,7 +66,7 @@ func (s *durableReplyStream) Close(ctx context.Context) error {
 			}
 		}
 		if s.task.normalEnd && artifacts.Baseline != nil {
-			if !artifacts.CardCompleted {
+			if s.finalAccepted && !artifacts.CardCompleted {
 				artifacts.CardCompleted = true
 				return s.worker.saveArtifactDelivery(ctx, s.task, &artifacts)
 			}

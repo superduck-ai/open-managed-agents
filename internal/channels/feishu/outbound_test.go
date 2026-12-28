@@ -111,6 +111,14 @@ func TestRenderBoundsCardJSONSize(t *testing.T) {
 	if !strings.Contains(rendered, "最终核实结论：德国调度已切换完成") {
 		t.Fatalf("截断后应保留最终结论正文: %s", rendered)
 	}
+	singleBlock := Render(contracts.Reply{
+		Ended:  true,
+		Status: "已完成",
+		Blocks: []contracts.ReplyBlock{{Text: strings.Repeat("很长的单块分析内容。", 3000) + "单块最终结论"}},
+	})
+	if len(singleBlock) > maxCardBytes || !strings.Contains(singleBlock, "单块最终结论") {
+		t.Fatalf("单块超长文本也必须截断在上限内并保留尾部结论: len=%d max=%d", len(singleBlock), maxCardBytes)
+	}
 }
 
 func TestPatchClassifiesPermanentFeishuErrors(t *testing.T) {

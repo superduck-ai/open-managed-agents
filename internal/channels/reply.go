@@ -316,7 +316,7 @@ func (r *replyRunner) tryUpdate(ctx context.Context) error {
 		return err
 	}
 	if err := r.stream.Update(ctx, view); err != nil {
-		if ctx.Err() != nil || errors.Is(err, db.ErrInvalidState) {
+		if ctx.Err() != nil || errors.Is(err, db.ErrInvalidState) || errors.Is(err, contracts.ErrReplyUpdatePermanent) {
 			return err
 		}
 		r.updateFailures++

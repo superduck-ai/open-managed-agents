@@ -2300,7 +2300,11 @@ export function registerManagedAgentsResourceTests() {
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
     );
-    await addMemoryStoreResource(dialog, 'Memory 6');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add resource' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Memory store' }));
+    fireEvent.click(await waitFor(() => within(dialog).getByRole('combobox', { name: 'Memory store' })));
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Memory 6' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Create session' }));
 
     await waitFor(() =>
@@ -3216,7 +3220,7 @@ export function registerManagedAgentsResourceTests() {
     });
 
     fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Server agent' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Server agent' }));
 
     await waitFor(() => {
       const latestRequest = api.requests
@@ -3351,7 +3355,7 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.queryByText('Session one')).toBeNull();
 
     fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Server agent' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Server agent' }));
 
     await waitFor(() => {
       const latestRequest = api.requests

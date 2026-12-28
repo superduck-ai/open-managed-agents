@@ -61,14 +61,19 @@ function mount(
   return navigated;
 }
 function targets(url: string) {
-  if (url.includes('/memory_stores')) return { data: [{ id: 'mem-test', name: '测试记忆' }] };
-  if (url.includes('/vaults')) return { data: [{ id: 'vault-test', display_name: '测试凭证库' }] };
-  if (url.includes('/environments')) return { data: [{ id: 'env-test', name: '测试环境' }] };
-  return { data: [{ id: 'agent-test', name: '测试助手' }] };
+  const path = url.split('?')[0] ?? url;
+  if (path.endsWith('/memory_stores/mem-test')) return { id: 'mem-test', name: '测试记忆' };
+  if (path.includes('/memory_stores')) return { data: [{ id: 'mem-test', name: '测试记忆' }], next_page: null };
+  if (path.endsWith('/vaults/vault-test')) return { id: 'vault-test', display_name: '测试凭证库' };
+  if (path.includes('/vaults')) return { data: [{ id: 'vault-test', display_name: '测试凭证库' }], next_page: null };
+  if (path.endsWith('/environments/env-test')) return { id: 'env-test', name: '测试环境' };
+  if (path.includes('/environments')) return { data: [{ id: 'env-test', name: '测试环境' }], next_page: null };
+  if (path.endsWith('/agents/agent-test')) return { id: 'agent-test', name: '测试助手' };
+  return { data: [{ id: 'agent-test', name: '测试助手' }], next_page: null };
 }
 async function selectTargets() {
   fireEvent.click(await screen.findByText('选择智能体'));
-  fireEvent.click(await screen.findByRole('option', { name: '测试助手 (agent-test)' }));
+  fireEvent.click(await screen.findByRole('option', { name: '测试助手' }));
   fireEvent.click(screen.getByText('选择环境'));
   fireEvent.click(await screen.findByRole('option', { name: '测试环境' }));
 }
@@ -490,7 +495,10 @@ test('第三步可选挂载 Git，未填完整不能保存，移除后恢复可�
   ]);
 });
 
-test.each(['agents', 'environments'])('向导展示 %s 选项查询失败', async (resource) => {
+test.each([
+  { resource: 'agents', trigger: '选择智能体' },
+  { resource: 'environments', trigger: '选择环境' },
+] as const)('向导展示 $resource 选项查询失败', async ({ resource, trigger }) => {
   resetTestDom('/');
   globalThis.fetch = (async (input) => {
     const url = String(input);
@@ -498,8 +506,13 @@ test.each(['agents', 'environments'])('向导展示 %s 选项查询失败', asyn
       return Response.json({ error: { type: 'api_error', message: `${resource} 查询失败` } }, { status: 503 });
     return Response.json(targets(url));
   }) as typeof fetch;
-  mount();
-  expect((await screen.findByRole('alert')).textContent).toContain(`${resource} 查询失败`);
+  mount(null, { ...initialValue, app_id: 'cli_test', app_secret: 'secret-value' });
+  fireEvent.click(screen.getByRole('radio', { name: '手动输入' }));
+  fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+  fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+  fireEvent.click(await screen.findByText(trigger));
+  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
 });
 
 test('切到手动接入立即清除旧渠道轮询错误', async () => {
@@ -684,13 +697,17 @@ test('多Vault编辑完整回显，取消其中一项后只提交剩余列表', 
       body = JSON.parse(String(init.body));
       return Response.json({ ...channel, ...body, binding_status: 'bound' });
     }
-    if (url.includes('/credentials')) return Response.json({ data: [] });
-    if (url.includes('/vaults'))
+    const path = url.split('?')[0] ?? url;
+    if (path.includes('/credentials')) return Response.json({ data: [] });
+    if (path.endsWith('/vaults/vault-test')) return Response.json({ id: 'vault-test', display_name: '凭证库甲' });
+    if (path.endsWith('/vaults/vault-second')) return Response.json({ id: 'vault-second', display_name: '凭证库乙' });
+    if (path.includes('/vaults'))
       return Response.json({
         data: [
           { id: 'vault-test', display_name: '凭证库甲' },
           { id: 'vault-second', display_name: '凭证库乙' },
         ],
+        next_page: null,
       });
     return Response.json(targets(url));
   }) as typeof fetch;

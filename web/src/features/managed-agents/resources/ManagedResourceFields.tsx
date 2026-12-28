@@ -1,8 +1,12 @@
+import { useQueries } from '@tanstack/react-query';
 import { ChevronDown, Database, FileText, GitBranch, Plus } from 'lucide-react';
+import { useMemo } from 'react';
+
+import { anthropicBetaApi } from '@/shared/api/anthropic';
 import { useI18n } from '@/shared/i18n';
 import { Button } from '@/shared/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/shared/ui/dropdown-menu';
-import type { EntityOption, ManagedEntityFormValues } from '../types';
+import type { EntityOption, ManagedEntityFormValues, MemoryStoreApiResponse } from '../types';
 import { SessionFileResourcesField } from '../sessions/SessionFileResourcesField';
 import { emptyMemoryAttach, MAX_MEMORY_ATTACHES } from './memory-attach';
 import { GitRepositoryFields } from './GitRepositoryFields';
@@ -13,6 +17,68 @@ type ResourceFieldValues = Pick<
   'originalResources' | 'resourcesChanged' | 'fileResources' | 'gitResources' | 'memoryAttaches'
 >;
 
+function ExistingResourceList({
+  workspaceId,
+  resources,
+  memoryStores,
+}: {
+  workspaceId: string;
+  resources: ResourceFieldValues['originalResources'];
+  memoryStores?: EntityOption[];
+}) {
+  const knownStoreNames = useMemo(
+    () => new Map((memoryStores ?? []).map((option) => [option.id, option.label])),
+    [memoryStores],
+  );
+  const missingStoreIds = useMemo(() => {
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const resource of resources) {
+      const storeId = typeof resource.memory_store_id === 'string' ? resource.memory_store_id : '';
+      if (!storeId || seen.has(storeId) || knownStoreNames.has(storeId)) continue;
+      seen.add(storeId);
+      ids.push(storeId);
+    }
+    return ids;
+  }, [resources, knownStoreNames]);
+
+  const storeQueries = useQueries({
+    queries: missingStoreIds.map((storeId) => ({
+      queryKey: ['memory-store-picker', 'selected', workspaceId, storeId],
+      queryFn: () => anthropicBetaApi.memoryStores.retrieve<MemoryStoreApiResponse>(storeId, workspaceId),
+      enabled: Boolean(workspaceId && storeId),
+      staleTime: 60_000,
+      retry: false,
+    })),
+  });
+
+  const resolvedStoreNames = useMemo(() => {
+    const map = new Map(knownStoreNames);
+    for (let index = 0; index < missingStoreIds.length; index += 1) {
+      const store = storeQueries[index]?.data;
+      if (store?.id && store.name) map.set(store.id, store.name);
+    }
+    return map;
+  }, [knownStoreNames, missingStoreIds, storeQueries]);
+
+  return (
+    <ul className="space-y-1 text-sm text-muted-foreground">
+      {resources.map((resource, index) => {
+        const memoryStoreId = typeof resource.memory_store_id === 'string' ? resource.memory_store_id : null;
+        const resolvedMemory = memoryStoreId ? (resolvedStoreNames.get(memoryStoreId) ?? memoryStoreId) : null;
+        const label = String(
+          resource.url ?? resource.mount_path ?? resolvedMemory ?? resource.file_id ?? resource.type,
+        );
+        return (
+          <li key={index} className="break-all">
+            {label}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 export function ManagedResourceFields<T extends ResourceFieldValues>({
   values,
   onChange,
@@ -20,6 +86,7 @@ export function ManagedResourceFields<T extends ResourceFieldValues>({
   editing = false,
   embedded = false,
   memoryStores,
+  allowMemoryStores,
   addButtonVariant = 'outline',
 }: {
   values: T;
@@ -28,9 +95,11 @@ export function ManagedResourceFields<T extends ResourceFieldValues>({
   editing?: boolean;
   embedded?: boolean;
   memoryStores?: EntityOption[];
+  allowMemoryStores?: boolean;
   addButtonVariant?: 'outline' | 'secondary';
 }) {
   const { msg } = useI18n();
+  const canAttachMemory = allowMemoryStores ?? Boolean(memoryStores);
   const replacingExistingResources = editing && values.originalResources.length > 0;
   const patch = (value: Partial<ResourceFieldValues>) => onChange({ ...values, ...value, resourcesChanged: true });
   return (
@@ -48,15 +117,11 @@ export function ManagedResourceFields<T extends ResourceFieldValues>({
       )}
       {replacingExistingResources && !values.resourcesChanged ? (
         <>
-          <ul className="space-y-1 text-sm text-muted-foreground">
-            {values.originalResources.map((resource, index) => (
-              <li key={index} className="break-all">
-                {String(
-                  resource.url ?? resource.mount_path ?? resource.memory_store_id ?? resource.file_id ?? resource.type,
-                )}
-              </li>
-            ))}
-          </ul>
+          <ExistingResourceList
+            workspaceId={workspaceId}
+            resources={values.originalResources}
+            memoryStores={memoryStores}
+          />
           <Button type="button" variant="outline" size="sm" onClick={() => patch({})}>
             {msg('managedAgents.git.replaceResources', 'Replace resources')}
           </Button>
@@ -131,7 +196,7 @@ export function ManagedResourceFields<T extends ResourceFieldValues>({
                 <FileText aria-hidden />
                 {msg('managedAgents.sessions.resources.typeFile', 'File')}
               </DropdownMenuItem>
-              {memoryStores ? (
+              {canAttachMemory ? (
                 <DropdownMenuItem
                   disabled={values.memoryAttaches.length >= MAX_MEMORY_ATTACHES}
                   onClick={() => patch({ memoryAttaches: [...values.memoryAttaches, emptyMemoryAttach()] })}

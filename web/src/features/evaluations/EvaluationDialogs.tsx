@@ -1,6 +1,8 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 
+import { AgentSelectField } from '../managed-agents/agents/AgentSelectField';
+import { EnvironmentSelectField } from '../managed-agents/resources/async-pickers';
 import { areMemoryAttachesValid } from '../managed-agents/resources/memory-attach';
 import { areSessionFileResourcesValid } from '../managed-agents/sessions/file-resource-form';
 import type { MemoryAttachFormValue, SessionFileResourceFormValue } from '../managed-agents/types';
@@ -16,13 +18,12 @@ import {
   DialogTitle,
 } from '../../shared/ui/dialog';
 import { Label } from '../../shared/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../shared/ui/select';
 import { Textarea } from '../../shared/ui/textarea';
 import { createEvaluationTask, evaluationError, type EvaluationTaskInput } from './api';
 import { DatasetCreateDialog } from './DatasetCreateDialog';
+import { EvaluationDatasetSelectField, EvaluationRubricSelectField } from './EvaluationResourceSelects';
 import { RubricCreateDialog } from './RubricCreateDialog';
 import { taskMountResources, TaskMountFields } from './TaskMountFields';
-import { listTaskAgents, listTaskDatasets, listTaskEntities, listTaskRubrics, namedOptions } from './taskOptions';
 import { useEvaluationScope } from './useEvaluationScope';
 
 export type EvaluationCreateKind = 'evaluate' | 'dataset' | 'rubric';
@@ -46,42 +47,23 @@ function TaskDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open
   const scope = useEvaluationScope();
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState<EvaluationTaskInput>(emptyTask);
+  const [selectedAgentName, setSelectedAgentName] = useState('');
   const [vaultIds, setVaultIds] = useState<string[]>([]);
   const [files, setFiles] = useState<SessionFileResourceFormValue[]>([]);
   const [memories, setMemories] = useState<MemoryAttachFormValue[]>([]);
   const [error, setError] = useState('');
-  const ready = open && scope.ready;
-  const agents = useQuery({
-    queryKey: ['evaluation-agents', scope.workspaceId],
-    queryFn: () => listTaskAgents(scope.workspaceId),
-    enabled: ready,
-  });
-  const environments = useQuery({
-    queryKey: ['evaluation-environments', scope.workspaceId],
-    queryFn: () => listTaskEntities('environments', scope.workspaceId),
-    enabled: ready,
-  });
-  const datasets = useQuery({
-    queryKey: ['evaluation-datasets', scope.orgUuid, scope.workspaceId],
-    queryFn: () => listTaskDatasets(scope.orgUuid, scope.workspaceId),
-    enabled: ready,
-  });
-  const rubrics = useQuery({
-    queryKey: ['evaluation-rubrics', scope.orgUuid, scope.workspaceId],
-    queryFn: () => listTaskRubrics(scope.orgUuid, scope.workspaceId),
-    enabled: ready,
-  });
   const create = useMutation({
     mutationFn: () =>
       createEvaluationTask(scope.orgUuid, scope.workspaceId, {
         ...draft,
-        name: draft.name.trim() || fallbackTaskName(agentLabel(agents.data ?? [], draft.agent_id)),
+        name: draft.name.trim() || fallbackTaskName(selectedAgentName),
         vault_ids: vaultIds,
         resources: taskMountResources(files, memories),
         focus: draft.focus,
       }),
     onSuccess: async () => {
       setDraft(emptyTask);
+      setSelectedAgentName('');
       setVaultIds([]);
       setFiles([]);
       setMemories([]);
@@ -120,28 +102,26 @@ function TaskDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open
           <div className="grid min-h-0 flex-1 content-start gap-8 overflow-y-auto px-6 py-6">
             <section className="grid gap-5">
               <h3 className="text-sm font-medium">{msg('evaluations.agentConfig', 'Agent')}</h3>
-              <OptionSelect
+              <AgentSelectField
+                workspaceId={scope.workspaceId}
                 label={msg('evaluations.agentRequired', 'Agent')}
+                ariaLabel={msg('evaluations.agentRequired', 'Agent')}
                 placeholder={msg('evaluations.chooseAgent', 'Choose an agent')}
                 value={draft.agent_id}
                 onChange={(agentId) => setDraft({ ...draft, agent_id: agentId })}
-                options={namedOptions(agents.data)}
-                empty={msg('evaluations.emptyAgents', 'No agents yet')}
+                onSelectAgent={(agent) => setSelectedAgentName(agent?.name ?? '')}
               />
-              <OptionSelect
+              <EnvironmentSelectField
+                workspaceId={scope.workspaceId}
                 label={msg('evaluations.environmentRequired', 'Runtime environment')}
+                ariaLabel={msg('evaluations.environmentRequired', 'Runtime environment')}
                 placeholder={msg('evaluations.chooseEnvironment', 'Choose a runtime environment')}
+                emptyMessage={msg('evaluations.emptyEnvironments', 'No environments yet')}
                 value={draft.environment_id}
                 onChange={(environmentId) => setDraft({ ...draft, environment_id: environmentId })}
-                options={(environments.data ?? []).map((item) => ({
-                  id: item.id,
-                  label: entityName(item),
-                }))}
-                empty={msg('evaluations.emptyEnvironments', 'No environments yet')}
               />
               <TaskMountFields
                 workspaceId={scope.workspaceId}
-                enabled={ready}
                 vaultIds={vaultIds}
                 files={files}
                 memories={memories}
@@ -152,21 +132,23 @@ function TaskDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open
             </section>
             <section className="grid gap-5">
               <h3 className="text-sm font-medium">{msg('evaluations.evalConfig', 'Evaluation')}</h3>
-              <OptionSelect
+              <EvaluationDatasetSelectField
+                orgUuid={scope.orgUuid}
+                workspaceId={scope.workspaceId}
                 label={msg('evaluations.datasetRequired', 'Dataset')}
                 placeholder={msg('evaluations.chooseDataset', 'Choose a dataset')}
+                emptyLabel={msg('evaluations.emptyDatasets', 'No datasets yet')}
                 value={draft.dataset_id}
                 onChange={(datasetId) => setDraft({ ...draft, dataset_id: datasetId })}
-                options={namedOptions(datasets.data)}
-                empty={msg('evaluations.emptyDatasets', 'No datasets yet')}
               />
-              <OptionSelect
+              <EvaluationRubricSelectField
+                orgUuid={scope.orgUuid}
+                workspaceId={scope.workspaceId}
                 label={msg('evaluations.rubricRequired', 'Rubric')}
                 placeholder={msg('evaluations.chooseRubric', 'Choose a rubric')}
+                emptyLabel={msg('evaluations.emptyRubrics', 'No rubrics yet')}
                 value={draft.rubric_id}
                 onChange={(rubricId) => setDraft({ ...draft, rubric_id: rubricId })}
-                options={namedOptions(rubrics.data)}
-                empty={msg('evaluations.emptyRubrics', 'No rubrics yet')}
               />
               <CountedNote
                 id="evaluation-focus"
@@ -207,14 +189,6 @@ function fallbackTaskName(agentName: string) {
   return `${agentName} 评测`;
 }
 
-function agentLabel(agents: Array<{ id: string; name: string }>, agentId: string) {
-  return agents.find((agent) => agent.id === agentId)?.name ?? '';
-}
-
-function entityName(item: { id: string; name?: unknown }) {
-  return typeof item.name === 'string' && item.name ? item.name : item.id;
-}
-
 function CountedNote({
   id,
   label,
@@ -244,45 +218,6 @@ function CountedNote({
       <p className="text-right text-xs text-muted-foreground">
         {value.length}/{max}
       </p>
-    </div>
-  );
-}
-
-function OptionSelect({
-  label,
-  placeholder,
-  value,
-  options,
-  empty,
-  onChange,
-}: {
-  label: string;
-  placeholder: string;
-  value: string;
-  options: Array<{ id: string; label: string }>;
-  empty: string;
-  onChange: (value: string) => void;
-}) {
-  return (
-    <div className="grid gap-2">
-      <Label>{label}</Label>
-      <Select
-        value={value || null}
-        items={options.map((option) => ({ value: option.id, label: option.label }))}
-        onValueChange={(next) => onChange(next ?? '')}
-        emptyLabel={empty}
-      >
-        <SelectTrigger aria-label={label} className="w-full">
-          <SelectValue placeholder={placeholder} />
-        </SelectTrigger>
-        <SelectContent>
-          {options.map((option) => (
-            <SelectItem key={option.id} value={option.id}>
-              {option.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
     </div>
   );
 }

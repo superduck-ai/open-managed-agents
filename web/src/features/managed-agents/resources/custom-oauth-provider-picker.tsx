@@ -55,13 +55,10 @@ export function CustomOAuthProviderPicker({
         ) : null}
       </div>
       <Select
-        value={value}
-        items={[
-          { value: '', label: placeholder },
-          ...options.map((option) => ({ value: option.id, label: option.label })),
-        ]}
+        value={value || null}
+        items={options.map((option) => ({ value: option.id, label: option.label }))}
         onValueChange={(next) => {
-          if (next !== null) onChange(next);
+          onChange(next ?? '');
         }}
         open={open}
         onOpenChange={(next) => {
@@ -70,7 +67,7 @@ export function CustomOAuthProviderPicker({
         }}
       >
         <SelectTrigger id={id} type="button" className="mt-2 h-10 w-full">
-          <SelectValue>
+          <SelectValue placeholder={placeholder}>
             <span className="flex min-w-0 items-center gap-2">
               {selected?.icon}
               <span className="truncate">{selected?.label ?? placeholder}</span>
@@ -94,9 +91,6 @@ export function CustomOAuthProviderPicker({
             ) : undefined
           }
         >
-          <SelectItem value="" label={placeholder}>
-            {placeholder}
-          </SelectItem>
           {options.map((option) => (
             <SelectItem key={option.id} value={option.id} label={option.label}>
               {option.icon}
@@ -104,7 +98,7 @@ export function CustomOAuthProviderPicker({
             </SelectItem>
           ))}
           {canCreate ? (
-            <CommandItem value="__create_provider__" keywords={[customLabel]} onSelect={() => setMode('create')}>
+            <CommandItem value="__create_provider__" onSelect={() => setMode('create')}>
               <Plus className="size-4" aria-hidden />
               {customLabel}
             </CommandItem>

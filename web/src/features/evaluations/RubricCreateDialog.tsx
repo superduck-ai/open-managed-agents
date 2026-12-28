@@ -1,6 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent, type ReactNode } from 'react';
 
+import { AgentSelectField } from '../managed-agents/agents/AgentSelectField';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import {
@@ -14,11 +15,10 @@ import {
 } from '../../shared/ui/dialog';
 import { Input } from '../../shared/ui/input';
 import { Label } from '../../shared/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../shared/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../shared/ui/tabs';
 import { Textarea } from '../../shared/ui/textarea';
 import { createEvaluationRubric, evaluationError, generateEvaluationRubric } from './api';
-import { listTaskAgents, listTaskDatasets } from './taskOptions';
+import { EvaluationDatasetSelectField } from './EvaluationResourceSelects';
 import { useEvaluationScope } from './useEvaluationScope';
 
 type RubricSource = 'generate' | 'write';
@@ -51,16 +51,6 @@ export function RubricCreateDialog({ open, onOpenChange }: { open: boolean; onOp
   const [body, setBody] = useState('');
   const [drafted, setDrafted] = useState(false);
   const [error, setError] = useState('');
-  const agents = useQuery({
-    queryKey: ['evaluation-agents', scope.workspaceId],
-    queryFn: () => listTaskAgents(scope.workspaceId),
-    enabled: open && scope.ready && source === 'generate',
-  });
-  const datasets = useQuery({
-    queryKey: ['evaluation-datasets', scope.orgUuid, scope.workspaceId],
-    queryFn: () => listTaskDatasets(scope.orgUuid, scope.workspaceId),
-    enabled: open && scope.ready && source === 'generate',
-  });
   const generate = useMutation({
     mutationFn: () =>
       generateEvaluationRubric(scope.orgUuid, scope.workspaceId, {
@@ -165,12 +155,12 @@ export function RubricCreateDialog({ open, onOpenChange }: { open: boolean; onOp
                 </TabsList>
                 <TabsContent value="generate" className="grid gap-5 pt-5">
                   <GenerateBasis
+                    orgUuid={scope.orgUuid}
+                    workspaceId={scope.workspaceId}
                     agentId={agentId}
-                    agents={agents.data ?? []}
                     goal={goal}
                     sampleKind={sampleKind}
                     datasetId={datasetId}
-                    datasets={datasets.data ?? []}
                     positive={positive}
                     negative={negative}
                     onAgentId={setAgentId}
@@ -203,12 +193,12 @@ export function RubricCreateDialog({ open, onOpenChange }: { open: boolean; onOp
 }
 
 function GenerateBasis({
+  orgUuid,
+  workspaceId,
   agentId,
-  agents,
   goal,
   sampleKind,
   datasetId,
-  datasets,
   positive,
   negative,
   onAgentId,
@@ -218,12 +208,12 @@ function GenerateBasis({
   onPositive,
   onNegative,
 }: {
+  orgUuid: string;
+  workspaceId: string;
   agentId: string;
-  agents: Array<{ id: string; name: string }>;
   goal: string;
   sampleKind: SampleKind;
   datasetId: string;
-  datasets: Array<{ id: string; name: string }>;
   positive: string;
   negative: string;
   onAgentId: (value: string) => void;
@@ -243,22 +233,15 @@ function GenerateBasis({
         </p>
       </div>
       <Field label={msg('evaluations.agentOptionalSelect', 'Agent, optional')}>
-        <Select
-          value={agentId || null}
-          items={agents.map((agent) => ({ value: agent.id, label: agent.name }))}
-          onValueChange={(value) => onAgentId(value ?? '')}
-        >
-          <SelectTrigger className="w-full" aria-label={msg('evaluations.agentOptionalSelect', 'Agent, optional')}>
-            <SelectValue placeholder={msg('evaluations.chooseAgentBackground', 'Choose an agent for extra context')} />
-          </SelectTrigger>
-          <SelectContent>
-            {agents.map((agent) => (
-              <SelectItem key={agent.id} value={agent.id}>
-                {agent.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <AgentSelectField
+          workspaceId={workspaceId}
+          hideLabel
+          ariaLabel={msg('evaluations.agentOptionalSelect', 'Agent, optional')}
+          placeholder={msg('evaluations.chooseAgentBackground', 'Choose an agent for extra context')}
+          value={agentId}
+          clearable
+          onChange={onAgentId}
+        />
       </Field>
       <Field label={msg('evaluations.goalOptionalLabel', 'Goal, optional')}>
         <Input
@@ -285,22 +268,16 @@ function GenerateBasis({
             </TabsTrigger>
           </TabsList>
           <TabsContent value="dataset" className="pt-3">
-            <Select
-              value={datasetId || null}
-              items={datasets.map((dataset) => ({ value: dataset.id, label: dataset.name }))}
-              onValueChange={(value) => onDatasetId(value ?? '')}
-            >
-              <SelectTrigger className="w-full" aria-label={msg('evaluations.sampleDataset', 'Dataset')}>
-                <SelectValue placeholder={msg('evaluations.chooseDataset', 'Choose a dataset')} />
-              </SelectTrigger>
-              <SelectContent>
-                {datasets.map((dataset) => (
-                  <SelectItem key={dataset.id} value={dataset.id}>
-                    {dataset.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <EvaluationDatasetSelectField
+              orgUuid={orgUuid}
+              workspaceId={workspaceId}
+              ariaLabel={msg('evaluations.sampleDataset', 'Dataset')}
+              placeholder={msg('evaluations.chooseDataset', 'Choose a dataset')}
+              emptyLabel={msg('evaluations.emptyDatasets', 'No datasets yet')}
+              value={datasetId}
+              clearable
+              onChange={onDatasetId}
+            />
           </TabsContent>
           <TabsContent value="positive" className="pt-3">
             <Textarea

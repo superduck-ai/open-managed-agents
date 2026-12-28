@@ -4,7 +4,6 @@ import { useRef, useState } from 'react';
 import { listAgentVersions } from '../managed-agents/api';
 import { useI18n } from '../../shared/i18n';
 import { draftEvaluationCases, evaluationError, planEvaluationCases, type EvaluationCaseScenario } from './api';
-import { listTaskAgents } from './taskOptions';
 import {
   generationErrorCopy,
   generationSource,
@@ -46,11 +45,6 @@ export function useCaseGeneration({
   const [stats, setStats] = useState<GenerationStats>(emptyStats);
   const [error, setError] = useState('');
   const generation = useRef(0);
-  const agents = useQuery({
-    queryKey: ['evaluation-agents', scope.workspaceId],
-    queryFn: () => listTaskAgents(scope.workspaceId),
-    enabled: open && scope.ready,
-  });
   const versions = useQuery({
     queryKey: ['evaluation-dataset-agent-versions', scope.workspaceId, setup.agentId],
     queryFn: () => listAgentVersions(setup.agentId, scope.workspaceId),
@@ -159,10 +153,10 @@ export function useCaseGeneration({
   }
 
   return {
+    workspaceId: scope.workspaceId,
     step,
     setup: effectiveSetup,
     updateSetup: (patch: Partial<CaseGenerationSetup>) => setSetup((value) => ({ ...value, ...patch })),
-    agents: agents.data ?? [],
     versions: versionRows,
     scenarios,
     setScenarios,

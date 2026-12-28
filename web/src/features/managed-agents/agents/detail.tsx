@@ -1723,18 +1723,21 @@ function AgentDetailSelect<Value extends string>({
   valueLabel,
   options,
   value,
+  searchable,
   onSelect,
 }: {
   label: string;
   valueLabel?: string;
   options: Array<{ value: Value; label: string }>;
   value: Value;
+  searchable?: boolean;
   onSelect: (value: Value) => void;
 }) {
   return (
     <Select<Value>
       value={value}
       items={options}
+      searchable={searchable}
       onValueChange={(nextValue) => nextValue !== null && onSelect(nextValue)}
     >
       <SelectTrigger aria-label={valueLabel ? `${label} ${valueLabel}` : label} className="h-9 max-w-full gap-2 px-3">

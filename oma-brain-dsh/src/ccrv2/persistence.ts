@@ -288,7 +288,6 @@ export class CcrReplication extends Service {
     for (const [child, parent] of this.parents) {
       if (parent !== id) continue;
       this.forgetOne(child);
-      this.parents.delete(child);
     }
   }
 

@@ -702,3 +702,150 @@ test.each(["local", "remote"] as const)("restoreThreads rejects %s subagent with
   expect(await ctx.sessionPersistence.stat(childId)).toBeDefined();
   expect(await ctx.ccrReplication.localSubagents(parentId)).toContain(childId);
 });
+
+test("configured subagent skipped on 404 recovers on next claim after thread_created commits", async () => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-delayed-commit-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-delayed-commit-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const childId = SessionId(`sthr_delayed_${crypto.randomUUID()}`);
+  b.privateLog.set("delayed-header", {
+    type: "dsh_log",
+    uuid: "delayed-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: childId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("delayed-header", childId);
+  b.privateLog.set("delayed-descriptor", {
+    type: "dsh_log",
+    uuid: "delayed-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "delayed-worker" },
+    },
+  });
+  b.privateAgentIds.set("delayed-descriptor", childId);
+  b.privateLog.set("delayed-config", {
+    type: "dsh_log",
+    uuid: "delayed-config",
+    data: {
+      seq: SessionSeq(1),
+      time: 2,
+      type: "plugin:oma/subagent-config",
+      ignorable: true,
+      data: {
+        version: 1,
+        name: "delayed-worker",
+        inline: true,
+        systemPrompt: "Delayed commit instructions",
+        model: b.a.launch.model,
+        tools: b.a.launch.tools,
+      },
+    },
+  });
+  b.privateAgentIds.set("delayed-config", childId);
+
+  const session1 = createOmaSession(ctx, api, b.a);
+  await session1.open();
+  expect(session1.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([childId]);
+  await session1.close();
+  ctx.ccrv2.forget(session1.id);
+
+  b.publicLog.set(`${childId}_created`, {
+    type: "session.thread_created",
+    uuid: `${childId}_created`,
+    session_thread_id: childId,
+    parent_thread_id: parentId,
+    agent_name: "delayed-worker",
+  });
+  b.a.worker_epoch += 1;
+
+  const session2 = createOmaSession(ctx, api, b.a);
+  await session2.open();
+  expect(session2.subagents.threads).toEqual([{
+    id: childId,
+    name: "delayed-worker",
+    inline: true,
+    systemPrompt: "Delayed commit instructions",
+    model: b.a.launch.model,
+    tools: b.a.launch.tools,
+    status: "idle",
+  }]);
+  expect(b.subagentThreadGets).toEqual([childId, childId]);
+  await session2.close();
+  ctx.ccrv2.forget(session2.id);
+});
+
+test("remote incomplete orphan without config is queried only once across same-process re-claims", async () => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-remote-orphan-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-remote-orphan-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const orphanId = SessionId(`sthr_remote_orphan_${crypto.randomUUID()}`);
+  b.privateLog.set("remote-orphan-header", {
+    type: "dsh_log",
+    uuid: "remote-orphan-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: orphanId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("remote-orphan-header", orphanId);
+  b.privateLog.set("remote-orphan-descriptor", {
+    type: "dsh_log",
+    uuid: "remote-orphan-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "remote-orphan" },
+    },
+  });
+  b.privateAgentIds.set("remote-orphan-descriptor", orphanId);
+
+  const session1 = createOmaSession(ctx, api, b.a);
+  await session1.open();
+  expect(session1.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  await session1.close();
+  ctx.ccrv2.forget(session1.id);
+
+  b.a.worker_epoch += 1;
+  const session2 = createOmaSession(ctx, api, b.a);
+  await session2.open();
+  expect(session2.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  await session2.close();
+  ctx.ccrv2.forget(session2.id);
+});

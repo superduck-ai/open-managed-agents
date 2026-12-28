@@ -63,7 +63,8 @@ export class CcrSubagentBridge implements SubagentBridge {
       catch (error) {
         if (!hasTurns && error instanceof CcrHttpError && error.status === 404) {
           this.recoveredCompletions.delete(id);
-          this.session.ctx.ccrReplication.evictOrphanSubagent(id);
+          if (!dshConfig) this.session.ctx.ccrReplication.evictOrphanSubagent(id);
+          else this.session.ctx.ccrReplication.forget(id);
           continue;
         }
         throw error;

@@ -268,3 +268,56 @@ test('synchronously isolates search across workspace switches so workspace B nev
   await waitFor(() => expect(result.current.items[0]?.name).toBe('Env ws_beta'));
   expect(searchRequests.filter((request) => request.scope === 'ws_beta')).toEqual([]);
 });
+
+test('keeps remote search error and retry after a previously cached empty remote search fails to refresh', async () => {
+  let searchAttempts = 0;
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+
+  try {
+    const { result } = renderHook(
+      () =>
+        useAsyncResourcePicker<MockItem>({
+          scopeKey: 'ws_empty_refresh',
+          queryKeyPrefix: ['test-cached-empty-search'],
+          enabled: true,
+          listPage: async () => ({
+            data: [{ id: 'env_01mock0000000000000001', name: 'Matched Local Env' }],
+            next_page: null,
+          }),
+          searchPage: async () => {
+            searchAttempts += 1;
+            if (searchAttempts === 1) return { data: [], next_page: null };
+            if (searchAttempts === 2) throw new Error('refresh failed');
+            return { data: [{ id: 'env_01mock0000000000000099', name: 'Matched Remote Env' }], next_page: null };
+          },
+          getId: (item) => item.id,
+          getLabel: (item) => item.name,
+          debounceMs: 10,
+        }),
+      { wrapper },
+    );
+
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+
+    act(() => result.current.setSearch('Matched'));
+    await waitFor(() => expect(result.current.emptyState).toBe('no-match'));
+    expect(result.current.items).toEqual([]);
+
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['test-cached-empty-search', 'search'] });
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.emptyState).toBe('error');
+    expect(result.current.items).toEqual([]);
+
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.items.map((item) => item.name)).toEqual(['Matched Remote Env']));
+    expect(result.current.isError).toBe(false);
+  } finally {
+    queryClient.clear();
+  }
+});

@@ -1,5 +1,5 @@
 import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, beforeEach, expect, test } from 'bun:test';
 
 import '../../../test/setup';
 import { setAnthropicClientForTest } from '../../../shared/api/anthropic';
@@ -17,6 +17,22 @@ import { ManagedVaultSelectField } from './vault-select-field';
 const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 const clients: QueryClient[] = [];
+
+function ensureValidTestOrigin() {
+  const happyWindow = window as unknown as { happyDOM?: { setURL?: (url: string) => void } };
+  if (typeof happyWindow.happyDOM?.setURL === 'function') {
+    happyWindow.happyDOM.setURL('https://oma.duck.ai/workspaces/ws_test/deployments');
+    return;
+  }
+  if (!window.location.origin || window.location.origin === 'null') {
+    window.history.replaceState(null, '', '/workspaces/ws_test/deployments');
+  }
+}
+
+beforeEach(() => {
+  ensureValidTestOrigin();
+  setAnthropicClientForTest(null);
+});
 
 afterEach(() => {
   cleanup();

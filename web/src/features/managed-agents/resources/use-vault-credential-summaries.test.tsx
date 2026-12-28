@@ -310,4 +310,85 @@ describe('useVaultCredentialSummaries', () => {
     });
     expect(result.current.presentationFor('vlt_a', 'Loading...').trailing).not.toBe('ws_1:vlt_a');
   });
+
+  test('shares a single 4-slot queue across Load more without duplicating in-flight vaults', async () => {
+    resetTestDom('https://oma.duck.ai/resources');
+    const allVaultIds = Array.from({ length: 40 }, (_, idx) => `vlt_${String(idx + 1).padStart(2, '0')}`);
+    const page1Ids = allVaultIds.slice(0, 20);
+    const gates = new Map<string, () => void>();
+    const requestCounts = new Map<string, number>();
+    let activeRequests = 0;
+    let peakConcurrency = 0;
+
+    const listCredentials = mock(async (vaultId: string) => {
+      requestCounts.set(vaultId, (requestCounts.get(vaultId) ?? 0) + 1);
+      activeRequests += 1;
+      peakConcurrency = Math.max(peakConcurrency, activeRequests);
+      try {
+        if (requestCounts.size <= 4 && !gates.has(vaultId)) {
+          await new Promise<void>((resolve) => {
+            gates.set(vaultId, resolve);
+          });
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, 2));
+        }
+        return {
+          data: [
+            {
+              id: `vcrd_${vaultId}`,
+              type: 'vault_credential' as const,
+              vault_id: vaultId,
+              display_name: `Token ${vaultId}`,
+              auth: { type: 'static_bearer' },
+              created_at: '2026-01-01T00:00:00Z',
+              updated_at: '2026-01-01T00:00:00Z',
+              archived_at: null,
+            },
+          ],
+        };
+      } finally {
+        activeRequests -= 1;
+      }
+    });
+
+    const { result, rerender } = renderHook(
+      ({ vaultIds }) =>
+        useVaultCredentialSummaries({
+          workspaceId: 'ws_1',
+          vaultIds,
+          enabled: true,
+          msg: msgFallback,
+          listCredentials,
+        }),
+      { initialProps: { vaultIds: page1Ids } },
+    );
+
+    await waitFor(() => expect(gates.size).toBe(4));
+    expect(activeRequests).toBe(4);
+    expect(peakConcurrency).toBe(4);
+
+    await act(async () => {
+      rerender({ vaultIds: allVaultIds });
+    });
+
+    expect(activeRequests).toBe(4);
+    expect(peakConcurrency).toBe(4);
+    expect(listCredentials.mock.calls.length).toBe(4);
+
+    for (const release of gates.values()) {
+      release();
+    }
+
+    await waitFor(() => {
+      expect(result.current.presentationFor('vlt_01', 'Loading...').trailing).toBe('Token vlt_01');
+      expect(result.current.presentationFor('vlt_20', 'Loading...').trailing).toBe('Token vlt_20');
+      expect(result.current.presentationFor('vlt_40', 'Loading...').trailing).toBe('Token vlt_40');
+    });
+
+    expect(peakConcurrency).toBeLessThanOrEqual(4);
+    expect(listCredentials.mock.calls.length).toBe(40);
+    for (const vaultId of allVaultIds) {
+      expect(requestCounts.get(vaultId)).toBe(1);
+    }
+  });
 });

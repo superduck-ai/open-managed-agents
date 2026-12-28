@@ -386,11 +386,10 @@ function deriveStreamDecision(args: {
   mode: ReturnType<typeof derivePickerMode>;
   hasSearchPage: boolean;
   searchIsError: boolean;
-  remoteSearchCount: number;
+  hasSearchData: boolean;
   listCount: number;
 }) {
-  const fallbackToLocal =
-    args.mode.useRemoteSearch && args.searchIsError && args.remoteSearchCount === 0 && args.listCount > 0;
+  const fallbackToLocal = args.mode.useRemoteSearch && args.searchIsError && !args.hasSearchData && args.listCount > 0;
   const remoteSearchActive = args.mode.useRemoteSearch && !fallbackToLocal;
   const localSearchActive =
     !args.hasSearchPage && Boolean(args.mode.trimmedSearch) && !args.mode.refused && !args.mode.isExactMode;
@@ -455,7 +454,7 @@ export function useAsyncResourcePicker<TItem>({
     mode,
     hasSearchPage: Boolean(searchPage),
     searchIsError: searchQuery.isError,
-    remoteSearchCount: remoteSearchItems.length,
+    hasSearchData: searchQuery.data !== undefined,
     listCount: listItems.length,
   });
 

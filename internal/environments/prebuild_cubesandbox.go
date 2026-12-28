@@ -24,6 +24,7 @@ type cubeSandboxBuildRef struct {
 func (c *cubeSandboxTemplateBuilder) Start(ctx context.Context, input templateBuildInput) (buildJobRef, error) {
 	payload := struct {
 		Image               string   `json:"image"`
+		Backend             string   `json:"backend,omitempty"`
 		RegistryUsername    string   `json:"registryUsername,omitempty"`
 		RegistryPassword    string   `json:"registryPassword,omitempty"`
 		WritableLayerSize   string   `json:"writableLayerSize"`
@@ -38,7 +39,7 @@ func (c *cubeSandboxTemplateBuilder) Start(ctx context.Context, input templateBu
 		ProbePort           int      `json:"probePort"`
 		ProbePath           string   `json:"probePath"`
 	}{
-		Image: input.ImageRef, RegistryUsername: c.cfg.RegistryAuth.Username, RegistryPassword: c.cfg.RegistryAuth.Password,
+		Image: input.ImageRef, Backend: c.cfg.Backend, RegistryUsername: c.cfg.RegistryAuth.Username, RegistryPassword: c.cfg.RegistryAuth.Password,
 		WritableLayerSize: input.DiskSize, CPU: input.CPU, Memory: input.Memory,
 		DNS: c.cfg.Network.DNSServers, AllowOut: c.cfg.Network.AllowOutboundCIDRs, DenyOut: c.cfg.Network.DenyOutboundCIDRs,
 		AllowInternetAccess: c.cfg.Network.AllowInternet, WithCubeCA: c.cfg.Network.InjectEgressCA,

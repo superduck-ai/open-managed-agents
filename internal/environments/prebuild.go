@@ -513,6 +513,7 @@ func prebuildProviderKey(cfg config.Config) string {
 		PipelineURL        string                           `json:"pipeline_url"`
 		Repository         string                           `json:"repository"`
 		APIURL             string                           `json:"api_url"`
+		Backend            string                           `json:"backend,omitempty"`
 		DiskSize           string                           `json:"disk_size"`
 		CPU                uint32                           `json:"cpu"`
 		Memory             uint32                           `json:"memory"`
@@ -526,8 +527,8 @@ func prebuildProviderKey(cfg config.Config) string {
 		ProbePort          int                              `json:"probe_port"`
 	}{
 		PipelineURL: settings.Image.Flow.PipelineURL, Repository: settings.Image.Repository(),
-		APIURL:   cfg.E2B.APIURL,
-		DiskSize: settings.Template.DiskSize, CPU: settings.Template.CPU, Memory: settings.Template.Memory,
+		APIURL:  cfg.E2B.APIURL,
+		Backend: settings.Template.Backend, DiskSize: settings.Template.DiskSize, CPU: settings.Template.CPU, Memory: settings.Template.Memory,
 		DNSServers: settings.Template.Network.DNSServers, AllowOutboundCIDRs: settings.Template.Network.AllowOutboundCIDRs,
 		DenyOutboundCIDRs: settings.Template.Network.DenyOutboundCIDRs,
 		AllowInternet:     settings.Template.Network.AllowInternet, InjectEgressCA: settings.Template.Network.InjectEgressCA,

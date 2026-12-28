@@ -42,4 +42,5 @@ const (
 	AttrConnectionStatus  attribute.Key = "oma.connection.status"
 	AttrNATSStream        attribute.Key = "oma.nats.stream"
 	AttrNATSConsumer      attribute.Key = "oma.nats.consumer"
+	AttrPort              attribute.Key = "oma.port"
 )

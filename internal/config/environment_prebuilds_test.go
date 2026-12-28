@@ -110,3 +110,35 @@ func TestLoadEnvironmentPrebuildTemplatePorts(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadEnvironmentPrebuildTemplateBackend(t *testing.T) {
+	prepareLoadTest(t)
+	for _, tc := range []struct {
+		name        string
+		template    string
+		wantBackend string
+		wantErr     bool
+	}{
+		{name: "empty default", template: "disk_size: 20G", wantBackend: ""},
+		{name: "jfs normalized", template: "backend: \" JFS \"\n    disk_size: 20G", wantBackend: "jfs"},
+		{name: "xfs", template: "backend: xfs\n    disk_size: 20G", wantBackend: "xfs"},
+		{name: "cubestor", template: "backend: cubestor\n    disk_size: 20G", wantBackend: "cubestor"},
+		{name: "invalid", template: "backend: nfs\n    disk_size: 20G", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadConfigTestYAML(t, environmentPrebuildRegistryYAML("registry.example.com/team/base")+"  template:\n    "+tc.template+"\n")
+			if tc.wantErr {
+				if err == nil || !strings.HasPrefix(err.Error(), "environment_prebuilds.template.backend ") {
+					t.Fatalf("error = %v, want environment_prebuilds.template.backend error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.EnvironmentPrebuilds.Template.Backend != tc.wantBackend {
+				t.Fatalf("backend = %q, want %q", cfg.EnvironmentPrebuilds.Template.Backend, tc.wantBackend)
+			}
+		})
+	}
+}

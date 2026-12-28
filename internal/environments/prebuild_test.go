@@ -48,6 +48,11 @@ func TestPrebuildCubeSandboxContracts(t *testing.T) {
 			template: config.TemplateBuildConfig{DiskSize: "10G", ExposedPorts: []int{8080, 9000}, ProbePort: 9000},
 			request:  `{"image":"repo:attempt","writableLayerSize":"10G","exposedPorts":[8080,9000],"probePort":9000,"probePath":"/health","allowInternetAccess":false,"with_cube_ca":false}`,
 		},
+		{
+			name:     "configured snapshot backend",
+			template: config.TemplateBuildConfig{Backend: "jfs", DiskSize: "10G", ExposedPorts: []int{3001, 49983}, ProbePort: 49983},
+			request:  `{"image":"repo:attempt","backend":"jfs","writableLayerSize":"10G","exposedPorts":[3001,49983],"probePort":49983,"probePath":"/health","allowInternetAccess":false,"with_cube_ca":false}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests int
@@ -127,6 +132,7 @@ func TestPrebuildProviderConfiguration(t *testing.T) {
 		{"template endpoint", func(c *config.Config) { c.E2B.APIURL = "https://other.example" }, false},
 		{"runtime domain", func(c *config.Config) { c.E2B.Domain = "other.example" }, true},
 		{"disk", func(c *config.Config) { c.EnvironmentPrebuilds.Template.DiskSize = "20G" }, false},
+		{"backend", func(c *config.Config) { c.EnvironmentPrebuilds.Template.Backend = "jfs" }, false},
 		{"cpu", func(c *config.Config) { c.EnvironmentPrebuilds.Template.CPU = 2000 }, false},
 		{"memory", func(c *config.Config) { c.EnvironmentPrebuilds.Template.Memory = 4096 }, false},
 		{"dns", func(c *config.Config) { c.EnvironmentPrebuilds.Template.Network.DNSServers = []string{"10.0.0.2"} }, false},

@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry/telemetrytest"
 )
 
 func sessionPortServer(t *testing.T, enabled bool) *Server {
@@ -84,5 +85,25 @@ func TestPublicRouterDoesNotExposeSessionPortForwarding(t *testing.T) {
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("%s %s status=%d body=%s", request.Method, request.URL.Path, response.Code, response.Body)
 		}
+	}
+}
+
+func TestSessionPortRequestsRecordDedicatedRouteSpan(t *testing.T) {
+	recorder := telemetrytest.SpanRecorder(t)
+	server := sessionPortServer(t, true)
+	request := httptest.NewRequest(http.MethodGet, "http://nope.preview.example.com/app", nil)
+	request.Host = "nope.preview.example.com"
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body)
+	}
+	spans := recorder.Ended()
+	if len(spans) == 0 {
+		t.Fatal("expected request span")
+	}
+	last := spans[len(spans)-1]
+	if last.Name() != "GET /session-port" {
+		t.Fatalf("span name = %q, want GET /session-port", last.Name())
 	}
 }

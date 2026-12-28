@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,8 @@ func TestConsoleListFilesRejectsInvalidRequests(t *testing.T) {
 		{name: "limit zero", target: "/files?limit=0", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "limit above max", target: "/files?limit=101", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "invalid cursor", target: "/files?page=bad-cursor", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
-		{name: "search too long", target: "/files?search=" + strings.Repeat("f", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long ascii", target: "/files?search=" + strings.Repeat("f", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long chinese runes", target: "/files?search=" + url.QueryEscape(strings.Repeat("文", 257)), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "store failure", target: "/files?search=report", principal: &validPrincipal, storeErr: errors.New("boom"), wantStatus: http.StatusInternalServerError},
 	}
 
@@ -132,5 +134,16 @@ func TestConsoleListFilesSearchAndPagination(t *testing.T) {
 	}
 	if nextStore.gotParams.Search != "" || nextStore.gotParams.Cursor == nil || nextStore.gotParams.Cursor.UUID != record.UUID {
 		t.Fatalf("unexpected second page params: %+v", nextStore.gotParams)
+	}
+
+	runeSearch := strings.Repeat("文", 256)
+	runeStore := &fakeConsoleFileLister{}
+	runeRecorder := httptest.NewRecorder()
+	h.consoleList(runeStore).ServeHTTP(runeRecorder, consoleFileRequest("/files?search="+url.QueryEscape(runeSearch), &principal))
+	if runeRecorder.Code != http.StatusOK {
+		t.Fatalf("256-rune search status = %d, want 200: %s", runeRecorder.Code, runeRecorder.Body.String())
+	}
+	if runeStore.gotParams.Search != runeSearch {
+		t.Fatalf("256-rune search mismatch: len=%d", len(runeStore.gotParams.Search))
 	}
 }

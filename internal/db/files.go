@@ -201,18 +201,7 @@ func listFilesPage(
 	} else {
 		rows, err = mapper.ListFilesPage(ctx, mapperParams)
 	}
-	files, err := fileRecordsFromMapperRows(rows, err)
-	if err != nil {
-		return nil, false, err
-	}
-	hasMore := len(files) > params.Limit
-	if hasMore {
-		files = files[:params.Limit]
-	}
-	if params.BeforeID != "" {
-		slices.Reverse(files)
-	}
-	return files, hasMore, nil
+	return finishFilesPage(rows, err, params.Limit, params.BeforeID != "")
 }
 
 func listConsoleFilesPage(
@@ -233,13 +222,20 @@ func listConsoleFilesPage(
 		mapperParams.CursorUUID = params.Cursor.UUID
 	}
 	rows, err := mapper.ListFilesPage(ctx, mapperParams)
+	return finishFilesPage(rows, err, params.Limit, false)
+}
+
+func finishFilesPage(rows []fileRecordRow, err error, limit int, reverse bool) ([]FileRecord, bool, error) {
 	files, err := fileRecordsFromMapperRows(rows, err)
 	if err != nil {
 		return nil, false, err
 	}
-	hasMore := len(files) > params.Limit
+	hasMore := len(files) > limit
 	if hasMore {
-		files = files[:params.Limit]
+		files = files[:limit]
+	}
+	if reverse {
+		slices.Reverse(files)
 	}
 	return files, hasMore, nil
 }

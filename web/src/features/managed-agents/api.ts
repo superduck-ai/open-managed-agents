@@ -624,10 +624,6 @@ export function retrieveFileMetadata(fileId: string, workspaceId: string) {
   return anthropicBetaApi.files.retrieveMetadata<FileMetadataApiResponse>(fileId, workspaceId);
 }
 
-export function listSessionFileOptions(workspaceId: string) {
-  return listFileMetadataPages(workspaceId);
-}
-
 export function listSessionFiles(sessionId: string, workspaceId: string, signal?: AbortSignal) {
   return listFileMetadataPages(workspaceId, { scope_id: sessionId, betas: ['managed-agents-2026-04-01'] }, signal);
 }

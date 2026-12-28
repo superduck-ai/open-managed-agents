@@ -1,3 +1,4 @@
+import { useQuery } from '@tanstack/react-query';
 import { Check, ChevronsUpDown, ExternalLink, Plus, X } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
@@ -6,11 +7,7 @@ import {
   resolveConsoleOrganizationUuid,
   searchConsoleSkills,
 } from '../../../shared/api/console-selector-search';
-import {
-  type AsyncResourcePage,
-  RESOURCE_ID_PATTERNS,
-  useAsyncResourcePicker,
-} from '../../../shared/hooks/use-async-resource-picker';
+import { type AsyncResourcePage, useAsyncResourcePicker } from '../../../shared/hooks/use-async-resource-picker';
 import { useI18n } from '../../../shared/i18n';
 import { skillSourceLabel } from '../../../shared/lib/skill-source';
 import { cn } from '../../../shared/lib/utils';
@@ -18,39 +15,20 @@ import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
 import { Badge } from '../../../shared/ui/badge';
 import { Button } from '../../../shared/ui/button';
 import { useWorkspace } from '../../../shared/workspaces/context';
+import { retrieveAgentSkill } from '../api';
 import type { CreateAgentInput } from '../types';
+import { toRecord } from '../utils';
+import { mapAgentSkillOptions, type RawSkillItem, toAgentSkillOption } from './create-dialog-api';
 import { type AgentSkillOption, MAX_AGENT_SKILLS, selectedSkillReferences, toggleSkill } from './create-dialog-model';
 
 const SKILL_PICKER_PAGE_LIMIT = 20;
-
-type RawSkillItem = {
-  id?: string;
-  display_title?: string;
-  latest_version?: string;
-  source?: string;
-};
+const BULK_SKILL_HYDRATION_THRESHOLD = 8;
+const BULK_SKILL_HYDRATION_PAGE_LIMIT = 100;
 
 type RawSkillsPage = {
   data?: RawSkillItem[];
   next_page?: string | null;
 };
-
-function toAgentSkillOption(skill: RawSkillItem): AgentSkillOption | null {
-  if (!skill.id) return null;
-  return {
-    id: skill.id,
-    displayTitle: skill.display_title || skill.id,
-    latestVersion: skill.latest_version || 'latest',
-    source: skill.source === 'anthropic' ? 'anthropic' : 'custom',
-  };
-}
-
-function mapSkillOptions(items: readonly RawSkillItem[] | undefined): AgentSkillOption[] {
-  return (items ?? []).flatMap((item) => {
-    const option = toAgentSkillOption(item);
-    return option ? [option] : [];
-  });
-}
 
 async function listSkillsPickerPage(
   workspaceId: string,
@@ -61,13 +39,40 @@ async function listSkillsPickerPage(
     workspaceId,
   )) as RawSkillsPage;
   return {
-    data: mapSkillOptions(response.data),
+    data: mapAgentSkillOptions(response.data),
     next_page: response.next_page ?? null,
   };
 }
 
+async function hydrateSkillCatalogSelection(
+  workspaceId: string,
+  targetIds: readonly string[],
+): Promise<ReadonlyMap<string, AgentSkillOption>> {
+  const remaining = new Set(targetIds);
+  const resolved = new Map<string, AgentSkillOption>();
+  let page: string | undefined;
+  const seenPages = new Set<string>();
+  while (remaining.size > 0) {
+    const response = (await anthropicBetaApi.skills.list(
+      { limit: BULK_SKILL_HYDRATION_PAGE_LIMIT, ...(page ? { page } : {}) },
+      workspaceId,
+    )) as RawSkillsPage;
+    for (const option of mapAgentSkillOptions(response.data)) {
+      resolved.set(option.id, option);
+      remaining.delete(option.id);
+    }
+    const nextPage = response.next_page || undefined;
+    if (!nextPage || seenPages.has(nextPage)) {
+      break;
+    }
+    seenPages.add(nextPage);
+    page = nextPage;
+  }
+  return resolved;
+}
+
 async function retrieveSkillOption(skillId: string, workspaceId: string): Promise<AgentSkillOption> {
-  const skill = await anthropicBetaApi.skills.retrieve<RawSkillItem>(skillId, workspaceId);
+  const skill = await retrieveAgentSkill(skillId, workspaceId);
   return toAgentSkillOption(skill) ?? { id: skillId, displayTitle: skillId, latestVersion: 'latest', source: 'custom' };
 }
 
@@ -92,8 +97,23 @@ export function AgentSkillPickerField({
   const orgUuid = resolveConsoleOrganizationUuid(explicitOrgUuid, workspaceOrgUuid);
   const [open, setOpen] = useState(false);
 
+  const scopeKey = consolePickerScopeKey(orgUuid, workspaceId);
   const selectedSkills = selectedSkillReferences(draft);
   const selectedIds = useMemo(() => selectedSkills.map((reference) => reference.skill_id), [selectedSkills]);
+  const useBulkHydration = selectedIds.length > BULK_SKILL_HYDRATION_THRESHOLD;
+  const bulkHydrationQuery = useQuery({
+    queryKey: ['skill-picker', 'bulk-selected', scopeKey],
+    queryFn: () => hydrateSkillCatalogSelection(workspaceId, selectedIds),
+    enabled: Boolean(workspaceId) && useBulkHydration,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const bulkHydratedMap = bulkHydrationQuery.data;
+  const unresolvedSelectedIds = useMemo(() => {
+    if (!useBulkHydration) return selectedIds;
+    if (!bulkHydratedMap) return [] as string[];
+    return selectedIds.filter((id) => !bulkHydratedMap.has(id));
+  }, [useBulkHydration, selectedIds, bulkHydratedMap]);
 
   const listPage = useCallback((page: string | null) => listSkillsPickerPage(workspaceId, page), [workspaceId]);
   const searchPage = useMemo(() => {
@@ -105,7 +125,7 @@ export function AgentSkillPickerField({
         limit: SKILL_PICKER_PAGE_LIMIT,
       });
       return {
-        data: mapSkillOptions(response.data),
+        data: mapAgentSkillOptions(response.data),
         next_page: response.next_page ?? null,
       };
     };
@@ -113,14 +133,14 @@ export function AgentSkillPickerField({
   const retrieveById = useCallback((skillId: string) => retrieveSkillOption(skillId, workspaceId), [workspaceId]);
 
   const picker = useAsyncResourcePicker({
-    scopeKey: consolePickerScopeKey(orgUuid, workspaceId),
+    scopeKey,
     queryKeyPrefix: ['skill-picker'],
     enabled: open,
-    selectedIds,
+    selectedIds: unresolvedSelectedIds,
+    hydrateSelected: !useBulkHydration || bulkHydrationQuery.isFetched,
     listPage,
     searchPage,
     retrieveById,
-    exactIdPattern: RESOURCE_ID_PATTERNS.skill,
     getId: getSkillId,
     getLabel: getSkillLabel,
     staleTime: 0,
@@ -128,13 +148,16 @@ export function AgentSkillPickerField({
   });
 
   const handleToggle = (skillId: string) => {
-    const skill = picker.items.find((candidate) => candidate.id === skillId) ?? picker.resolvedSelectedMap.get(skillId);
+    const skill =
+      picker.items.find((candidate) => candidate.id === skillId) ??
+      bulkHydratedMap?.get(skillId) ??
+      picker.resolvedSelectedMap.get(skillId);
     if (skill) {
       onChange(toggleSkill(draft, skill));
       return;
     }
     if (selectedIds.includes(skillId)) {
-      onChange({ ...draft, skills: selectedSkills.filter((reference) => reference.skill_id !== skillId) });
+      onChange({ ...draft, skills: draft.skills.filter((reference) => toRecord(reference)?.skill_id !== skillId) });
     }
   };
 
@@ -143,8 +166,13 @@ export function AgentSkillPickerField({
       {selectedSkills.length ? (
         <div className="mb-2 flex flex-wrap gap-2">
           {selectedSkills.map((reference) => {
-            const resolved = picker.resolvedSelectedMap.get(reference.skill_id);
-            const label = resolved?.displayTitle || reference.skill_id;
+            const resolved =
+              bulkHydratedMap?.get(reference.skill_id) ?? picker.resolvedSelectedMap.get(reference.skill_id);
+            const label = resolved?.displayTitle
+              ? resolved.displayTitle
+              : picker.unavailableSelectedIds.has(reference.skill_id)
+                ? `${reference.skill_id} (${msg('managedAgents.agents.detail.skillUnavailableBadge', 'Unavailable')})`
+                : reference.skill_id;
             return (
               <Badge key={reference.skill_id} variant="secondary" className="gap-1.5 py-1 pl-2.5 pr-1">
                 <span className="max-w-64 truncate">{label}</span>
@@ -216,6 +244,7 @@ export function AgentSkillPickerField({
               className="w-full justify-start"
               onClick={() => {
                 onCreateSkill();
+                picker.reset();
                 setOpen(false);
               }}
             >

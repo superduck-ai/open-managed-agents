@@ -4,9 +4,9 @@ import { anthropicBetaApi } from '@/shared/api/anthropic';
 import {
   consolePickerScopeKey,
   resolveConsoleOrganizationUuid,
-  searchConsoleFiles,
+  searchConsoleResourcePage,
 } from '@/shared/api/console-selector-search';
-import { RESOURCE_ID_PATTERNS, useAsyncResourcePicker } from '@/shared/hooks/use-async-resource-picker';
+import { useAsyncResourcePicker } from '@/shared/hooks/use-async-resource-picker';
 import { useI18n } from '@/shared/i18n';
 import { cn } from '@/shared/lib/utils';
 import { AsyncResourceSelect } from '@/shared/ui/async-resource-select';
@@ -177,7 +177,7 @@ function SessionFileResourceCard({
   const searchPage = useMemo(() => {
     if (!orgUuid) return undefined;
     return (search: string, page: string | null) =>
-      searchConsoleFiles<FileMetadataApiResponse>(orgUuid, workspaceId, {
+      searchConsoleResourcePage<FileMetadataApiResponse>(orgUuid, workspaceId, 'files', {
         search,
         page,
         limit: FILE_PICKER_PAGE_LIMIT,
@@ -193,7 +193,6 @@ function SessionFileResourceCard({
     listPage,
     searchPage,
     retrieveById,
-    exactIdPattern: RESOURCE_ID_PATTERNS.file,
     getId: getFileId,
     getLabel: fileOptionLabel,
     localMatch: (file, queryLower) =>

@@ -787,6 +787,7 @@ test('keeps the resource draft through a failed add, blocks duplicate actions, a
   const file = within(dialog).getByRole('combobox', { name: 'File ID', exact: true });
   fireEvent.keyDown(file, { key: 'ArrowDown', code: 'ArrowDown' });
   fireEvent.click(await screen.findByRole('option', { name: /report\.pdf/ }));
+  await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
   const mount = within(dialog).getByLabelText('Mount path (optional)');
   fireEvent.change(mount, { target: { value: 'reports/research.pdf' } });
   fireEvent.click(within(dialog).getByRole('button', { name: 'Add', exact: true }));

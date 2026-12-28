@@ -2,16 +2,21 @@ package memory
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -74,7 +79,8 @@ func TestConsoleListMemoryStoresRejectsInvalidRequests(t *testing.T) {
 		{name: "limit above max", target: "/memory_stores?limit=101", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "invalid cursor", target: "/memory_stores?page=not-valid-base64", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "invalid include_archived", target: "/memory_stores?include_archived=nope", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
-		{name: "search too long", target: "/memory_stores?search=" + strings.Repeat("x", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long ascii", target: "/memory_stores?search=" + strings.Repeat("x", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long chinese runes", target: "/memory_stores?search=" + url.QueryEscape(strings.Repeat("记", 257)), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "store failure", target: "/memory_stores?search=notes", principal: &validPrincipal, storeErr: errors.New("boom"), wantStatus: http.StatusInternalServerError},
 	}
 
@@ -90,7 +96,7 @@ func TestConsoleListMemoryStoresRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
-func TestConsoleListMemoryStoresSearchPaginationAndPublicBaseline(t *testing.T) {
+func TestConsoleListMemoryStoresSearchPaginationAndRunes(t *testing.T) {
 	createdAt := time.Date(2026, time.August, 5, 12, 0, 0, 0, time.UTC)
 	record := db.MemoryStore{
 		UUID:          "33333333-3333-4333-8333-333333333333",
@@ -135,10 +141,69 @@ func TestConsoleListMemoryStoresSearchPaginationAndPublicBaseline(t *testing.T) 
 		t.Fatalf("unexpected second page params: %+v", nextStore.gotParams)
 	}
 
-	publicStore := &fakeConsoleMemoryStoreLister{}
-	publicRecorder := httptest.NewRecorder()
-	h.writeStorePage(publicRecorder, consoleMemoryRequest("/v1/memory_stores?search=ignored", &principal), publicStore, record.WorkspaceUUID, "", true)
-	if publicStore.gotParams.Search != "" {
-		t.Fatalf("public list received search = %q, want empty", publicStore.gotParams.Search)
+	runeSearch := strings.Repeat("记", 256)
+	runeStore := &fakeConsoleMemoryStoreLister{}
+	runeRecorder := httptest.NewRecorder()
+	h.consoleListStores(runeStore).ServeHTTP(runeRecorder, consoleMemoryRequest("/memory_stores?search="+url.QueryEscape(runeSearch), &principal))
+	if runeRecorder.Code != http.StatusOK {
+		t.Fatalf("256-rune search status = %d, want 200: %s", runeRecorder.Code, runeRecorder.Body.String())
+	}
+	if runeStore.gotParams.Search != runeSearch {
+		t.Fatalf("256-rune search mismatch: len=%d", len(runeStore.gotParams.Search))
 	}
 }
+
+func TestPublicListMemoryStoresRouteIgnoresSearchQueryParam(t *testing.T) {
+	var capturedSQL string
+	var capturedArgs []driver.NamedValue
+	sqlDB := sql.OpenDB(&memoryQueryCaptureConnector{
+		onQuery: func(query string, args []driver.NamedValue) {
+			capturedSQL = query
+			capturedArgs = append([]driver.NamedValue(nil), args...)
+		},
+	})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	handler := NewHandler(config.Config{}, db.NewFromSQLDB(sqlDB), nil, slog.Default())
+	principal := auth.Principal{
+		CredentialType: auth.CredentialTypeAPIKey,
+		WorkspaceUUID:  "11111111-1111-4111-8111-111111111111",
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, consoleMemoryRequest("/?search=ignored&limit=5", &principal))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(strings.ToUpper(capturedSQL), "ILIKE") {
+		t.Fatalf("public /v1/memory_stores SQL unexpectedly filtered by search: %s", capturedSQL)
+	}
+	for _, arg := range capturedArgs {
+		if value, ok := arg.Value.(string); ok && strings.Contains(value, "ignored") {
+			t.Fatalf("public /v1/memory_stores bound search argument %q", value)
+		}
+	}
+}
+
+type memoryQueryCaptureConnector struct {
+	onQuery func(string, []driver.NamedValue)
+}
+
+func (c *memoryQueryCaptureConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *memoryQueryCaptureConnector) Driver() driver.Driver                        { return nil }
+func (c *memoryQueryCaptureConnector) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unused")
+}
+func (c *memoryQueryCaptureConnector) Close() error              { return nil }
+func (c *memoryQueryCaptureConnector) Begin() (driver.Tx, error) { return nil, errors.New("unused") }
+func (c *memoryQueryCaptureConnector) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.onQuery(query, args)
+	return emptyMemoryStoreRows{}, nil
+}
+
+type emptyMemoryStoreRows struct{}
+
+func (emptyMemoryStoreRows) Columns() []string {
+	return []string{"uuid", "external_id", "organization_uuid", "workspace_uuid", "created_by_api_key_uuid", "name", "description", "metadata", "created_at", "updated_at", "archived_at", "deleted_at"}
+}
+func (emptyMemoryStoreRows) Close() error              { return nil }
+func (emptyMemoryStoreRows) Next([]driver.Value) error { return io.EOF }

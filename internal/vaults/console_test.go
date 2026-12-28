@@ -2,15 +2,20 @@ package vaults
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -73,7 +78,8 @@ func TestConsoleListVaultsRejectsInvalidRequests(t *testing.T) {
 		{name: "limit above max", target: "/vaults?limit=101", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "invalid cursor", target: "/vaults?page=not-valid-base64", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "invalid include_archived", target: "/vaults?include_archived=maybe", principal: &validPrincipal, wantStatus: http.StatusBadRequest},
-		{name: "search too long", target: "/vaults?search=" + strings.Repeat("a", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long ascii", target: "/vaults?search=" + strings.Repeat("a", 257), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
+		{name: "search too long chinese runes", target: "/vaults?search=" + url.QueryEscape(strings.Repeat("凭", 257)), principal: &validPrincipal, wantStatus: http.StatusBadRequest},
 		{name: "store failure", target: "/vaults?search=prod", principal: &validPrincipal, storeErr: errors.New("boom"), wantStatus: http.StatusInternalServerError},
 	}
 
@@ -89,7 +95,7 @@ func TestConsoleListVaultsRejectsInvalidRequests(t *testing.T) {
 	}
 }
 
-func TestConsoleListVaultsSearchPaginationAndPublicBaseline(t *testing.T) {
+func TestConsoleListVaultsSearchPaginationAndRunes(t *testing.T) {
 	createdAt := time.Date(2026, time.August, 5, 12, 0, 0, 0, time.UTC)
 	vault := db.Vault{
 		UUID:          "22222222-2222-4222-8222-222222222222",
@@ -133,12 +139,69 @@ func TestConsoleListVaultsSearchPaginationAndPublicBaseline(t *testing.T) {
 		t.Fatalf("unexpected second page params: %+v", nextStore.gotParams)
 	}
 
-	publicStore := &fakeConsoleVaultLister{}
-	publicRecorder := httptest.NewRecorder()
-	if err := h.writeVaultPage(publicRecorder, consoleVaultRequest("/v1/vaults?search=ignored", &principal), publicStore, vault.WorkspaceUUID, ""); err != nil {
-		t.Fatalf("writeVaultPage error: %v", err)
+	runeSearch := strings.Repeat("凭", 256)
+	runeStore := &fakeConsoleVaultLister{}
+	runeRecorder := httptest.NewRecorder()
+	h.consoleList(runeStore).ServeHTTP(runeRecorder, consoleVaultRequest("/vaults?search="+url.QueryEscape(runeSearch), &principal))
+	if runeRecorder.Code != http.StatusOK {
+		t.Fatalf("256-rune search status = %d, want 200: %s", runeRecorder.Code, runeRecorder.Body.String())
 	}
-	if publicStore.gotParams.Search != "" {
-		t.Fatalf("public list received search = %q, want empty", publicStore.gotParams.Search)
+	if runeStore.gotParams.Search != runeSearch {
+		t.Fatalf("256-rune search mismatch: len=%d", len(runeStore.gotParams.Search))
 	}
 }
+
+func TestPublicListVaultsRouteIgnoresSearchQueryParam(t *testing.T) {
+	var capturedSQL string
+	var capturedArgs []driver.NamedValue
+	sqlDB := sql.OpenDB(&vaultQueryCaptureConnector{
+		onQuery: func(query string, args []driver.NamedValue) {
+			capturedSQL = query
+			capturedArgs = append([]driver.NamedValue(nil), args...)
+		},
+	})
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	handler := NewHandler(config.Config{}, db.NewFromSQLDB(sqlDB), nil, nil, nil)
+	principal := auth.Principal{
+		CredentialType: auth.CredentialTypeAPIKey,
+		WorkspaceUUID:  "11111111-1111-4111-8111-111111111111",
+	}
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, consoleVaultRequest("/?search=ignored&limit=5", &principal))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(strings.ToUpper(capturedSQL), "ILIKE") {
+		t.Fatalf("public /v1/vaults SQL unexpectedly filtered by search: %s", capturedSQL)
+	}
+	for _, arg := range capturedArgs {
+		if value, ok := arg.Value.(string); ok && strings.Contains(value, "ignored") {
+			t.Fatalf("public /v1/vaults bound search argument %q", value)
+		}
+	}
+}
+
+type vaultQueryCaptureConnector struct {
+	onQuery func(string, []driver.NamedValue)
+}
+
+func (c *vaultQueryCaptureConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *vaultQueryCaptureConnector) Driver() driver.Driver                        { return nil }
+func (c *vaultQueryCaptureConnector) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unused")
+}
+func (c *vaultQueryCaptureConnector) Close() error              { return nil }
+func (c *vaultQueryCaptureConnector) Begin() (driver.Tx, error) { return nil, errors.New("unused") }
+func (c *vaultQueryCaptureConnector) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.onQuery(query, args)
+	return emptyVaultRows{}, nil
+}
+
+type emptyVaultRows struct{}
+
+func (emptyVaultRows) Columns() []string {
+	return []string{"uuid", "external_id", "organization_uuid", "workspace_uuid", "created_by_api_key_uuid", "display_name", "metadata", "created_at", "updated_at", "archived_at", "deleted_at"}
+}
+func (emptyVaultRows) Close() error              { return nil }
+func (emptyVaultRows) Next([]driver.Value) error { return io.EOF }

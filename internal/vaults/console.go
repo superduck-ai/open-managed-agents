@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -31,7 +32,7 @@ func (h *Handler) consoleList(store consoleVaultLister) http.HandlerFunc {
 			return consoleSessionRequired()
 		}
 		search := strings.TrimSpace(r.URL.Query().Get("search"))
-		if len(search) > maxConsoleSearchLength {
+		if utf8.RuneCountInString(search) > maxConsoleSearchLength {
 			return invalidRequest(searchTooLong())
 		}
 		return h.writeVaultPage(w, r, store, principal.WorkspaceUUID, search)

@@ -1,6 +1,8 @@
 import { consoleApi, getConsoleRequestContext } from './client';
 import type { AsyncResourcePage } from '../hooks/use-async-resource-picker';
 
+export type ConsoleCursorSearchResource = 'vaults' | 'memory_stores' | 'files';
+
 type ConsoleSelectorSearchOptions = {
   search: string;
   page?: string | null;
@@ -22,69 +24,31 @@ export function consolePickerScopeKey(orgUuid: string, workspaceId: string) {
   return orgUuid ? `${orgUuid}:${workspaceId}` : workspaceId;
 }
 
-function workspaceConsolePath(orgUuid: string, workspaceId: string, resource: string, params: URLSearchParams) {
-  const base = `/api/console/organizations/${encodeURIComponent(orgUuid)}/workspaces/${encodeURIComponent(workspaceId)}/${resource}`;
-  const query = params.toString();
-  return query ? `${base}?${query}` : base;
-}
-
 function requestConsoleResource<TResponse>(
   orgUuid: string,
   workspaceId: string,
   resource: string,
   params: URLSearchParams,
 ) {
+  const base = `/api/console/organizations/${encodeURIComponent(orgUuid)}/workspaces/${encodeURIComponent(workspaceId)}/${resource}`;
+  const query = params.toString();
   const context = { ...getConsoleRequestContext(), organizationUuid: orgUuid, workspaceId };
-  return consoleApi<TResponse>(workspaceConsolePath(orgUuid, workspaceId, resource, params), { context });
+  return consoleApi<TResponse>(query ? `${base}?${query}` : base, { context });
 }
 
-function buildCursorSearchParams(options: ConsoleSelectorSearchOptions) {
+export function searchConsoleResourcePage<TItem>(
+  orgUuid: string,
+  workspaceId: string,
+  resource: ConsoleCursorSearchResource,
+  options: ConsoleSelectorSearchOptions,
+): Promise<AsyncResourcePage<TItem>> {
   const params = new URLSearchParams();
   const trimmedSearch = options.search.trim();
   if (trimmedSearch) params.set('search', trimmedSearch);
   if (options.limit !== undefined) params.set('limit', String(options.limit));
   if (options.includeArchived !== undefined) params.set('include_archived', String(options.includeArchived));
   if (options.page) params.set('page', options.page);
-  return params;
-}
-
-export function searchConsoleVaults<TItem>(
-  orgUuid: string,
-  workspaceId: string,
-  options: ConsoleSelectorSearchOptions,
-): Promise<AsyncResourcePage<TItem>> {
-  return requestConsoleResource<AsyncResourcePage<TItem>>(
-    orgUuid,
-    workspaceId,
-    'vaults',
-    buildCursorSearchParams(options),
-  );
-}
-
-export function searchConsoleMemoryStores<TItem>(
-  orgUuid: string,
-  workspaceId: string,
-  options: ConsoleSelectorSearchOptions,
-): Promise<AsyncResourcePage<TItem>> {
-  return requestConsoleResource<AsyncResourcePage<TItem>>(
-    orgUuid,
-    workspaceId,
-    'memory_stores',
-    buildCursorSearchParams(options),
-  );
-}
-
-export function searchConsoleFiles<TItem>(
-  orgUuid: string,
-  workspaceId: string,
-  options: Omit<ConsoleSelectorSearchOptions, 'includeArchived'>,
-): Promise<AsyncResourcePage<TItem>> {
-  return requestConsoleResource<AsyncResourcePage<TItem>>(
-    orgUuid,
-    workspaceId,
-    'files',
-    buildCursorSearchParams(options),
-  );
+  return requestConsoleResource<AsyncResourcePage<TItem>>(orgUuid, workspaceId, resource, params);
 }
 
 export async function searchConsoleSkills<TItem>(

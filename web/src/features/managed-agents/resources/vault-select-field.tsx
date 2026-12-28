@@ -6,7 +6,7 @@ import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
   consolePickerScopeKey,
   resolveConsoleOrganizationUuid,
-  searchConsoleVaults,
+  searchConsoleResourcePage,
 } from '../../../shared/api/console-selector-search';
 import {
   type AsyncResourcePage,
@@ -158,7 +158,7 @@ function InteractiveVaultSelectField({
   const defaultSearchPage = useMemo(() => {
     if (fallbackOptions || !orgUuid) return undefined;
     return (search: string, page: string | null) =>
-      searchConsoleVaults<VaultApiResponse>(orgUuid, workspaceId, {
+      searchConsoleResourcePage<VaultApiResponse>(orgUuid, workspaceId, 'vaults', {
         search,
         page,
         limit: VAULT_PICKER_PAGE_LIMIT,

@@ -5,10 +5,8 @@ import { setConsoleRequestContext } from './client';
 import {
   consolePickerScopeKey,
   resolveConsoleOrganizationUuid,
-  searchConsoleFiles,
-  searchConsoleMemoryStores,
+  searchConsoleResourcePage,
   searchConsoleSkills,
-  searchConsoleVaults,
 } from './console-selector-search';
 
 const originalFetch = globalThis.fetch;
@@ -52,7 +50,7 @@ test('console selector search clients hit /api/console endpoints with encoded pa
     return Response.json({ data: [{ id: 'item_1' }], next_page: 'cursor_2' });
   }) as typeof fetch;
 
-  const vaults = await searchConsoleVaults('org/1', 'ws/2', {
+  const vaults = await searchConsoleResourcePage('org/1', 'ws/2', 'vaults', {
     search: '  100%_vault\\x  ',
     page: 'cursor_1',
     limit: 20,
@@ -60,14 +58,14 @@ test('console selector search clients hit /api/console endpoints with encoded pa
   });
   expect(vaults).toEqual({ data: [{ id: 'item_1' }], next_page: 'cursor_2' });
 
-  const stores = await searchConsoleMemoryStores('org_1', 'ws_2', {
+  const stores = await searchConsoleResourcePage('org_1', 'ws_2', 'memory_stores', {
     search: 'notes',
     limit: 20,
     includeArchived: false,
   });
   expect(stores).toEqual({ data: [{ id: 'item_1' }], next_page: 'cursor_2' });
 
-  const files = await searchConsoleFiles('org_1', 'ws_2', {
+  const files = await searchConsoleResourcePage('org_1', 'ws_2', 'files', {
     search: 'report_50%.csv',
     page: 'cur_f',
     limit: 20,

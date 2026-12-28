@@ -321,3 +321,83 @@ test('keeps remote search error and retry after a previously cached empty remote
     queryClient.clear();
   }
 });
+
+test('keeps search error visible and retries remote search when page 1 misses and search fails', async () => {
+  let searchAttempts = 0;
+  let listCalls = 0;
+  const wrapper = makeWrapper();
+  const { result } = renderHook(
+    () =>
+      useAsyncResourcePicker<MockItem>({
+        scopeKey: 'ws_search_retry',
+        queryKeyPrefix: ['test-search-failure-retry'],
+        enabled: true,
+        listPage: async () => {
+          listCalls += 1;
+          return {
+            data: [{ id: 'file_01mock0000000000000001', name: 'a.txt' }],
+            next_page: 'cursor_page_2',
+          };
+        },
+        searchPage: async (query) => {
+          searchAttempts += 1;
+          if (searchAttempts === 1) throw new Error('console search 500');
+          return {
+            data: [{ id: 'file_01mock0000000000000002', name: query }],
+            next_page: null,
+          };
+        },
+        getId: (item) => item.id,
+        getLabel: (item) => item.name,
+        debounceMs: 10,
+      }),
+    { wrapper },
+  );
+
+  await waitFor(() => expect(result.current.items.map((item) => item.name)).toEqual(['a.txt']));
+  expect(result.current.hasNextPage).toBe(true);
+  const listCallsBeforeSearch = listCalls;
+
+  act(() => result.current.setSearch('b.txt'));
+  await waitFor(() => expect(result.current.isError).toBe(true));
+  expect(result.current.emptyState).toBe('error');
+  expect(result.current.items).toEqual([]);
+
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.items.map((item) => item.name)).toEqual(['b.txt']));
+  expect(result.current.isError).toBe(false);
+  expect(searchAttempts).toBe(2);
+  expect(listCalls).toBe(listCallsBeforeSearch);
+});
+
+test('bounds concurrent selected-ID detail hydration requests to 4 in flight', async () => {
+  let active = 0;
+  let peak = 0;
+  const selectedIds = Array.from({ length: 12 }, (_, idx) => `item_${String(idx + 1).padStart(2, '0')}`);
+  const wrapper = makeWrapper();
+
+  const { result } = renderHook(
+    () =>
+      useAsyncResourcePicker<MockItem>({
+        scopeKey: 'ws_bounded',
+        queryKeyPrefix: ['test-bounded-hydration'],
+        enabled: false,
+        selectedIds,
+        listPage: async () => ({ data: [], next_page: null }),
+        retrieveById: async (id) => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          active -= 1;
+          return { id, name: `Resolved ${id}` };
+        },
+        getId: (item) => item.id,
+        getLabel: (item) => item.name,
+      }),
+    { wrapper },
+  );
+
+  await waitFor(() => expect(result.current.resolvedSelectedMap.size).toBe(12));
+  expect(peak).toBeGreaterThan(0);
+  expect(peak).toBeLessThanOrEqual(4);
+});

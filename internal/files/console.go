@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -57,7 +58,7 @@ func (h *Handler) consoleList(store consoleFileLister) http.HandlerFunc {
 			return
 		}
 		search := strings.TrimSpace(r.URL.Query().Get("search"))
-		if len(search) > maxConsoleFileSearchLength {
+		if utf8.RuneCountInString(search) > maxConsoleFileSearchLength {
 			httpapi.WriteError(w, r, invalidConsoleSearchError())
 			return
 		}

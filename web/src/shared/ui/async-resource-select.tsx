@@ -250,6 +250,7 @@ export function AsyncResourceSelect<TItem>({
   const triggerText = defaultTriggerLabel(selectedIds, picker.resolvedSelectedMap, getLabel, placeholder);
 
   const handleChoose = (itemId: string) => {
+    picker.seedSelected?.(itemId);
     onSelect(itemId);
     if (mode === 'single') changeOpen(false);
   };
@@ -294,7 +295,6 @@ export function AsyncResourceSelect<TItem>({
         </PopoverTrigger>
         <PopoverContent
           role="presentation"
-          finalFocus={(closeType) => closeType === 'keyboard'}
           align="start"
           className={cn(
             'w-(--anchor-width) min-w-48 max-h-(--available-height) gap-0 overflow-hidden p-0',

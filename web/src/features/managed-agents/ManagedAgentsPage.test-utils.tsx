@@ -213,6 +213,8 @@ export function renderManagedAgentsPage(
 function seedCreateAgentModels(queryClient: QueryClientType, workspaceId: string, models?: TestAgentModel[]) {
   const values = (models ?? defaultTestAgentModels).map((model) => ({ ...model }));
   queryClient.setQueryData(['create-agent', 'models', workspaceId], values);
+  queryClient.setQueryData(['create-agent', 'models', workspaceId, undefined], values);
+  queryClient.setQueryData(['create-agent', 'models', workspaceId, 'org_test'], values);
   queryClient.setQueryData(['agent-quickstart', 'models', workspaceId], values);
 }
 

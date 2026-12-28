@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -32,7 +33,7 @@ func (h *Handler) consoleListStores(store consoleMemoryStoreLister) http.Handler
 			return
 		}
 		search := strings.TrimSpace(r.URL.Query().Get("search"))
-		if len(search) > maxConsoleSearchLength {
+		if utf8.RuneCountInString(search) > maxConsoleSearchLength {
 			writeBadRequest(w, r, errConsoleSearchTooLong)
 			return
 		}

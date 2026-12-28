@@ -5,11 +5,12 @@ import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
   consolePickerScopeKey,
   resolveConsoleOrganizationUuid,
-  searchConsoleMemoryStores,
+  searchConsoleResourcePage,
 } from '../../../shared/api/console-selector-search';
 import {
   type AsyncResourcePage,
   RESOURCE_ID_PATTERNS,
+  resolvePickerEmptyState,
   useAsyncResourcePicker,
 } from '../../../shared/hooks/use-async-resource-picker';
 import { useI18n } from '../../../shared/i18n';
@@ -211,7 +212,7 @@ export function MemoryStoreSelectField({
   const defaultSearchPage = useMemo(() => {
     if (!orgUuid) return undefined;
     return (search: string, page: string | null) =>
-      searchConsoleMemoryStores<MemoryStoreApiResponse>(orgUuid, workspaceId, {
+      searchConsoleResourcePage<MemoryStoreApiResponse>(orgUuid, workspaceId, 'memory_stores', {
         search,
         page,
         limit: PICKER_PAGE_LIMIT,
@@ -242,7 +243,17 @@ export function MemoryStoreSelectField({
   const picker = useMemo(() => {
     if (!excludedSet.size) return rawPicker;
     const filteredItems = rawPicker.items.filter((item) => item.id === value || !excludedSet.has(item.id));
-    return { ...rawPicker, items: filteredItems };
+    const emptyState =
+      filteredItems.length > 0 || rawPicker.hasNextPage
+        ? rawPicker.emptyState
+        : resolvePickerEmptyState({
+            refused: rawPicker.refused,
+            itemCount: filteredItems.length,
+            isLoading: rawPicker.isLoading || rawPicker.isFetching,
+            isError: rawPicker.isError,
+            trimmedSearch: rawPicker.search.trim(),
+          });
+    return { ...rawPicker, items: filteredItems, emptyState };
   }, [rawPicker, excludedSet, value]);
 
   return (

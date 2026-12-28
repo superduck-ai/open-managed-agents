@@ -34,87 +34,63 @@ function rawApiError(responseBody: string, statusCode = 400, message = "Bad Requ
   return new APICallError({ message, url: "http://model.test/v1/responses", requestBodyValues: {}, statusCode, responseBody });
 }
 
-test("unrelated 400 and 422 errors are never misclassified as effort rejections", () => {
-  const ctx: ModelErrorContext = { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" };
+test("unrelated, bare-container, and param-less 400/422 errors stay ordinary HTTP errors", () => {
+  const responsesCtx: ModelErrorContext = { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" };
+  const messagesCtx: ModelErrorContext = { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" };
   const nonEffortCases: Array<[APICallError, ModelErrorContext | undefined, string]> = [
-    [rawApiError(JSON.stringify({ error: { message: "Invalid messages format" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "temperature must be between 0 and 2", param: "temperature" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'temperature' for reasoning models." } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'." } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'.", param: "reasoning.summary" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "output_config.format: Extra inputs are not permitted" } }), 400), { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" }, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Invalid schema for function 'log': In context=('properties', 'effort'), 'type' is required." } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Extra inputs are not permitted", param: "body.tools.0.parameters.properties.reasoning.effort" } }), 422), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "tools", 0, "parameters", "properties", "reasoning", "effort"], msg: "Extra inputs are not permitted" }] }), 422), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Invalid reasoning encrypted content" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "reasoning item rs_123 not found" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "tools[0].input_schema: invalid property 'effort'", param: "tools" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "tools[0].input_schema: invalid effort value" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Your effort to parse JSON failed" } }), 400), ctx, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "temperature"], msg: "Input should be <= 2" }] }), 422), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Invalid messages format" } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "temperature must be between 0 and 2", param: "temperature" } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Invalid format", param: "output_config" } }), 400), messagesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Invalid summary", param: "reasoning" } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "output_config"], msg: "Invalid format" }] }), 422), messagesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "reasoning"], msg: "Invalid summary" }] }), 422), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'.", param: "reasoning.summary" } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Extra inputs are not permitted", param: "body.tools.0.parameters.properties.reasoning.effort" } }), 422), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ detail: [{ loc: ["body", "tools", 0, "parameters", "properties", "reasoning", "effort"], msg: "Extra inputs are not permitted" }] }), 422), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "This model does not support effort." } }), 400), messagesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "output_config.effort: Input should be 'low' or 'high'" } }), 400), messagesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Reasoning effort 'high' is not supported with this model." } }), 400), responsesCtx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'temperature' for reasoning models." } }), 400), responsesCtx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 400), { model: "pro/gpt-6.3-astra-ptu", backend: "chat_completions" }, "HTTP_ERROR"],
-    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 503), ctx, "SERVER"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: reasoning_effort", param: "reasoning_effort" } }), 503), responsesCtx, "SERVER"],
   ];
   for (const [error, errorContext, wantCode] of nonEffortCases) {
     expect(modelError(error, undefined, errorContext)).toMatchObject({ code: wantCode });
   }
 });
 
-test("explicit 400 and 422 effort rejections produce safe actionable errors without leaking body or secrets", () => {
+test("exact structured 400 and 422 effort rejections produce safe actionable errors without leaking body or secrets", () => {
   const cases: Array<{ name: string; status: number; body: string; context: ModelErrorContext }> = [
     {
-      name: "chat_completions param",
+      name: "chat_completions reasoning_effort param",
       status: 400,
       body: JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort' sk-secret-1", param: "reasoning_effort" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "chat_completions", reasoningEffort: "high" },
     },
     {
-      name: "responses nested param",
+      name: "responses reasoning.effort param",
       status: 400,
       body: JSON.stringify({ error: { message: "Unsupported value 'max' for reasoning.effort sk-secret-2", param: "reasoning.effort" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "max" },
     },
     {
-      name: "responses container param",
+      name: "messages output_config.effort param",
       status: 400,
-      body: JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning' is not supported sk-secret-3", param: "reasoning" } }),
-      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" },
-    },
-    {
-      name: "messages output_config.effort text",
-      status: 400,
-      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "output_config.effort: Input should be 'low' or 'high' sk-secret-4" } }),
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", param: "output_config.effort", message: "Input should be 'low' or 'high' sk-secret-3" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "xhigh" },
     },
     {
-      name: "messages effort parameter phrase",
+      name: "messages body-prefixed output_config.effort param",
       status: 400,
-      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support the effort parameter. sk-secret-5" } }),
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", param: "body.output_config.effort", message: "Unsupported effort sk-secret-4" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
     },
     {
-      name: "messages param-less direct effort rejection",
+      name: "generic effort param",
       status: 400,
-      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support effort. sk-secret-7" } }),
+      body: JSON.stringify({ error: { param: "effort", message: "Unsupported effort sk-secret-5" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
-    },
-    {
-      name: "messages param-less quoted effort parameter rejection",
-      status: 400,
-      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "The 'effort' parameter is not supported by this model. sk-secret-9" } }),
-      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
-    },
-    {
-      name: "messages param-less quoted effort rejection",
-      status: 400,
-      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support 'effort'. sk-secret-10" } }),
-      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
-    },
-    {
-      name: "responses param-less reasoning effort value rejection",
-      status: 400,
-      body: JSON.stringify({ error: { type: "invalid_request_error", message: "Reasoning effort 'high' is not supported with this model. sk-secret-8" } }),
-      context: { model: "pro/gpt-6.3-astra-ptu", backend: "responses", reasoningEffort: "high" },
     },
     {
       name: "fastapi 422 detail loc",

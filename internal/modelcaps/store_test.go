@@ -3,7 +3,9 @@ package modelcaps
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -231,4 +233,72 @@ func TestCapacityDemandAfterManualDefaults(t *testing.T) {
 			t.Errorf("missing %+v, manual %+v, want %t", tc.missing, tc.manual, tc.want)
 		}
 	}
+}
+
+func TestSnapshotPinsSingleVersionUnderConcurrentReload(t *testing.T) {
+	dir := t.TempDir()
+	versionA := `{"version":1,"models":[
+		{"id":"model-a","context_window":100000,"max_output_tokens":8192,"efforts":{"messages":["low"]}},
+		{"id":"model-b","context_window":100000,"max_output_tokens":8192,"efforts":{"messages":["low"]}}
+	]}`
+	versionB := `{"version":1,"models":[
+		{"id":"model-a","context_window":200000,"max_output_tokens":16384,"efforts":{"messages":["high"]}},
+		{"id":"model-b","context_window":200000,"max_output_tokens":16384,"efforts":{"messages":["high"]}}
+	]}`
+	path := writeCatalog(t, dir, versionA)
+	store, err := NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	var writer sync.WaitGroup
+	writer.Add(1)
+	go func() {
+		defer writer.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			body := versionA
+			if i%2 == 1 {
+				body = versionB
+			}
+			tmp := filepath.Join(dir, "tmp.json")
+			if writeErr := os.WriteFile(tmp, []byte(body), 0o600); writeErr != nil {
+				continue
+			}
+			if renameErr := os.Rename(tmp, path); renameErr != nil {
+				continue
+			}
+			_, _ = store.reload()
+		}
+	}()
+
+	missing := Missing{Window: true, Output: true, Inputs: true}
+	for range 200 {
+		snap := store.Snapshot()
+		capA := snap.ForModel("model-a", missing)
+		effA := snap.EffortsFor("model-a", "messages")
+		capB := snap.ForModel("model-b", missing)
+		effB := snap.EffortsFor("model-b", "messages")
+		if capA.ContextWindow == nil || capB.ContextWindow == nil {
+			close(done)
+			writer.Wait()
+			t.Fatalf("missing capacity: a=%+v b=%+v", capA, capB)
+		}
+		isA := *capA.ContextWindow == 100000 && slices.Equal(effA, []string{"low"}) &&
+			*capB.ContextWindow == 100000 && slices.Equal(effB, []string{"low"})
+		isB := *capA.ContextWindow == 200000 && slices.Equal(effA, []string{"high"}) &&
+			*capB.ContextWindow == 200000 && slices.Equal(effB, []string{"high"})
+		if !isA && !isB {
+			close(done)
+			writer.Wait()
+			t.Fatalf("mixed snapshot read: a=(%d,%v) b=(%d,%v)", *capA.ContextWindow, effA, *capB.ContextWindow, effB)
+		}
+	}
+	close(done)
+	writer.Wait()
 }

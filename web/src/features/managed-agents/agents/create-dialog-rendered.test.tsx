@@ -169,62 +169,17 @@ test('clamps and scrolls the effort flyout when opened near the bottom viewport 
     const flyout = document.querySelector('[data-model-effort-flyout]') as HTMLElement;
     const top = Number.parseFloat(flyout.style.top);
     const maxHeight = Number.parseFloat(flyout.style.maxHeight);
-    expect(top).toBeGreaterThanOrEqual(8);
-    expect(maxHeight).toBeLessThanOrEqual(384);
-    expect(top + Math.min(360, maxHeight)).toBeLessThanOrEqual(392);
+    expect(top).toBe(32);
+    expect(maxHeight).toBe(360);
+    expect(top + maxHeight).toBeLessThanOrEqual(392);
     expect(flyout.className).toContain('overflow-y-auto');
     expect(screen.getByRole('radio', { name: 'Max' })).toBeTruthy();
-  } finally {
-    if (heightDescriptor) Object.defineProperty(window, 'innerHeight', heightDescriptor);
-  }
-});
-
-test('preserves measured flyout placement when moving pointer onto the open flyout', () => {
-  const heightDescriptor = Object.getOwnPropertyDescriptor(window, 'innerHeight');
-  const scrollHeightDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
-  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
-  Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
-    configurable: true,
-    get() {
-      if (this instanceof HTMLElement && this.hasAttribute('data-model-effort-flyout')) {
-        return 150;
-      }
-      return scrollHeightDescriptor?.get ? scrollHeightDescriptor.get.call(this) : 0;
-    },
-  });
-  try {
-    mountModelPicker('pro/gpt-6.3-astra-ptu', [
-      { id: 'pro/gpt-6.3-astra-ptu', displayName: 'pro/gpt-6.3-astra-ptu', effort: { status: 'unknown' } },
-    ]);
-    const row = screen.getByRole('button', { name: /Thinking effort/ }).parentElement!;
-    row.getBoundingClientRect = () =>
-      ({
-        top: 700,
-        left: 16,
-        right: 320,
-        bottom: 740,
-        width: 304,
-        height: 40,
-        x: 16,
-        y: 700,
-        toJSON() {
-          return {};
-        },
-      }) as DOMRect;
-    fireEvent.mouseEnter(row);
-    const flyout = document.querySelector('[data-model-effort-flyout]') as HTMLElement;
-    expect(Number.parseFloat(flyout.style.top)).toBe(642);
     fireEvent.mouseEnter(flyout);
-    expect(Number.parseFloat(flyout.style.top)).toBe(642);
+    expect(Number.parseFloat(flyout.style.top)).toBe(32);
     fireEvent.mouseEnter(row);
-    expect(Number.parseFloat(flyout.style.top)).toBe(642);
+    expect(Number.parseFloat(flyout.style.top)).toBe(32);
   } finally {
     if (heightDescriptor) Object.defineProperty(window, 'innerHeight', heightDescriptor);
-    if (scrollHeightDescriptor) {
-      Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDescriptor);
-    } else {
-      Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight');
-    }
   }
 });
 

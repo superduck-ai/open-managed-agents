@@ -2,13 +2,9 @@ package llmproviders
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"slices"
-	"sync"
 	"testing"
 
-	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
@@ -96,80 +92,4 @@ func TestResolveModelEffortSupportedExactCatalogEntry(t *testing.T) {
 	if string(encoded) != `{"status":"supported","levels":["low","high"]}` {
 		t.Fatalf("json = %s", encoded)
 	}
-}
-
-func TestRuntimeModelsPinsSingleCapabilitiesSnapshotUnderHotReload(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "model-capabilities.json")
-	versionA := `{"version":1,"models":[
-		{"id":"model-a","context_window":100000,"max_output_tokens":8192,"efforts":{"messages":["low"]}},
-		{"id":"model-b","context_window":100000,"max_output_tokens":8192,"efforts":{"messages":["low"]}}
-	]}`
-	versionB := `{"version":1,"models":[
-		{"id":"model-a","context_window":200000,"max_output_tokens":16384,"efforts":{"messages":["high"]}},
-		{"id":"model-b","context_window":200000,"max_output_tokens":16384,"efforts":{"messages":["high"]}}
-	]}`
-	if err := os.WriteFile(path, []byte(versionA), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := modelcaps.NewStore(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalog := NewCatalog([]db.LLMProvider{
-		{Slug: "pro", APIBackend: Messages, Models: db.LLMModels{{ID: "model-a"}, {ID: "model-b"}}},
-	})
-
-	done := make(chan struct{})
-	var writer sync.WaitGroup
-	writer.Add(1)
-	go func() {
-		defer writer.Done()
-		for i := 0; ; i++ {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			body := versionA
-			if i%2 == 1 {
-				body = versionB
-			}
-			tmp := filepath.Join(dir, "tmp.json")
-			if writeErr := os.WriteFile(tmp, []byte(body), 0o600); writeErr != nil {
-				continue
-			}
-			if renameErr := os.Rename(tmp, path); renameErr != nil {
-				continue
-			}
-			_, _ = store.Reload()
-		}
-	}()
-
-	for range 200 {
-		models, runtimeErr := catalog.RuntimeModels(store)
-		if runtimeErr != nil {
-			close(done)
-			writer.Wait()
-			t.Fatal(runtimeErr)
-		}
-		a := models["pro/model-a"]
-		b := models["pro/model-b"]
-		if a.ContextWindow == nil || b.ContextWindow == nil {
-			close(done)
-			writer.Wait()
-			t.Fatalf("missing capacity: a=%+v b=%+v", a, b)
-		}
-		isA := *a.ContextWindow == 100000 && slices.Equal(a.Efforts, []string{"low"}) &&
-			*b.ContextWindow == 100000 && slices.Equal(b.Efforts, []string{"low"})
-		isB := *a.ContextWindow == 200000 && slices.Equal(a.Efforts, []string{"high"}) &&
-			*b.ContextWindow == 200000 && slices.Equal(b.Efforts, []string{"high"})
-		if !isA && !isB {
-			close(done)
-			writer.Wait()
-			t.Fatalf("mixed snapshot read across hot reload: a=(%d,%v) b=(%d,%v)", *a.ContextWindow, a.Efforts, *b.ContextWindow, b.Efforts)
-		}
-	}
-	close(done)
-	writer.Wait()
 }

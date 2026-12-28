@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
@@ -278,69 +277,4 @@ func assertModelOMAEffort(t *testing.T, item map[string]any, wantID, wantStatus 
 	if !slices.Equal(levels, wantLevels) {
 		t.Fatalf("%s levels = %v, want %v", wantID, levels, wantLevels)
 	}
-}
-
-func TestModelResponsesPinsSingleCapabilitiesSnapshotUnderHotReload(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "model-capabilities.json")
-	versionA := `{"version":1,"models":[
-		{"id":"model-a","efforts":{"messages":["low"]}},
-		{"id":"model-b","efforts":{"messages":["low"]}}
-	]}`
-	versionB := `{"version":1,"models":[
-		{"id":"model-a","efforts":{"messages":["high"]}},
-		{"id":"model-b","efforts":{"messages":["high"]}}
-	]}`
-	if err := os.WriteFile(path, []byte(versionA), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := modelcaps.NewStore(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	catalog := llmproviders.NewCatalog([]db.LLMProvider{
-		{Slug: "pro", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "model-a"}, {ID: "model-b"}}},
-	})
-
-	done := make(chan struct{})
-	var writer sync.WaitGroup
-	writer.Add(1)
-	go func() {
-		defer writer.Done()
-		for i := 0; ; i++ {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			body := versionA
-			if i%2 == 1 {
-				body = versionB
-			}
-			tmp := filepath.Join(dir, "tmp.json")
-			if writeErr := os.WriteFile(tmp, []byte(body), 0o600); writeErr != nil {
-				continue
-			}
-			if renameErr := os.Rename(tmp, path); renameErr != nil {
-				continue
-			}
-			_, _ = store.Reload()
-		}
-	}()
-
-	for range 200 {
-		responses := modelResponses(catalog, store)
-		if len(responses) != 2 {
-			close(done)
-			writer.Wait()
-			t.Fatalf("len = %d", len(responses))
-		}
-		if !slices.Equal(responses[0].OMAEffort.Levels, responses[1].OMAEffort.Levels) {
-			close(done)
-			writer.Wait()
-			t.Fatalf("mixed snapshot in list response: %+v vs %+v", responses[0].OMAEffort, responses[1].OMAEffort)
-		}
-	}
-	close(done)
-	writer.Wait()
 }

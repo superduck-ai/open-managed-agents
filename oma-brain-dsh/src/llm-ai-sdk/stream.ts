@@ -14,23 +14,11 @@ export interface ModelErrorContext {
 }
 
 const VALID_WIRE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const BACKEND_EFFORT_PARAMS: Record<string, readonly string[]> = {
-  messages: ["output_config.effort"],
-  chat_completions: ["reasoning_effort"],
-  responses: ["reasoning.effort"],
+const BACKEND_EFFORT_PARAMS: Record<string, string> = {
+  messages: "output_config.effort",
+  chat_completions: "reasoning_effort",
+  responses: "reasoning.effort",
 };
-const BACKEND_CONTAINERS: Record<string, readonly string[]> = {
-  messages: ["output_config"],
-  chat_completions: [],
-  responses: ["reasoning"],
-};
-const REJECTION_SIGNAL = /\b(?:unsupported|not supported|does not support|doesn't support|invalid|unknown|unrecognized|unrecognised|unexpected|extra inputs? (?:are )?not permitted|not permitted|not allowed|disallowed|forbidden|must be|should be|allowed values?|supported values?|cannot be used|incompatible|not a valid)\b/i;
-const SCHEMA_CONTEXT_ERROR = /\b(?:tools\[\d+\]|tools\.\d+|tool_choice|input_schema|function\.parameters|invalid schema for function)\b|in\s+context\s*=\s*\(|['"]properties['"]\s*,\s*['"](?:effort|reasoning|output_config)['"]/i;
-const EFFORT_REF = "(?:the\\s+)?['\"`]?(?:(?:thinking|reasoning)\\s+)?effort['\"`]?(?:\\s+(?:parameter|level|value|option|setting|field|mode))?";
-const DIRECT_EFFORT_PREFIX = new RegExp(
-  `(?:(?:does not|doesn't|not)\\s+support|\\b(?:unsupported|invalid|unknown|unrecognized|unrecognised|unexpected|disallowed)(?:\\s+(?:parameter|field|argument|value)\\s*(?::|for|supplied:?)?)?)\\s+${EFFORT_REF}(?![a-z0-9_])(?!\\.[a-z0-9_])`,
-  "i",
-);
 
 interface BlockState {
   index: number;
@@ -167,7 +155,7 @@ export function modelError(error: unknown, signal?: AbortSignal, context?: Model
     if (billing) return billing;
     const overflow = inputRangeOverflow(error, message);
     const effort = !overflow && !isContextWindowExceededError(message) && !isQuotaExceededError(message)
-      ? unsupportedEffortError(error, message, context)
+      ? unsupportedEffortError(error, context)
       : undefined;
     if (effort) return effort;
     return providerError(message, error.statusCode, retryAfterMs(error.responseHeaders), overflow);
@@ -177,11 +165,11 @@ export function modelError(error: unknown, signal?: AbortSignal, context?: Model
   return providerError(message);
 }
 
-function unsupportedEffortError(error: APICallError, message: string, context?: ModelErrorContext): LlmError | undefined {
+function unsupportedEffortError(error: APICallError, context?: ModelErrorContext): LlmError | undefined {
   if (error.statusCode !== 400 && error.statusCode !== 422) return undefined;
   const effort = context?.reasoningEffort;
   if (!effort || !VALID_WIRE_EFFORTS.has(effort)) return undefined;
-  if (!isEffortRejection(error, message, context?.backend, effort)) return undefined;
+  if (!isEffortRejection(error, context?.backend)) return undefined;
   const model = context?.model || "unknown";
   const backend = context?.backend || "unknown";
   return new LlmError(
@@ -191,42 +179,25 @@ function unsupportedEffortError(error: APICallError, message: string, context?: 
   );
 }
 
-function isEffortRejection(error: APICallError, message: string, backend: string | undefined, effort: string): boolean {
+function isEffortRejection(error: APICallError, backend?: string): boolean {
   const parsed = parseJsonRecord(error.responseBody);
   const errorObj = asRecord(parsed?.error);
   const param = typeof errorObj?.param === "string" ? errorObj.param.trim() : "";
   if (param) return isEffortParamName(param, backend);
   if (Array.isArray(parsed?.detail)) {
-    const locs = parsed.detail
-      .map((item) => asRecord(item)?.loc)
-      .filter((loc): loc is unknown[] => Array.isArray(loc));
-    if (locs.length > 0) return locs.some((loc) => isEffortDetailLoc(loc, backend));
+    return parsed.detail.some((item) => {
+      const loc = asRecord(item)?.loc;
+      return Array.isArray(loc) && isEffortDetailLoc(loc, backend);
+    });
   }
-  const detailText = typeof parsed?.detail === "string" ? parsed.detail : "";
-  const combined = [message, detailText].filter(Boolean).join(" ");
-  if (!combined || SCHEMA_CONTEXT_ERROR.test(combined)) return false;
-  if (REJECTION_SIGNAL.test(combined) && backendParams(backend).some((name) => new RegExp(tokenPattern(name), "i").test(combined))) return true;
-  if (matchesDirectEffortRejection(combined, effort)) return true;
-  return backendContainers(backend).some((container) => matchesContainerRejection(combined, container));
-}
-
-function backendParams(backend?: string): readonly string[] {
-  return backend && backend in BACKEND_EFFORT_PARAMS
-    ? BACKEND_EFFORT_PARAMS[backend]
-    : ["output_config.effort", "reasoning_effort", "reasoning.effort"];
-}
-
-function backendContainers(backend?: string): readonly string[] {
-  return backend && backend in BACKEND_CONTAINERS
-    ? BACKEND_CONTAINERS[backend]
-    : ["output_config", "reasoning"];
+  return false;
 }
 
 function isEffortParamName(param: string, backend?: string): boolean {
   const normalized = param.trim().toLowerCase().replace(/^body\./, "");
-  return normalized === "effort"
-    || backendParams(backend).includes(normalized)
-    || backendContainers(backend).includes(normalized);
+  if (normalized === "effort") return true;
+  if (backend && backend in BACKEND_EFFORT_PARAMS) return normalized === BACKEND_EFFORT_PARAMS[backend];
+  return Object.values(BACKEND_EFFORT_PARAMS).includes(normalized);
 }
 
 function isEffortDetailLoc(loc: unknown[], backend?: string): boolean {
@@ -235,32 +206,6 @@ function isEffortDetailLoc(loc: unknown[], backend?: string): boolean {
     .map((part) => String(part).toLowerCase());
   const trimmed = parts[0] === "body" ? parts.slice(1) : parts;
   return trimmed.length > 0 && isEffortParamName(trimmed.join("."), backend);
-}
-
-function tokenPattern(name: string): string {
-  return `(?<![a-z0-9_.])['"\`]?(?:body\\.)?${name.replaceAll(".", "\\.")}['"\`]?(?![a-z0-9_])(?!\\.[a-z0-9_])`;
-}
-
-function matchesDirectEffortRejection(text: string, effort: string): boolean {
-  if (DIRECT_EFFORT_PREFIX.test(text)) return true;
-  return new RegExp(
-    `(?:^|[\\s:;,('"\\[])${EFFORT_REF}(?:\\s+['"\`]?${effort}['"\`]?)?\\s+(?:is\\s+(?:not\\s+(?:supported|allowed|permitted)|unsupported|invalid)|must\\s+be|should\\s+be|cannot\\s+be\\s+used)\\b`,
-    "i",
-  ).test(text);
-}
-
-function matchesContainerRejection(text: string, container: string): boolean {
-  const token = tokenPattern(container);
-  const notModelNoun = container === "reasoning" ? "(?!\\s+models?\\b)" : "";
-  const prefix = new RegExp(
-    `(?:(?:unsupported|unknown|unexpected|unrecognized|unrecognised)\\s+(?:parameter|field|request argument)|extra inputs? (?:are )?not permitted|(?:does not|doesn't|not)\\s+support(?:\\s+the)?)\\s*(?::|supplied:?)?\\s*${token}${notModelNoun}`,
-    "i",
-  );
-  const suffix = new RegExp(
-    `${token}${notModelNoun}\\s*(?::\\s*(?:extra inputs? (?:are )?not permitted|unsupported|not supported|unknown|unexpected|unrecognized|unrecognised)|(?:parameter\\s+)?is not supported)\\b`,
-    "i",
-  );
-  return prefix.test(text) || suffix.test(text);
 }
 
 function parseJsonRecord(body: string | undefined): Record<string, unknown> | undefined {

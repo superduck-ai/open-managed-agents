@@ -370,7 +370,7 @@ test("upstream 400 effort rejection fails once with safe actionable message and 
     },
   };
   backend.onModel = async () => Response.json(
-    { type: "error", error: { type: "invalid_request_error", message: "output_config.effort is not supported for this model (secret=sk-leak-999)" } },
+    { type: "error", error: { type: "invalid_request_error", param: "output_config.effort", message: "output_config.effort is not supported for this model (secret=sk-leak-999)" } },
     { status: 400 },
   );
   const ctx = new Context();
@@ -451,7 +451,7 @@ test("subagent upstream 400 effort rejection surfaces to parent and thread event
   backend.onModel = async (request) => {
     if (request.model === "pro/gpt-6.3-astra-ptu") {
       return Response.json(
-        { type: "error", error: { type: "invalid_request_error", message: "This model does not support effort. secret=sk-subagent-999" } },
+        { type: "error", error: { type: "invalid_request_error", param: "output_config.effort", message: "This model does not support effort. secret=sk-subagent-999" } },
         { status: 400 },
       );
     }

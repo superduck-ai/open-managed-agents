@@ -185,13 +185,6 @@ func (s *Store) watch(ctx context.Context) {
 	}
 }
 
-func (s *Store) Reload() (bool, error) {
-	if s == nil || s.path == "" {
-		return false, nil
-	}
-	return s.reload()
-}
-
 func (s *Store) reload() (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

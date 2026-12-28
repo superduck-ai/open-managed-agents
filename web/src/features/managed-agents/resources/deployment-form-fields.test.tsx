@@ -16,10 +16,8 @@ test('localizes configuration and scheduling and gives Chinese labels unique con
         <DeploymentFormFields
           values={values}
           workspaceId="default"
-          environments={[]}
           vaults={[]}
           memoryStores={[]}
-          loadingOptions={false}
           editing={false}
           onChange={() => {}}
         />

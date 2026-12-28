@@ -910,7 +910,6 @@ function GenericManagedEntityDialog({
   const submittingRef = useRef(false);
   const needsReferences = section === 'deployments';
   const {
-    environments,
     vaults,
     memoryStores,
     loading: loadingOptions,
@@ -922,7 +921,7 @@ function GenericManagedEntityDialog({
       ...current,
       agentId: lockedAgent?.id || current.agentId,
     }));
-  }, [environments, loadingOptions, lockedAgent, needsReferences, referenceError, section]);
+  }, [loadingOptions, lockedAgent, needsReferences, referenceError, section]);
 
   const canSubmit = managedEntityDialogCanSubmit(section, values, {
     submitting,
@@ -967,10 +966,8 @@ function GenericManagedEntityDialog({
                 values={values}
                 lockedAgent={lockedAgent}
                 workspaceId={workspaceId}
-                environments={environments}
                 vaults={vaults}
                 memoryStores={memoryStores}
-                loadingOptions={loadingOptions}
                 editing={Boolean(entity)}
                 onChange={(patch) => setValues((current) => ({ ...current, ...patch }))}
               />

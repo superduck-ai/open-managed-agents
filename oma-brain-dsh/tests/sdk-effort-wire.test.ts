@@ -32,7 +32,26 @@ test("installed SDKs send the selected effort on the protocol field", async () =
   expect(glmChat.reasoning_effort).toBe("low");
 });
 
-async function postedBody(backend: Backend, modelId: string, effort: string, temperature?: number): Promise<Record<string, unknown>> {
+test("uncataloged model serializes high effort on all three protocols and omits effort when unset", async () => {
+  const modelId = "pro/gpt-6.3-astra-ptu";
+
+  const messagesWithEffort = await postedBody("messages", modelId, "high");
+  expect(messagesWithEffort.output_config).toEqual({ effort: "high" });
+  const messagesWithoutEffort = await postedBody("messages", modelId, undefined);
+  expect(messagesWithoutEffort.output_config).toBeUndefined();
+
+  const chatWithEffort = await postedBody("chat_completions", modelId, "high");
+  expect(chatWithEffort.reasoning_effort).toBe("high");
+  const chatWithoutEffort = await postedBody("chat_completions", modelId, undefined);
+  expect(chatWithoutEffort.reasoning_effort).toBeUndefined();
+
+  const responsesWithEffort = await postedBody("responses", modelId, "high");
+  expect(responsesWithEffort.reasoning).toEqual({ effort: "high" });
+  const responsesWithoutEffort = await postedBody("responses", modelId, undefined);
+  expect(responsesWithoutEffort.reasoning).toBeUndefined();
+});
+
+async function postedBody(backend: Backend, modelId: string, effort: string | undefined, temperature?: number): Promise<Record<string, unknown>> {
   let body: Record<string, unknown> | undefined;
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const raw = typeof init?.body === "string" ? init.body : input instanceof Request ? await input.clone().text() : "";
@@ -46,7 +65,7 @@ async function postedBody(backend: Backend, modelId: string, effort: string, tem
       { role: "system", content: [{ type: "text", text: "stay" }] },
       { role: "user", content: [{ type: "text", text: "ok" }] },
     ],
-    reasoningEffort: effort,
+    ...(effort === undefined ? {} : { reasoningEffort: effort }),
     ...(temperature === undefined ? {} : { temperature }),
   } as unknown as GenerateOptions, route(backend, model));
   try {
@@ -58,7 +77,7 @@ async function postedBody(backend: Backend, modelId: string, effort: string, tem
   return body;
 }
 
-function languageModel(backend: Backend, modelId: string, fetchImpl: typeof fetch, effort: string) {
+function languageModel(backend: Backend, modelId: string, fetchImpl: typeof fetch, effort: string | undefined) {
   if (backend === "messages") return createAnthropic({ baseURL: "http://model.test/v1", authToken: "test", fetch: fetchImpl })(modelId);
   if (backend === "responses") return createOpenAI({ baseURL: "http://model.test/v1", apiKey: "test", fetch: responsesFetch(fetchImpl, effort) }).responses(modelId);
   return createOpenAICompatible({

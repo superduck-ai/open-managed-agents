@@ -15,58 +15,47 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
-test('a failed effort catalog stays unknown and a loaded catalog only lists returned levels', async () => {
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/v1/models')) {
-      return jsonResponse({
-        data: [
-          { id: 'provider/model-one', display_name: 'Model One', api_backend: 'messages' },
-          { id: 'provider/model-two', display_name: 'Model Two', api_backend: 'messages' },
-        ],
-      });
-    }
-    return jsonResponse({ error: 'unavailable' }, 503);
-  }) as typeof fetch;
-
-  const unavailable = await listCreateAgentModels('sample', 'org');
-  expect(unavailable).toEqual([
-    { id: 'provider/model-one', displayName: 'Model One', effortsKnown: false },
-    { id: 'provider/model-two', displayName: 'Model Two', effortsKnown: false },
-  ]);
-
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
-    const url = String(input);
-    if (url.includes('/v1/models')) {
-      return jsonResponse({
-        data: [
-          { id: 'provider/model-one', display_name: 'Model One', api_backend: 'messages' },
-          { id: 'provider/model-two', display_name: 'Model Two', api_backend: 'messages' },
-        ],
-      });
-    }
-    return jsonResponse({
-      models: [{ id: 'model-one', efforts: { messages: ['low', 'max'] } }],
-    });
-  }) as typeof fetch;
-
-  const loaded = await listCreateAgentModels('sample', 'org');
-  expect(loaded).toEqual([
-    { id: 'provider/model-one', displayName: 'Model One', efforts: ['low', 'max'] },
-    { id: 'provider/model-two', displayName: 'Model Two' },
-  ]);
-});
-
-test('models without an organization do not ask for the effort catalog', async () => {
+test('reads oma_effort from /v1/models without requesting llm_model_capabilities', async () => {
   const urls: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     urls.push(String(input));
     return jsonResponse({
-      data: [{ id: 'provider/model-one', display_name: 'Model One', api_backend: 'messages' }],
+      data: [
+        {
+          id: 'zai/glm-5.3',
+          display_name: 'GLM 5.3',
+          api_backend: 'messages',
+          oma_effort: { status: 'supported', levels: ['low', 'max', 'invalid', 'low'] },
+        },
+        {
+          id: 'pro/gpt-6.3-astra-ptu',
+          display_name: 'pro/gpt-6.3-astra-ptu',
+          api_backend: 'responses',
+          oma_effort: { status: 'unknown' },
+        },
+        {
+          id: 'legacy/older-server-model',
+          display_name: 'Legacy Model',
+          api_backend: 'messages',
+        },
+        {
+          id: 'legacy/malformed-effort',
+          display_name: 'Malformed',
+          api_backend: 'messages',
+          oma_effort: { status: 'supported', levels: [] },
+        },
+      ],
     });
   }) as typeof fetch;
 
   const models = await listCreateAgentModels('sample');
-  expect(models).toEqual([{ id: 'provider/model-one', displayName: 'Model One' }]);
+  expect(models).toEqual([
+    { id: 'zai/glm-5.3', displayName: 'GLM 5.3', effort: { status: 'supported', levels: ['low', 'max'] } },
+    { id: 'pro/gpt-6.3-astra-ptu', displayName: 'pro/gpt-6.3-astra-ptu', effort: { status: 'unknown' } },
+    { id: 'legacy/older-server-model', displayName: 'Legacy Model' },
+    { id: 'legacy/malformed-effort', displayName: 'Malformed' },
+  ]);
+  expect(urls).toHaveLength(1);
+  expect(urls[0]).toContain('/v1/models');
   expect(urls.some((url) => url.includes('llm_model_capabilities'))).toBe(false);
 });

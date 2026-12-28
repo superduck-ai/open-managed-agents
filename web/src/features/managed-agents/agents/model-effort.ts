@@ -49,47 +49,61 @@ export function normalizeAgentModel(model: AgentModelDraft): AgentModelDraft {
   };
 }
 
-export type AgentEffortCatalog = Partial<
-  Record<'messages' | 'chat_completions' | 'responses', readonly AgentEffortLevel[]>
->;
+export type AgentModelEffort = { status: 'supported'; levels: AgentEffortLevel[] } | { status: 'unknown' };
+
+export function parseModelEffort(value: unknown): AgentModelEffort | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return undefined;
+  }
+  const status = 'status' in value ? value.status : undefined;
+  if (status === 'unknown') {
+    return { status: 'unknown' };
+  }
+  if (status !== 'supported' || !('levels' in value) || !Array.isArray(value.levels)) {
+    return undefined;
+  }
+  const levels: AgentEffortLevel[] = [];
+  for (const item of value.levels) {
+    const parsed = agentEffortLevel(item);
+    if (parsed && !levels.includes(parsed)) {
+      levels.push(parsed);
+    }
+  }
+  return levels.length ? { status: 'supported', levels } : undefined;
+}
 
 export function effortChoices(
-  catalogLevels: readonly AgentEffortLevel[] | undefined,
+  effort: AgentModelEffort | undefined,
   stored: AgentEffortLevel | undefined,
 ): AgentEffortLevel[] {
-  const listed = catalogLevels ? [...catalogLevels] : [];
+  if (effort?.status === 'unknown') {
+    return [...agentEffortLevels];
+  }
+  const listed = effort?.status === 'supported' ? [...effort.levels] : [];
   if (stored && !listed.includes(stored)) {
     return [...listed, stored];
   }
   return listed;
 }
 
+export function isUnsupportedStoredEffort(
+  effort: AgentModelEffort | undefined,
+  stored: AgentEffortLevel | undefined,
+): boolean {
+  return Boolean(stored && effort?.status === 'supported' && !effort.levels.includes(stored));
+}
+
 export function modelOptionKeepsEffort(
-  option: { efforts?: readonly AgentEffortLevel[]; effortsKnown?: boolean },
+  option: { effort?: AgentModelEffort },
   stored: AgentEffortLevel | undefined,
 ): boolean {
   if (!stored) {
     return false;
   }
-  if (option.effortsKnown === false) {
+  if (!option.effort || option.effort.status === 'unknown') {
     return true;
   }
-  return option.efforts?.includes(stored) ?? false;
-}
-
-export function catalogEffortsFor(
-  modelID: string,
-  backend: string | undefined,
-  catalog: ReadonlyMap<string, AgentEffortCatalog>,
-): AgentEffortLevel[] | undefined {
-  if (backend !== 'messages' && backend !== 'chat_completions' && backend !== 'responses') {
-    return undefined;
-  }
-  const slash = modelID.indexOf('/');
-  const upstream = slash < 0 ? modelID : modelID.slice(slash + 1);
-  const entry = catalog.get(upstream) ?? catalog.get(modelID);
-  const levels = entry?.[backend];
-  return levels?.length ? [...levels] : undefined;
+  return option.effort.levels.includes(stored);
 }
 
 export function updateAgentModelEffort(model: AgentModelDraft, effort: AgentEffortLevel | null): AgentModelDraft {

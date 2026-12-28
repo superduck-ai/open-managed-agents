@@ -37,10 +37,12 @@ import {
   agentEffortLevel,
   agentModelEffort,
   effortChoices,
+  isUnsupportedStoredEffort,
   modelEffortLabel,
   modelOptionKeepsEffort,
   updateAgentModelEffort,
   type AgentEffortLevel,
+  type AgentModelEffort,
 } from './model-effort';
 import { CreateDialogPicker } from './create-dialog-picker';
 import { CreateDialogToolsEditor } from './create-dialog-tools-editor';
@@ -392,12 +394,9 @@ function ModelPicker({
     );
   }, [normalizedOptions, search]);
   const selected = normalizedOptions.find((option) => option.id === value);
-  const effortLevels = effortChoices(selected?.efforts, effort);
-  const effortSuffix = effort
-    ? msg('managedAgents.agents.modelEffort.current', 'Thinking effort: {level}', {
-        level: modelEffortLabel(msg, effort),
-      })
-    : '';
+  const effortLevels = effortChoices(selected?.effort, effort);
+  const effortConflict = isUnsupportedStoredEffort(selected?.effort, effort);
+  const effortSuffix = effortSummaryText(msg, effort, effortConflict);
   return (
     <Popover
       open={open}
@@ -427,7 +426,11 @@ function ModelPicker({
       >
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate">{selected?.displayName || value}</span>
-          {effortSuffix ? <span className="shrink-0 text-muted-foreground">{effortSuffix}</span> : null}
+          {effortSuffix ? (
+            <span className={cn('shrink-0', effortConflict ? 'text-destructive' : 'text-muted-foreground')}>
+              {effortSuffix}
+            </span>
+          ) : null}
         </span>
         <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
       </PopoverTrigger>
@@ -477,6 +480,8 @@ function ModelPicker({
             <ModelEffortSection
               effort={effort}
               levels={effortLevels}
+              status={selected?.effort?.status}
+              conflict={effortConflict}
               onChange={(next) => onChange(updateAgentModelEffort(model, next))}
               onDismiss={() => setOpen(false)}
             />
@@ -490,11 +495,15 @@ function ModelPicker({
 function ModelEffortSection({
   effort,
   levels,
+  status,
+  conflict,
   onChange,
   onDismiss,
 }: {
   effort: AgentEffortLevel | undefined;
   levels: readonly AgentEffortLevel[];
+  status?: AgentModelEffort['status'];
+  conflict: boolean;
   onChange: (effort: AgentEffortLevel | null) => void;
   onDismiss: () => void;
 }) {
@@ -507,10 +516,19 @@ function ModelEffortSection({
   onDismissRef.current = onDismiss;
   const [open, setOpen] = useState(false);
   const [place, setPlace] = useState<EffortFlyoutPlace | null>(null);
-  const current = effort ? modelEffortLabel(msg, effort) : msg('managedAgents.agents.modelEffort.default', 'Default');
+  const current = effort
+    ? effortValueText(msg, effort, conflict)
+    : msg('managedAgents.agents.modelEffort.default', 'Default');
+
+  function cancelClose() {
+    window.clearTimeout(closeTimer.current);
+  }
 
   function show() {
-    window.clearTimeout(closeTimer.current);
+    cancelClose();
+    if (open) {
+      return;
+    }
     const row = rowRef.current;
     if (row) {
       setPlace(effortFlyoutPlace(row.getBoundingClientRect(), window.innerWidth, window.innerHeight));
@@ -519,7 +537,7 @@ function ModelEffortSection({
   }
 
   function hideSoon() {
-    window.clearTimeout(closeTimer.current);
+    cancelClose();
     closeTimer.current = window.setTimeout(() => setOpen(false), 120);
   }
 
@@ -567,7 +585,9 @@ function ModelEffortSection({
         }}
       >
         <span>{msg('managedAgents.agents.modelEffort', 'Thinking effort')}</span>
-        <span className="ml-auto flex items-center gap-1 text-muted-foreground">
+        <span
+          className={cn('ml-auto flex items-center gap-1', conflict ? 'text-destructive' : 'text-muted-foreground')}
+        >
           {current}
           <ChevronRight className={cn('size-4', place?.side === 'left' && 'rotate-180')} aria-hidden />
         </span>
@@ -577,9 +597,9 @@ function ModelEffortSection({
             <div
               ref={flyoutRef}
               data-model-effort-flyout=""
-              style={{ top: place.top, left: place.left, width: place.width }}
-              className="fixed z-[60] rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
-              onMouseEnter={show}
+              style={{ top: place.top, left: place.left, width: place.width, maxHeight: place.maxHeight }}
+              className="fixed z-[60] overflow-y-auto rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
+              onMouseEnter={cancelClose}
               onMouseLeave={hideSoon}
               onKeyDownCapture={(event) => {
                 if (event.key !== 'Tab' || !event.shiftKey) return;
@@ -599,21 +619,41 @@ function ModelEffortSection({
                     'How much the model thinks before replying. Lower effort uses fewer tokens.',
                   )}
                 </p>
+                {status === 'unknown' ? (
+                  <p className="px-2 pb-1.5 text-xs leading-5 text-muted-foreground">
+                    {msg(
+                      'managedAgents.agents.modelEffort.unverifiedHint',
+                      'Not verified in capability catalog; will be passed through to upstream',
+                    )}
+                  </p>
+                ) : null}
+                {conflict ? (
+                  <p role="alert" className="px-2 pb-1.5 text-xs leading-5 text-destructive">
+                    {msg(
+                      'managedAgents.agents.modelEffort.unsupportedHint',
+                      'Current thinking effort is not supported by this model. Choose a supported level or Default.',
+                    )}
+                  </p>
+                ) : null}
                 <ModelEffortChoice
                   value="default"
                   label={msg('managedAgents.agents.modelEffort.default', 'Default')}
                   selected={!effort}
                   onSelect={() => onChange(null)}
                 />
-                {levels.map((level) => (
-                  <ModelEffortChoice
-                    key={level}
-                    value={level}
-                    label={modelEffortLabel(msg, level)}
-                    selected={effort === level}
-                    onSelect={() => onChange(level)}
-                  />
-                ))}
+                {levels.map((level) => {
+                  const unsupported = conflict && effort === level;
+                  return (
+                    <ModelEffortChoice
+                      key={level}
+                      value={level}
+                      label={effortValueText(msg, level, unsupported)}
+                      selected={effort === level}
+                      unsupported={unsupported}
+                      onSelect={() => onChange(level)}
+                    />
+                  );
+                })}
               </RadioGroup>
             </div>,
             document.body,
@@ -623,12 +663,12 @@ function ModelEffortSection({
   );
 }
 
-type EffortFlyoutPlace = { top: number; left: number; width: number; side: 'left' | 'right' };
+type EffortFlyoutPlace = { top: number; left: number; width: number; maxHeight: number; side: 'left' | 'right' };
 
 function effortFlyoutPlace(anchor: DOMRect, viewportWidth: number, viewportHeight: number): EffortFlyoutPlace {
   const margin = 8;
   const gap = 8;
-  const height = 280;
+  const maxHeight = Math.min(360, Math.max(0, viewportHeight - margin * 2));
   const width = Math.min(240, Math.max(0, viewportWidth - margin * 2));
   const spaceRight = viewportWidth - anchor.right - gap;
   const spaceLeft = anchor.left - gap;
@@ -636,8 +676,9 @@ function effortFlyoutPlace(anchor: DOMRect, viewportWidth: number, viewportHeigh
   const preferred = side === 'right' ? anchor.right + gap : anchor.left - gap - width;
   const maxLeft = Math.max(margin, viewportWidth - margin - width);
   const left = Math.min(Math.max(margin, preferred), maxLeft);
-  const top = Math.min(Math.max(margin, anchor.top), Math.max(margin, viewportHeight - height));
-  return { top, left, width, side };
+  const maxTop = Math.max(margin, viewportHeight - margin - maxHeight);
+  const top = Math.min(Math.max(margin, anchor.top), maxTop);
+  return { top, left, width, maxHeight, side };
 }
 
 function effortRadio(flyout: HTMLElement | null): HTMLElement | null {
@@ -656,15 +697,38 @@ function eventTargetsEffortFlyout(event: Event) {
   return nodes.some((node) => node instanceof Element && node.closest('[data-model-effort-flyout]'));
 }
 
+function effortValueText(msg: ReturnType<typeof useI18n>['msg'], level: AgentEffortLevel, unsupported: boolean) {
+  const label = modelEffortLabel(msg, level);
+  if (!unsupported) {
+    return label;
+  }
+  return `${label} (${msg('managedAgents.agents.modelEffort.unsupportedBadge', 'Unsupported')})`;
+}
+
+function effortSummaryText(
+  msg: ReturnType<typeof useI18n>['msg'],
+  effort: AgentEffortLevel | undefined,
+  conflict: boolean,
+) {
+  if (!effort) {
+    return '';
+  }
+  return msg('managedAgents.agents.modelEffort.current', 'Thinking effort: {level}', {
+    level: effortValueText(msg, effort, conflict),
+  });
+}
+
 function ModelEffortChoice({
   value,
   label,
   selected,
+  unsupported = false,
   onSelect,
 }: {
   value: string;
   label: string;
   selected: boolean;
+  unsupported?: boolean;
   onSelect: () => void;
 }) {
   return (
@@ -676,7 +740,10 @@ function ModelEffortChoice({
         }
         onSelect();
       }}
-      className="aspect-auto h-8 w-full items-center justify-start gap-2 rounded-md border-transparent bg-transparent px-2 text-left text-sm font-normal text-foreground shadow-none after:hidden hover:bg-accent focus-visible:outline-foreground data-checked:border-transparent data-checked:bg-transparent data-checked:text-foreground data-checked:shadow-none dark:bg-transparent dark:data-checked:bg-transparent"
+      className={cn(
+        'aspect-auto h-8 w-full items-center justify-start gap-2 rounded-md border-transparent bg-transparent px-2 text-left text-sm font-normal shadow-none after:hidden hover:bg-accent focus-visible:outline-foreground data-checked:border-transparent data-checked:bg-transparent data-checked:shadow-none dark:bg-transparent dark:data-checked:bg-transparent',
+        unsupported ? 'text-destructive data-checked:text-destructive' : 'text-foreground data-checked:text-foreground',
+      )}
     >
       <Check className={cn('size-4', selected ? 'opacity-100' : 'opacity-0')} aria-hidden />
       <span>{label}</span>

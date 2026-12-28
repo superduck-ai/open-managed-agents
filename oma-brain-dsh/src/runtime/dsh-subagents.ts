@@ -11,6 +11,7 @@ import * as Delegation from "@deepseek-ai/dsh-tool-subagent";
 import * as Control from "@deepseek-ai/dsh-tool-subagent-control";
 import SessionQuery from "@deepseek-ai/dsh-session-query-sqlite";
 import { appendPluginRecord, pluginRecordOf, SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import type {} from "@deepseek-ai/dsh-working-directory";
 import { isModelEffort } from "../model-configs.ts";
 import { MAX_LIVE_SUBAGENT_THREADS, type SubagentBridge, type SubagentDefinition, type SubagentThread } from "./contracts.ts";
@@ -162,12 +163,24 @@ export class DshSubagents {
     this.disposers.push(parent.ctx.on("subagent/end", info => {
       const thread = bridge.threads().find(thread => thread.id === info.id);
       if (!thread) return;
+      const failureMessage = info.stopReason === "error" ? bridge.consumeThreadError?.(thread.id) : undefined;
+      if (failureMessage) {
+        this.parent.agent.inject(createUserMessage({
+          source: { kind: "system-prompt" },
+          content: [{ type: "text", text: `Background subagent ${thread.name} (${thread.id}) failed: ${failureMessage}` }],
+        }));
+      }
       this.pending = this.pending.then(async () => {
         const report = info.lastAssistantMessage?.filter(block => block.type === "text").map(block => block.text).join("\n") ?? "";
         if (info.stopReason === "completed") await bridge.emit({ kind: "report-received", thread, text: report });
         thread.status = "idle";
         this.lastIdle = Date.now();
-        await bridge.emit({ kind: "idle", thread, completed: info.stopReason === "completed" });
+        await bridge.emit({
+          kind: "idle",
+          thread,
+          completed: info.stopReason === "completed",
+          ...(failureMessage ? { errorText: failureMessage } : {}),
+        });
       }).catch(() => parent.hooks.stop());
     }));
   }

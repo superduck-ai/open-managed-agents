@@ -1522,8 +1522,8 @@ export function AgentEditDialog({
   const [submitting, setSubmitting] = useState(false);
   const [mcpTunnelChannelPending, setMcpTunnelChannelPending] = useState(false);
   const modelsQuery = useQuery({
-    queryKey: ['agent-config', 'models', workspaceId, orgUuid],
-    queryFn: () => listCreateAgentModels(workspaceId, orgUuid),
+    queryKey: ['agent-config', 'models', workspaceId],
+    queryFn: () => listCreateAgentModels(workspaceId),
     retry: false,
   });
   const initialUpdate = useMemo(

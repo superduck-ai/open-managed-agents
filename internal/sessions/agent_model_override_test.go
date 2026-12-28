@@ -1,15 +1,21 @@
 package sessions
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
@@ -54,19 +60,24 @@ func TestApplySessionModelOverrideEffortValidationAndHTTPMapping(t *testing.T) {
 	}
 	baseAgent := db.Agent{Model: json.RawMessage(`"zai/glm-5.3"`)}
 
-	t.Run("failure cataloged unsupported effort maps to HTTP 400 invalid_request_error", func(t *testing.T) {
-		_, overrideErr := applySessionModelOverrideWithLookup(
-			baseAgent,
-			json.RawMessage(`{"id":"zai/glm-5.3","effort":"max"}`),
-			store,
-			lookup,
-		)
-		if overrideErr == nil {
-			t.Fatal("expected unsupported effort error")
+	t.Run("failure cataloged unsupported effort via HTTP POST maps to HTTP 400 invalid_request_error", func(t *testing.T) {
+		handler := NewHandler(config.Config{}, nil, &codesessions.Service{}, nil, nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil))).
+			WithModelCapabilities(store)
+		handler.loadAgent = func(context.Context, string, string, int) (db.Agent, error) {
+			return baseAgent, nil
 		}
+		handler.lookupModel = func(_ context.Context, _ string, modelID string) (llmproviders.CatalogModel, error) {
+			return catalog.Lookup(modelID)
+		}
+		payload := `{"agent":{"type":"agent_with_overrides","id":"agent_fixture","model":{"id":"zai/glm-5.3","effort":"max"}},"environment_id":"env_fixture"}`
+		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+		req = req.WithContext(auth.WithPrincipal(req.Context(), auth.Principal{
+			CredentialType:   auth.CredentialTypeAPIKey,
+			OrganizationUUID: "org-uuid",
+			WorkspaceUUID:    "ws-uuid",
+		}))
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
-		httpapi.NewErrorAdapter(nil).Write(rec, req, invalidRequest(overrideErr))
+		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.String())
 		}

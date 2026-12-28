@@ -179,6 +179,51 @@ test('clamps and scrolls the effort flyout when opened near the bottom viewport 
   }
 });
 
+test('preserves measured flyout placement when moving pointer onto the open flyout', () => {
+  const heightDescriptor = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+  const scrollHeightDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
+  Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+    configurable: true,
+    get() {
+      if (this instanceof HTMLElement && this.hasAttribute('data-model-effort-flyout')) {
+        return 150;
+      }
+      return scrollHeightDescriptor?.get ? scrollHeightDescriptor.get.call(this) : 0;
+    },
+  });
+  try {
+    mountModelPicker('pro/gpt-6.3-astra-ptu', [
+      { id: 'pro/gpt-6.3-astra-ptu', displayName: 'pro/gpt-6.3-astra-ptu', effort: { status: 'unknown' } },
+    ]);
+    const row = screen.getByRole('button', { name: /Thinking effort/ }).parentElement!;
+    row.getBoundingClientRect = () =>
+      ({
+        top: 700,
+        left: 16,
+        right: 320,
+        bottom: 740,
+        width: 304,
+        height: 40,
+        x: 16,
+        y: 700,
+        toJSON() {
+          return {};
+        },
+      }) as DOMRect;
+    fireEvent.mouseEnter(row);
+    const flyout = document.querySelector('[data-model-effort-flyout]') as HTMLElement;
+    expect(Number.parseFloat(flyout.style.top)).toBe(642);
+    fireEvent.mouseEnter(flyout);
+    expect(Number.parseFloat(flyout.style.top)).toBe(642);
+    fireEvent.mouseEnter(row);
+    expect(Number.parseFloat(flyout.style.top)).toBe(642);
+  } finally {
+    if (heightDescriptor) Object.defineProperty(window, 'innerHeight', heightDescriptor);
+    if (scrollHeightDescriptor) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', scrollHeightDescriptor);
+  }
+});
+
 test('moves thinking effort with the arrow keys', async () => {
   const onChange = mountModelPicker();
   showThinkingEffort();

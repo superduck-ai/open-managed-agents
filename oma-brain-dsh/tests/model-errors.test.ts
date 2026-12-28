@@ -39,6 +39,7 @@ test("unrelated 400 and 422 errors are never misclassified as effort rejections"
   const nonEffortCases: Array<[APICallError, ModelErrorContext | undefined, string]> = [
     [rawApiError(JSON.stringify({ error: { message: "Invalid messages format" } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "temperature must be between 0 and 2", param: "temperature" } }), 400), ctx, "HTTP_ERROR"],
+    [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'temperature' for reasoning models." } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'." } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning.summary'.", param: "reasoning.summary" } }), 400), ctx, "HTTP_ERROR"],
     [rawApiError(JSON.stringify({ error: { message: "output_config.format: Extra inputs are not permitted" } }), 400), { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" }, "HTTP_ERROR"],
@@ -95,6 +96,18 @@ test("explicit 400 and 422 effort rejections produce safe actionable errors with
       name: "messages param-less direct effort rejection",
       status: 400,
       body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support effort. sk-secret-7" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
+    },
+    {
+      name: "messages param-less quoted effort parameter rejection",
+      status: 400,
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "The 'effort' parameter is not supported by this model. sk-secret-9" } }),
+      context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
+    },
+    {
+      name: "messages param-less quoted effort rejection",
+      status: 400,
+      body: JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "This model does not support 'effort'. sk-secret-10" } }),
       context: { model: "pro/gpt-6.3-astra-ptu", backend: "messages", reasoningEffort: "high" },
     },
     {

@@ -135,7 +135,6 @@ export class CcrSubagentBridge implements SubagentBridge {
           this.session.pendingEvents.push({
             type: "system.message",
             session_thread_id: thread.id,
-            agent_name: thread.name,
             uuid: crypto.randomUUID(),
             content: [{ type: "text", text: event.errorText }],
           });

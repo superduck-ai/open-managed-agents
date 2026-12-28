@@ -490,6 +490,8 @@ test("subagent upstream 400 effort rejection surfaces to parent and thread event
 
     const events = [...backend.publicLog.values()];
     const threadError = events.find((event) => event.type === "system.message" && typeof event.session_thread_id === "string");
+    expect(threadError).toBeDefined();
+    expect(Object.keys(threadError!).sort()).toEqual(["content", "session_thread_id", "type", "uuid"]);
     const threadErrorText = threadError?.content?.[0]?.text as string | undefined;
     expect(threadErrorText).toContain("pro/gpt-6.3-astra-ptu");
     expect(threadErrorText).toContain("messages");

@@ -37,6 +37,9 @@ func (h *Handler) applySessionModelOverride(r *http.Request, principal auth.Prin
 		return agent, nil
 	}
 	return applySessionModelOverrideWithLookup(agent, raw, h.modelCapabilities, func(modelID string) (llmproviders.CatalogModel, error) {
+		if h.lookupModel != nil {
+			return h.lookupModel(r.Context(), principal.OrganizationUUID, modelID)
+		}
 		return llmproviders.LookupConfiguredModel(
 			r.Context(),
 			h.db,

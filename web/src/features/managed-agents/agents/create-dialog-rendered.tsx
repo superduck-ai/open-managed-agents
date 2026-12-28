@@ -505,8 +505,15 @@ function ModelEffortSection({
     ? effortValueText(msg, effort, conflict)
     : msg('managedAgents.agents.modelEffort.default', 'Default');
 
-  function show() {
+  function cancelClose() {
     window.clearTimeout(closeTimer.current);
+  }
+
+  function show() {
+    cancelClose();
+    if (open) {
+      return;
+    }
     const row = rowRef.current;
     if (row) {
       setPlace(effortFlyoutPlace(row.getBoundingClientRect(), window.innerWidth, window.innerHeight));
@@ -515,7 +522,7 @@ function ModelEffortSection({
   }
 
   function hideSoon() {
-    window.clearTimeout(closeTimer.current);
+    cancelClose();
     closeTimer.current = window.setTimeout(() => setOpen(false), 120);
   }
 
@@ -596,7 +603,7 @@ function ModelEffortSection({
               data-model-effort-flyout=""
               style={{ top: place.top, left: place.left, width: place.width, maxHeight: place.maxHeight }}
               className="fixed z-[60] overflow-y-auto rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
-              onMouseEnter={show}
+              onMouseEnter={cancelClose}
               onMouseLeave={hideSoon}
               onKeyDownCapture={(event) => {
                 if (event.key !== 'Tab' || !event.shiftKey) return;
@@ -671,8 +678,7 @@ function effortFlyoutPlace(
   const margin = 8;
   const gap = 8;
   const maxHeight = Math.max(0, viewportHeight - margin * 2);
-  const height =
-    measuredHeight !== undefined && measuredHeight > 0 ? Math.min(measuredHeight, maxHeight) : Math.min(360, maxHeight);
+  const height = Math.min(measuredHeight && measuredHeight > 0 ? measuredHeight : 360, maxHeight);
   const width = Math.min(240, Math.max(0, viewportWidth - margin * 2));
   const spaceRight = viewportWidth - anchor.right - gap;
   const spaceLeft = anchor.left - gap;

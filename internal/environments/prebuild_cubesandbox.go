@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 )
@@ -57,6 +59,17 @@ func (c *cubeSandboxTemplateBuilder) Start(ctx context.Context, input templateBu
 	return encodeJobRef(cubeSandboxBuildRef{result.TemplateID, result.JobID}), nil
 }
 
+func (*cubeSandboxTemplateBuilder) TemplateID(ref buildJobRef) (string, string) {
+	if ref == "" {
+		return "", ""
+	}
+	var job cubeSandboxBuildRef
+	if err := json.Unmarshal([]byte(ref), &job); err != nil {
+		return "", ""
+	}
+	return job.TemplateID, job.JobID
+}
+
 func (c *cubeSandboxTemplateBuilder) GetStatus(ctx context.Context, ref buildJobRef) (templateBuildStatus, error) {
 	var job cubeSandboxBuildRef
 	if err := json.Unmarshal([]byte(ref), &job); err != nil {
@@ -89,3 +102,33 @@ func (*cubeSandboxTemplateBuilder) Cancel(context.Context, buildJobRef) error {
 }
 
 func (*cubeSandboxTemplateBuilder) Capabilities() buildCapabilities { return buildCapabilities{} }
+
+const templateDeleteHTTPTimeout = 90 * time.Second
+
+type cubeSandboxTemplateDeleter struct {
+	client *http.Client
+	apiURL string
+	apiKey string
+}
+
+func newCubeSandboxTemplateDeleter(apiURL, apiKey string, client *http.Client) *cubeSandboxTemplateDeleter {
+	if client == nil {
+		client = &http.Client{Timeout: templateDeleteHTTPTimeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return &cubeSandboxTemplateDeleter{client: client, apiURL: apiURL, apiKey: apiKey}
+}
+
+func (d *cubeSandboxTemplateDeleter) Delete(ctx context.Context, templateID string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, d.apiURL+"/templates/"+url.PathEscape(templateID)+"?sync=true", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+d.apiKey)
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return resp.StatusCode, nil
+}

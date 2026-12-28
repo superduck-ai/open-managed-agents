@@ -46,7 +46,10 @@ func (h *Handler) updateEnvironment(ctx context.Context, workspace, id string, b
 			}
 		}
 		result, changed, err = h.db.UpdateEnvironmentTx(ctx, tx, next)
-		return err
+		if err != nil || len(body.Config) == 0 {
+			return err
+		}
+		return h.prebuilds.releaseReplacedTemplates(ctx, tx, current, next)
 	})
 	return result, changed && err == nil, err
 }

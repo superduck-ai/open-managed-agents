@@ -110,3 +110,26 @@ func TestLoadEnvironmentPrebuildTemplatePorts(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeEndpointURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://API.Cube.Example:443/":  "https://api.cube.example",
+		"HTTPS://api.cube.example":       "https://api.cube.example",
+		"http://127.0.0.1:80":            "http://127.0.0.1",
+		"https://api.cube.example:8443/": "https://api.cube.example:8443",
+		"https://api.cube.example/v1//":  "https://api.cube.example/v1",
+		" https://api.cube.example ":     "https://api.cube.example",
+		"https://[::1]:443/":             "https://[::1]",
+		"https://[2001:DB8::1]:8443/":    "https://[2001:db8::1]:8443",
+		"http://[fe80::1]:80":            "http://[fe80::1]",
+		"":                               "",
+		"not a url":                      "not a url",
+	} {
+		if got := NormalizeEndpointURL(raw); got != want {
+			t.Fatalf("NormalizeEndpointURL(%q) = %q, want %q", raw, got, want)
+		}
+		if want != "" && want != "not a url" && validateHTTPSEndpoint("e2b.api_url", strings.Replace(want, "http://", "https://", 1)) != nil {
+			t.Fatalf("normalized %q is not a valid endpoint", want)
+		}
+	}
+}

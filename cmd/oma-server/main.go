@@ -235,6 +235,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
 		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
 	lifecycle.Register(workers)
+	templateGC := environments.NewTemplateGC(database, cfg, logger.With("component", "environment_template_gc"))
+	templateGC.Register(workers)
 	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {
 		return fmt.Errorf("create transcript archive service: %w", err)
@@ -251,7 +253,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("create River client: %w", err)
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
-		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox lifecycle", lifecycle}, {"environment template gc", templateGC}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
 	}); err != nil {
 		return err
 	}
@@ -350,6 +352,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		environments.PrebuildQueue:         {MaxWorkers: 4},
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
+		environments.TemplateGCQueue:       {MaxWorkers: 2},
 		transcriptretention.Queue:          {MaxWorkers: 2},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},

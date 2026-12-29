@@ -296,11 +296,11 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 	}
 	card := map[string]any{"schema": "2.0", "config": config}
 	if r.Ended && len(elements) == 0 {
-		elements = []map[string]any{{"tag": "markdown", "content": title}}
+		card["body"] = compactBannerBody(title, color)
 	} else {
 		card["header"] = map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}
+		card["body"] = map[string]any{"elements": elements}
 	}
-	card["body"] = map[string]any{"elements": elements}
 	encoded, _ := json.Marshal(card)
 	streamIdx, streamID, streamText := detectStreamTarget(elements, active, r.Thinking, len(r.Interactions) > 0)
 	layoutKey := cardLayoutKey(config, title, color, elements, streamIdx)
@@ -309,6 +309,47 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 		layoutKey:       layoutKey,
 		streamElementID: streamID,
 		streamText:      streamText,
+	}
+}
+
+func compactBannerBody(title, color string) map[string]any {
+	bg := "blue-50"
+	font := "blue"
+	switch color {
+	case "green":
+		bg = "green-50"
+		font = "green"
+	case "grey":
+		bg = "grey-100"
+		font = "grey"
+	case "red":
+		bg = "red-50"
+		font = "red"
+	}
+	return map[string]any{
+		"padding": "0px",
+		"elements": []map[string]any{
+			{
+				"tag":              "column_set",
+				"background_style": bg,
+				"margin":           "0px",
+				"columns": []map[string]any{
+					{
+						"tag":     "column",
+						"width":   "weighted",
+						"weight":  1,
+						"padding": "10px 14px",
+						"elements": []map[string]any{
+							{
+								"tag":       "markdown",
+								"text_size": "heading-3",
+								"content":   fmt.Sprintf("<font color='%s'>**%s**</font>", font, title),
+							},
+						},
+					},
+				},
+			},
+		},
 	}
 }
 

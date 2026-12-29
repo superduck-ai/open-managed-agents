@@ -837,6 +837,10 @@ test('stops permanently when history returns 404 on an open stream', async () =>
   globalThis.fetch = async (input, init) => {
     if (String(input).includes('/stream?')) {
       streamCount += 1;
+      if (streamCount > 1) {
+        controller.abort(new Error('unexpected reconnect after 404'));
+        throw controller.signal.reason;
+      }
       return new Response(
         new ReadableStream<Uint8Array>({
           start(stream) {
@@ -851,17 +855,28 @@ test('stops permanently when history returns 404 on an open stream', async () =>
     return new Response('Not Found', { status: 404 });
   };
 
-  await expect(
-    runSessionEventStreamLoop({
-      queryClient,
-      sessionId: 'sesn_hist_404',
-      workspaceId: 'workspace_123',
-      threadId: '',
-      signal: controller.signal,
-      onCacheChange: () => undefined,
-      reconnectJitterMs: () => 0,
-    }),
-  ).rejects.toThrow('Could not list session events (404)');
+  let timeout: ReturnType<typeof setTimeout>;
+  try {
+    await expect(
+      Promise.race([
+        runSessionEventStreamLoop({
+          queryClient,
+          sessionId: 'sesn_hist_404',
+          workspaceId: 'workspace_123',
+          threadId: '',
+          signal: controller.signal,
+          onCacheChange: () => undefined,
+          reconnectJitterMs: () => 0,
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timeout = setTimeout(() => reject(new Error('404 loop timed out')), 2500);
+        }),
+      ]),
+    ).rejects.toThrow('Could not list session events (404)');
+  } finally {
+    clearTimeout(timeout!);
+    controller.abort();
+  }
 
   expect(streamCount).toBe(1);
   expect(historyCount).toBe(1);
@@ -900,9 +915,6 @@ test('backs off exponentially across repeated 503 history failures on an open st
     historyCount += 1;
     if (historyCount <= 3) {
       return new Response('Service Unavailable', { status: 503 });
-    }
-    if (historyCount === 4) {
-      return Response.json({ data: [{ id: 'sevt_ok', type: 'user.message' }], next_page: null });
     }
     return Response.json({ data: [{ id: 'sevt_ok', type: 'user.message' }], next_page: null });
   };

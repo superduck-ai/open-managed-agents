@@ -251,6 +251,7 @@ function syncSessionThreadsList(
   isActive: () => boolean,
   onError: (message: string | null) => void,
   fresh = false,
+  onComplete?: () => void,
 ) {
   const load = fresh
     ? refreshAllSessionThreads(sessionId, workspaceId, isActive)
@@ -267,6 +268,7 @@ function syncSessionThreadsList(
           ? currentThreads
           : nextThreads,
       );
+      onComplete?.();
     })
     .catch((error: unknown) => {
       if (isActive()) {
@@ -275,24 +277,103 @@ function syncSessionThreadsList(
     });
 }
 
-function findMissingCreatedThreadIds(
+function findThreadHistoryDisagreements(
   events: QuickstartSessionEvent[],
   threads: SessionThreadApiResponse[],
-  seen: ReadonlySet<string>,
+  handled: ReadonlySet<string>,
+  pending: ReadonlySet<string>,
 ) {
-  const known = new Set(threads.map((thread) => thread.id));
-  const missing: string[] = [];
+  const knownStatusById = new Map(threads.map((thread) => [thread.id, (thread.status ?? '').toLowerCase()]));
+  const latestStatusByThreadId = new Map<string, string>();
+  const disagreements = new Set<string>();
   for (const event of events) {
-    if (sessionEventType(event) !== 'session.thread_created') continue;
+    const type = sessionEventType(event);
     const threadId = sessionEventThreadId(event);
-    if (threadId && threadId !== SESSION_MAIN_LANE_ID && !known.has(threadId) && !seen.has(threadId)) {
-      missing.push(threadId);
+    if (!threadId || threadId === SESSION_MAIN_LANE_ID) continue;
+    if (type === 'session.thread_created' && !knownStatusById.has(threadId)) {
+      disagreements.add(`${threadId}:missing`);
+    } else if (type.startsWith('session.thread_status_')) {
+      const status = sessionStatusFromEventType(type.replace('session.thread_status_', 'session.status_'));
+      if (status) latestStatusByThreadId.set(threadId, status.toLowerCase());
     }
   }
-  return missing;
+  for (const [threadId, status] of latestStatusByThreadId) {
+    const knownStatus = knownStatusById.get(threadId);
+    if (knownStatus === undefined) disagreements.add(`${threadId}:missing`);
+    else if (knownStatus !== status) disagreements.add(`${threadId}:${status}`);
+  }
+  return [...disagreements].filter((key) => !handled.has(key) && !pending.has(key));
 }
 
-function useMissingThreadRefresh({
+function useTimedSessionThreadRefresh({
+  sessionId,
+  workspaceId,
+  pageVisible,
+  setThreads,
+  onError,
+}: {
+  sessionId: string | null;
+  workspaceId: string;
+  pageVisible: boolean;
+  setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>;
+  onError: (message: string | null) => void;
+}) {
+  const timerRef = useRef<number | null>(null);
+  const generationRef = useRef(0);
+  const pendingKeysRef = useRef(new Set<string>());
+  const handledKeysRef = useRef(new Set<string>());
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    pendingKeysRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      generationRef.current += 1;
+      clearTimer();
+    };
+  }, [clearTimer, pageVisible, sessionId, workspaceId]);
+
+  const scheduleRefresh = useCallback(
+    (keys?: string[]) => {
+      if (!sessionId || !pageVisible) {
+        return;
+      }
+      keys?.forEach((key) => pendingKeysRef.current.add(key));
+      if (timerRef.current !== null) {
+        return;
+      }
+      const generation = generationRef.current;
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        const batchKeys = [...pendingKeysRef.current];
+        syncSessionThreadsList(
+          sessionId,
+          workspaceId,
+          setThreads,
+          () => generationRef.current === generation,
+          onError,
+          true,
+          () => {
+            batchKeys.forEach((key) => {
+              handledKeysRef.current.add(key);
+              pendingKeysRef.current.delete(key);
+            });
+          },
+        );
+      }, 600);
+    },
+    [onError, pageVisible, sessionId, setThreads, workspaceId],
+  );
+
+  return { clearTimer, handledKeysRef, pendingKeysRef, scheduleRefresh };
+}
+
+function useHistoryThreadReconcile({
   metadataLoaded,
   sessionId,
   pageVisible,
@@ -300,7 +381,9 @@ function useMissingThreadRefresh({
   refreshKey,
   events,
   threads,
-  onMissing,
+  handledKeysRef,
+  pendingKeysRef,
+  scheduleRefresh,
 }: {
   metadataLoaded: boolean;
   sessionId: string | null;
@@ -309,22 +392,38 @@ function useMissingThreadRefresh({
   refreshKey: number;
   events: QuickstartSessionEvent[];
   threads: SessionThreadApiResponse[];
-  onMissing: () => void;
+  handledKeysRef: { current: Set<string> };
+  pendingKeysRef: { current: Set<string> };
+  scheduleRefresh: (keys?: string[]) => void;
 }) {
-  const seenRef = useRef(new Set<string>());
   const scopeKey = `${workspaceId}:${sessionId ?? ''}:${refreshKey}`;
   const scopeRef = useRef(scopeKey);
   useEffect(() => {
     if (scopeRef.current !== scopeKey) {
       scopeRef.current = scopeKey;
-      seenRef.current.clear();
+      handledKeysRef.current.clear();
+      pendingKeysRef.current.clear();
     }
     if (!metadataLoaded || !sessionId || !pageVisible) return;
-    const missing = findMissingCreatedThreadIds(events, threads, seenRef.current);
-    if (!missing.length) return;
-    missing.forEach((threadId) => seenRef.current.add(threadId));
-    onMissing();
-  }, [events, metadataLoaded, onMissing, pageVisible, scopeKey, sessionId, threads]);
+    const disagreements = findThreadHistoryDisagreements(
+      events,
+      threads,
+      handledKeysRef.current,
+      pendingKeysRef.current,
+    );
+    if (!disagreements.length) return;
+    scheduleRefresh(disagreements);
+  }, [
+    events,
+    handledKeysRef,
+    metadataLoaded,
+    pageVisible,
+    pendingKeysRef,
+    scheduleRefresh,
+    scopeKey,
+    sessionId,
+    threads,
+  ]);
 }
 
 function useSessionThreadSync({
@@ -415,46 +514,24 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const [metadataLoaded, setMetadataLoaded] = useState(false);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollSeekUntilRef = useRef(0);
-  const threadRefreshTimerRef = useRef<number | null>(null);
-  const threadRefreshGenerationRef = useRef(0);
   const pageVisible = useDocumentVisible();
-  const clearThreadRefreshTimer = useCallback(() => {
-    if (threadRefreshTimerRef.current !== null) {
-      window.clearTimeout(threadRefreshTimerRef.current);
-      threadRefreshTimerRef.current = null;
-    }
-  }, []);
+  const activeSessionId = session?.id ?? null;
+  const {
+    clearTimer: clearThreadRefreshTimer,
+    handledKeysRef: handledThreadKeysRef,
+    pendingKeysRef: pendingThreadKeysRef,
+    scheduleRefresh: refreshSessionThreads,
+  } = useTimedSessionThreadRefresh({
+    sessionId: activeSessionId,
+    workspaceId: activeWorkspaceId,
+    pageVisible,
+    setThreads,
+    onError: setMetadataError,
+  });
   const setShowArchivedLanes = (value: boolean) => {
     setShowArchivedLanesState(value);
     writeSessionArchivedLanePreference(value);
   };
-  useEffect(() => {
-    return () => {
-      threadRefreshGenerationRef.current += 1;
-      clearThreadRefreshTimer();
-    };
-  }, [activeWorkspaceId, clearThreadRefreshTimer, pageVisible, session?.id]);
-  const refreshSessionThreads = useCallback(() => {
-    if (!session?.id || !pageVisible) {
-      return;
-    }
-    const activeSessionId = session.id;
-    const generation = threadRefreshGenerationRef.current;
-    if (threadRefreshTimerRef.current !== null) {
-      return;
-    }
-    threadRefreshTimerRef.current = window.setTimeout(() => {
-      threadRefreshTimerRef.current = null;
-      syncSessionThreadsList(
-        activeSessionId,
-        activeWorkspaceId,
-        setThreads,
-        () => threadRefreshGenerationRef.current === generation,
-        setMetadataError,
-        true,
-      );
-    }, 600);
-  }, [activeWorkspaceId, pageVisible, session?.id]);
   const { refresh: refreshSessionResources, error: resourceRefreshError } = useSessionResourceRefresh(
     session,
     activeWorkspaceId,
@@ -466,7 +543,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       addSessionFileResource(session!.id, resource, activeWorkspaceId).then(refreshSessionResources),
     [activeWorkspaceId, refreshSessionResources, session],
   );
-  const activeSessionId = session?.id ?? null;
   const handlePrimaryStreamEvent = useCallback(
     (event: QuickstartSessionEvent) => {
       const type = sessionEventType(event);
@@ -579,7 +655,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     refreshKey: refreshKey + eventRefreshKey,
   });
   const events = eventData.events;
-  useMissingThreadRefresh({
+  useHistoryThreadReconcile({
     metadataLoaded,
     sessionId: activeSessionId,
     pageVisible,
@@ -587,7 +663,9 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     refreshKey,
     events,
     threads,
-    onMissing: refreshSessionThreads,
+    handledKeysRef: handledThreadKeysRef,
+    pendingKeysRef: pendingThreadKeysRef,
+    scheduleRefresh: refreshSessionThreads,
   });
   useSessionTitleSync(session, events, activeWorkspaceId, setSession, sessionId);
   const { budget, budgetReached } = useSessionBudgetSync(session, events, activeWorkspaceId, mutationError, setSession);

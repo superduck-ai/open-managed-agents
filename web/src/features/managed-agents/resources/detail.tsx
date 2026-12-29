@@ -128,6 +128,7 @@ import { EnvironmentArchivedNotice, EnvironmentReadOnlySections, EnvironmentWork
 import { EnvironmentInlineEditor } from './environment';
 import { environmentErrorMessage, environmentScopeLabel, localizedRelativeTime } from './environment-model';
 import {
+  cancelManagedEntitiesQueries,
   invalidateAgentDetailDeploymentsCache,
   invalidateManagedEntitiesCache,
   pruneManagedEntityFromCache,
@@ -197,6 +198,7 @@ export function ManagedEntityDetailPage({
     try {
       const updated = await archiveManagedEntity(config.section, entity.id, activeWorkspaceId);
       setEntity(updated);
+      await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
         void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
@@ -222,6 +224,7 @@ export function ManagedEntityDetailPage({
     setMutationError(null);
     try {
       await deleteManagedEntity(config.section, entity.id, activeWorkspaceId);
+      await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
@@ -550,6 +553,7 @@ function VaultDetailPage({
     try {
       const updated = await archiveManagedEntity('credential-vaults', vault.id, workspaceId);
       onVaultUpdated(updated);
+      await cancelManagedEntitiesQueries(queryClient, workspaceId, 'credential-vaults');
       void invalidateManagedEntitiesCache(queryClient, workspaceId, 'credential-vaults');
       setEditing(false);
       setConfirmAction(null);
@@ -567,6 +571,7 @@ function VaultDetailPage({
     onMutationError(null);
     try {
       await deleteManagedEntity('credential-vaults', vault.id, workspaceId);
+      await cancelManagedEntitiesQueries(queryClient, workspaceId, 'credential-vaults');
       pruneManagedEntityFromCache(queryClient, workspaceId, 'credential-vaults', vault.id);
       void invalidateManagedEntitiesCache(queryClient, workspaceId, 'credential-vaults');
       setConfirmAction(null);

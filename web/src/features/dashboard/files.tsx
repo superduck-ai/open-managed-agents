@@ -27,6 +27,7 @@ import { consoleResourceListLimit } from '@/shared/console-list';
 import { ResourcePageHeader } from '@/shared/ui/resource-page-header';
 import { resourceListPageCount } from '@/shared/ui/resource-list-pagination';
 import { localizedWorkspaceName } from '../../shared/workspaces/display-name';
+import { invalidateSessionFileOptionsCache } from '../managed-agents/query-keys';
 import { CursorPagination, TableErrorRow } from './frame';
 import {
   downloadFile,
@@ -109,10 +110,7 @@ export function FilesPage() {
       const succeeded = results.filter((result) => result.status === 'fulfilled').length;
       const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
       if (succeeded > 0) {
-        void queryClient.invalidateQueries({
-          queryKey: ['managed-agents', 'session-file-options', workspaceId],
-          refetchType: 'none',
-        });
+        void invalidateSessionFileOptionsCache(queryClient, workspaceId);
         if (pageIndex === 0) {
           await filesQuery.refetch();
         } else {

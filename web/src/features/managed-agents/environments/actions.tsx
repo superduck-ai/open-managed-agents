@@ -20,7 +20,11 @@ import {
 } from '../../../shared/ui/alert-dialog';
 import { useQueryClient } from '@tanstack/react-query';
 import { archiveManagedEntity, deleteManagedEntity } from '../api';
-import { invalidateManagedEntitiesCache, pruneManagedEntityFromCache } from '../query-keys';
+import {
+  cancelManagedEntitiesQueries,
+  invalidateManagedEntitiesCache,
+  pruneManagedEntityFromCache,
+} from '../query-keys';
 import type { EnvironmentApiResponse } from '../types';
 import { environmentErrorMessage } from '../resources/environment-model';
 
@@ -99,6 +103,7 @@ export function EnvironmentActionDialog({
       setError(environmentErrorMessage(cause, request.action, msg));
     } finally {
       if (completed.length) {
+        await cancelManagedEntitiesQueries(queryClient, workspaceId, 'environments');
         if (request.action === 'delete') {
           completed.forEach((id) => pruneManagedEntityFromCache(queryClient, workspaceId, 'environments', id));
         }

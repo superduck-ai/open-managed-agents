@@ -109,10 +109,12 @@ import { AgentModelSummary } from './model-summary';
 import { useAgentEditDraft } from './use-agent-edit-draft';
 import { AgentStartSessionDialog } from './AgentStartSessionDialog';
 import {
+  agentDetailScopePrefix,
   invalidateAgentsCaches,
   invalidateManagedEntitiesCache,
   keepScopedPreviousData,
   MANAGED_LIST_STALE_TIME_MS,
+  syncArchivedAgentDetailCache,
 } from '../query-keys';
 
 type AgentDetailSnapshot = {
@@ -203,7 +205,7 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
   const [archiving, setArchiving] = useState(false);
 
   const detailScopeKey = useMemo(
-    () => ['managed-agents', 'agent-detail', orgKey, workspaceId, agentId] as const,
+    () => agentDetailScopePrefix(orgKey, workspaceId, agentId),
     [orgKey, workspaceId, agentId],
   );
   const detailQueryKey = useMemo(
@@ -284,21 +286,14 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
     setArchiving(true);
     try {
       const archived = await archiveAgent(agent.id, workspaceId);
-      queryClient.setQueriesData<AgentDetailSnapshot>({ queryKey: detailScopeKey }, (current) =>
-        current
-          ? {
-              ...current,
-              agent: archived,
-              configAgent:
-                current.configAgent?.version === archived.version
-                  ? archived
-                  : current.configAgent
-                    ? { ...current.configAgent, archived_at: archived.archived_at }
-                    : current.configAgent,
-            }
-          : current,
+      await syncArchivedAgentDetailCache(
+        queryClient,
+        orgKey,
+        workspaceId,
+        agent.id,
+        archived.archived_at ?? new Date().toISOString(),
+        archived,
       );
-      void queryClient.invalidateQueries({ queryKey: detailScopeKey, refetchType: 'none' });
       void invalidateAgentsCaches(queryClient, workspaceId);
       toast.success(msg('managedAgents.agents.toastArchived', 'Agent archived'));
       setConfirmArchiveOpen(false);
@@ -951,7 +946,7 @@ export function AgentSessionsTab({
   const nextPage = sessionsQuery.data?.next_page ?? null;
   const loading = sessionsQuery.isPending;
   const pagingBusy = loading || sessionsQuery.isPlaceholderData;
-  const loadError = sessionsQuery.isError && sessions.length === 0 ? errorMessage(sessionsQuery.error) : null;
+  const loadError = sessionsQuery.isError ? errorMessage(sessionsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const goNext = () => {
@@ -1033,7 +1028,16 @@ export function AgentSessionsTab({
         />
       </div>
 
-      {loadError ? <AgentDetailErrorAlert className="mb-4 max-w-xl">{loadError}</AgentDetailErrorAlert> : null}
+      {loadError ? (
+        <AgentDetailErrorAlert className="mb-4 max-w-xl">
+          <span className="flex flex-wrap items-center gap-2">
+            {loadError}
+            <Button type="button" size="sm" variant="outline" onClick={() => void sessionsQuery.refetch()}>
+              {msg('common.retry', 'Retry')}
+            </Button>
+          </span>
+        </AgentDetailErrorAlert>
+      ) : null}
 
       <Card className="gap-0 overflow-x-auto py-0">
         <table className="w-full min-w-[900px] table-fixed text-left text-sm">
@@ -1199,7 +1203,7 @@ export function AgentDeploymentsTab({
   const nextPage = deploymentsQuery.data?.next_page ?? null;
   const loading = deploymentsQuery.isPending;
   const pagingBusy = loading || deploymentsQuery.isPlaceholderData;
-  const loadError = deploymentsQuery.isError && deployments.length === 0 ? errorMessage(deploymentsQuery.error) : null;
+  const loadError = deploymentsQuery.isError ? errorMessage(deploymentsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const openDialog = () => setDialogOpen(true);
@@ -1258,7 +1262,16 @@ export function AgentDeploymentsTab({
         </div>
       ) : null}
 
-      {loadError ? <AgentDetailErrorAlert className="mb-4 max-w-xl">{loadError}</AgentDetailErrorAlert> : null}
+      {loadError ? (
+        <AgentDetailErrorAlert className="mb-4 max-w-xl">
+          <span className="flex flex-wrap items-center gap-2">
+            {loadError}
+            <Button type="button" size="sm" variant="outline" onClick={() => void deploymentsQuery.refetch()}>
+              {msg('common.retry', 'Retry')}
+            </Button>
+          </span>
+        </AgentDetailErrorAlert>
+      ) : null}
 
       <Card className="gap-0 py-0">
         {loading ? (

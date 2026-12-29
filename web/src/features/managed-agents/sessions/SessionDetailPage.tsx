@@ -66,8 +66,10 @@ import {
 } from 'react';
 import { SessionDetailDeltaStoreContext, useSessionDetailEventData } from './sessionDetailData';
 import {
+  cancelManagedEntitiesQueries,
   invalidateAgentDetailSessionsCache,
   invalidateManagedEntitiesCache,
+  invalidateSessionFileOptionsCache,
   pruneManagedEntityFromCache,
 } from '../query-keys';
 import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
@@ -980,6 +982,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMutationError(null);
     try {
       setSession((await archiveManagedEntity('sessions', session.id, activeWorkspaceId)) as SessionApiResponse);
+      await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, 'sessions');
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
       void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
       toast.success(msg('managedAgents.sessions.detail.archivedToast', 'Session archived'));
@@ -996,6 +999,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMutationError(null);
     try {
       await deleteManagedEntity('sessions', session.id, activeWorkspaceId);
+      await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, 'sessions');
       pruneManagedEntityFromCache(queryClient, activeWorkspaceId, 'sessions', session.id);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
       void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
@@ -1201,9 +1205,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                     onError={setMutationError}
                     onResourcesChanged={() => {
                       void queryClient.invalidateQueries({ queryKey: ['files', activeWorkspaceId] });
-                      void queryClient.invalidateQueries({
-                        queryKey: ['managed-agents', 'session-file-options', activeWorkspaceId],
-                      });
+                      void invalidateSessionFileOptionsCache(queryClient, activeWorkspaceId);
                       void refreshSessionResources();
                     }}
                     onEventsChanged={() => setEventRefreshKey((value) => value + 1)}

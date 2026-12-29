@@ -209,3 +209,47 @@ func TestRestorePublicPageStopsSchedulingAfterCancellation(t *testing.T) {
 		t.Fatalf("openCalls = %d, expected early cancellation to prevent opening all %d keys", opened, totalBlobs)
 	}
 }
+
+func TestRestorePublicPageReturnsContextErrWhenCanceledAfterMetadataLoad(t *testing.T) {
+	const (
+		bucket = "event-bucket"
+		ws     = "ws-1"
+	)
+	blobUUID := "blob-cancel"
+	key := "event-payload/blob-cancel.json"
+	body := []byte(`{"type":"agent.tool_result","ok":true}`)
+	digest := sha256.Sum256(body)
+	blobs := map[string]db.EventPayloadBlob{
+		blobUUID: {
+			UUID:          blobUUID,
+			WorkspaceUUID: ws,
+			Bucket:        bucket,
+			Key:           key,
+			Size:          int64(len(body)),
+			SHA256:        hex.EncodeToString(digest[:]),
+		},
+	}
+	ref := blobUUID
+	events := []db.SessionEvent{{
+		ExternalID:      "sevt_cancel",
+		WorkspaceUUID:   ws,
+		Payload:         []byte(`{}`),
+		PayloadBlobUUID: &ref,
+	}}
+	objStore := &concurrentBlobStore{
+		name:   bucket,
+		bodies: map[string][]byte{key: body},
+	}
+	store := New(nil, objStore)
+	ctx, cancel := context.WithCancel(context.Background())
+	restored, err := store.restorePublicPageWithLoader(ctx, events, func(context.Context, string, []string) (map[string]db.EventPayloadBlob, error) {
+		cancel()
+		return blobs, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled (restored=%v)", err, restored)
+	}
+	if opened := objStore.openCalls.Load(); opened != 0 {
+		t.Fatalf("openCalls = %d, want 0 after parent cancellation", opened)
+	}
+}

@@ -95,6 +95,7 @@ import { useManagedEntityCells } from './environment-list';
 import { managedEntityErrorMessage } from './environment-model';
 import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entityStatusLabel } from './model';
 import {
+  invalidateAgentDetailDeploymentsCache,
   keepScopedPreviousData,
   MANAGED_LIST_STALE_TIME_MS,
   managedAgentsLookupQueryKey,
@@ -144,7 +145,7 @@ async function refillAfterDroppedRow({
   let nextCursor = cursor;
   let nextHistory = history;
   let page = await fetchManagedEntityListPage(section, orgUuid, workspaceId, nextCursor, filters);
-  if ((page.data ?? []).length === 0 && nextHistory.length > 0) {
+  while ((page.data ?? []).length === 0 && nextHistory.length > 0) {
     nextCursor = nextHistory[nextHistory.length - 1];
     nextHistory = nextHistory.slice(0, -1);
     page = await fetchManagedEntityListPage(section, orgUuid, workspaceId, nextCursor, filters);
@@ -212,6 +213,43 @@ function managedFilterValueLabel(
   return options.find((option) => option.value === value)?.label ?? fallback;
 }
 
+function invalidateSiblingManagedEntityQueries(
+  queryClient: ReturnType<typeof useQueryClient>,
+  scopePrefix: readonly unknown[],
+  keepKey: readonly unknown[],
+) {
+  const keepSerialized = JSON.stringify(keepKey);
+  void queryClient.invalidateQueries({
+    queryKey: scopePrefix,
+    predicate: (query) => JSON.stringify(query.queryKey) !== keepSerialized,
+    refetchType: 'none',
+  });
+}
+
+function ManagedRefreshErrorBanner({
+  error,
+  retryLabel,
+  onRetry,
+}: {
+  error: string | null;
+  retryLabel: string;
+  onRetry: () => void;
+}) {
+  if (!error) {
+    return null;
+  }
+  return (
+    <ManagedErrorAlert className="mb-3">
+      <span className="flex flex-wrap items-center gap-2">
+        {error}
+        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+          {retryLabel}
+        </Button>
+      </span>
+    </ManagedErrorAlert>
+  );
+}
+
 function selectManagedEntityListState({
   section,
   listQuery,
@@ -230,15 +268,15 @@ function selectManagedEntityListState({
   msg: ReturnType<typeof useI18n>['msg'];
 }) {
   const rows = listQuery.data?.data ?? emptyManagedEntities;
-  const queryError =
-    listQuery.isError && rows.length === 0 ? managedEntityErrorMessage(section, listQuery.error, 'list', msg) : null;
+  const queryError = listQuery.isError ? managedEntityErrorMessage(section, listQuery.error, 'list', msg) : null;
   return {
     entities: rows,
     entityNextPage: listQuery.data?.next_page ?? null,
     entityTotalCount: resourceListTotalCount(listQuery.data?.total_count),
     loading: listQuery.isPending,
     pagingBusy: listQuery.isPending || listQuery.isPlaceholderData,
-    loadError: refillError ?? queryError,
+    loadError: rows.length === 0 ? (refillError ?? queryError) : refillError,
+    refreshError: rows.length > 0 && !refillError ? queryError : null,
   };
 }
 
@@ -246,8 +284,12 @@ function shouldResetEmptyNonInitialPage(
   listQuery: { isPlaceholderData: boolean; data?: PageResponse<ManagedEntityApiResponse> },
   cursor: PageCursor,
   historyLength: number,
+  refillInFlight: boolean,
+  refillError: string | null,
 ) {
   return (
+    !refillInFlight &&
+    !refillError &&
     !listQuery.isPlaceholderData &&
     Boolean(listQuery.data) &&
     (listQuery.data?.data ?? []).length === 0 &&
@@ -275,6 +317,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   );
   const pageRevision = useRef(0);
   const listRequestGeneration = useRef(0);
+  const refillInFlightRef = useRef(false);
   const [refillError, setRefillError] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [dialogState, setDialogState] = useState<{ mode: 'create' | 'edit'; entity?: ManagedEntityApiResponse } | null>(
@@ -413,12 +456,13 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
   });
-  const { entities, entityNextPage, entityTotalCount, loading, pagingBusy, loadError } = selectManagedEntityListState({
-    section: config.section,
-    listQuery,
-    refillError,
-    msg,
-  });
+  const { entities, entityNextPage, entityTotalCount, loading, pagingBusy, loadError, refreshError } =
+    selectManagedEntityListState({
+      section: config.section,
+      listQuery,
+      refillError,
+      msg,
+    });
   const setEntities = useCallback(
     (updater: (current: ManagedEntityApiResponse[]) => ManagedEntityApiResponse[]) => {
       pageRevision.current += 1;
@@ -534,7 +578,15 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   );
 
   useEffect(() => {
-    if (shouldResetEmptyNonInitialPage(listQuery, entityPageCursor, entityPageHistory.length)) {
+    if (
+      shouldResetEmptyNonInitialPage(
+        listQuery,
+        entityPageCursor,
+        entityPageHistory.length,
+        refillInFlightRef.current,
+        refillError,
+      )
+    ) {
       resetEntityPage();
       void queryClient.invalidateQueries({
         queryKey: managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
@@ -547,6 +599,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     listQuery,
     entityPageCursor,
     entityPageHistory.length,
+    refillError,
     queryClient,
     resetEntityPage,
   ]);
@@ -859,17 +912,26 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const handleSubmitEntity = async (values: ManagedEntityFormValues, entity?: ManagedEntityApiResponse) => {
     setMutationError(null);
+    const scopePrefix = managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section);
     if (entity) {
       const updated = await updateManagedEntity(config.section, entity.id, values, activeWorkspaceId);
       if (config.section === 'sessions') {
         await sessionIdSearch.syncSession(entity.id, updated as SessionApiResponse);
       }
       setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+      invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
+      if (config.section === 'deployments') {
+        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+      }
       toast.success(managedToastMessage(config.section, 'updated', msg));
       return false;
     }
     const created = await createManagedEntity(config.section, values, activeWorkspaceId);
     setEntities((current) => [created, ...current.filter((item) => item.id !== created.id)]);
+    invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
+    if (config.section === 'deployments') {
+      void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+    }
     toast.success(managedToastMessage(config.section, 'created', msg));
     if (config.section === 'credential-vaults') {
       navigateToInternalHref(
@@ -922,6 +984,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         return;
       }
       if (entityMutationDropsListRow(action, config.section, scopeFilters, deploymentStatusFilter)) {
+        refillInFlightRef.current = true;
         setEntities((current) => current.filter((item) => item.id !== entity.id));
         const refillGeneration = ++listRequestGeneration.current;
         try {
@@ -937,7 +1000,9 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
             void queryClient.invalidateQueries({ queryKey: scopePrefix, refetchType: 'none' });
             return;
           }
-          pageRevision.current += 1;
+          if (refilled.cursor !== scopeCursor) {
+            pageRevision.current += 1;
+          }
           setRefillError(null);
           const refilledKey = managedEntitiesQueryKey(
             orgUuid,
@@ -959,16 +1024,14 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
             cursor: refilled.cursor,
             history: refilled.history,
           });
-          void queryClient.invalidateQueries({
-            queryKey: scopePrefix,
-            predicate: (query) => JSON.stringify(query.queryKey) !== JSON.stringify(refilledKey),
-            refetchType: 'none',
-          });
+          invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, refilledKey);
         } catch (error) {
           if (refillGeneration !== listRequestGeneration.current) {
             return;
           }
           setRefillError(errorMessage(error));
+        } finally {
+          refillInFlightRef.current = false;
         }
       } else if (action === 'archive' && config.section === 'deployments') {
         const archivedAt = new Date().toISOString();
@@ -977,18 +1040,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
             item.id === entity.id ? { ...item, archived_at: archivedAt, updated_at: archivedAt } : item,
           ),
         );
-        void queryClient.invalidateQueries({
-          queryKey: scopePrefix,
-          predicate: (query) => JSON.stringify(query.queryKey) !== JSON.stringify(listQueryKey),
-          refetchType: 'none',
-        });
+        invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
       } else {
         setEntities((current) => current.filter((item) => item.id !== entity.id));
-        void queryClient.invalidateQueries({
-          queryKey: scopePrefix,
-          predicate: (query) => JSON.stringify(query.queryKey) !== JSON.stringify(listQueryKey),
-          refetchType: 'none',
-        });
+        invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
       }
     } finally {
       setBusyAction(clearBusyAction(actionKey));
@@ -1008,6 +1063,12 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
             ? await pauseDeployment(entity.id, activeWorkspaceId)
             : await unpauseDeployment(entity.id, activeWorkspaceId);
         setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        invalidateSiblingManagedEntityQueries(
+          queryClient,
+          managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
+          listQueryKey,
+        );
+        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
         toast.success(
           action === 'pause'
             ? msg('managedAgents.deployments.toastPaused', 'Deployment paused')
@@ -1094,9 +1155,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         </>
       )}
 
-      {loadError && config.section !== 'sessions' ? (
-        <ManagedErrorAlert className="mb-3">{loadError}</ManagedErrorAlert>
-      ) : null}
+      <ManagedRefreshErrorBanner
+        error={config.section !== 'sessions' ? (loadError ?? refreshError) : refreshError}
+        retryLabel={msg('common.retry', 'Retry')}
+        onRetry={reload}
+      />
       {mutationError ? <ManagedErrorAlert className="mb-3">{mutationError}</ManagedErrorAlert> : null}
 
       {config.section === 'sessions' ? (

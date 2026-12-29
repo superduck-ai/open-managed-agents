@@ -731,12 +731,22 @@ test('deleting a row does not refetch 20 inactive cached pages', async () => {
     sortBy: 'updated_at' as const,
     statuses: ['running', 'idle', 'rescheduling'],
   };
+  let inactivePageFetches = 0;
   for (let i = 1; i <= 20; i += 1) {
-    client.setQueryData(managedEntitiesQueryKey('org_1', 'ws_a', 'sessions', `cursor_${i}`, filters), {
-      data: [makeSession(`sesn_bg_${i}`, `Background ${i}`, 'agent_1')],
-      next_page: null,
+    await client.fetchQuery({
+      queryKey: managedEntitiesQueryKey('org_1', 'ws_a', 'sessions', `cursor_${i}`, filters),
+      queryFn: async () => {
+        inactivePageFetches += 1;
+        return {
+          data: [makeSession(`sesn_bg_${i}`, `Background ${i}`, 'agent_1')],
+          next_page: null,
+        };
+      },
+      staleTime: 15_000,
     });
   }
+  expect(inactivePageFetches).toBe(20);
+  inactivePageFetches = 0;
   const requestedPages: Array<string | null> = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), 'https://oma.duck.ai');
@@ -772,7 +782,12 @@ test('deleting a row does not refetch 20 inactive cached pages', async () => {
 
   await waitFor(() => expect(screen.queryByText('Page One Session')).toBeNull());
   await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(inactivePageFetches).toBe(0);
   expect(requestedPages.filter((page) => page !== null)).toEqual([]);
+  for (let i = 1; i <= 20; i += 1) {
+    const state = client.getQueryState(managedEntitiesQueryKey('org_1', 'ws_a', 'sessions', `cursor_${i}`, filters));
+    expect(state?.isInvalidated).toBe(true);
+  }
 });
 
 test('reopening skills picker discovers a newly created skill even when initial list is non-empty', async () => {
@@ -887,4 +902,509 @@ test('reopening file picker discovers a newly uploaded file even when initial pa
   fireEvent.click(trigger!);
   expect(await screen.findByText(/newly-uploaded\.csv/)).toBeTruthy();
   expect(filesCalls).toBe(2);
+});
+
+test('late list Refresh GET resolving after detail-page delete cannot resurrect deleted session', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let deleted = false;
+  let sessionListCalls = 0;
+  let resolveHeldRefresh: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions/sesn_resurrect') && init?.method === 'DELETE') {
+      deleted = true;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (url.pathname === '/v1/sessions/sesn_resurrect') {
+      return Promise.resolve(Response.json(makeSession('sesn_resurrect', 'Resurrect Guard Target', 'agent_1')));
+    }
+    if (
+      url.pathname.includes('/sessions/sesn_resurrect/events') ||
+      url.pathname.includes('/sessions/sesn_resurrect/threads')
+    ) {
+      return Promise.resolve(Response.json({ data: [], next_page: null }));
+    }
+    if (url.pathname.includes('/sessions')) {
+      sessionListCalls += 1;
+      if (sessionListCalls === 1) {
+        return Promise.resolve(
+          Response.json({
+            data: [makeSession('sesn_resurrect', 'Resurrect Guard Target', 'agent_1')],
+            next_page: null,
+          }),
+        );
+      }
+      if (sessionListCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveHeldRefresh = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({
+          data: deleted ? [] : [makeSession('sesn_resurrect', 'Resurrect Guard Target', 'agent_1')],
+          next_page: null,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Resurrect Guard Target')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  await waitFor(() => expect(resolveHeldRefresh).not.toBeNull());
+
+  const history = createBrowserHistory({ window });
+  const rootRoute = createRootRoute({
+    component: () => <SessionDetailPage config={resourceConfigs.sessions} sessionId="sesn_resurrect" />,
+  });
+  const router = createRouter({ history, routeTree: rootRoute });
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <RouterProvider router={router} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+  await waitFor(() => expect(deleted).toBe(true));
+
+  await act(async () => {
+    resolveHeldRefresh?.(
+      Response.json({ data: [makeSession('sesn_resurrect', 'Resurrect Guard Target', 'agent_1')], next_page: null }),
+    );
+    await Promise.resolve();
+  });
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => expect(screen.queryByText('Resurrect Guard Target')).toBeNull());
+});
+
+test('archiving an agent from the list updates cached agent detail to Archived even when list refill fails', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/agents/agent_cached');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const activeAgent = { ...makeAgent('agent_cached', 'Cached Detail Agent'), version: 2, system: 'Active Prompt' };
+  const archivedAgent = { ...activeAgent, archived_at: '2026-08-03T00:00:00Z', updated_at: '2026-08-03T00:00:00Z' };
+  let archived = false;
+  let agentListCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/agents/agent_cached/archive' && init?.method === 'POST') {
+      archived = true;
+      return Response.json(archivedAgent);
+    }
+    if (url.pathname === '/v1/agents/agent_cached/versions') {
+      return Response.json({ data: [archived ? archivedAgent : activeAgent], next_page: null });
+    }
+    if (url.pathname === '/v1/agents/agent_cached') {
+      return Response.json(archived ? archivedAgent : activeAgent);
+    }
+    if (url.pathname === '/v1/agents') {
+      agentListCalls += 1;
+      if (agentListCalls === 1) {
+        return Response.json({ data: [activeAgent], next_page: null });
+      }
+      return Response.json({ error: { message: 'Refill outage' } }, { status: 500 });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentDetailPage agentId="agent_cached" routeWorkspaceId="ws_a" />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Active Prompt')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Edit' }).hasAttribute('disabled')).toBe(false);
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentsResourcePage config={resourceConfigs.agents} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Cached Detail Agent')).toBeTruthy();
+  const row = screen.getByText('Cached Detail Agent').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Archive agent' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
+  await waitFor(() => expect(archived).toBe(true));
+  expect(await screen.findByText('Refill outage')).toBeTruthy();
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentDetailPage agentId="agent_cached" routeWorkspaceId="ws_a" />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Archived')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Edit' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+  expect((await screen.findByRole('menuitem', { name: 'Start session' })).getAttribute('aria-disabled')).toBe('true');
+  expect(screen.getByRole('menuitem', { name: 'Create deployment' }).getAttribute('aria-disabled')).toBe('true');
+});
+
+test('deleting sole row on page 3 with delayed refill steps cleanly to page 2 without fetching page 1', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const page1 = Array.from({ length: 15 }, (_, idx) => makeSession(`sesn_${idx + 1}`, `Session ${idx + 1}`, 'agent_1'));
+  const page2 = Array.from({ length: 15 }, (_, idx) =>
+    makeSession(`sesn_${idx + 16}`, `Session ${idx + 16}`, 'agent_1'),
+  );
+  const page3 = [makeSession('sesn_31', 'Session 31', 'agent_1')];
+  let deleted = false;
+  const postDeleteCursors: Array<string | null> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions/sesn_31') && init?.method === 'DELETE') {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname.includes('/sessions')) {
+      const page = url.searchParams.get('page');
+      if (deleted) {
+        postDeleteCursors.push(page);
+        await new Promise((resolve) => setTimeout(resolve, 90));
+      }
+      if (!page) {
+        return Response.json({ data: page1, next_page: 'cursor_2', total_count: deleted ? 30 : 31 });
+      }
+      if (page === 'cursor_2') {
+        return Response.json({ data: page2, next_page: deleted ? null : 'cursor_3', total_count: deleted ? 30 : 31 });
+      }
+      return Response.json({ data: deleted ? [] : page3, next_page: null, total_count: deleted ? 30 : 31 });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Session 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Session 16')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Session 31')).toBeTruthy();
+
+  const row = screen.getByText('Session 31').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+
+  expect(await screen.findByText('Session 16')).toBeTruthy();
+  expect(postDeleteCursors).toEqual(['cursor_3', 'cursor_2']);
+});
+
+test('title polling continues after a delete with a delayed identical refill until generated title arrives', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const now = new Date().toISOString();
+  const dropRow = { ...makeSession('sesn_drop', 'Drop Me', 'agent_1'), created_at: now, updated_at: now };
+  const untitledRow = { ...makeSession('sesn_keep', '', 'agent_1'), title: null, created_at: now, updated_at: now };
+  let deleted = false;
+  let postDeleteFetches = 0;
+  let resolveDelayedRefill: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions/sesn_drop') && init?.method === 'DELETE') {
+      deleted = true;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (url.pathname.includes('/sessions')) {
+      if (!deleted) {
+        return Promise.resolve(Response.json({ data: [dropRow, untitledRow], next_page: null }));
+      }
+      postDeleteFetches += 1;
+      if (postDeleteFetches === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveDelayedRefill = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({
+          data: [{ ...untitledRow, title: 'Generated After Delete' }],
+          next_page: null,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Drop Me')).toBeTruthy();
+  const row = screen.getByText('Drop Me').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+
+  await waitFor(() => expect(resolveDelayedRefill).not.toBeNull());
+  expect(screen.queryByText('Drop Me')).toBeNull();
+  expect(screen.getByText('sesn_keep')).toBeTruthy();
+
+  await act(async () => {
+    resolveDelayedRefill?.(Response.json({ data: [untitledRow], next_page: null }));
+    await Promise.resolve();
+  });
+
+  await act(async () => {
+    document.dispatchEvent(new window.Event('visibilitychange'));
+  });
+  expect(await screen.findByText('Generated After Delete')).toBeTruthy();
+});
+
+test('pausing a deployment on All view invalidates cached Paused filter so returning to Paused shows it', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let paused = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/deployments/dep_pause/pause' && init?.method === 'POST') {
+      paused = true;
+      return Response.json({ ...makeDeployment('dep_pause', 'Pause Target', 'agent_1'), status: 'paused' });
+    }
+    if (url.pathname === '/v1/deployments') {
+      const status = url.searchParams.get('status');
+      const current = {
+        ...makeDeployment('dep_pause', 'Pause Target', 'agent_1'),
+        status: paused ? 'paused' : 'active',
+      };
+      if (status === 'paused') {
+        return Response.json({ data: paused ? [current] : [], next_page: null });
+      }
+      return Response.json({ data: [current], next_page: null });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Pause Target')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Paused' }));
+  await waitFor(() => expect(screen.queryByText('Pause Target')).toBeNull());
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Paused' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'All' }));
+  expect(await screen.findByText('Pause Target')).toBeTruthy();
+
+  const row = screen.getByText('Pause Target').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+  await waitFor(() => expect(paused).toBe(true));
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Paused' }));
+  expect(await screen.findByText('Pause Target')).toBeTruthy();
+});
+
+test('reopening file picker after loading 4 pages only refreshes page 1 and resets cursors when page 1 changes', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let pageOneMutated = false;
+  const requestedAfterIds: Array<string | null> = [];
+  const makeFile = (id: string, filename: string) => ({
+    id,
+    type: 'file',
+    filename,
+    mime_type: 'text/plain',
+    size_bytes: 128,
+    created_at: '2026-08-01T10:00:00Z',
+    downloadable: true,
+  });
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/files') {
+      const afterId = url.searchParams.get('after_id');
+      requestedAfterIds.push(afterId);
+      if (!afterId) {
+        return Response.json({
+          data: pageOneMutated
+            ? [makeFile('file_new', 'fresh.txt'), makeFile('file_1', 'page1.txt')]
+            : [makeFile('file_1', 'page1.txt')],
+          has_more: true,
+          last_id: 'file_1',
+        });
+      }
+      if (afterId === 'file_1') {
+        return Response.json({ data: [makeFile('file_2', 'page2.txt')], has_more: true, last_id: 'file_2' });
+      }
+      if (afterId === 'file_2') {
+        return Response.json({ data: [makeFile('file_3', 'page3.txt')], has_more: true, last_id: 'file_3' });
+      }
+      return Response.json({ data: [makeFile('file_4', 'page4.txt')], has_more: false, last_id: 'file_4' });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <SessionFileResourcesField workspaceId="ws_a" resources={[{ fileId: '', mountPath: '' }]} onChange={() => {}} />
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => expect(requestedAfterIds).toEqual([null]));
+  const trigger = document.querySelector<HTMLButtonElement>('[data-slot="combobox-trigger"]')!;
+  fireEvent.click(trigger);
+  expect(await screen.findByText(/page1\.txt/)).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText(/page2\.txt/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText(/page3\.txt/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  expect(await screen.findByText(/page4\.txt/)).toBeTruthy();
+
+  const input = screen.getByRole('combobox', { name: 'File ID' });
+  fireEvent.keyDown(input, { key: 'Escape' });
+  requestedAfterIds.length = 0;
+
+  fireEvent.click(trigger);
+  await waitFor(() => expect(requestedAfterIds).toEqual([null]));
+  expect(await screen.findByText(/page4\.txt/)).toBeTruthy();
+
+  fireEvent.keyDown(input, { key: 'Escape' });
+  requestedAfterIds.length = 0;
+  pageOneMutated = true;
+
+  fireEvent.click(trigger);
+  expect(await screen.findByText(/fresh\.txt/)).toBeTruthy();
+  expect(requestedAfterIds).toEqual([null]);
+  expect(screen.queryByText(/page4\.txt/)).toBeNull();
+});
+
+test('failing refresh on cached rows and failing next-page pagination both surface error with Retry', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/agents');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let page1Attempts = 0;
+  let page2Attempts = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/agents') {
+      const page = url.searchParams.get('page');
+      if (!page) {
+        page1Attempts += 1;
+        if (page1Attempts === 2) {
+          return Response.json({ error: { message: 'Background refresh failed' } }, { status: 500 });
+        }
+        return Response.json({
+          data: [makeAgent('agent_p1', 'Cached Page One')],
+          next_page: 'cursor_p2',
+          total_count: 30,
+        });
+      }
+      page2Attempts += 1;
+      if (page2Attempts === 1) {
+        return Response.json({ error: { message: 'Page 2 failed' } }, { status: 500 });
+      }
+      return Response.json({
+        data: [makeAgent('agent_p2', 'Recovered Page Two')],
+        next_page: null,
+        total_count: 30,
+      });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentsResourcePage config={resourceConfigs.agents} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Cached Page One')).toBeTruthy();
+  await act(async () => {
+    await client.refetchQueries();
+  });
+  expect(await screen.findByText('Background refresh failed')).toBeTruthy();
+  expect(screen.getByText('Cached Page One')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(screen.queryByText('Background refresh failed')).toBeNull());
+
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Page 2 failed')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('Recovered Page Two')).toBeTruthy();
 });

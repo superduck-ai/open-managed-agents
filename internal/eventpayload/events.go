@@ -218,6 +218,9 @@ func (s *Store) restorePublicPageWithLoader(
 		if err := group.Wait(); err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	for i := range restored {
 		payload := restored[i].Payload

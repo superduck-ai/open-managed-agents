@@ -1,6 +1,6 @@
 import { ChevronDown, Database, FileText, Plus, Trash2 } from 'lucide-react';
-import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
-import { useMemo } from 'react';
+import { type InfiniteData, useInfiniteQuery, useQueries, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useRef } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { cn } from '@/shared/lib/utils';
 import { Button, ButtonLink } from '@/shared/ui/button';
@@ -17,7 +17,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Field, FieldDescription, FieldLabel } from '@/shared/ui/field';
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from '@/shared/ui/input-group';
 import { listSessionFileOptions, retrieveFileMetadata } from '../api';
-import { MANAGED_LIST_STALE_TIME_MS } from '../query-keys';
+import { MANAGED_LIST_STALE_TIME_MS, sessionFileOptionsQueryKey } from '../query-keys';
 import { MemoryStoreResourceCards } from '../resources/MemoryStoresAttachField';
 import { emptyMemoryAttach, MAX_MEMORY_ATTACHES } from '../resources/memory-attach';
 import type {
@@ -30,6 +30,32 @@ import { formatBytes } from '../utils';
 import { hasSessionFileMountPath, isValidSessionFileMountPath, SESSION_FILE_UPLOADS_ROOT } from './file-resource-path';
 
 export { areSessionFileResourcesValid } from './file-resource-form';
+
+type SessionFileOptionsPage = Awaited<ReturnType<typeof listSessionFileOptions>>;
+
+function mergeRefreshedFirstFilePage(
+  current: InfiniteData<SessionFileOptionsPage, string | null> | undefined,
+  freshFirstPage: SessionFileOptionsPage,
+): InfiniteData<SessionFileOptionsPage, string | null> {
+  if (!current?.pages.length) {
+    return { pages: [freshFirstPage], pageParams: [null] };
+  }
+  const currentFirst = current.pages[0];
+  const currentData = currentFirst.data ?? [];
+  const nextData = freshFirstPage.data ?? [];
+  const unchanged =
+    currentData.length === nextData.length &&
+    currentData.every((file, index) => file.id === nextData[index]?.id) &&
+    currentFirst.has_more === freshFirstPage.has_more &&
+    currentFirst.last_id === freshFirstPage.last_id;
+  if (unchanged) {
+    return {
+      ...current,
+      pages: [freshFirstPage, ...current.pages.slice(1)],
+    };
+  }
+  return { pages: [freshFirstPage], pageParams: [null] };
+}
 
 export function SessionFileResourcesField({
   resources,
@@ -53,9 +79,12 @@ export function SessionFileResourcesField({
   onMemoryAttachesChange?: (attaches: MemoryAttachFormValue[]) => void;
 }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
+  const refreshingFirstPageRef = useRef(false);
   const includeFiles = Boolean(onChange);
+  const filesQueryKey = useMemo(() => sessionFileOptionsQueryKey(workspaceId), [workspaceId]);
   const filesQuery = useInfiniteQuery({
-    queryKey: ['managed-agents', 'session-file-options', workspaceId],
+    queryKey: filesQueryKey,
     queryFn: ({ pageParam, signal }) =>
       listSessionFileOptions(workspaceId, { afterId: pageParam ?? undefined, signal }),
     initialPageParam: null as string | null,
@@ -64,6 +93,26 @@ export function SessionFileResourcesField({
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
   });
+  const refreshFirstFilePage = async () => {
+    if (!workspaceId || filesQuery.isFetching || refreshingFirstPageRef.current) {
+      return;
+    }
+    if (filesQuery.isError && !filesQuery.data?.pages.length) {
+      void filesQuery.refetch();
+      return;
+    }
+    refreshingFirstPageRef.current = true;
+    try {
+      const freshFirstPage = await listSessionFileOptions(workspaceId, { afterId: undefined });
+      queryClient.setQueryData<InfiniteData<SessionFileOptionsPage, string | null>>(filesQueryKey, (current) =>
+        mergeRefreshedFirstFilePage(current, freshFirstPage),
+      );
+    } catch {
+      return;
+    } finally {
+      refreshingFirstPageRef.current = false;
+    }
+  };
   const loadedFiles = useMemo(() => {
     const seen = new Set<string>();
     const items: FileMetadataApiResponse[] = [];
@@ -189,9 +238,7 @@ export function SessionFileResourcesField({
                       hasMore={Boolean(filesQuery.hasNextPage)}
                       loadingMore={filesQuery.isFetchingNextPage}
                       onOpen={() => {
-                        if (!filesQuery.isFetching) {
-                          void filesQuery.refetch();
-                        }
+                        void refreshFirstFilePage();
                       }}
                       onLoadMore={() => void filesQuery.fetchNextPage()}
                       value={resource.fileId}

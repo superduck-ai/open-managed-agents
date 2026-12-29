@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ApiError } from '../../../shared/api/client';
 import { useI18n } from '../../../shared/i18n';
+import { Button } from '../../../shared/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
 import { ResourceFilterDropdown, ResourceSearchField } from '../../../shared/ui/resource-list-controls';
 import {
@@ -60,6 +61,7 @@ import {
   MANAGED_LIST_STALE_TIME_MS,
   managedAgentsListScopePrefix,
   managedAgentsLookupQueryKey,
+  syncArchivedAgentDetailCache,
 } from '../query-keys';
 import { agentMatchesClientFilters, emptyAgents, rowFromAgent } from './model';
 import { archiveAgentBatch } from './archive';
@@ -160,6 +162,80 @@ function invalidateOtherAgentQueries(
   });
 }
 
+async function syncArchivedAgentsDetailCaches(
+  queryClient: ReturnType<typeof useQueryClient>,
+  orgKey: string,
+  workspaceId: string,
+  archivedIds: string[],
+  archivedAgents: AgentApiResponse[],
+) {
+  const archivedById = new Map(archivedAgents.map((agent) => [agent.id, agent]));
+  const fallbackArchivedAt = new Date().toISOString();
+  await Promise.all(
+    archivedIds.map((agentId) => {
+      const archived = archivedById.get(agentId);
+      return syncArchivedAgentDetailCache(
+        queryClient,
+        orgKey,
+        workspaceId,
+        agentId,
+        archived?.archived_at ?? fallbackArchivedAt,
+        archived,
+      );
+    }),
+  );
+}
+
+function selectAgentsQueryView(
+  agentsQuery: {
+    data?: AgentsQueryResult;
+    isPending: boolean;
+    isPlaceholderData: boolean;
+    isError: boolean;
+    error: unknown;
+  },
+  mode: AgentLoadMode,
+) {
+  const remoteAgents = agentsQuery.data ? agentsQuery.data.data : null;
+  const hasRows = Boolean(remoteAgents?.length);
+  return {
+    remoteAgents,
+    remoteAgentsTruncated: Boolean(agentsQuery.data?.truncated),
+    agentNextPage: agentsQuery.data?.next_page ?? null,
+    agentListTotalCount: resourceListTotalCount(agentsQuery.data?.total_count),
+    pagingBusy: mode === 'list' && (agentsQuery.isPending || agentsQuery.isPlaceholderData),
+    loadError:
+      agentsQuery.isError && !hasRows
+        ? { mode: (mode === 'list' ? 'list' : 'search') as 'list' | 'search', message: errorMessage(agentsQuery.error) }
+        : null,
+    refreshError: agentsQuery.isError && hasRows ? errorMessage(agentsQuery.error) : null,
+  };
+}
+
+function AgentsRefreshErrorAlert({
+  error,
+  retryLabel,
+  onRetry,
+}: {
+  error: string | null;
+  retryLabel: string;
+  onRetry: () => void;
+}) {
+  if (!error) {
+    return null;
+  }
+  return (
+    <ManagedErrorAlert className="mb-3">
+      <span className="flex flex-wrap items-center gap-2">
+        {error}
+        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+          {retryLabel}
+        </Button>
+      </span>
+    </ManagedErrorAlert>
+  );
+}
+
 function resolveAgentPageState(
   state: { workspaceId: string; requestKey: string; cursor: PageCursor; history: PageCursor[]; localPage: number },
   workspaceId: string,
@@ -250,18 +326,15 @@ export function AgentsResourcePage({
     retry: false,
     placeholderData: keepScopedPreviousData(agentsScopeKey),
   });
-  const remoteAgents = agentsQuery.data ? agentsQuery.data.data : null;
-  const remoteAgentsTruncated = Boolean(agentsQuery.data?.truncated);
-  const agentNextPage = agentsQuery.data?.next_page ?? null;
-  const agentListTotalCount = resourceListTotalCount(agentsQuery.data?.total_count);
-  const pagingBusy = agentLoadMode === 'list' && (agentsQuery.isPending || agentsQuery.isPlaceholderData);
-  const loadError =
-    agentsQuery.isError && !agentsQuery.data?.data?.length
-      ? {
-          mode: (agentLoadMode === 'list' ? 'list' : 'search') as 'list' | 'search',
-          message: errorMessage(agentsQuery.error),
-        }
-      : null;
+  const {
+    remoteAgents,
+    remoteAgentsTruncated,
+    agentNextPage,
+    agentListTotalCount,
+    pagingBusy,
+    loadError,
+    refreshError,
+  } = selectAgentsQueryView(agentsQuery, agentLoadMode);
   const agentsFromApi = remoteAgents ?? emptyAgents;
   const agentRowsFromApi = useMemo(() => agentsFromApi.map(rowFromAgent), [agentsFromApi]);
   const rows = isAgentsPage ? agentRowsFromApi : (config.rows ?? []);
@@ -483,11 +556,12 @@ export function AgentsResourcePage({
     const scopePrefix = managedAgentsListScopePrefix(orgKey, workspaceId);
     const mutationGeneration = ++listRequestGeneration.current;
     try {
-      const { archivedIds, error: archiveFailure } = await archiveAgentBatch(ids, workspaceId);
+      const { archivedIds, archivedAgents, error: archiveFailure } = await archiveAgentBatch(ids, workspaceId);
       setArchiveError(archiveFailure);
       if (!archivedIds.length) {
         return;
       }
+      await syncArchivedAgentsDetailCaches(queryClient, orgKey, workspaceId, archivedIds, archivedAgents);
       await queryClient.cancelQueries({ queryKey: scopePrefix });
       if (mutationGeneration !== listRequestGeneration.current) {
         invalidateOtherAgentQueries(queryClient, orgKey, workspaceId, scopePrefix);
@@ -610,6 +684,11 @@ export function AgentsResourcePage({
 
       <div className="overflow-visible">
         {archiveError ? <ManagedErrorAlert className="mb-3">{archiveError}</ManagedErrorAlert> : null}
+        <AgentsRefreshErrorAlert
+          error={isAgentsPage ? refreshError : null}
+          retryLabel={msg('common.retry', 'Retry')}
+          onRetry={retryAgentsLoad}
+        />
         {searchResultsTruncated && visibleAgents.length ? (
           <ManagedWarningAlert className="mb-3">
             {msg(

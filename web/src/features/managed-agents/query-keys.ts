@@ -1,5 +1,6 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type {
+  AgentApiResponse,
   ManagedEntityApiResponse,
   ManagedEntityListFilters,
   ManagedEntitySection,
@@ -31,6 +32,14 @@ export function managedAgentsListScopePrefix(orgUuid: string, workspaceId: strin
   return ['managed-agents', 'agents-list', orgUuid, workspaceId] as const;
 }
 
+export function agentDetailScopePrefix(orgUuid: string, workspaceId: string, agentId: string) {
+  return ['managed-agents', 'agent-detail', orgUuid, workspaceId, agentId] as const;
+}
+
+export function sessionFileOptionsQueryKey(workspaceId: string) {
+  return ['managed-agents', 'session-file-options', workspaceId] as const;
+}
+
 export function keepScopedPreviousData<TData>(scopeValues: readonly unknown[]) {
   return (
     previousData: TData | undefined,
@@ -58,6 +67,16 @@ function matchesWorkspaceSection(queryKey: readonly unknown[], workspaceId: stri
   );
 }
 
+export function cancelManagedEntitiesQueries(
+  queryClient: QueryClient,
+  workspaceId: string,
+  section: ManagedEntitySection,
+) {
+  return queryClient.cancelQueries({
+    predicate: (query) => matchesWorkspaceSection(query.queryKey, workspaceId, section),
+  });
+}
+
 export function pruneManagedEntityFromCache(
   queryClient: QueryClient,
   workspaceId: string,
@@ -83,15 +102,51 @@ export function invalidateManagedEntitiesCache(
 }
 
 export function invalidateAgentsCaches(queryClient: QueryClient, workspaceId: string) {
-  return Promise.all([
-    queryClient.invalidateQueries({
-      predicate: (query) =>
-        query.queryKey[0] === 'managed-agents' &&
-        (query.queryKey[1] === 'agents-list' || query.queryKey[1] === 'agents-lookup') &&
-        query.queryKey[3] === workspaceId,
-      refetchType: 'none',
-    }),
-  ]);
+  return queryClient.invalidateQueries({
+    predicate: (query) =>
+      query.queryKey[0] === 'managed-agents' &&
+      (query.queryKey[1] === 'agents-list' || query.queryKey[1] === 'agents-lookup') &&
+      query.queryKey[3] === workspaceId,
+    refetchType: 'none',
+  });
+}
+
+type AgentDetailSnapshotLike = {
+  agent: AgentApiResponse;
+  configAgent: AgentApiResponse | null;
+};
+
+export async function syncArchivedAgentDetailCache(
+  queryClient: QueryClient,
+  orgUuid: string,
+  workspaceId: string,
+  agentId: string,
+  archivedAt: string,
+  archivedAgent?: AgentApiResponse,
+) {
+  const scopeKey = agentDetailScopePrefix(orgUuid, workspaceId, agentId);
+  await queryClient.cancelQueries({ queryKey: scopeKey });
+  queryClient.setQueriesData<AgentDetailSnapshotLike>({ queryKey: scopeKey }, (current) => {
+    if (!current) {
+      return current;
+    }
+    const nextArchivedAt = archivedAgent?.archived_at ?? archivedAt;
+    const nextAgent = archivedAgent
+      ? { ...archivedAgent, archived_at: nextArchivedAt }
+      : { ...current.agent, archived_at: current.agent.archived_at ?? nextArchivedAt, updated_at: nextArchivedAt };
+    const nextConfigAgent =
+      archivedAgent && current.configAgent?.version === archivedAgent.version
+        ? { ...archivedAgent, archived_at: nextArchivedAt }
+        : current.configAgent
+          ? { ...current.configAgent, archived_at: current.configAgent.archived_at ?? nextArchivedAt }
+          : current.configAgent;
+    return {
+      ...current,
+      agent: nextAgent,
+      configAgent: nextConfigAgent,
+    };
+  });
+  void queryClient.invalidateQueries({ queryKey: scopeKey, refetchType: 'none' });
 }
 
 export function invalidateAgentDetailSessionsCache(queryClient: QueryClient, workspaceId: string, agentId?: string) {
@@ -114,7 +169,7 @@ export function invalidateAgentDetailDeploymentsCache(queryClient: QueryClient, 
 
 export function invalidateSessionFileOptionsCache(queryClient: QueryClient, workspaceId: string) {
   return queryClient.invalidateQueries({
-    queryKey: ['managed-agents', 'session-file-options', workspaceId],
+    queryKey: sessionFileOptionsQueryKey(workspaceId),
     refetchType: 'none',
   });
 }

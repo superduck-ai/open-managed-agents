@@ -43,7 +43,7 @@ func RenderWithMeta(r contracts.Reply) (string, bool) {
 			if rendered, ok := renderNativeCard(r, card, i, abnormal); ok {
 				return rendered, true
 			}
-			fallback := renderCardWithLimits(r, false, 0, 0).json
+			fallback := renderCardWithLimits(r, false, 0, 0, "").json
 			if len(fallback) > maxCardBytes {
 				r.Blocks = slices.Clone(r.Blocks)
 				r.Blocks[i].Text = "卡片内容过长，请在 OMA 会话中查看完整报告。"
@@ -110,58 +110,13 @@ func RenderFinalReply(r contracts.Reply) string {
 	if content, custom := RenderWithMeta(r); custom {
 		return content
 	}
-	return buildFinalReplyCard(r)
-}
-
-func buildFinalReplyCard(r contracts.Reply) string {
-	encoded := renderFinalReplyWithLimit(r, 0)
-	if len(encoded) <= maxCardBytes {
-		return encoded
-	}
-	for _, limit := range []int{6000, 3000, 1500, 600} {
-		encoded = renderFinalReplyWithLimit(r, limit)
-		if len(encoded) <= maxCardBytes {
-			return encoded
-		}
-	}
-	return renderFinalReplyWithLimit(r, 200)
-}
-
-func renderFinalReplyWithLimit(r contracts.Reply, maxTextRunes int) string {
-	elements := make([]map[string]any, 0, len(r.Blocks)+1)
-	textBlocks := make([]int, 0, len(r.Blocks))
-	for _, block := range r.Blocks {
-		if block.Tool != nil || strings.TrimSpace(block.Text) == "" {
-			continue
-		}
-		textBlocks = append(textBlocks, len(elements))
-		elements = append(elements, map[string]any{
-			"tag":     "markdown",
-			"content": block.Text,
-		})
-	}
-	if maxTextRunes > 0 && len(textBlocks) > 0 {
-		elements = trimMarkdownElements(elements, textBlocks, maxTextRunes)
-	}
-	if len(elements) == 0 {
-		elements = append(elements, map[string]any{"tag": "markdown", "content": cmp.Or(r.Title, r.Status, "已完成")})
-	}
-	summary := finalReplySummary(r)
-	title := cmp.Or(r.Status, "已完成")
-	card := map[string]any{
-		"schema": "2.0",
-		"config": map[string]any{
-			"update_multi": true,
-			"summary":      map[string]string{"content": summary},
-		},
-		"header": map[string]any{
-			"title":    map[string]string{"tag": "plain_text", "content": title},
-			"template": "blue",
-		},
-		"body": map[string]any{"elements": elements},
-	}
-	encoded, _ := json.Marshal(card)
-	return string(encoded)
+	final := r
+	final.Title = cmp.Or(r.Status, "已完成")
+	final.Ended = true
+	final.Thinking = false
+	final.StopValue = nil
+	final.Interactions = nil
+	return buildCardWithSummary(final, false, finalReplySummary(r)).json
 }
 
 func finalReplySummary(r contracts.Reply) string {
@@ -178,28 +133,32 @@ func finalReplySummary(r contracts.Reply) string {
 }
 
 func buildCard(r contracts.Reply, streaming bool) renderedCard {
-	card := renderCardWithLimits(r, streaming, 0, 0)
+	return buildCardWithSummary(r, streaming, "")
+}
+
+func buildCardWithSummary(r contracts.Reply, streaming bool, summaryOverride string) renderedCard {
+	card := renderCardWithLimits(r, streaming, 0, 0, summaryOverride)
 	if len(card.json) <= maxCardBytes {
 		return card
 	}
-	card = renderCardWithLimits(r, streaming, feishuCompactToolLimit, 0)
+	card = renderCardWithLimits(r, streaming, feishuCompactToolLimit, 0, summaryOverride)
 	if len(card.json) <= maxCardBytes {
 		return card
 	}
 	for _, limit := range []int{6000, 3000, 1500, 600} {
-		card = renderCardWithLimits(r, streaming, 5, limit)
+		card = renderCardWithLimits(r, streaming, 5, limit, summaryOverride)
 		if len(card.json) <= maxCardBytes {
 			return card
 		}
 	}
-	card = renderCardWithLimits(r, streaming, 1, 200)
+	card = renderCardWithLimits(r, streaming, 1, 200, summaryOverride)
 	if len(card.json) <= maxCardBytes {
 		return card
 	}
-	return renderCompactReplyWithoutTools(r, streaming)
+	return renderCompactReplyWithoutTools(r, streaming, summaryOverride)
 }
 
-func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool) renderedCard {
+func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool, summaryOverride string) renderedCard {
 	compact := r
 	toolCount := 0
 	textBlocks := make([]contracts.ReplyBlock, 0, len(r.Blocks)+1)
@@ -218,15 +177,15 @@ func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool) renderedC
 	}
 	compact.Blocks = textBlocks
 	for _, limit := range []int{6000, 3000, 1500, 600, 200} {
-		card := renderCardWithLimits(compact, streaming, 0, limit)
+		card := renderCardWithLimits(compact, streaming, 0, limit, summaryOverride)
 		if len(card.json) <= maxCardBytes {
 			return card
 		}
 	}
-	return renderCardWithLimits(compact, streaming, 0, 80)
+	return renderCardWithLimits(compact, streaming, 0, 80, summaryOverride)
 }
 
-func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRunes int) renderedCard {
+func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRunes int, summaryOverride string) renderedCard {
 	elements := make([]map[string]any, 0, len(r.Blocks)+2)
 	textBlocks := make([]int, 0, len(r.Blocks))
 	for i := 0; i < len(r.Blocks); {
@@ -290,7 +249,8 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 	case "连接失效", "授权已过期":
 		color = "red"
 	}
-	config := map[string]any{"update_multi": true, "summary": map[string]string{"content": status}}
+	summary := cmp.Or(summaryOverride, status)
+	config := map[string]any{"update_multi": true, "summary": map[string]string{"content": summary}}
 	if streaming {
 		config["streaming_mode"] = true
 		config["streaming_config"] = map[string]any{

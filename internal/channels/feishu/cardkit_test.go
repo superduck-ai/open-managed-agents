@@ -233,13 +233,16 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 		Status:      "已完成",
 		Title:       "已完成 · 2s",
 		DeliveryKey: "final-abc123",
-		Blocks:      []contracts.ReplyBlock{{Text: "结论：问题已经完全修复。"}},
+		Blocks: []contracts.ReplyBlock{
+			{Tool: &contracts.ReplyTool{Name: "Bash"}},
+			{Text: "结论：问题已经完全修复。"},
+		},
 	})
 	if err != nil || id != "om_final_msg" {
 		t.Fatalf("发送最终回复失败: id=%q err=%v", id, err)
 	}
 	content, _ := sentBody["content"].(string)
-	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || !strings.Contains(content, `"template":"blue"`) || strings.Contains(content, "已完成 · 2s") {
+	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || !strings.Contains(content, `"template":"blue"`) || !strings.Contains(content, `"collapsible_panel"`) || strings.Contains(content, "已完成 · 2s") {
 		t.Fatalf("最终回复卡片格式不符合预期: uuid=%v content=%s", sentBody["uuid"], content)
 	}
 }

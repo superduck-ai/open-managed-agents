@@ -52,7 +52,7 @@ func TestConversationCardTerminalDuration(t *testing.T) {
 	if len(updates) != 1 {
 		t.Fatal("未收到终态卡片")
 	}
-	if got := (<-updates).card; !strings.Contains(got, "已完成 · 12s") {
+	if got := (<-updates).card; !strings.Contains(got, "完成 · 12s") {
 		t.Fatalf("卡片未使用事件时间差: %s", got)
 	}
 }

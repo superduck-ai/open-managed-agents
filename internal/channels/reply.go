@@ -418,13 +418,7 @@ func finalReplyDeliveryKey(inputEventID string) string {
 
 func processSummaryView(view contracts.Reply) contracts.Reply {
 	summary := view
-	tools := make([]contracts.ReplyBlock, 0, len(view.Blocks))
-	for _, block := range view.Blocks {
-		if block.Tool != nil {
-			tools = append(tools, block)
-		}
-	}
-	summary.Blocks = tools
+	summary.Blocks = nil
 	return summary
 }
 

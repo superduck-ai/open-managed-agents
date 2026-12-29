@@ -3,7 +3,11 @@ import { nextSessionDetailRequestSequence, retrieveSessionDetailSession } from '
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
 import { toRecord } from '../utils';
+import { sessionEventLaneId } from './sessionDetailModel';
+import { SESSION_MAIN_LANE_ID } from './sessionTimeline';
 import { sessionEventProcessedTimestamp } from './sessionTraceModel';
+
+const EMPTY_LANE_ID_BY_THREAD_ID = new Map<string, string>();
 
 export function isBudgetSyncEventType(type: string) {
   return (
@@ -21,6 +25,58 @@ function isBudgetReachedIdleEvent(event: QuickstartSessionEvent | undefined) {
   return toRecord(event.stop_reason)?.type === 'budget_reached';
 }
 
+function selectBudgetSyncEvent(
+  events: QuickstartSessionEvent[],
+  laneIdByThreadId: Map<string, string>,
+  budgetReached: boolean,
+) {
+  let latestMain: QuickstartSessionEvent | undefined;
+  let activeMainBudgetStop: QuickstartSessionEvent | undefined;
+  let latestChild: QuickstartSessionEvent | undefined;
+  let latestChildMs = -1;
+  for (const event of events) {
+    const type = String(event.type);
+    const isMain = sessionEventLaneId(event, laneIdByThreadId) === SESSION_MAIN_LANE_ID;
+    if (isMain) {
+      if (isBudgetReachedIdleEvent(event)) {
+        activeMainBudgetStop = event;
+      } else if (
+        type === 'session.status_running' ||
+        type === 'session.status_idle' ||
+        type === 'session.status_rescheduled'
+      ) {
+        activeMainBudgetStop = undefined;
+      }
+      if (isBudgetSyncEventType(type)) {
+        latestMain = event;
+      }
+      continue;
+    }
+    if (!isBudgetSyncEventType(type)) {
+      continue;
+    }
+    const ts = sessionEventProcessedTimestamp(event);
+    if (!latestChild || ts >= latestChildMs) {
+      latestChild = event;
+      latestChildMs = ts;
+    }
+  }
+  if (activeMainBudgetStop && !budgetReached) {
+    return { target: latestMain ?? activeMainBudgetStop, needsBudgetReachedRefresh: true };
+  }
+  if (!latestMain) {
+    return { target: latestChild, needsBudgetReachedRefresh: false };
+  }
+  if (!latestChild) {
+    return { target: latestMain, needsBudgetReachedRefresh: false };
+  }
+  const mainMs = sessionEventProcessedTimestamp(latestMain);
+  return {
+    target: latestChildMs > mainMs ? latestChild : latestMain,
+    needsBudgetReachedRefresh: false,
+  };
+}
+
 export function useSessionBudgetSync(
   session: SessionApiResponse | null,
   events: QuickstartSessionEvent[],
@@ -30,18 +86,15 @@ export function useSessionBudgetSync(
   serverSnapshotUpdatedAtMs?: number | null,
   onServerSnapshot?: (updatedAtMs: number) => void,
   eventSequenceByKeyRef?: RefObject<Map<string, number>>,
+  laneIdByThreadId: Map<string, string> = EMPTY_LANE_ID_BY_THREAD_ID,
 ) {
   const sessionId = session?.id;
   const budgetKey = JSON.stringify(session?.budget);
-  const latest = events
-    .slice()
-    .reverse()
-    .find((event) => isBudgetSyncEventType(String(event.type)));
-  const eventKey = latest ? JSON.stringify(latest) : '';
-  const latestProcessedAtMs = latest ? sessionEventProcessedTimestamp(latest) : 0;
   const budget = session ? sessionBudgetState(session) : null;
   const budgetReached = Boolean(budget?.reached);
-  const needsBudgetReachedRefresh = isBudgetReachedIdleEvent(latest) && !budgetReached;
+  const { target: latest, needsBudgetReachedRefresh } = selectBudgetSyncEvent(events, laneIdByThreadId, budgetReached);
+  const eventKey = latest ? JSON.stringify(latest) : '';
+  const latestProcessedAtMs = latest ? sessionEventProcessedTimestamp(latest) : 0;
   const snapshotAtMs =
     serverSnapshotUpdatedAtMs !== undefined
       ? serverSnapshotUpdatedAtMs

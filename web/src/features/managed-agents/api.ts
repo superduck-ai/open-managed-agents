@@ -700,6 +700,7 @@ export function nextSessionDetailRequestSequence(): number {
 export type SessionDetailSingleFlightOptions = {
   fresh?: boolean;
   minSequence?: number;
+  retainCompleted?: boolean;
 };
 
 function recordSessionDetailCompleted(key: string, startedSeq: number, value: unknown) {
@@ -723,11 +724,14 @@ function recordSessionDetailCompleted(key: string, startedSeq: number, value: un
 function startSessionDetailRequest<T>(
   key: string,
   load: () => Promise<T>,
+  retainCompleted = false,
 ): { request: Promise<T>; startedSeq: number } {
   const startedSeq = nextSessionDetailRequestSequence();
   const request = load()
     .then((value) => {
-      recordSessionDetailCompleted(key, startedSeq, value);
+      if (retainCompleted) {
+        recordSessionDetailCompleted(key, startedSeq, value);
+      }
       return value;
     })
     .finally(() => {
@@ -746,6 +750,7 @@ function supersedeSessionDetailPending<T>(
   freshRequest: Promise<T>,
   freshStartedSeq: number,
   load: () => Promise<T>,
+  retainCompleted: boolean,
 ) {
   const pending = sessionDetailRequestPending.get(key);
   if (!pending) {
@@ -760,7 +765,7 @@ function supersedeSessionDetailPending<T>(
   void freshRequest
     .catch(() => undefined)
     .then(() => {
-      startSessionDetailRequest(key, load).request.then(pending.resolve, pending.reject);
+      startSessionDetailRequest(key, load, retainCompleted).request.then(pending.resolve, pending.reject);
     });
 }
 
@@ -769,6 +774,7 @@ function queueSessionDetailFollowUp<T>(
   current: Promise<T>,
   load: () => Promise<T>,
   minSequence: number,
+  retainCompleted: boolean,
 ): Promise<T> {
   let resolvePending!: (value: unknown) => void;
   let rejectPending!: (reason: unknown) => void;
@@ -791,7 +797,7 @@ function queueSessionDetailFollowUp<T>(
         return;
       }
       sessionDetailRequestPending.delete(key);
-      startSessionDetailRequest(key, load).request.then(entry.resolve, entry.reject);
+      startSessionDetailRequest(key, load, retainCompleted).request.then(entry.resolve, entry.reject);
     });
   return promise;
 }
@@ -801,13 +807,14 @@ export function sessionDetailSingleFlight<T>(
   load: () => Promise<T>,
   options?: SessionDetailSingleFlightOptions,
 ): Promise<T> {
+  const retainCompleted = Boolean(options?.retainCompleted);
   if (options?.fresh) {
-    const started = startSessionDetailRequest(key, load);
-    supersedeSessionDetailPending(key, started.request, started.startedSeq, load);
+    const started = startSessionDetailRequest(key, load, retainCompleted);
+    supersedeSessionDetailPending(key, started.request, started.startedSeq, load, retainCompleted);
     return started.request;
   }
   const minSequence = options?.minSequence;
-  if (minSequence !== undefined) {
+  if (retainCompleted && minSequence !== undefined) {
     const lastCompleted = sessionDetailRequestLastCompleted.get(key);
     if (lastCompleted && lastCompleted.startedSeq >= minSequence) {
       return Promise.resolve(lastCompleted.value as T);
@@ -826,9 +833,9 @@ export function sessionDetailSingleFlight<T>(
     return pending.promise as Promise<T>;
   }
   if (current && minSequence !== undefined) {
-    return queueSessionDetailFollowUp(key, current, load, minSequence);
+    return queueSessionDetailFollowUp(key, current, load, minSequence, retainCompleted);
   }
-  return startSessionDetailRequest(key, load).request;
+  return startSessionDetailRequest(key, load, retainCompleted).request;
 }
 
 export function retrieveSessionDetailSession(
@@ -839,7 +846,7 @@ export function retrieveSessionDetailSession(
   return sessionDetailSingleFlight(
     `session:${workspaceId}:${sessionId}`,
     () => retrieveManagedEntity('sessions', sessionId, workspaceId) as Promise<SessionApiResponse>,
-    options,
+    { ...options, retainCompleted: true },
   );
 }
 

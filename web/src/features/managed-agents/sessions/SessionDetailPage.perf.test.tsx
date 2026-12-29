@@ -2698,3 +2698,101 @@ test('budget_reached with no prior read reuses the single post-stop GET without 
   expect(sessionGetCount).toBe(2);
   sse.close();
 });
+
+test('older idle child span.model_request_end at end of merged events does not mask main-session budget_reached stop', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  Object.assign(api.resources.sessions[0], {
+    status: 'running',
+    budget: budgetWireBody(100),
+    usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+    updated_at: '2026-10-14T06:00:00.000Z',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionThreads.push({
+    id: 'sthr_idle_child',
+    type: 'session_thread',
+    parent_thread_id: 'sthr_root',
+    name: 'Idle Child',
+    status: 'idle',
+    created_at: '2026-10-14T05:55:00.000Z',
+    updated_at: '2026-10-14T05:59:00.000Z',
+  });
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push({
+    id: 'sevt_child_mask_start',
+    type: 'user.message',
+    processed_at: '2026-10-14T06:00:00.000Z',
+    content: [{ type: 'text', text: 'Main task with idle child' }],
+  });
+  api.resources.sessionThreadEvents.sthr_idle_child = [
+    {
+      id: 'sevt_child_old_span_end',
+      type: 'span.model_request_end',
+      thread_id: 'sthr_idle_child',
+      processed_at: '2026-10-14T05:59:00.000Z',
+      model_usage: { input_tokens: 100, output_tokens: 50 },
+    },
+  ];
+
+  const sse = makeSseStream();
+  let sessionGetCount = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+      sessionGetCount += 1;
+      if (sessionGetCount === 2) {
+        return Response.json({
+          ...api.resources.sessions[0],
+          status: 'idle',
+          usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:05:00.000Z',
+        });
+      }
+      if (sessionGetCount >= 3) {
+        return new Response(JSON.stringify({ error: { message: 'Unexpected extra GET' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Main task with idle child');
+  await page.findByRole('tab', { name: /Idle Child/ });
+  await waitFor(() => {
+    const merged = sessionDetailScopeEvents(page.queryClient, 'default', 'sesn_one123456', ['', 'sthr_idle_child']);
+    expect(merged[merged.length - 1]?.id).toBe('sevt_child_old_span_end');
+  });
+  expect(sessionGetCount).toBe(1);
+
+  act(() => {
+    sse.push({
+      id: 'sevt_main_usage_7',
+      type: 'session.usage',
+      processed_at: '2026-10-14T06:04:59.000Z',
+      usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+    });
+    sse.push({
+      id: 'sevt_main_budget_stop',
+      type: 'session.status_idle',
+      processed_at: '2026-10-14T06:05:00.000Z',
+      stop_reason: { type: 'budget_reached' },
+    });
+  });
+
+  await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+  await waitFor(() => {
+    expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+  });
+  await act(async () => Bun.sleep(40));
+  expect(sessionGetCount).toBe(2);
+  sse.close();
+});

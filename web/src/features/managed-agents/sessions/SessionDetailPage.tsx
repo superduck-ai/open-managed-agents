@@ -690,6 +690,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     serverSnapshotUpdatedAtMs,
     recordServerSnapshot,
     primaryEventSequenceByKeyRef,
+    laneIdByThreadId,
   );
   const eventsLoading = eventData.loading || eventData.childLoading;
   const eventError = eventData.error;

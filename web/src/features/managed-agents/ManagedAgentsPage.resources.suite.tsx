@@ -2385,10 +2385,10 @@ export function registerManagedAgentsResourceTests() {
     const table = screen.getByTestId('session-list-table');
     expect(table.className).toContain('table-auto');
     const columnHeaders = screen.getAllByRole('columnheader');
-    expect(columnHeaders[4].className).toContain('pl-4');
-    expect(columnHeaders[5].className).toContain('pl-4');
-    expect(columnHeaders[6].className).toContain('pl-4');
-    expect(columnHeaders[7].className).toContain('pl-4');
+    expect(columnHeaders[4].className).toContain('px-2.5');
+    expect(columnHeaders[5].className).toContain('px-2.5');
+    expect(columnHeaders[6].className).toContain('px-2.5');
+    expect(columnHeaders[7].className).toContain('px-2.5');
     expect(screen.queryByText(remote.title)).toBeNull();
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: remote.id } });
     await screen.findByText(remote.title);

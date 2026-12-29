@@ -598,3 +598,75 @@ test('read-only mode defers hidden mount reads and clears a 503 error after visi
   expect(result.current.error).toBeNull();
   expect(requests).toBe(2);
 });
+
+test('keeps empty-session ready state across a second quick tab switch after an interrupted refresh', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  let historyCalls = 0;
+  let resolveThirdHistory: ((response: Response) => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/stream?')) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    historyCalls += 1;
+    if (historyCalls === 1) {
+      return Response.json({ data: [], next_page: null });
+    }
+    if (historyCalls === 2) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    return new Promise<Response>((resolve) => {
+      resolveThirdHistory = resolve;
+    });
+  };
+
+  const queryClient = new QueryClient();
+  const secondReturnLoading: boolean[] = [];
+  let recordSecondReturn = false;
+  const { result } = renderHook(
+    () => {
+      const state = useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [],
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      });
+      if (recordSecondReturn) secondReturnLoading.push(state.loading);
+      return state;
+    },
+    { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> },
+  );
+
+  await waitFor(() => expect(result.current.connected).toBe(true));
+  expect(result.current.historyComplete).toBe(true);
+  expect(result.current.loading).toBe(false);
+
+  act(() => setTestVisibility('hidden'));
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(historyCalls).toBe(2));
+  expect(result.current.loading).toBe(false);
+
+  act(() => setTestVisibility('hidden'));
+  recordSecondReturn = true;
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(historyCalls).toBe(3));
+  expect(secondReturnLoading.every((value) => value === false)).toBe(true);
+
+  await act(async () => {
+    resolveThirdHistory?.(Response.json({ data: [], next_page: null }));
+  });
+  await waitFor(() => expect(result.current.connected).toBe(true));
+  expect(result.current.historyComplete).toBe(true);
+});

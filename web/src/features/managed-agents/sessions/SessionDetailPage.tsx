@@ -28,6 +28,7 @@ import {
   deleteManagedEntity,
   listAllSessionThreads,
   postSessionToolConfirmation,
+  refreshAllSessionThreads,
   retrieveSessionDetailSession,
   SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
   updateSessionBudget,
@@ -248,10 +249,14 @@ function syncSessionThreadsList(
   workspaceId: string,
   setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>,
   isActive: () => boolean,
+  fresh = false,
 ) {
-  void listAllSessionThreads(sessionId, workspaceId)
+  const load = fresh
+    ? refreshAllSessionThreads(sessionId, workspaceId, isActive)
+    : listAllSessionThreads(sessionId, workspaceId);
+  void load
     .then((threadsPage) => {
-      if (!isActive()) {
+      if (!threadsPage || !isActive()) {
         return;
       }
       const nextThreads = threadsPage.data ?? [];
@@ -278,20 +283,25 @@ function useSessionThreadSync({
   const sessionId = session?.id ?? null;
   const streamable = sessionShouldStreamEvents(session);
   const live = Boolean(session && !session.archived_at && sessionStatusIsLive(session.status));
+  const streamableRef = useRef(streamable);
   const wasVisibleRef = useRef(pageVisible);
+
+  useEffect(() => {
+    streamableRef.current = streamable;
+  }, [streamable]);
 
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = pageVisible;
-    if (!sessionId || !streamable || !pageVisible || wasVisible) {
+    if (!sessionId || !streamableRef.current || !pageVisible || wasVisible) {
       return;
     }
     let active = true;
-    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active);
+    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, true);
     return () => {
       active = false;
     };
-  }, [pageVisible, sessionId, setThreads, streamable, workspaceId]);
+  }, [pageVisible, sessionId, setThreads, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live || !pageVisible) {
@@ -359,9 +369,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     writeSessionArchivedLanePreference(value);
   };
   useEffect(() => {
-    if (!pageVisible) {
-      clearThreadRefreshTimer();
-    }
     return () => {
       threadRefreshGenerationRef.current += 1;
       clearThreadRefreshTimer();

@@ -50,31 +50,46 @@ function defaultSessionStreamReconnectJitterMs() {
   return Math.floor(Math.random() * (SESSION_STREAM_RECONNECT_JITTER_MAX_MS + 1));
 }
 
-const streamRateLimitByClient = new WeakMap<QueryClient, Map<string, number>>();
-
-function streamRateLimitKey(workspaceId: string, sessionId: string, threadId: string) {
+function streamScopeKey(workspaceId: string, sessionId: string, threadId: string) {
   return `${workspaceId}\0${sessionId}\0${threadId}`;
 }
 
-function getStreamRetryNotBefore(queryClient: QueryClient, key: string) {
-  return streamRateLimitByClient.get(queryClient)?.get(key) ?? 0;
+function sessionStreamRateLimitKey(workspaceId: string, sessionId: string, threadId: string) {
+  return ['managed-agents', 'session-stream-rate-limit', workspaceId, sessionId, threadId] as const;
 }
 
-function setStreamRetryNotBefore(queryClient: QueryClient, key: string, timestamp: number) {
-  let entries = streamRateLimitByClient.get(queryClient);
-  if (!entries) {
-    entries = new Map<string, number>();
-    streamRateLimitByClient.set(queryClient, entries);
-  }
-  if (timestamp > 0) entries.set(key, timestamp);
-  else entries.delete(key);
+function getStreamRetryNotBefore(queryClient: QueryClient, workspaceId: string, sessionId: string, threadId: string) {
+  return queryClient.getQueryData<number>(sessionStreamRateLimitKey(workspaceId, sessionId, threadId)) ?? 0;
 }
 
-function hasUsableEventCache(queryClient: QueryClient, workspaceId: string, sessionId: string, threadId: string) {
+function setStreamRetryNotBefore(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  threadId: string,
+  timestamp: number,
+) {
+  const key = sessionStreamRateLimitKey(workspaceId, sessionId, threadId);
+  if (timestamp > 0) queryClient.setQueryData(key, timestamp);
+  else queryClient.removeQueries({ queryKey: key, exact: true });
+}
+
+function hasDisplayableEventCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  threadId: string,
+  loadedScopes: ReadonlySet<string>,
+) {
   const cache = queryClient.getQueryData<SessionDetailEventCache>(
     sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
   );
-  return Boolean(cache && (cache.historyComplete || cache.events.length > 0));
+  if (!cache) return false;
+  return (
+    cache.historyComplete ||
+    cache.events.length > 0 ||
+    loadedScopes.has(streamScopeKey(workspaceId, sessionId, threadId))
+  );
 }
 
 function createChildHistoryQueue() {
@@ -146,6 +161,7 @@ export function useSessionDetailEventData({
   const readOnlyWasVisibleRef = useRef(pageVisible);
   const primaryRefreshKeyRef = useRef(refreshKey);
   const childRefreshKeyRef = useRef(refreshKey);
+  const loadedScopesRef = useRef(new Set<string>());
   const children = useMemo(
     () => threads.filter((thread) => sessionThreadShouldFetchEvents(thread, includeArchivedThreads)),
     [includeArchivedThreads, threads],
@@ -189,7 +205,6 @@ export function useSessionDetailEventData({
             enabled: pageVisible,
             queryFn: ({ signal, queryKey }) =>
               queueHistory(signal, async () => {
-                signal.throwIfAborted();
                 const current = queryClient.getQueryData(cacheKey);
                 const updated = await syncSessionEventHistory({
                   queryClient,
@@ -237,14 +252,17 @@ export function useSessionDetailEventData({
       setLoading(false);
       return;
     }
+    const scope = streamScopeKey(workspaceId, sessionId, '');
     const refreshChanged = refreshKey !== previousRefreshKeyRef.current;
     previousRefreshKeyRef.current = refreshKey;
-    const hasCache = hasUsableEventCache(queryClient, workspaceId, sessionId, '');
+    if (refreshChanged) loadedScopesRef.current.delete(scope);
+    const hasCache = hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
     const controller = new AbortController();
     const sync = (mode: 'reset' | 'resume' | 'refresh') =>
       syncSessionEventHistory({ queryClient, sessionId, workspaceId, signal: controller.signal, mode })
         .then(() => {
           if (!controller.signal.aborted) {
+            loadedScopesRef.current.add(scope);
             setError(null);
             bump();
           }
@@ -276,9 +294,11 @@ export function useSessionDetailEventData({
       setLoading(false);
       return;
     }
+    const scope = streamScopeKey(workspaceId, sessionId, '');
     const refreshChanged = refreshKey !== primaryRefreshKeyRef.current;
     primaryRefreshKeyRef.current = refreshKey;
-    const hasCache = hasUsableEventCache(queryClient, workspaceId, sessionId, '');
+    if (refreshChanged) loadedScopesRef.current.delete(scope);
+    const hasCache = hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
     let active = true;
     const controller = new AbortController();
     setLoading(!hasCache || refreshChanged);
@@ -291,6 +311,7 @@ export function useSessionDetailEventData({
       signal: controller.signal,
       onCacheChange: bump,
       onHistorySynced: () => {
+        loadedScopesRef.current.add(scope);
         bump();
         setLoading(false);
       },
@@ -318,9 +339,17 @@ export function useSessionDetailEventData({
       setChildLoading(false);
       return;
     }
+    const scope = streamScopeKey(workspaceId, sessionId, streamThreadId);
     const refreshChanged = refreshKey !== childRefreshKeyRef.current;
     childRefreshKeyRef.current = refreshKey;
-    const hasCache = hasUsableEventCache(queryClient, workspaceId, sessionId, streamThreadId);
+    if (refreshChanged) loadedScopesRef.current.delete(scope);
+    const hasCache = hasDisplayableEventCache(
+      queryClient,
+      workspaceId,
+      sessionId,
+      streamThreadId,
+      loadedScopesRef.current,
+    );
     const controller = new AbortController();
     setChildLoading(!hasCache || refreshChanged);
     void runSessionEventStreamLoop({
@@ -330,7 +359,10 @@ export function useSessionDetailEventData({
       threadId: streamThreadId,
       signal: controller.signal,
       onCacheChange: bump,
-      onHistorySynced: () => setChildLoading(false),
+      onHistorySynced: () => {
+        loadedScopesRef.current.add(scope);
+        setChildLoading(false);
+      },
     })
       .catch((streamError: unknown) => {
         if (!controller.signal.aborted) setChildError(errorMessage(streamError));
@@ -351,6 +383,9 @@ export function useSessionDetailEventData({
     () => (sessionId ? sessionDetailDeltaFrames(queryClient, workspaceId, sessionId, scopeThreadIds) : {}),
     [queryClient, scopeKey, sessionId, version, workspaceId],
   );
+  const primaryCache = sessionId
+    ? queryClient.getQueryData<SessionDetailEventCache>(sessionDetailEventCacheKey(workspaceId, sessionId, ''))
+    : undefined;
 
   return {
     events,
@@ -360,6 +395,7 @@ export function useSessionDetailEventData({
     error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
     appendPrimaryEvents,
     connected: connectedScope === `${workspaceId}:${sessionId}`,
+    historyComplete: Boolean(primaryCache?.historyComplete),
   };
 }
 
@@ -388,9 +424,9 @@ export async function runSessionEventStreamLoop({
   reconnectJitterMs?: () => number;
   now?: () => number;
 }) {
-  const rateLimitKey = streamRateLimitKey(workspaceId, sessionId, threadId);
   let consecutiveFailures = 0;
   let backoff = 0;
+  let connected = false;
   let idleReconciliationTimer: number | null = null;
   const cancelIdleReconciliation = () => {
     if (idleReconciliationTimer !== null) {
@@ -414,8 +450,17 @@ export async function runSessionEventStreamLoop({
   };
   while (!signal.aborted) {
     const attempt = new AbortController();
+    let attemptClosed = false;
+    const setConnected = (next: boolean) => {
+      if (next && (attemptClosed || attempt.signal.aborted)) return;
+      if (connected === next) return;
+      connected = next;
+      onConnectionChange?.(next);
+    };
     const abortAttempt = () => {
+      attemptClosed = true;
       attempt.abort(signal.reason);
+      setConnected(false);
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
     };
@@ -423,7 +468,7 @@ export async function runSessionEventStreamLoop({
     let historyScan: Promise<void> | undefined;
     let historyError: unknown;
     try {
-      const remainingRateLimitMs = getStreamRetryNotBefore(queryClient, rateLimitKey) - now();
+      const remainingRateLimitMs = getStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId) - now();
       if (remainingRateLimitMs > 0) {
         await sleepWithAbort(remainingRateLimitMs, signal).catch(() => undefined);
         if (signal.aborted) return;
@@ -443,7 +488,7 @@ export async function runSessionEventStreamLoop({
         onOpen: () => {
           consecutiveFailures = 0;
           backoff = 0;
-          setStreamRetryNotBefore(queryClient, rateLimitKey, 0);
+          setStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId, 0);
           historyScan = syncSessionEventHistory({
             queryClient,
             sessionId,
@@ -456,7 +501,7 @@ export async function runSessionEventStreamLoop({
               if (!attempt.signal.aborted) {
                 onCacheChange();
                 onHistorySynced?.();
-                onConnectionChange?.(true);
+                setConnected(true);
               }
             })
             .catch((error: unknown) => {
@@ -478,12 +523,14 @@ export async function runSessionEventStreamLoop({
           onCacheChange();
         },
       });
-      onConnectionChange?.(false);
+      attemptClosed = true;
+      setConnected(false);
       await Promise.race([historyScan, new Promise<void>((resolve) => window.setTimeout(resolve, 0))]);
       if (historyError) throw historyError;
       throw new Error('Session event stream ended');
     } catch (streamError) {
-      onConnectionChange?.(false);
+      attemptClosed = true;
+      setConnected(false);
       attempt.abort(streamError);
       await historyScan;
       cancelIdleReconciliation();
@@ -495,11 +542,12 @@ export async function runSessionEventStreamLoop({
       backoff = sessionStreamBackoff(streamError, backoff);
       const delay = Math.max(1000, backoff) + Math.max(0, reconnectJitterMs());
       if (streamError instanceof SessionStreamError && streamError.status === 429) {
-        setStreamRetryNotBefore(queryClient, rateLimitKey, now() + delay);
+        setStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId, now() + delay);
       }
       await sleepWithAbort(delay, signal).catch(() => undefined);
     } finally {
-      onConnectionChange?.(false);
+      attemptClosed = true;
+      setConnected(false);
       signal.removeEventListener('abort', abortAttempt);
     }
   }

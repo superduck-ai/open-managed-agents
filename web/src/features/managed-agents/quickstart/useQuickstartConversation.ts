@@ -135,6 +135,20 @@ export function useQuickstartConversation(
     wizard.busy ||
     Boolean(wizard.progress.pending);
   const unconfirmed = wizard.progress.sessionBinding === binding && Boolean(wizard.progress.unconfirmedMessage);
+  const sendEligibility = useRef({
+    sessionID,
+    running,
+    hasAction: Boolean(action),
+    disabled,
+    unconfirmed,
+  });
+  sendEligibility.current = {
+    sessionID,
+    running,
+    hasAction: Boolean(action),
+    disabled,
+    unconfirmed,
+  };
   const submitMessage = async (id: string, body: string) => {
     wizard.patchSession({ unconfirmedMessage: body });
     try {
@@ -161,6 +175,16 @@ export function useQuickstartConversation(
       if (!saved || !mounted.current) return;
       await awaitConnection(saved.id);
       if (!mounted.current) return;
+      const latest = sendEligibility.current;
+      if (
+        latest.sessionID !== saved.id ||
+        latest.running ||
+        latest.hasAction ||
+        latest.disabled ||
+        latest.unconfirmed
+      ) {
+        return;
+      }
       await submitMessage(saved.id, body);
     } catch (cause) {
       if (mounted.current) setError(errorMessage(cause));
@@ -239,6 +263,7 @@ export function useQuickstartConversation(
       !session.isError &&
       !data.loading &&
       !data.error &&
+      data.historyComplete &&
       (data.connected || terminal),
     openModelRequest: latestOpenModelRequest(data.events),
   };

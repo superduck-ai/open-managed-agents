@@ -593,9 +593,58 @@ test('preserves remaining 429 rate-limit delay across loop restarts on the same 
     await new Promise((resolve) => originalSetTimeout(resolve, 25));
     expect(streamCount).toBe(1);
     expect(recordedDelays).toEqual([10_200, 8_200]);
+    expect(
+      queryClient.getQueryData(['managed-agents', 'session-stream-rate-limit', 'workspace_123', 'sesn_429', '']),
+    ).toBe(20_200);
     second.abort();
     await secondLoop;
   } finally {
     window.setTimeout = originalSetTimeout;
   }
+});
+
+test('suppresses late connected callback when history resolves during the stream close turn', async () => {
+  const queryClient = new QueryClient();
+  const controller = new AbortController();
+  const connectionChanges: boolean[] = [];
+  let resolveHistory: ((response: Response) => void) | undefined;
+  let streamCount = 0;
+
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('/stream?')) {
+      streamCount += 1;
+      return new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(': connected\n\n'));
+            stream.close();
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    return new Promise<Response>((resolve) => {
+      resolveHistory = resolve;
+    });
+  };
+
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_close_turn',
+    workspaceId: 'workspace_123',
+    threadId: '',
+    signal: controller.signal,
+    onCacheChange: () => undefined,
+    onConnectionChange: (value) => connectionChanges.push(value),
+    reconnectJitterMs: () => 0,
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resolveHistory?.(Response.json({ data: [{ id: 'sevt_late', type: 'user.message' }], next_page: null }));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  controller.abort();
+  await loop;
+
+  expect(streamCount).toBe(1);
+  expect(connectionChanges).toEqual([]);
 });

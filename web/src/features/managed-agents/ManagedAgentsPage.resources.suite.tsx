@@ -1944,30 +1944,114 @@ export function registerManagedAgentsResourceTests() {
     }
   });
 
-  test('preserves visibility-return thread catch-up when history transitions the session from running to idle first', async () => {
+  for (const [eventType, statusLabel] of [
+    ['session.status_idle', 'Idle'],
+    ['session.status_terminated', 'Terminated'],
+  ] as const) {
+    test(`preserves visibility-return thread catch-up when history transitions the session to ${statusLabel} first`, async () => {
+      resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+      const api = mockManagedResourceApi();
+      api.resources.sessions[0].status = 'running';
+      api.resources.sessionEvents = [
+        {
+          id: 'evt_running_initial',
+          type: 'session.status_running',
+          created_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
+        },
+      ];
+      let threadCallCount = 0;
+      let resolveDelayedCatchUp: ((response: Response) => void) | undefined;
+      const baseFetch = globalThis.fetch;
+      globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url.startsWith('/v1/sessions/sesn_one123456/threads?') && requestMethod(input, init) === 'GET') {
+          threadCallCount += 1;
+          if (threadCallCount === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveDelayedCatchUp = resolve;
+            });
+          }
+        }
+        return baseFetch(input, init);
+      });
+
+      try {
+        renderManagedAgentsPage('sessions');
+        expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+        await waitFor(() => expect(threadCallCount).toBe(1));
+
+        await act(async () => setTestVisibility('hidden'));
+        api.resources.sessionEvents = [
+          ...api.resources.sessionEvents,
+          {
+            id: `evt_finished_${statusLabel.toLowerCase()}`,
+            type: eventType,
+            created_at: new Date().toISOString(),
+            processed_at: new Date().toISOString(),
+          },
+        ];
+        await act(async () => setTestVisibility('visible'));
+
+        await waitFor(() => expect(threadCallCount).toBe(2));
+        await waitFor(() => expect(screen.getAllByText(statusLabel).length).toBeGreaterThan(0));
+
+        const delayedThread = {
+          id: 'sthr_created_hidden',
+          type: 'session_thread',
+          name: 'delayed-helper',
+          parent_thread_id: 'sthr_primary123456',
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          status: 'idle',
+        };
+        await act(async () => {
+          resolveDelayedCatchUp?.(
+            Response.json({
+              data: [...api.resources.sessionThreads, delayedThread],
+              next_page: null,
+            }),
+          );
+        });
+
+        expect(await screen.findByRole('tab', { name: 'delayed-helper' })).toBeTruthy();
+      } finally {
+        resetTestVisibility();
+      }
+    });
+  }
+
+  test('follows a pre-hide in-flight thread list request with a fresh fetch on visibility return for an idle session', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
     const api = mockManagedResourceApi();
-    api.resources.sessions[0].status = 'running';
-    api.resources.sessionEvents = [
-      {
-        id: 'evt_running_initial',
-        type: 'session.status_running',
-        created_at: new Date().toISOString(),
-        processed_at: new Date().toISOString(),
-      },
-    ];
+    api.resources.sessions[0].status = 'idle';
     let threadCallCount = 0;
-    let resolveDelayedCatchUp: ((response: Response) => void) | undefined;
+    let resolveInitialThreads: ((response: Response) => void) | undefined;
     const baseFetch = globalThis.fetch;
     globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = requestUrl(input);
       if (url.startsWith('/v1/sessions/sesn_one123456/threads?') && requestMethod(input, init) === 'GET') {
         threadCallCount += 1;
-        if (threadCallCount === 2) {
+        if (threadCallCount === 1) {
           return new Promise<Response>((resolve) => {
-            resolveDelayedCatchUp = resolve;
+            resolveInitialThreads = resolve;
           });
         }
+        return Response.json({
+          data: [
+            ...api.resources.sessionThreads,
+            {
+              id: 'sthr_post_return',
+              type: 'session_thread',
+              name: 'fresh-helper',
+              parent_thread_id: 'sthr_primary123456',
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              status: 'idle',
+            },
+          ],
+          next_page: null,
+        });
       }
       return baseFetch(input, init);
     });
@@ -1978,39 +2062,14 @@ export function registerManagedAgentsResourceTests() {
       await waitFor(() => expect(threadCallCount).toBe(1));
 
       await act(async () => setTestVisibility('hidden'));
-      api.resources.sessionEvents = [
-        ...api.resources.sessionEvents,
-        {
-          id: 'evt_finished_while_hidden',
-          type: 'session.status_idle',
-          created_at: new Date().toISOString(),
-          processed_at: new Date().toISOString(),
-        },
-      ];
       await act(async () => setTestVisibility('visible'));
 
-      await waitFor(() => expect(threadCallCount).toBe(2));
-      await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
-
-      const delayedThread = {
-        id: 'sthr_created_hidden',
-        type: 'session_thread',
-        name: 'delayed-helper',
-        parent_thread_id: 'sthr_primary123456',
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-        status: 'idle',
-      };
       await act(async () => {
-        resolveDelayedCatchUp?.(
-          Response.json({
-            data: [...api.resources.sessionThreads, delayedThread],
-            next_page: null,
-          }),
-        );
+        resolveInitialThreads?.(Response.json({ data: [], next_page: null }));
       });
 
-      expect(await screen.findByRole('tab', { name: 'delayed-helper' })).toBeTruthy();
+      await waitFor(() => expect(threadCallCount).toBe(2));
+      expect(await screen.findByRole('tab', { name: 'fresh-helper' })).toBeTruthy();
     } finally {
       resetTestVisibility();
     }

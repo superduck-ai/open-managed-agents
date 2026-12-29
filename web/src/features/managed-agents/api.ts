@@ -714,6 +714,21 @@ export async function listAllSessionThreads(sessionId: string, workspaceId: stri
   });
 }
 
+export async function refreshAllSessionThreads(
+  sessionId: string,
+  workspaceId: string,
+  isActive: () => boolean = () => true,
+) {
+  const inFlight = sessionDetailRequestInFlight.get(`threads:${workspaceId}:${sessionId}`);
+  if (inFlight) {
+    await inFlight.catch(() => undefined);
+    if (!isActive()) {
+      return null;
+    }
+  }
+  return listAllSessionThreads(sessionId, workspaceId);
+}
+
 export function listSessionEvents(
   sessionId: string,
   workspaceId: string,

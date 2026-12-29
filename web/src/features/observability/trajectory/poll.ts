@@ -86,8 +86,6 @@ export function pollTrajectory(
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
   signal.addEventListener('abort', cleanup, { once: true });
-  if (!isDocumentHidden()) {
-    void poll();
-  }
+  void poll();
   return cleanup;
 }

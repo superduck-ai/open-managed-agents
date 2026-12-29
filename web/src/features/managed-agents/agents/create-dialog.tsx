@@ -144,10 +144,12 @@ function CreateAgentEditorContent({
   const draftState = useCreateAgentDraft(createDialogAgentConfig(blankAgentTemplate, locale, undefined, modelID));
   const [createError, setCreateError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [createdSuccessfully, setCreatedSuccessfully] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   useScopeUnsavedChanges(
-    !isCreating &&
-      (draftState.dirty ||
+    !createdSuccessfully &&
+      (isCreating ||
+        draftState.dirty ||
         selectedTemplateId !== blankAgentTemplate.id ||
         description.trim().length > 0 ||
         generatedConfig !== null),
@@ -245,6 +247,7 @@ function CreateAgentEditorContent({
     setCreateError(null);
     try {
       const created = await onCreate(normalizeCreateAgentDraft(draftState.draft));
+      setCreatedSuccessfully(true);
       onCreated(created);
     } catch (error) {
       setCreateError(errorMessage(error));

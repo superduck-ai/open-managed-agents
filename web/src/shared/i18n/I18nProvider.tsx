@@ -103,6 +103,10 @@ function persistLocale(locale: Locale) {
   }
 }
 
+function StartupLocaleLoadingFallback() {
+  return <div role="status" aria-busy="true" className="min-h-screen" />;
+}
+
 function StartupLocaleErrorFallback({ onRetry }: { onRetry: () => void }) {
   return (
     <div role="alert" className="flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-foreground">
@@ -233,15 +237,18 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     [locale, msg, setLocale],
   );
 
-  if (startupLoadFailed && !hasLoadedCatalog) {
-    return (
-      <StartupLocaleErrorFallback
-        onRetry={() => {
-          setStartupLoadFailed(false);
-          setRetryNonce((value) => value + 1);
-        }}
-      />
-    );
+  if (!hasLoadedCatalog) {
+    if (startupLoadFailed) {
+      return (
+        <StartupLocaleErrorFallback
+          onRetry={() => {
+            setStartupLoadFailed(false);
+            setRetryNonce((value) => value + 1);
+          }}
+        />
+      );
+    }
+    return <StartupLocaleLoadingFallback />;
   }
 
   return (

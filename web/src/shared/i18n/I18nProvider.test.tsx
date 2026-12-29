@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { useEffect } from 'react';
 import { createIntl, createIntlCache } from 'react-intl';
 import { resetTestDom } from '../../test/setup';
 import {
@@ -179,30 +180,49 @@ describe('i18n locale handling', () => {
     }
   });
 
-  test('renders retry UI when both startup locale and default English catalog fail on empty cache', async () => {
+  test('keeps children unmounted through dual-catalog failure and pending retry until a catalog loads', async () => {
     resetTestDom('https://oma.duck.ai/dashboard');
     clearLocaleCatalogCacheForTest();
-    let shouldFail = true;
+    let attempt = 0;
+    let resolveRetryEn!: (module: { default: Record<string, string> }) => void;
+    let childMountCount = 0;
+    function BootstrapChild() {
+      useEffect(() => {
+        childMountCount += 1;
+      }, []);
+      return <LocaleProbe />;
+    }
     setLocaleLoaderForTest({
       'zh-CN': () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
-      en: () =>
-        shouldFail
-          ? Promise.reject(new TypeError('Failed to fetch dynamically imported module'))
-          : Promise.resolve({ default: enMessages }),
+      en: () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return Promise.reject(new TypeError('Failed to fetch dynamically imported module'));
+        }
+        return new Promise((resolve) => {
+          resolveRetryEn = resolve;
+        });
+      },
     });
     try {
       render(
         <I18nProvider initialLocale="zh-CN">
-          <LocaleProbe />
+          <BootstrapChild />
         </I18nProvider>,
       );
       expect(await screen.findByRole('alert')).toBeTruthy();
       expect(screen.getByText('Could not load language resources.')).toBeTruthy();
       expect(window.localStorage.getItem('oma.locale')).toBeNull();
+      expect(childMountCount).toBe(0);
 
-      shouldFail = false;
       fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(resolveRetryEn).toBeDefined());
+      expect(screen.getByRole('status')).toBeTruthy();
+      expect(childMountCount).toBe(0);
+
+      resolveRetryEn({ default: enMessages });
       await waitFor(() => expect(screen.getByText('Dashboard')).toBeTruthy());
+      expect(childMountCount).toBe(1);
       expect(document.documentElement.lang).toBe('en');
       expect(window.localStorage.getItem('oma.locale')).toBe('en');
     } finally {

@@ -1,6 +1,6 @@
 import '../../../test/setup';
 import { afterEach, expect, test } from 'bun:test';
-import { setConsoleRequestContext } from '../../../shared/api/client';
+import { cancelScopeRequests, setConsoleRequestContext } from '../../../shared/api/client';
 import { listCreateAgentModels } from './create-dialog-api';
 
 const originalFetch = globalThis.fetch;
@@ -82,4 +82,53 @@ test('preserves X-Organization-UUID alongside X-Workspace-ID when listing models
   expect(capturedHeaders?.get('x-workspace-id')).toBe('ws-target-456');
   expect(capturedHeaders?.get('x-csrf-token')).toBe('csrf-switched');
   expect(capturedHeaders?.get('anthropic-version')).toBe('2023-06-01');
+});
+
+test('normalizes an unconfigured model catalog as HTTP 503', async () => {
+  globalThis.fetch = (async () =>
+    jsonResponse(
+      {
+        error: {
+          type: 'api_error',
+          message: 'This workspace has no LLM provider configured',
+        },
+      },
+      503,
+    )) as typeof fetch;
+
+  await expect(listCreateAgentModels('unconfigured')).rejects.toEqual({
+    status: 503,
+    code: 'api_error',
+    message: 'This workspace has no LLM provider configured',
+  });
+});
+
+test('rejects stalled /v1/models requests when timeout elapses', async () => {
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(init.signal?.reason ?? new DOMException('Timed out', 'TimeoutError'));
+      });
+    })) as typeof fetch;
+
+  await expect(listCreateAgentModels('ws-timeout', 15)).rejects.toThrow();
+});
+
+test('aborts in-flight /v1/models request when workspace scope is canceled', async () => {
+  setConsoleRequestContext({ organizationUuid: 'org-1', workspaceId: 'ws-1' });
+  let capturedSignal: AbortSignal | null | undefined;
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedSignal = init?.signal;
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+      });
+    });
+  }) as typeof fetch;
+
+  const pending = listCreateAgentModels('ws-1');
+  expect(capturedSignal?.aborted).toBe(false);
+  cancelScopeRequests();
+  await expect(pending).rejects.toThrow();
+  expect(capturedSignal?.aborted).toBe(true);
 });

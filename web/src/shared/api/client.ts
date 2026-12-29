@@ -77,28 +77,6 @@ export async function consoleApi<T>(path: string, options: RequestOptions = {}):
   });
 }
 
-export async function anthropicV1Api<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const mergedContext: ConsoleRequestContext = { ...getConsoleRequestContext() };
-  if (options.context?.organizationUuid !== undefined) {
-    mergedContext.organizationUuid = options.context.organizationUuid;
-  }
-  if (options.context?.workspaceId !== undefined) {
-    mergedContext.workspaceId = options.context.workspaceId;
-  }
-  if (options.context?.csrfToken !== undefined) {
-    mergedContext.csrfToken = options.context.csrfToken;
-  }
-  const headers = new Headers(options.headers);
-  if (!headers.has('anthropic-version')) {
-    headers.set('anthropic-version', '2023-06-01');
-  }
-  return consoleApi<T>(path, {
-    ...options,
-    headers,
-    context: mergedContext,
-  });
-}
-
 export async function filesApi<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = filesRequestHeaders(options.headers);
   headers.set('Accept', 'application/json');

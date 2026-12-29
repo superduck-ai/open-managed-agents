@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
-import { anthropicApi, anthropicBaseURL, anthropicBetaApi, setAnthropicClientForTest, toPlainPage } from './anthropic';
+import { anthropicBaseURL, anthropicBetaApi, setAnthropicClientForTest, toPlainPage } from './anthropic';
 import { setConsoleRequestContext } from './client';
 import { resetTestDom } from '../../test/setup';
 
@@ -84,25 +84,6 @@ describe('anthropicBetaApi', () => {
     expect(JSON.parse(String(requests[2].init?.body))).toEqual({ job_id: jobId });
     expect(requests[3].url.searchParams.get('job_id')).toBe(jobId);
     expect(requests[3].url.searchParams.get('cursor')).toBe('tail');
-  });
-
-  test('lists models through the v1 SDK boundary with the requested workspace', async () => {
-    let capturedInput: RequestInfo | URL = '';
-    let capturedInit: RequestInit | undefined;
-    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
-      capturedInput = input;
-      capturedInit = init;
-      return new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }] }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as unknown as typeof fetch;
-
-    const page = await anthropicApi.models.list<{ id: string }>({ limit: 1000 }, 'workspace_models');
-
-    expect(String(capturedInput).startsWith('/v1/models?')).toBe(true);
-    expect(new Headers(capturedInit?.headers).get('x-workspace-id')).toBe('workspace_models');
-    expect(page.data).toEqual([{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }]);
   });
 
   test('uses same-origin SDK requests with workspace headers and cookie credentials', async () => {
@@ -233,27 +214,6 @@ describe('anthropicBetaApi', () => {
       status: 400,
       code: 'invalid_request_error',
       message: 'Workspace is required.',
-    });
-  });
-
-  test('normalizes an unconfigured model catalog as HTTP 503', async () => {
-    globalThis.fetch = mock(
-      async () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              type: 'api_error',
-              message: 'This workspace has no LLM provider configured',
-            },
-          }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } },
-        ),
-    ) as unknown as typeof fetch;
-
-    await expect(anthropicApi.models.list({ limit: 1000 }, 'unconfigured')).rejects.toEqual({
-      status: 503,
-      code: 'api_error',
-      message: 'This workspace has no LLM provider configured',
     });
   });
 

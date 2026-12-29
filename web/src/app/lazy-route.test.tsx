@@ -247,13 +247,26 @@ describe('lazy-route chunk recovery', () => {
           <DirtySwitchHarness />
         </I18nProvider>,
       );
-      fireEvent.click(screen.getByRole('button', { name: 'Switch workspace' }));
-      expect(await screen.findByRole('alertdialog')).toBeTruthy();
+      const switchButton = screen.getByRole('button', { name: 'Switch workspace' });
+      switchButton.focus();
+      fireEvent.click(switchButton);
+      const alertBar = await screen.findByRole('alert');
+      expect(alertBar.getAttribute('aria-modal')).toBeNull();
       expect(screen.getByText('Could not load confirmation dialog')).toBeTruthy();
       expect(onSwitch).not.toHaveBeenCalled();
 
+      const keepEditingButton = screen.getByRole('button', { name: 'Keep editing' });
+      await waitFor(() => expect(document.activeElement).toBe(keepEditingButton));
+
+      fireEvent.keyDown(keepEditingButton, { key: 'Escape' });
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      expect(document.activeElement).toBe(switchButton);
+      expect(onSwitch).not.toHaveBeenCalled();
+
+      fireEvent.click(switchButton);
+      expect(await screen.findByRole('alert')).toBeTruthy();
       fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
-      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
       expect(onSwitch).not.toHaveBeenCalled();
     } finally {
       console.error = originalError;

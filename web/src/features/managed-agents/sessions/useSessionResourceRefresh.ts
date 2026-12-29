@@ -1,6 +1,6 @@
 import { replaceEqualDeep, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef } from 'react';
-import type { Dispatch, SetStateAction } from 'react';
+import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { retrieveSessionDetailSession } from '../api';
 import type { SessionApiResponse } from '../types';
 import { errorMessage } from '../utils';
@@ -20,15 +20,23 @@ export function useSessionResourceRefresh(
   workspaceId: string,
   resourcesVisible: boolean,
   setSession: Dispatch<SetStateAction<SessionApiResponse | null>>,
+  statusTransitionRef?: RefObject<{ status: string; sequence: number } | null>,
 ) {
   const fileRefreshInterval = useSessionFileRefreshInterval(session, workspaceId);
   const sessionId = session?.id;
   const archived = Boolean(session?.archived_at);
   const terminal = isTerminalStatus(session?.status);
+  const nextFetchMinSequenceRef = useRef<number | undefined>(undefined);
   const { data, error, refetch } = useQuery({
     queryKey: sessionResourcesQueryKey(workspaceId, sessionId),
     queryFn: async ({ signal }) => {
-      const response = await retrieveSessionDetailSession(sessionId!, workspaceId);
+      const minSequence = nextFetchMinSequenceRef.current;
+      nextFetchMinSequenceRef.current = undefined;
+      const response = await retrieveSessionDetailSession(
+        sessionId!,
+        workspaceId,
+        minSequence !== undefined ? { minSequence } : undefined,
+      );
       signal.throwIfAborted();
       return response;
     },
@@ -72,11 +80,18 @@ export function useSessionResourceRefresh(
     }
     const openedResources = !previous.resourcesVisible && resourcesVisible;
     const statusChanged = previous.status !== session?.status;
-    if (openedResources || statusChanged) {
+    if (openedResources) {
+      nextFetchMinSequenceRef.current = undefined;
+      void refetch();
+    } else if (statusChanged) {
+      const transition = statusTransitionRef?.current;
+      nextFetchMinSequenceRef.current =
+        transition && transition.status === session?.status ? transition.sequence : undefined;
       void refetch();
     }
-  }, [refetch, resourcesVisible, session?.status, sessionId, workspaceId]);
+  }, [refetch, resourcesVisible, session?.status, sessionId, statusTransitionRef, workspaceId]);
   const refresh = useCallback(async () => {
+    nextFetchMinSequenceRef.current = undefined;
     await refetch();
   }, [refetch]);
   return {

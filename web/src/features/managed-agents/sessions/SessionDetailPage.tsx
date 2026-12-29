@@ -1,5 +1,5 @@
 import { budgetErrorMessage } from '../resources/budget-errors';
-import { useSessionBudgetSync } from './useSessionBudgetSync';
+import { isBudgetSyncEventType, useSessionBudgetSync } from './useSessionBudgetSync';
 import { FollowSentSessionMessage, FollowVirtualBottom } from './FollowSentSessionMessage';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from '@tanstack/react-router';
@@ -27,6 +27,7 @@ import {
   archiveManagedEntity,
   deleteManagedEntity,
   listAllSessionThreads,
+  nextSessionDetailRequestSequence,
   postSessionToolConfirmation,
   retrieveSessionDetailSession,
   SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
@@ -401,6 +402,20 @@ function SessionNotFound({
   return <ResourceNotFound title={copy.title} sentence={copy.sentence} backHref={listHref} backLabel={backLabel} />;
 }
 
+function recordBoundedEventSequence(
+  sequenceByKey: Map<string, number>,
+  event: QuickstartSessionEvent,
+  sequence: number,
+) {
+  if (sequenceByKey.size >= 64) {
+    const oldestKey = sequenceByKey.keys().next().value;
+    if (oldestKey !== undefined) {
+      sequenceByKey.delete(oldestKey);
+    }
+  }
+  sequenceByKey.set(JSON.stringify(event), sequence);
+}
+
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
   const queryClient = useQueryClient();
   const { orgUuid = '', activeWorkspaceId } = useWorkspace();
@@ -440,6 +455,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const threadRefreshTimerRef = useRef<number | null>(null);
   const scopeGenerationRef = useRef(0);
   const previousLoadRefreshKeyRef = useRef(refreshKey);
+  const primaryEventSequenceByKeyRef = useRef(new Map<string, number>());
+  const primaryStatusTransitionRef = useRef<{ status: string; sequence: number } | null>(null);
   const recordServerSnapshot = useCallback((updatedAt: string | number | undefined) => {
     const parsed = typeof updatedAt === 'number' ? updatedAt : updatedAt ? Date.parse(updatedAt) : NaN;
     if (Number.isFinite(parsed)) {
@@ -490,6 +507,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     activeWorkspaceId,
     inspectorOpen && inspectorTab === 'resources',
     setSession,
+    primaryStatusTransitionRef,
   );
   const handleAddFileResource = useCallback(
     (resource: SessionFileResourceFormValue) =>
@@ -501,7 +519,15 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     (event: QuickstartSessionEvent) => {
       const type = sessionEventType(event);
       const nextStatus = sessionStatusFromEventType(type);
+      const trackBudget = isBudgetSyncEventType(type);
+      const eventSequence = trackBudget || nextStatus ? nextSessionDetailRequestSequence() : undefined;
+      if (eventSequence !== undefined && trackBudget) {
+        recordBoundedEventSequence(primaryEventSequenceByKeyRef.current, event, eventSequence);
+      }
       if (nextStatus) {
+        if (eventSequence !== undefined) {
+          primaryStatusTransitionRef.current = { status: nextStatus, sequence: eventSequence };
+        }
         setSession((currentSession) =>
           currentSession && currentSession.id === activeSessionId
             ? {
@@ -535,6 +561,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   useEffect(() => {
     let active = true;
     const generation = ++scopeGenerationRef.current;
+    primaryEventSequenceByKeyRef.current.clear();
+    primaryStatusTransitionRef.current = null;
     hoverStore.setHovered(null);
     setLoading(true);
     setSession(null);
@@ -661,6 +689,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setSession,
     serverSnapshotUpdatedAtMs,
     recordServerSnapshot,
+    primaryEventSequenceByKeyRef,
   );
   const eventsLoading = eventData.loading || eventData.childLoading;
   const eventError = eventData.error;

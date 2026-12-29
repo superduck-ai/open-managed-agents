@@ -1,9 +1,18 @@
-import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useRef, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { nextSessionDetailRequestSequence, retrieveSessionDetailSession } from '../api';
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
 import { toRecord } from '../utils';
 import { sessionEventProcessedTimestamp } from './sessionTraceModel';
+
+export function isBudgetSyncEventType(type: string) {
+  return (
+    type === 'session.usage' ||
+    type === 'session.status_idle' ||
+    type === 'session.updated' ||
+    type === 'span.model_request_end'
+  );
+}
 
 function isBudgetReachedIdleEvent(event: QuickstartSessionEvent | undefined) {
   if (!event || String(event.type) !== 'session.status_idle') {
@@ -20,17 +29,14 @@ export function useSessionBudgetSync(
   setSession: Dispatch<SetStateAction<SessionApiResponse | null>>,
   serverSnapshotUpdatedAtMs?: number | null,
   onServerSnapshot?: (updatedAtMs: number) => void,
+  eventSequenceByKeyRef?: RefObject<Map<string, number>>,
 ) {
   const sessionId = session?.id;
   const budgetKey = JSON.stringify(session?.budget);
   const latest = events
     .slice()
     .reverse()
-    .find((event) =>
-      ['session.usage', 'session.status_idle', 'session.updated', 'span.model_request_end'].includes(
-        String(event.type),
-      ),
-    );
+    .find((event) => isBudgetSyncEventType(String(event.type)));
   const eventKey = latest ? JSON.stringify(latest) : '';
   const latestProcessedAtMs = latest ? sessionEventProcessedTimestamp(latest) : 0;
   const budget = session ? sessionBudgetState(session) : null;
@@ -58,7 +64,10 @@ export function useSessionBudgetSync(
       return;
     }
     let active = true;
-    const minSequence = nextSessionDetailRequestSequence();
+    const recordedSequence = eventKey ? eventSequenceByKeyRef?.current?.get(eventKey) : undefined;
+    const minSequence = rejected
+      ? nextSessionDetailRequestSequence()
+      : (recordedSequence ?? nextSessionDetailRequestSequence());
     void retrieveSessionDetailSession(sessionId, workspaceId, { minSequence })
       .then((updated) => {
         if (!active) return;
@@ -78,6 +87,16 @@ export function useSessionBudgetSync(
     return () => {
       active = false;
     };
-  }, [alreadyCoveredBySnapshot, sessionId, workspaceId, budgetKey, eventKey, onServerSnapshot, rejected, setSession]);
+  }, [
+    alreadyCoveredBySnapshot,
+    sessionId,
+    workspaceId,
+    budgetKey,
+    eventKey,
+    eventSequenceByKeyRef,
+    onServerSnapshot,
+    rejected,
+    setSession,
+  ]);
   return { budget, budgetReached };
 }

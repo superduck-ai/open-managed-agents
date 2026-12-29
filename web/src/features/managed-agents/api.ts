@@ -671,9 +671,25 @@ export const SESSION_DETAIL_STREAM_IDLE_TIMEOUT_MS = 90_000;
 
 export const SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS = 5000;
 
+type SessionDetailPendingFollowUp = {
+  promise: Promise<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+  minSequence: number;
+  superseded: boolean;
+};
+
+type SessionDetailCompletedRequest = {
+  startedSeq: number;
+  value: unknown;
+};
+
+const MAX_SESSION_DETAIL_COMPLETED_CACHE = 64;
+
 export const sessionDetailRequestInFlight = new Map<string, Promise<unknown>>();
 const sessionDetailRequestStartedSeq = new Map<string, number>();
-const sessionDetailRequestPending = new Map<string, Promise<unknown>>();
+const sessionDetailRequestPending = new Map<string, SessionDetailPendingFollowUp>();
+const sessionDetailRequestLastCompleted = new Map<string, SessionDetailCompletedRequest>();
 let sessionDetailRequestSequence = 0;
 
 export function nextSessionDetailRequestSequence(): number {
@@ -686,17 +702,98 @@ export type SessionDetailSingleFlightOptions = {
   minSequence?: number;
 };
 
-function startSessionDetailRequest<T>(key: string, load: () => Promise<T>): Promise<T> {
-  const startedSeq = nextSessionDetailRequestSequence();
-  const request = load().finally(() => {
-    if (sessionDetailRequestInFlight.get(key) === request) {
-      sessionDetailRequestInFlight.delete(key);
-      sessionDetailRequestStartedSeq.delete(key);
+function recordSessionDetailCompleted(key: string, startedSeq: number, value: unknown) {
+  const currentStartedSeq = sessionDetailRequestStartedSeq.get(key) ?? 0;
+  const lastCompletedSeq = sessionDetailRequestLastCompleted.get(key)?.startedSeq ?? 0;
+  if (startedSeq < currentStartedSeq || startedSeq < lastCompletedSeq) {
+    return;
+  }
+  if (
+    !sessionDetailRequestLastCompleted.has(key) &&
+    sessionDetailRequestLastCompleted.size >= MAX_SESSION_DETAIL_COMPLETED_CACHE
+  ) {
+    const oldestKey = sessionDetailRequestLastCompleted.keys().next().value;
+    if (oldestKey !== undefined) {
+      sessionDetailRequestLastCompleted.delete(oldestKey);
     }
-  });
+  }
+  sessionDetailRequestLastCompleted.set(key, { startedSeq, value });
+}
+
+function startSessionDetailRequest<T>(
+  key: string,
+  load: () => Promise<T>,
+): { request: Promise<T>; startedSeq: number } {
+  const startedSeq = nextSessionDetailRequestSequence();
+  const request = load()
+    .then((value) => {
+      recordSessionDetailCompleted(key, startedSeq, value);
+      return value;
+    })
+    .finally(() => {
+      if (sessionDetailRequestInFlight.get(key) === request) {
+        sessionDetailRequestInFlight.delete(key);
+        sessionDetailRequestStartedSeq.delete(key);
+      }
+    });
   sessionDetailRequestInFlight.set(key, request);
   sessionDetailRequestStartedSeq.set(key, startedSeq);
-  return request;
+  return { request, startedSeq };
+}
+
+function supersedeSessionDetailPending<T>(
+  key: string,
+  freshRequest: Promise<T>,
+  freshStartedSeq: number,
+  load: () => Promise<T>,
+) {
+  const pending = sessionDetailRequestPending.get(key);
+  if (!pending) {
+    return;
+  }
+  pending.superseded = true;
+  sessionDetailRequestPending.delete(key);
+  if (freshStartedSeq >= pending.minSequence) {
+    freshRequest.then(pending.resolve, pending.reject);
+    return;
+  }
+  void freshRequest
+    .catch(() => undefined)
+    .then(() => {
+      startSessionDetailRequest(key, load).request.then(pending.resolve, pending.reject);
+    });
+}
+
+function queueSessionDetailFollowUp<T>(
+  key: string,
+  current: Promise<T>,
+  load: () => Promise<T>,
+  minSequence: number,
+): Promise<T> {
+  let resolvePending!: (value: unknown) => void;
+  let rejectPending!: (reason: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolvePending = resolve as (value: unknown) => void;
+    rejectPending = reject;
+  });
+  const entry: SessionDetailPendingFollowUp = {
+    promise,
+    resolve: resolvePending,
+    reject: rejectPending,
+    minSequence,
+    superseded: false,
+  };
+  sessionDetailRequestPending.set(key, entry);
+  void current
+    .catch(() => undefined)
+    .then(() => {
+      if (entry.superseded || sessionDetailRequestPending.get(key) !== entry) {
+        return;
+      }
+      sessionDetailRequestPending.delete(key);
+      startSessionDetailRequest(key, load).request.then(entry.resolve, entry.reject);
+    });
+  return promise;
 }
 
 export function sessionDetailSingleFlight<T>(
@@ -704,31 +801,34 @@ export function sessionDetailSingleFlight<T>(
   load: () => Promise<T>,
   options?: SessionDetailSingleFlightOptions,
 ): Promise<T> {
+  if (options?.fresh) {
+    const started = startSessionDetailRequest(key, load);
+    supersedeSessionDetailPending(key, started.request, started.startedSeq, load);
+    return started.request;
+  }
+  const minSequence = options?.minSequence;
+  if (minSequence !== undefined) {
+    const lastCompleted = sessionDetailRequestLastCompleted.get(key);
+    if (lastCompleted && lastCompleted.startedSeq >= minSequence) {
+      return Promise.resolve(lastCompleted.value as T);
+    }
+  }
   const current = sessionDetailRequestInFlight.get(key) as Promise<T> | undefined;
   const currentStartedSeq = sessionDetailRequestStartedSeq.get(key) ?? 0;
-  const minSequence = options?.minSequence;
-  if (!options?.fresh && current && (minSequence === undefined || currentStartedSeq >= minSequence)) {
+  if (current && (minSequence === undefined || currentStartedSeq >= minSequence)) {
     return current;
   }
-  if (!options?.fresh) {
-    const pending = sessionDetailRequestPending.get(key) as Promise<T> | undefined;
-    if (pending) {
-      return pending;
+  const pending = sessionDetailRequestPending.get(key);
+  if (pending) {
+    if (minSequence !== undefined && minSequence > pending.minSequence) {
+      pending.minSequence = minSequence;
     }
-    if (current && minSequence !== undefined) {
-      const followUp: Promise<T> = current
-        .catch(() => undefined)
-        .then(() => {
-          if (sessionDetailRequestPending.get(key) === followUp) {
-            sessionDetailRequestPending.delete(key);
-          }
-          return startSessionDetailRequest(key, load);
-        });
-      sessionDetailRequestPending.set(key, followUp);
-      return followUp;
-    }
+    return pending.promise as Promise<T>;
   }
-  return startSessionDetailRequest(key, load);
+  if (current && minSequence !== undefined) {
+    return queueSessionDetailFollowUp(key, current, load, minSequence);
+  }
+  return startSessionDetailRequest(key, load).request;
 }
 
 export function retrieveSessionDetailSession(

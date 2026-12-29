@@ -30,6 +30,7 @@ import {
   mergeSessionStreamFrame,
   sessionDetailDeltaFrames,
   sessionDetailDeltaFramesKey,
+  sessionDetailRequestInFlight,
   sessionDetailScopeEvents,
 } from '../api';
 import { budgetWireBody } from '../resources/budget';
@@ -2463,4 +2464,237 @@ test('in-app route-to-route child deep link from session A to session B?lane=sth
   });
   const viewport = page.getByTestId('session-trace-list-pane');
   expect(viewport.scrollTop).toBeGreaterThan(1000);
+});
+
+test('fresh Refresh supersedes old queued follow-up in both completion orders with a subsequent budget_reached event', async () => {
+  for (const order of ['refresh-before-old', 'old-during-refresh'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    Object.assign(api.resources.sessions[0], {
+      status: 'running',
+      budget: budgetWireBody(100),
+      usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+      updated_at: '2026-10-14T06:00:00.000Z',
+    });
+    api.resources.sessionThreads.length = 0;
+    api.resources.sessionEvents.length = 0;
+    api.resources.sessionEvents.push({
+      id: 'sevt_refresh_supersede_start',
+      type: 'user.message',
+      processed_at: '2026-10-14T06:00:00.000Z',
+      content: [{ type: 'text', text: `Refresh supersede task ${order}` }],
+    });
+
+    let activeSse = makeSseStream();
+    let sseStreamCount = 0;
+    let sessionGetCount = 0;
+    let resolveOldResourcesGet: ((response: Response) => void) | undefined;
+    let resolveRefreshGet: ((response: Response) => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes('/events/stream?')) {
+        sseStreamCount += 1;
+        activeSse = makeSseStream();
+        const streamRef = activeSse;
+        init?.signal?.addEventListener('abort', () => streamRef.close(), { once: true });
+        return new Response(streamRef.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+        sessionGetCount += 1;
+        if (sessionGetCount === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveOldResourcesGet = resolve;
+          });
+        }
+        if (sessionGetCount === 3) {
+          return new Promise<Response>((resolve) => {
+            resolveRefreshGet = resolve;
+          });
+        }
+        if (sessionGetCount >= 4) {
+          return Response.json({
+            ...api.resources.sessions[0],
+            status: 'idle',
+            usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+            updated_at: '2026-10-14T06:05:00.000Z',
+          });
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    const page = renderManagedAgentsPage('sessions');
+    await page.findByText(`Refresh supersede task ${order}`);
+    await waitFor(() => expect(sseStreamCount).toBe(1));
+    expect(sessionGetCount).toBe(1);
+
+    fireEvent.click(page.getByRole('tab', { name: 'Resources', exact: true }));
+    await waitFor(() => expect(resolveOldResourcesGet).toBeDefined());
+
+    act(() => {
+      activeSse.push({
+        id: `sevt_usage_before_refresh_${order}`,
+        type: 'session.usage',
+        processed_at: '2026-10-14T06:01:00.000Z',
+        usage: { list_cost: { amount: '0.25', currency: 'USD' } },
+      });
+    });
+    await act(async () => Bun.sleep(20));
+    expect(sessionGetCount).toBe(2);
+
+    fireEvent.click(page.getByRole('button', { name: 'Actions' }));
+    fireEvent.click(await page.findByRole('menuitem', { name: 'Refresh' }));
+    await waitFor(() => expect(resolveRefreshGet).toBeDefined());
+    expect(sessionGetCount).toBe(3);
+
+    const refreshInFlightPromise = sessionDetailRequestInFlight.get('session:default:sesn_one123456');
+    expect(refreshInFlightPromise).toBeDefined();
+
+    const oldResourcesResponse = () =>
+      Response.json({
+        ...api.resources.sessions[0],
+        status: 'running',
+        usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+        updated_at: '2026-10-14T06:00:30.000Z',
+      });
+    const refreshResponse = () =>
+      Response.json({
+        ...api.resources.sessions[0],
+        status: 'running',
+        usage: { list_cost: { amount: '0.25', currency: 'USD' } },
+        updated_at: '2026-10-14T06:02:00.000Z',
+      });
+
+    if (order === 'refresh-before-old') {
+      await act(async () => {
+        resolveRefreshGet?.(refreshResponse());
+      });
+      await page.findByText(`Refresh supersede task ${order}`);
+      await waitFor(() => expect(sseStreamCount).toBeGreaterThanOrEqual(2));
+
+      act(() => {
+        activeSse.push({
+          id: 'sevt_budget_after_refresh_a',
+          type: 'session.status_idle',
+          processed_at: '2026-10-14T06:05:00.000Z',
+          stop_reason: { type: 'budget_reached' },
+        });
+      });
+
+      await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+      await waitFor(() => {
+        expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+      });
+      expect(sessionGetCount).toBe(4);
+
+      await act(async () => {
+        resolveOldResourcesGet?.(oldResourcesResponse());
+      });
+      await act(async () => Bun.sleep(30));
+      expect(sessionGetCount).toBe(4);
+      expect(page.getByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./)).toBeTruthy();
+      expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+    } else {
+      await act(async () => {
+        resolveOldResourcesGet?.(oldResourcesResponse());
+      });
+      await act(async () => Bun.sleep(30));
+      expect(sessionGetCount).toBe(3);
+      expect(sessionDetailRequestInFlight.get('session:default:sesn_one123456')).toBe(refreshInFlightPromise);
+
+      await act(async () => {
+        resolveRefreshGet?.(refreshResponse());
+      });
+      await page.findByText(`Refresh supersede task ${order}`);
+      await waitFor(() => expect(sseStreamCount).toBeGreaterThanOrEqual(2));
+
+      act(() => {
+        activeSse.push({
+          id: 'sevt_budget_after_refresh_b',
+          type: 'session.status_idle',
+          processed_at: '2026-10-14T06:05:00.000Z',
+          stop_reason: { type: 'budget_reached' },
+        });
+      });
+
+      await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+      await waitFor(() => {
+        expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+      });
+      await act(async () => Bun.sleep(30));
+      expect(sessionGetCount).toBe(4);
+    }
+    activeSse.close();
+  }
+});
+
+test('budget_reached with no prior read reuses the single post-stop GET without firing a redundant GET that would 503', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  Object.assign(api.resources.sessions[0], {
+    status: 'running',
+    budget: budgetWireBody(100),
+    usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+    updated_at: '2026-10-14T06:00:00.000Z',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push({
+    id: 'sevt_no_redundant_start',
+    type: 'user.message',
+    processed_at: '2026-10-14T06:00:00.000Z',
+    content: [{ type: 'text', text: 'Single post-stop read task' }],
+  });
+
+  const sse = makeSseStream();
+  let sessionGetCount = 0;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+      sessionGetCount += 1;
+      if (sessionGetCount === 2) {
+        return Response.json({
+          ...api.resources.sessions[0],
+          status: 'idle',
+          usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:05:00.000Z',
+        });
+      }
+      if (sessionGetCount >= 3) {
+        return new Response(JSON.stringify({ error: { message: 'Redundant GET failed' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Single post-stop read task');
+  expect(sessionGetCount).toBe(1);
+
+  act(() => {
+    sse.push({
+      id: 'sevt_budget_single_get',
+      type: 'session.status_idle',
+      processed_at: '2026-10-14T06:05:00.000Z',
+      stop_reason: { type: 'budget_reached' },
+    });
+  });
+
+  await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+  await waitFor(() => {
+    expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+  });
+  await act(async () => Bun.sleep(40));
+  expect(sessionGetCount).toBe(2);
+  sse.close();
 });

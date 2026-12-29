@@ -253,7 +253,7 @@ function syncSessionThreadsList(
   isActive: () => boolean,
   onError: (message: string | null) => void,
   fresh = false,
-  onComplete?: () => void,
+  onSettled?: (succeeded: boolean) => void,
 ) {
   const load = fresh
     ? refreshAllSessionThreads(sessionId, workspaceId, isActive)
@@ -270,11 +270,12 @@ function syncSessionThreadsList(
           ? currentThreads
           : nextThreads,
       );
-      onComplete?.();
+      onSettled?.(true);
     })
     .catch((error: unknown) => {
       if (isActive()) {
         onError(errorMessage(error));
+        onSettled?.(false);
       }
     });
 }
@@ -361,9 +362,9 @@ function useTimedSessionThreadRefresh({
           () => generationRef.current === generation,
           onError,
           true,
-          () => {
+          (succeeded) => {
             batchKeys.forEach((key) => {
-              handledKeysRef.current.add(key);
+              if (succeeded) handledKeysRef.current.add(key);
               pendingKeysRef.current.delete(key);
             });
           },

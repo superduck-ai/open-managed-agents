@@ -2150,6 +2150,19 @@ export function registerManagedAgentsResourceTests() {
     }
   });
 
+  function captureThreadRefreshTimers(baseId = 71_000) {
+    const originalSetTimeout = window.setTimeout;
+    const callbacks: Array<() => void> = [];
+    const spy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+      if (delay === 600 && typeof handler === 'function') {
+        callbacks.push(handler as () => void);
+        return (baseId + callbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return originalSetTimeout(handler, delay, ...args);
+    });
+    return { callbacks, originalSetTimeout, restore: () => spy.mockRestore() };
+  }
+
   test('requests a fresh thread snapshot when the 600ms timed refresh fires while an older thread request is still in flight', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
     const api = mockManagedResourceApi();
@@ -2209,15 +2222,7 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (71_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(71_000);
 
     try {
       renderManagedAgentsPage('sessions');
@@ -2247,10 +2252,10 @@ export function registerManagedAgentsResourceTests() {
           }),
         );
       });
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
 
       await act(async () => {
-        delayedRefreshCallbacks[0]?.();
+        refreshTimers.callbacks[0]?.();
       });
       await act(async () => {
         resolveVisibilityThreads?.(Response.json({ data: api.resources.sessionThreads, next_page: null }));
@@ -2259,7 +2264,7 @@ export function registerManagedAgentsResourceTests() {
       await waitFor(() => expect(threadCallCount).toBe(3));
       expect(await screen.findByRole('tab', { name: 'timed-helper' })).toBeTruthy();
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });
@@ -2382,15 +2387,7 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (72_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(72_000);
 
     try {
       renderManagedAgentsPage('sessions');
@@ -2422,13 +2419,13 @@ export function registerManagedAgentsResourceTests() {
       await act(async () => releaseReturnStream?.());
 
       await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
 
-      await act(async () => delayedRefreshCallbacks[0]?.());
+      await act(async () => refreshTimers.callbacks[0]?.());
       await waitFor(() => expect(threadCallCount).toBe(3));
       expect(await screen.findByRole('tab', { name: 'gap-helper' })).toBeTruthy();
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });
@@ -2471,13 +2468,13 @@ export function registerManagedAgentsResourceTests() {
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        if (threadCallCount === 3) {
+        if (threadCallCount === 4) {
           return new Response(JSON.stringify({ error: { message: 'Return threads outage' } }), {
             status: 503,
             headers: { 'Content-Type': 'application/json' },
           });
         }
-        if (threadCallCount === 4) {
+        if (threadCallCount === 3 || threadCallCount === 5) {
           return Response.json({
             data: [
               ...api.resources.sessionThreads,
@@ -2498,15 +2495,7 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (73_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(73_000);
 
     try {
       renderManagedAgentsPage('sessions');
@@ -2519,19 +2508,37 @@ export function registerManagedAgentsResourceTests() {
           sseFrame('session.thread_created', {
             id: 'evt_timed_err',
             type: 'session.thread_created',
+            session_thread_id: 'sthr_timed_recovered',
             created_at: new Date().toISOString(),
             processed_at: new Date().toISOString(),
           }),
         );
       });
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
-      await act(async () => delayedRefreshCallbacks[0]?.());
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
+      await act(async () => refreshTimers.callbacks[0]?.());
       await waitFor(() => expect(threadCallCount).toBe(2));
       expect(await screen.findByText(/Timed threads outage/)).toBeTruthy();
 
+      await act(async () => {
+        emitStreamEvent?.(
+          sseFrame('agent.message', {
+            id: 'evt_after_503',
+            type: 'agent.message',
+            content: [{ type: 'text', text: 'Continuing after transient thread error.' }],
+            created_at: new Date().toISOString(),
+            processed_at: new Date().toISOString(),
+          }),
+        );
+      });
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(2));
+      await act(async () => refreshTimers.callbacks[1]?.());
+      await waitFor(() => expect(threadCallCount).toBe(3));
+      expect(await screen.findByRole('tab', { name: 'timed-recovered' })).toBeTruthy();
+      await waitFor(() => expect(screen.queryByText(/Timed threads outage/)).toBeNull());
+
       await act(async () => setTestVisibility('hidden'));
       await act(async () => setTestVisibility('visible'));
-      await waitFor(() => expect(threadCallCount).toBe(3));
+      await waitFor(() => expect(threadCallCount).toBe(4));
       expect(await screen.findByText(/Return threads outage/)).toBeTruthy();
 
       await act(async () => {
@@ -2544,13 +2551,12 @@ export function registerManagedAgentsResourceTests() {
           }),
         );
       });
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(2));
-      await act(async () => delayedRefreshCallbacks[1]?.());
-      await waitFor(() => expect(threadCallCount).toBe(4));
-      expect(await screen.findByRole('tab', { name: 'timed-recovered' })).toBeTruthy();
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(3));
+      await act(async () => refreshTimers.callbacks[2]?.());
+      await waitFor(() => expect(threadCallCount).toBe(5));
       await waitFor(() => expect(screen.queryByText(/Return threads outage/)).toBeNull());
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });
@@ -2760,15 +2766,7 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (75_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(75_000);
 
     try {
       renderManagedAgentsPage('sessions');
@@ -2805,13 +2803,13 @@ export function registerManagedAgentsResourceTests() {
       await act(async () => releaseReturnPrimaryStream?.());
 
       await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
 
-      await act(async () => delayedRefreshCallbacks[0]?.());
+      await act(async () => refreshTimers.callbacks[0]?.());
       await waitFor(() => expect(threadCallCount).toBe(3));
       await waitFor(() => expect(activeChildStreams).toBe(0));
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });
@@ -2940,15 +2938,7 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (76_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(76_000);
 
     try {
       renderManagedAgentsPage('sessions');
@@ -2980,15 +2970,15 @@ export function registerManagedAgentsResourceTests() {
       await act(async () => releaseReturnPrimaryStream?.());
 
       await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
 
-      await act(async () => delayedRefreshCallbacks[0]?.());
+      await act(async () => refreshTimers.callbacks[0]?.());
       await waitFor(() => expect(threadCallCount).toBe(3));
       await waitFor(() => expect(activeChildStreams).toBe(0));
       await waitFor(() => expect(childHistoryCalls).toBe(3));
       expect(await screen.findByText('Final reporter output after termination.')).toBeTruthy();
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });
@@ -3049,23 +3039,15 @@ export function registerManagedAgentsResourceTests() {
       return baseFetch(input, init);
     });
 
-    const originalSetTimeout = window.setTimeout;
-    const delayedRefreshCallbacks: Array<() => void> = [];
-    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
-      if (delay === 600 && typeof handler === 'function') {
-        delayedRefreshCallbacks.push(handler as () => void);
-        return (77_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
-      }
-      return originalSetTimeout(handler, delay, ...args);
-    });
+    const refreshTimers = captureThreadRefreshTimers(77_000);
 
     try {
       renderManagedAgentsPage('sessions');
       expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
       await waitFor(() => expect(threadCallCount).toBe(1));
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(1));
 
-      await act(async () => delayedRefreshCallbacks[0]?.());
+      await act(async () => refreshTimers.callbacks[0]?.());
       await waitFor(() => expect(threadCallCount).toBe(2));
 
       await act(async () => setTestVisibility('hidden'));
@@ -3094,14 +3076,14 @@ export function registerManagedAgentsResourceTests() {
       await act(async () => releaseDelayedReconnect?.());
 
       await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
-      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(2));
+      await waitFor(() => expect(refreshTimers.callbacks).toHaveLength(2));
 
-      await act(async () => delayedRefreshCallbacks[1]?.());
+      await act(async () => refreshTimers.callbacks[1]?.());
       await waitFor(() => expect(threadCallCount).toBe(4));
-      await new Promise((resolve) => originalSetTimeout(resolve, 20));
-      expect(delayedRefreshCallbacks).toHaveLength(2);
+      await new Promise((resolve) => refreshTimers.originalSetTimeout(resolve, 20));
+      expect(refreshTimers.callbacks).toHaveLength(2);
     } finally {
-      setTimeoutSpy.mockRestore();
+      refreshTimers.restore();
       resetTestVisibility();
     }
   });

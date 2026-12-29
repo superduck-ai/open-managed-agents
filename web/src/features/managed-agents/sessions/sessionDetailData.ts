@@ -1,9 +1,11 @@
 import {
   cleanupIncompleteSessionStreamEvents,
+  mergeSessionDeltaFramesBatch,
   mergeSessionStreamFrame,
   reconcileIncompleteSessionStreamEvents,
-  sessionDetailEventCacheKey,
   sessionDetailDeltaFrames,
+  sessionDetailDeltaFramesKey,
+  sessionDetailEventCacheKey,
   sessionDetailScopeEvents,
   sessionIncompleteStreamEventIds,
   sessionStreamBackoff,
@@ -15,15 +17,79 @@ import {
   streamSessionEvents,
   syncSessionEventHistory,
 } from '../api';
-import { type QuickstartSessionEvent, type SessionDetailDeltaFrames, type SessionThreadApiResponse } from '../types';
+import {
+  type QuickstartSessionEvent,
+  type SessionDetailDeltaFrame,
+  type SessionDetailDeltaFrames,
+  type SessionThreadApiResponse,
+} from '../types';
 import { errorMessage } from '../utils';
 import { sessionEventType } from './sessionTraceModel';
 import { type QueryClient, queryOptions, skipToken, useQueries, useQueryClient } from '@tanstack/react-query';
-import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+
+export type SessionDeltaStore = {
+  subscribe: (eventId: string, listener: () => void) => () => void;
+  getSnapshot: (eventId: string) => SessionDetailDeltaFrame | undefined;
+};
 
 export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaFrames>({});
+export const SessionDetailDeltaStoreContext = createContext<SessionDeltaStore | null>(null);
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
+const DELTA_FALLBACK_FLUSH_MS = 16;
+
+function createSessionDeltaStore(readFrame: (eventId: string) => SessionDetailDeltaFrame | undefined) {
+  const listenersByEventId = new Map<string, Set<() => void>>();
+  const store: SessionDeltaStore = {
+    subscribe: (eventId, listener) => {
+      let listeners = listenersByEventId.get(eventId);
+      if (!listeners) {
+        listeners = new Set();
+        listenersByEventId.set(eventId, listeners);
+      }
+      listeners.add(listener);
+      return () => {
+        const current = listenersByEventId.get(eventId);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) listenersByEventId.delete(eventId);
+      };
+    },
+    getSnapshot: (eventId) => readFrame(eventId),
+  };
+  const notify = (eventIds?: Iterable<string>) => {
+    if (eventIds) {
+      for (const eventId of eventIds) {
+        listenersByEventId.get(eventId)?.forEach((listener) => listener());
+      }
+      return;
+    }
+    listenersByEventId.forEach((listeners) => listeners.forEach((listener) => listener()));
+  };
+  return { store, notify };
+}
+
+export function useSessionDeltaFrame(eventId: string): SessionDetailDeltaFrame | undefined {
+  const store = useContext(SessionDetailDeltaStoreContext);
+  const fallbackFrames = useContext(SessionDetailDeltaFramesContext);
+  const subscribe = useCallback(
+    (listener: () => void) => (store ? store.subscribe(eventId, listener) : () => {}),
+    [eventId, store],
+  );
+  const getSnapshot = useCallback(() => (store ? store.getSnapshot(eventId) : undefined), [eventId, store]);
+  const storeFrame = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return store ? storeFrame : fallbackFrames[eventId];
+}
 
 function createChildHistoryQueue() {
   const waiting: Array<() => void> = [];
@@ -46,6 +112,10 @@ function childHistoryOnly(thread: SessionThreadApiResponse) {
   return sessionThreadIsArchived(thread) || thread.status === 'terminated';
 }
 
+function isDocumentHidden() {
+  return typeof document !== 'undefined' && document.hidden;
+}
+
 export function useSessionDetailEventData({
   sessionId,
   workspaceId,
@@ -66,7 +136,7 @@ export function useSessionDetailEventData({
   refreshKey: number;
 }) {
   const queryClient = useQueryClient();
-  const [version, setVersion] = useState(0);
+  const [eventsVersion, setEventsVersion] = useState(0);
   const [loading, setLoading] = useState(false);
   const [childLoading, setChildLoading] = useState(false);
   const [childError, setChildError] = useState<string | null>(null);
@@ -81,7 +151,23 @@ export function useSessionDetailEventData({
   const streamThreadId = live && selected && !childHistoryOnly(selected) ? selected.id : undefined;
   const scopeThreadIds = useMemo(() => ['', ...children.map((thread) => thread.id)], [children]);
   const scopeKey = scopeThreadIds.join('\0');
-  // Keep manually populated event caches observed while this page is open.
+  const scopeRef = useRef({ queryClient, workspaceId, sessionId, scopeThreadIds });
+  scopeRef.current = { queryClient, workspaceId, sessionId, scopeThreadIds };
+
+  const [deltaChannel] = useState(() =>
+    createSessionDeltaStore((eventId) => {
+      const current = scopeRef.current;
+      if (!current.sessionId) return undefined;
+      for (const threadId of current.scopeThreadIds) {
+        const frame = current.queryClient.getQueryData<SessionDetailDeltaFrames>(
+          sessionDetailDeltaFramesKey(current.workspaceId, current.sessionId, threadId),
+        )?.[eventId];
+        if (frame) return frame;
+      }
+      return undefined;
+    }),
+  );
+
   useQueries({
     queries: sessionId
       ? scopeThreadIds.map((threadId) => ({
@@ -90,16 +176,34 @@ export function useSessionDetailEventData({
         }))
       : [],
   });
-  const bump = useCallback(() => setVersion((value) => value + 1), []);
+  const bumpEvents = useCallback(() => setEventsVersion((value) => value + 1), []);
+  const notifyDeltas = useCallback(
+    (eventIds?: Iterable<string>) => {
+      deltaChannel.notify(eventIds);
+    },
+    [deltaChannel],
+  );
+
+  useEffect(() => {
+    notifyDeltas();
+  }, [notifyDeltas, scopeKey, sessionId, workspaceId]);
+
   const appendPrimaryEvents = useCallback(
     (events: QuickstartSessionEvent[]) => {
       if (!sessionId) {
         return;
       }
-      events.forEach((event) => mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', event));
-      bump();
+      let eventsChanged = false;
+      let deltaChanged = false;
+      events.forEach((event) => {
+        const kind = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', event);
+        if (kind === 'events' || kind === 'both') eventsChanged = true;
+        if (kind === 'delta' || kind === 'both') deltaChanged = true;
+      });
+      if (eventsChanged) bumpEvents();
+      if (deltaChanged) notifyDeltas();
     },
-    [bump, queryClient, sessionId, workspaceId],
+    [bumpEvents, notifyDeltas, queryClient, sessionId, workspaceId],
   );
 
   const [queueHistory] = useState(createChildHistoryQueue);
@@ -125,13 +229,14 @@ export function useSessionDetailEventData({
                   signal,
                   mode: queryClient.getQueryData(queryKey) ? 'poll' : 'refresh',
                 });
-                if (!signal.aborted && current !== updated) bump();
+                if (!signal.aborted && current !== updated) bumpEvents();
               }),
             refetchInterval: (query) => {
-              if (readOnly) return false;
+              if (readOnly || isDocumentHidden()) return false;
               if (!idle) return SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS;
               return query.state.dataUpdateCount <= 1 ? 15_000 : 60_000;
             },
+            refetchIntervalInBackground: false,
             refetchOnWindowFocus: true,
             staleTime: 0,
             gcTime: 0,
@@ -148,7 +253,10 @@ export function useSessionDetailEventData({
     const sync = (mode: 'reset' | 'resume' | 'refresh') =>
       syncSessionEventHistory({ queryClient, sessionId, workspaceId, signal: controller.signal, mode })
         .then(() => {
-          if (!controller.signal.aborted) bump();
+          if (!controller.signal.aborted) {
+            bumpEvents();
+            notifyDeltas();
+          }
         })
         .catch((syncError) => {
           if (!controller.signal.aborted) setError(errorMessage(syncError));
@@ -169,7 +277,7 @@ export function useSessionDetailEventData({
       window.removeEventListener('online', handleRefetch);
       document.removeEventListener('visibilitychange', handleRefetch);
     };
-  }, [bump, live, queryClient, refreshKey, sessionId, workspaceId]);
+  }, [bumpEvents, live, notifyDeltas, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live) {
@@ -185,9 +293,11 @@ export function useSessionDetailEventData({
       workspaceId,
       threadId: '',
       signal: controller.signal,
-      onCacheChange: bump,
+      onCacheChange: bumpEvents,
+      onDeltaChange: notifyDeltas,
       onHistorySynced: () => {
-        bump();
+        bumpEvents();
+        notifyDeltas();
         setLoading(false);
       },
       onPrimaryEvent,
@@ -206,7 +316,7 @@ export function useSessionDetailEventData({
       setConnectedScope(null);
       controller.abort();
     };
-  }, [bump, live, onPrimaryEvent, queryClient, refreshKey, sessionId, workspaceId]);
+  }, [bumpEvents, live, notifyDeltas, onPrimaryEvent, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     setChildError(null);
@@ -222,7 +332,8 @@ export function useSessionDetailEventData({
       workspaceId,
       threadId: streamThreadId,
       signal: controller.signal,
-      onCacheChange: bump,
+      onCacheChange: bumpEvents,
+      onDeltaChange: notifyDeltas,
       onHistorySynced: () => setChildLoading(false),
     })
       .catch((streamError: unknown) => {
@@ -234,26 +345,61 @@ export function useSessionDetailEventData({
     return () => {
       controller.abort();
     };
-  }, [bump, streamThreadId, queryClient, refreshKey, sessionId, workspaceId]);
+  }, [bumpEvents, notifyDeltas, streamThreadId, queryClient, refreshKey, sessionId, workspaceId]);
 
   const events = useMemo(
     () => (sessionId ? sessionDetailScopeEvents(queryClient, workspaceId, sessionId, scopeThreadIds) : []),
-    [queryClient, scopeKey, sessionId, version, workspaceId],
+    [queryClient, scopeKey, sessionId, eventsVersion, workspaceId],
   );
   const deltaFrames = useMemo(
     () => (sessionId ? sessionDetailDeltaFrames(queryClient, workspaceId, sessionId, scopeThreadIds) : {}),
-    [queryClient, scopeKey, sessionId, version, workspaceId],
+    [queryClient, scopeKey, sessionId, eventsVersion, workspaceId],
   );
 
   return {
     events,
     deltaFrames,
+    deltaStore: deltaChannel.store,
     loading,
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),
     error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
     appendPrimaryEvents,
     connected: connectedScope === `${workspaceId}:${sessionId}`,
   };
+}
+
+function createDeltaBatchScheduler(flush: () => void) {
+  let handle: { kind: 'raf' | 'timeout'; id: number } | null = null;
+  const cancel = () => {
+    if (!handle) return;
+    if (handle.kind === 'raf' && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(handle.id);
+    } else if (typeof window !== 'undefined') {
+      window.clearTimeout(handle.id);
+    }
+    handle = null;
+  };
+  const schedule = () => {
+    if (handle) return;
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function' && !isDocumentHidden()) {
+      handle = {
+        kind: 'raf',
+        id: window.requestAnimationFrame(() => {
+          handle = null;
+          flush();
+        }),
+      };
+      return;
+    }
+    handle = {
+      kind: 'timeout',
+      id: window.setTimeout(() => {
+        handle = null;
+        flush();
+      }, DELTA_FALLBACK_FLUSH_MS),
+    };
+  };
+  return { schedule, cancel };
 }
 
 export async function runSessionEventStreamLoop({
@@ -263,6 +409,7 @@ export async function runSessionEventStreamLoop({
   threadId,
   signal,
   onCacheChange,
+  onDeltaChange,
   onHistorySynced,
   onPrimaryEvent,
   onConnectionChange,
@@ -273,6 +420,7 @@ export async function runSessionEventStreamLoop({
   threadId: string;
   signal: AbortSignal;
   onCacheChange: () => void;
+  onDeltaChange?: (eventIds?: Iterable<string>) => void;
   onHistorySynced?: () => void;
   onPrimaryEvent?: (event: QuickstartSessionEvent) => void;
   onConnectionChange?: (connected: boolean) => void;
@@ -280,6 +428,22 @@ export async function runSessionEventStreamLoop({
   let consecutiveFailures = 0;
   let backoff = 0;
   let idleReconciliationTimer: number | null = null;
+  let pendingDeltas: QuickstartSessionEvent[] = [];
+  const emitDeltaChange = (eventIds?: Iterable<string>) => {
+    if (onDeltaChange) onDeltaChange(eventIds);
+    else onCacheChange();
+  };
+  const flushPendingDeltas = () => {
+    deltaScheduler.cancel();
+    if (!pendingDeltas.length) return;
+    const batch = pendingDeltas;
+    pendingDeltas = [];
+    const touched = mergeSessionDeltaFramesBatch(queryClient, workspaceId, sessionId, threadId, batch);
+    if (touched.size && !signal.aborted) {
+      emitDeltaChange(touched);
+    }
+  };
+  const deltaScheduler = createDeltaBatchScheduler(flushPendingDeltas);
   const cancelIdleReconciliation = () => {
     if (idleReconciliationTimer !== null) {
       window.clearTimeout(idleReconciliationTimer);
@@ -296,16 +460,22 @@ export async function runSessionEventStreamLoop({
       void reconcileIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId, signal, eventIds)
         .catch(() => undefined)
         .finally(() => {
-          if (!signal.aborted) onCacheChange();
+          if (!signal.aborted) {
+            onCacheChange();
+            onDeltaChange?.();
+          }
         });
     }, SESSION_IDLE_RECONCILIATION_GRACE_MS);
   };
   while (!signal.aborted) {
     const attempt = new AbortController();
     const abortAttempt = () => {
+      deltaScheduler.cancel();
+      pendingDeltas = [];
       attempt.abort(signal.reason);
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
+      onDeltaChange?.();
     };
     signal.addEventListener('abort', abortAttempt, { once: true });
     let historyScan: Promise<void> | undefined;
@@ -315,6 +485,7 @@ export async function runSessionEventStreamLoop({
         await syncSessionEventHistory({ queryClient, sessionId, workspaceId, threadId, signal, mode: 'refresh' });
         if (signal.aborted) return;
         onCacheChange();
+        onDeltaChange?.();
         onHistorySynced?.();
         consecutiveFailures = 0;
       }
@@ -337,6 +508,7 @@ export async function runSessionEventStreamLoop({
             .then(() => {
               if (!attempt.signal.aborted) {
                 onCacheChange();
+                onDeltaChange?.();
                 onHistorySynced?.();
                 onConnectionChange?.(true);
               }
@@ -347,7 +519,16 @@ export async function runSessionEventStreamLoop({
             });
         },
         onEvent: (event) => {
-          mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
+          if (sessionEventType(event) === 'event_delta') {
+            pendingDeltas.push(event);
+            deltaScheduler.schedule();
+            if (!threadId) {
+              onPrimaryEvent?.(event);
+            }
+            return;
+          }
+          flushPendingDeltas();
+          const mergeKind = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
           const incompletePreviewIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
           if (sessionEventType(event).endsWith('status_idle') && incompletePreviewIds.size) {
             scheduleIdleReconciliation(incompletePreviewIds);
@@ -357,25 +538,35 @@ export async function runSessionEventStreamLoop({
           if (!threadId) {
             onPrimaryEvent?.(event);
           }
-          onCacheChange();
+          if (mergeKind === 'events' || mergeKind === 'both') {
+            onCacheChange();
+          }
+          if (mergeKind === 'delta' || mergeKind === 'both') {
+            if (onDeltaChange) onDeltaChange();
+            else if (mergeKind === 'delta') onCacheChange();
+          }
         },
       });
-      // Let a completed scan settle, but never hold a closed stream open for a stalled page.
+      flushPendingDeltas();
       await Promise.race([historyScan, new Promise<void>((resolve) => window.setTimeout(resolve, 0))]);
       if (historyError) throw historyError;
       throw new Error('Session event stream ended');
     } catch (streamError) {
+      deltaScheduler.cancel();
+      pendingDeltas = [];
       attempt.abort(streamError);
       await historyScan;
       cancelIdleReconciliation();
       if (signal.aborted) return;
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
+      onDeltaChange?.();
       if (sessionStreamShouldStop(streamError)) throw streamError;
       consecutiveFailures += 1;
       backoff = sessionStreamBackoff(streamError, backoff);
       await sleepWithAbort(Math.max(1000, backoff), signal).catch(() => undefined);
     } finally {
+      deltaScheduler.cancel();
       onConnectionChange?.(false);
       signal.removeEventListener('abort', abortAttempt);
     }

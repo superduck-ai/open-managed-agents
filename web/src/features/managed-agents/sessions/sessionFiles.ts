@@ -1,5 +1,5 @@
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { listSessionFiles, retrieveFileMetadata } from '../api';
 import type { FileMetadataApiResponse, SessionApiResponse, SessionResourceApiResponse } from '../types';
 import { useSessionFileRefreshInterval } from './useSessionFileRefreshInterval';
@@ -14,12 +14,14 @@ function sessionFileMetadataQueryKey(workspaceId: string, resource: SessionResou
   return ['files', workspaceId, 'metadata', resource.file_id, resource.updated_at ?? ''] as const;
 }
 
-export function useSessionFileMetadata(session: SessionApiResponse, workspaceId: string) {
-  const resources = [
-    ...new Map(
-      session.resources.filter((resource) => resource.file_id).map((resource) => [resource.file_id!, resource]),
-    ).values(),
-  ];
+export function useSessionFileMetadata(session: SessionApiResponse, workspaceId: string, enabled = true) {
+  const resources = enabled
+    ? [
+        ...new Map(
+          session.resources.filter((resource) => resource.file_id).map((resource) => [resource.file_id!, resource]),
+        ).values(),
+      ]
+    : [];
   const queries = useQueries({
     queries: resources.map((resource) => ({
       queryKey: sessionFileMetadataQueryKey(workspaceId, resource),
@@ -59,6 +61,7 @@ export function useSessionOutputFiles(session: SessionApiResponse, workspaceId: 
     queryKey: sessionFilesQueryKey(workspaceId, session.id),
     queryFn: ({ signal }) => listSessionFiles(session.id, workspaceId, signal),
     refetchInterval,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     retry: false,
   });
@@ -66,9 +69,15 @@ export function useSessionOutputFiles(session: SessionApiResponse, workspaceId: 
   const signature = session.resources
     .map((resource) => `${resource.file_id ?? ''}:${resource.updated_at ?? ''}`)
     .join('|');
+  const triggerKey = `${workspaceId}\0${session.id}\0${refreshKey}\0${session.status}\0${session.archived_at ?? ''}\0${signature}`;
+  const previousTriggerRef = useRef(triggerKey);
   useEffect(() => {
+    if (previousTriggerRef.current === triggerKey) {
+      return;
+    }
+    previousTriggerRef.current = triggerKey;
     void refetch();
-  }, [refetch, refreshKey, session.status, session.archived_at, signature]);
+  }, [refetch, triggerKey]);
   useEffect(() => {
     if (!data) return;
     const filesById = new Map(data.data.map((file) => [file.id, file]));

@@ -20,9 +20,11 @@ import {
 import clsx from 'clsx';
 import { ChevronLeft, ChevronRight, CircleX, Database, Loader2, Minus, Plus, Timer } from 'lucide-react';
 import { SessionExecutionStateBadge } from './SessionExecutionStateBadge';
+import { useSessionHoveredEventId, useSessionHoverSetter } from './sessionHoverStore';
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  memo,
   type MutableRefObject,
   type MouseEvent as ReactMouseEvent,
   type ReactElement,
@@ -182,7 +184,7 @@ export function SessionSummaryChip({
   );
 }
 
-export function EventsMinimap({
+export const EventsMinimap = memo(function EventsMinimap({
   lanes,
   activeLane,
   selectedEntryId,
@@ -191,6 +193,8 @@ export function EventsMinimap({
   visibleIds,
   scrollerRef,
   suppressScrollSeekUntilRef,
+  getVisibleRowIds,
+  onScrollToEntry,
   onLaneChange,
   onHoverEvent,
   onSeek,
@@ -203,11 +207,15 @@ export function EventsMinimap({
   visibleIds?: Set<string>;
   scrollerRef: RefObject<HTMLDivElement | null>;
   suppressScrollSeekUntilRef: MutableRefObject<number>;
+  getVisibleRowIds?: () => Set<string> | null;
+  onScrollToEntry?: (rowId: string) => boolean;
   onLaneChange: (laneId: string, targetEntryId?: string | null) => void;
   onHoverEvent?: (entryId: string | null) => void;
   onSeek: (entryId: string | null) => void;
 }) {
   const { msg } = useI18n();
+  const resolvedHoveredEventId = useSessionHoveredEventId(hoveredEventId);
+  const resolvedOnHoverEvent = useSessionHoverSetter(onHoverEvent);
   const hasOpenTick = useMemo(() => lanes.some((lane) => lane.items.some((item) => item.open)), [lanes]);
   const [timelineNowMs, setTimelineNowMs] = useState(Date.now);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -248,7 +256,7 @@ export function EventsMinimap({
   const [isDragging, setIsDragging] = useState(false);
   const [windowRange, setWindowRange] = useState({ leftPct: 1, widthPct: 98 });
   const hoveredTick = ticks.find((tick) => tick.id === hoveredTickId);
-  const pointedTickId = hoveredTickId ?? hoveredEventId;
+  const pointedTickId = hoveredTickId ?? resolvedHoveredEventId;
   const activeLaneTicks = useMemo(() => ticks.filter((tick) => tick.lane.id === activeLane), [activeLane, ticks]);
   const selectableActiveLaneTicks = useMemo(
     () => activeLaneTicks.filter((tick) => isTimelineTickSelectable(tick, visibleIds, true)),
@@ -266,9 +274,35 @@ export function EventsMinimap({
     if (!hasOpenTick) {
       return;
     }
-    setTimelineNowMs(Date.now());
-    const interval = window.setInterval(() => setTimelineNowMs(Date.now()), 250);
-    return () => window.clearInterval(interval);
+    let interval: number | null = null;
+    const stop = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+    const start = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        stop();
+        return;
+      }
+      setTimelineNowMs(Date.now());
+      if (interval === null) {
+        interval = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) {
+            stop();
+            return;
+          }
+          setTimelineNowMs(Date.now());
+        }, 250);
+      }
+    };
+    start();
+    document.addEventListener('visibilitychange', start);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', start);
+    };
   }, [hasOpenTick]);
 
   useEffect(() => {
@@ -359,9 +393,11 @@ export function EventsMinimap({
       suppressScrollSync();
       revealTimelineTick(tick);
       onSeek(tick.id);
-      scrollSessionEntryToOffset(scrollerRef.current, tick.rowId);
+      if (!onScrollToEntry?.(tick.rowId)) {
+        scrollSessionEntryToOffset(scrollerRef.current, tick.rowId);
+      }
     },
-    [onSeek, revealTimelineTick, scrollerRef, suppressScrollSync],
+    [onScrollToEntry, onSeek, revealTimelineTick, scrollerRef, suppressScrollSync],
   );
 
   const changeLaneToTick = useCallback(
@@ -421,7 +457,7 @@ export function EventsMinimap({
     if (hoveredLaneRef.current === laneId) {
       updateHoveredLane(null);
       setHoveredTickId(null);
-      onHoverEvent?.(null);
+      resolvedOnHoverEvent(null);
     }
   };
 
@@ -437,15 +473,35 @@ export function EventsMinimap({
     if (!scroller) {
       return;
     }
-    const handleScroll = () => {
+    const observedVisibleIds = new Set<string>();
+    let intersectionObserver: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined' && !getVisibleRowIds?.()) {
+      intersectionObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            const id = entry.target.getAttribute('data-event-id');
+            if (!id) continue;
+            if (entry.isIntersecting) observedVisibleIds.add(id);
+            else observedVisibleIds.delete(id);
+          }
+        },
+        { root: scroller },
+      );
+      scroller.querySelectorAll<HTMLElement>('[data-event-id]').forEach((node) => intersectionObserver?.observe(node));
+    }
+    let rafId: number | null = null;
+    const syncRange = () => {
+      rafId = null;
       if (sessionTimelineNow() < suppressScrollSeekUntilRef.current) {
         return;
       }
-      const visibleEntryIds = visibleSessionEntryIds(scroller);
       const laneTicks = activeLaneTicks.filter((tick) => isTimelineTickSelectable(tick, visibleIds, true));
       if (!laneTicks.length) {
         return;
       }
+      const virtualVisibleIds = getVisibleRowIds?.();
+      const visibleEntryIds =
+        virtualVisibleIds ?? (observedVisibleIds.size > 0 ? observedVisibleIds : visibleSessionEntryIds(scroller));
       const atStart = scroller.scrollTop <= 2;
       const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
       let firstTick = atStart ? laneTicks[0] : atEnd ? laneTicks[laneTicks.length - 1] : null;
@@ -462,15 +518,31 @@ export function EventsMinimap({
       const lastVisibleTick = [...laneTicks].reverse().find((tick) => visibleEntryIds.has(tick.rowId)) ?? firstTick;
       const leftPct = clampTimelinePct(firstTick.leftPct);
       const rightPct = clampTimelinePct(lastVisibleTick.leftPct + lastVisibleTick.widthPct);
-      setWindowRange({
-        leftPct,
-        widthPct: Math.max(0.8, rightPct - leftPct),
+      setWindowRange((current) => {
+        const widthPct = Math.max(0.8, rightPct - leftPct);
+        return current.leftPct === leftPct && current.widthPct === widthPct ? current : { leftPct, widthPct };
       });
     };
-    handleScroll();
+    const handleScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(syncRange);
+    };
+    syncRange();
     scroller.addEventListener('scroll', handleScroll, { passive: true });
-    return () => scroller.removeEventListener('scroll', handleScroll);
-  }, [activeLaneTicks, isMultiLane, revealTimelineTick, scrollerRef, suppressScrollSeekUntilRef, visibleIds]);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      intersectionObserver?.disconnect();
+      scroller.removeEventListener('scroll', handleScroll);
+    };
+  }, [
+    activeLaneTicks,
+    getVisibleRowIds,
+    isMultiLane,
+    revealTimelineTick,
+    scrollerRef,
+    suppressScrollSeekUntilRef,
+    visibleIds,
+  ]);
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     setHoveredPointerClientX(event.clientX);
@@ -486,7 +558,7 @@ export function EventsMinimap({
     }
     const hoverTick = pickTickAtPoint(event.clientX, laneId, true, 1.5);
     setHoveredTickId(hoverTick?.id ?? null);
-    onHoverEvent?.(hoverTick?.id ?? null);
+    resolvedOnHoverEvent(hoverTick?.id ?? null);
     if (!dragState || dragState.pointerId !== event.pointerId) {
       return;
     }
@@ -571,7 +643,7 @@ export function EventsMinimap({
     if (!dragRef.current?.dragging) {
       setHoveredTickId(null);
       setHoveredPointerClientX(null);
-      onHoverEvent?.(null);
+      resolvedOnHoverEvent(null);
       updateHoveredLane(null);
     }
   };
@@ -586,13 +658,13 @@ export function EventsMinimap({
     setHoveredPointerClientX(event.clientX);
     const hoverTick = pickTickAtPoint(event.clientX, laneId, true, 1.5);
     setHoveredTickId(hoverTick?.id ?? null);
-    onHoverEvent?.(hoverTick?.id ?? null);
+    resolvedOnHoverEvent(hoverTick?.id ?? null);
   };
   const handleMouseLeave = () => {
     if (!dragRef.current) {
       setHoveredTickId(null);
       setHoveredPointerClientX(null);
-      onHoverEvent?.(null);
+      resolvedOnHoverEvent(null);
       updateHoveredLane(null);
     }
   };
@@ -864,7 +936,7 @@ export function EventsMinimap({
       )}
     </div>
   );
-}
+});
 
 export function EventsMinimapSkeleton() {
   return (

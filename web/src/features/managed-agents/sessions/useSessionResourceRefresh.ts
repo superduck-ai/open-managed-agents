@@ -1,10 +1,19 @@
 import { replaceEqualDeep, useQuery } from '@tanstack/react-query';
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import type { Dispatch, SetStateAction } from 'react';
 import { retrieveSessionDetailSession } from '../api';
 import type { SessionApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { useSessionFileRefreshInterval } from './useSessionFileRefreshInterval';
+
+export function sessionResourcesQueryKey(workspaceId: string, sessionId: string | undefined) {
+  return ['session-resources', workspaceId, sessionId] as const;
+}
+
+function isTerminalStatus(status: string | undefined) {
+  const normalized = status?.toLowerCase();
+  return normalized === 'terminated' || normalized === 'deleted';
+}
 
 export function useSessionResourceRefresh(
   session: SessionApiResponse | null,
@@ -14,12 +23,21 @@ export function useSessionResourceRefresh(
 ) {
   const fileRefreshInterval = useSessionFileRefreshInterval(session, workspaceId);
   const sessionId = session?.id;
+  const archived = Boolean(session?.archived_at);
+  const terminal = isTerminalStatus(session?.status);
   const { data, error, refetch } = useQuery({
-    queryKey: ['session-resources', workspaceId, sessionId],
+    queryKey: sessionResourcesQueryKey(workspaceId, sessionId),
     queryFn: () => retrieveSessionDetailSession(sessionId!, workspaceId),
     select: (response) => response.resources,
     enabled: Boolean(sessionId),
-    refetchInterval: fileRefreshInterval || (resourcesVisible ? 10000 : false),
+    staleTime: 5_000,
+    refetchInterval: () => {
+      if (typeof document !== 'undefined' && document.hidden) return false;
+      if (fileRefreshInterval) return fileRefreshInterval;
+      if (resourcesVisible && !archived && !terminal) return 10_000;
+      return false;
+    },
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     retry: false,
   });
@@ -31,9 +49,29 @@ export function useSessionResourceRefresh(
         return resources === current.resources ? current : { ...current, resources };
       });
   }, [data, sessionId, setSession, workspaceId]);
+  const previousRef = useRef<{
+    workspaceId: string;
+    sessionId: string | undefined;
+    resourcesVisible: boolean;
+    status: string | undefined;
+  } | null>(null);
   useEffect(() => {
-    if (sessionId) void refetch();
-  }, [refetch, resourcesVisible, session?.status, sessionId]);
+    const previous = previousRef.current;
+    previousRef.current = {
+      workspaceId,
+      sessionId,
+      resourcesVisible,
+      status: session?.status,
+    };
+    if (!sessionId || !previous || previous.sessionId !== sessionId || previous.workspaceId !== workspaceId) {
+      return;
+    }
+    const openedResources = !previous.resourcesVisible && resourcesVisible;
+    const statusChanged = previous.status !== session?.status;
+    if (openedResources || statusChanged) {
+      void refetch();
+    }
+  }, [refetch, resourcesVisible, session?.status, sessionId, workspaceId]);
   const refresh = useCallback(async () => {
     await refetch();
   }, [refetch]);

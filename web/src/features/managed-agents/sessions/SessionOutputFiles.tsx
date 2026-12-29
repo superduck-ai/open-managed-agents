@@ -2,7 +2,7 @@ import { ChevronDown, Download, Eye, FileCode2, FileText, Globe, Image, LoaderCi
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import { Card } from '../../../shared/ui/card';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../../shared/ui/collapsible';
 import { SessionFileContext, useSessionFiles } from './SessionFileContext';
 import { SessionFilePreview } from './SessionFilePreview';
@@ -34,18 +34,21 @@ function SessionOutputFilesContent({ session, workspaceId, refreshKey, children 
   const { msg } = useI18n();
   const { files, error, refresh } = useSessionOutputFiles(session, workspaceId, refreshKey);
   const [previewId, setPreviewId] = useState<string>();
-  const outputFiles = sessionOutputFilePaths(files, session.resources);
+  const outputFiles = useMemo(() => sessionOutputFilePaths(files, session.resources), [files, session.resources]);
   const previewFile = outputFiles.find((file) => file.id === previewId);
   const previewKind = previewFile && sessionFilePreviewKind(previewFile);
+  const running = sessionStatusIsLive(session.status) && !session.archived_at;
+  const contextValue = useMemo(
+    () => ({
+      files: outputFiles,
+      workspaceId,
+      running,
+      openPreview: setPreviewId,
+    }),
+    [outputFiles, running, workspaceId],
+  );
   return (
-    <SessionFileContext.Provider
-      value={{
-        files: outputFiles,
-        workspaceId,
-        running: sessionStatusIsLive(session.status) && !session.archived_at,
-        openPreview: setPreviewId,
-      }}
-    >
+    <SessionFileContext.Provider value={contextValue}>
       {error ? (
         <div role="alert" className="my-2 flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
           <span>{msg('managedAgents.sessions.outputs.loadError', 'Output files could not be refreshed.')}</span>

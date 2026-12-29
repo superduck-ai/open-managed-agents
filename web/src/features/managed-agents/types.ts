@@ -760,13 +760,15 @@ export type EventsTabProps = {
   emptyState?: ReactNode;
   activeLane: string;
   archivedLaneCount: number;
+  autoScroll?: boolean;
   childLoading: boolean;
   composer?: ReactNode;
+  defaultScrollPosition?: 'start' | 'end';
   entries: SessionEventListEntry[];
   events: QuickstartSessionEvent[];
   filteredEntries: SessionEventListEntry[];
   hasFilter: boolean;
-  hoveredEventId: string | null;
+  hoveredEventId?: string | null;
   inspector: ReactNode;
   initiallyShowInspector?: boolean;
   inspectorOpen: boolean;
@@ -778,7 +780,7 @@ export type EventsTabProps = {
   onClearFilters: () => void;
   onCopyAll: () => void;
   onCloseInspector: () => void;
-  onHoverEvent: (entryId: string | null) => void;
+  onHoverEvent?: (entryId: string | null) => void;
   onOpenInspector: () => void;
   onQueryChange: (value: string) => void;
   onSelectEntry: (entryId: string | null) => void;
@@ -797,6 +799,10 @@ export type EventsTabProps = {
   timeline: SessionTimelineLane[];
   timelineVisibleIds?: Set<string>;
   traceStartMs: number;
+  transcriptControllerRef?: MutableRefObject<{
+    scrollToEntryId: (entryId: string, align?: 'center' | 'start' | 'auto') => boolean;
+    getVisibleRowIds: () => Set<string> | null;
+  } | null>;
 };
 
 export type SessionDetailSummaryChip = {

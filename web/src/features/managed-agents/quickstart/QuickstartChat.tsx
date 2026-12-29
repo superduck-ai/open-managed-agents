@@ -14,7 +14,7 @@ import {
 import { ManagedErrorAlert } from '../components/common';
 import { errorMessage } from '../utils';
 import { FollowSentSessionMessage } from '../sessions/FollowSentSessionMessage';
-import { SessionDetailDeltaFramesContext } from '../sessions/sessionDetailData';
+import { SessionDetailDeltaFramesContext, SessionDetailDeltaStoreContext } from '../sessions/sessionDetailData';
 import { SessionTranscriptView } from '../sessions/SessionTranscriptView';
 import { SessionOutputFiles } from '../sessions/SessionOutputFiles';
 import { SessionRequiresActionCard } from '../sessions/SessionRequiresActionCard';
@@ -67,57 +67,59 @@ export function QuickstartChat({
           </ButtonLink>
         )}
       </div>
-      <SessionDetailDeltaFramesContext.Provider value={conversation.data.deltaFrames}>
-        <MessageScrollerProvider key={conversation.sessionID || 'new'} autoScroll defaultScrollPosition="end">
-          <FollowSentSessionMessage version={conversation.sentVersion} />
-          <MessageScroller className="min-h-0 flex-1">
-            <MessageScrollerViewport className="px-4 py-3">
-              <MessageScrollerContent className="space-y-3">
-                {!conversation.entries.length && (
-                  <div className="flex min-h-28 items-center justify-center text-sm text-muted-foreground">
-                    {conversation.sending || conversation.data.loading ? text.sending : text.firstMessage}
-                  </div>
-                )}
-                {conversation.bindingValid && conversation.session.data ? (
-                  <SessionOutputFiles
-                    session={{
-                      ...conversation.session.data,
-                      status: conversation.running ? 'running' : conversation.status,
-                      resources: conversation.session.data.resources ?? [],
-                    }}
-                    workspaceId={workspaceID}
-                    refreshKey={conversation.sentVersion}
-                  >
-                    {transcript}
-                  </SessionOutputFiles>
-                ) : (
-                  transcript
-                )}
-                {conversation.action && (
-                  <SessionRequiresActionCard
-                    toolCall={conversation.action}
-                    onConfirm={conversation.confirm}
-                    disabled={conversation.sending || conversation.unconfirmed}
+      <SessionDetailDeltaStoreContext.Provider value={conversation.data.deltaStore}>
+        <SessionDetailDeltaFramesContext.Provider value={conversation.data.deltaFrames}>
+          <MessageScrollerProvider key={conversation.sessionID || 'new'} autoScroll defaultScrollPosition="end">
+            <FollowSentSessionMessage version={conversation.sentVersion} />
+            <MessageScroller className="min-h-0 flex-1">
+              <MessageScrollerViewport className="px-4 py-3">
+                <MessageScrollerContent className="space-y-3">
+                  {!conversation.entries.length && (
+                    <div className="flex min-h-28 items-center justify-center text-sm text-muted-foreground">
+                      {conversation.sending || conversation.data.loading ? text.sending : text.firstMessage}
+                    </div>
+                  )}
+                  {conversation.bindingValid && conversation.session.data ? (
+                    <SessionOutputFiles
+                      session={{
+                        ...conversation.session.data,
+                        status: conversation.running ? 'running' : conversation.status,
+                        resources: conversation.session.data.resources ?? [],
+                      }}
+                      workspaceId={workspaceID}
+                      refreshKey={conversation.sentVersion}
+                    >
+                      {transcript}
+                    </SessionOutputFiles>
+                  ) : (
+                    transcript
+                  )}
+                  {conversation.action && (
+                    <SessionRequiresActionCard
+                      toolCall={conversation.action}
+                      onConfirm={conversation.confirm}
+                      disabled={conversation.sending || conversation.unconfirmed}
+                    />
+                  )}
+                  <QuickstartConversationAlerts conversation={conversation} />
+                </MessageScrollerContent>
+              </MessageScrollerViewport>
+              <MessageScrollerButton
+                render={
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    className="absolute right-4 bottom-3 rounded-full"
+                    aria-label={text.received}
                   />
-                )}
-                <QuickstartConversationAlerts conversation={conversation} />
-              </MessageScrollerContent>
-            </MessageScrollerViewport>
-            <MessageScrollerButton
-              render={
-                <Button
-                  variant="outline"
-                  size="icon-sm"
-                  className="absolute right-4 bottom-3 rounded-full"
-                  aria-label={text.received}
-                />
-              }
-            >
-              <ArrowDown />
-            </MessageScrollerButton>
-          </MessageScroller>
-        </MessageScrollerProvider>
-      </SessionDetailDeltaFramesContext.Provider>
+                }
+              >
+                <ArrowDown />
+              </MessageScrollerButton>
+            </MessageScroller>
+          </MessageScrollerProvider>
+        </SessionDetailDeltaFramesContext.Provider>
+      </SessionDetailDeltaStoreContext.Provider>
       <QuickstartComposer conversation={conversation} />
     </div>
   );

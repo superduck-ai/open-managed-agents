@@ -21,10 +21,12 @@ export function useSessionTitleSync(
         sessionEventType(event) === 'session.updated' && (event.title === null || typeof event.title === 'string'),
     );
   const eventKey = latestUpdate ? sessionEventKey(latestUpdate) : '';
+  const eventTitle = latestUpdate ? (latestUpdate.title as string | null) : undefined;
   const readTitle = useEffectEvent(() => session?.title);
   useEffect(() => {
     if (!sessionId || !eventKey) return;
     const title = readTitle();
+    if (eventTitle === title) return;
     let active = true;
     let retry: number | undefined;
     const refresh = (attempt: number) => {
@@ -49,5 +51,5 @@ export function useSessionTitleSync(
       active = false;
       window.clearTimeout(retry);
     };
-  }, [sessionId, workspaceId, eventKey, setSession]);
+  }, [sessionId, workspaceId, eventKey, eventTitle, setSession]);
 }

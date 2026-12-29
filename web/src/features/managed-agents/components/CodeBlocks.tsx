@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
@@ -29,7 +30,7 @@ hljs.registerLanguage('typescript', typescript);
 
 hljs.registerLanguage('yaml', yamlLanguage);
 
-export function SyntaxCodeBlock({
+export const SyntaxCodeBlock = memo(function SyntaxCodeBlock({
   value,
   language,
   maxHeightClassName,
@@ -51,7 +52,7 @@ export function SyntaxCodeBlock({
       <HighlightedCode code={value} language={highlightLanguage} />
     </pre>
   );
-}
+});
 
 export function codeFormatLanguage(format: CodeFormat): HighlightLanguage {
   return format === 'YAML' ? 'yaml' : 'json';
@@ -87,7 +88,31 @@ export function normalizeHighlightLanguage(language: string | undefined, value: 
   return looksLikeJson(value) ? 'json' : 'plaintext';
 }
 
-export function HighlightedCode({
+const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
+const MAX_CACHED_CODE_LENGTH = 100_000;
+const highlightHtmlCache = new Map<string, string>();
+
+function readHighlightCache(key: string): string | undefined {
+  const cached = highlightHtmlCache.get(key);
+  if (cached === undefined) {
+    return undefined;
+  }
+  highlightHtmlCache.delete(key);
+  highlightHtmlCache.set(key, cached);
+  return cached;
+}
+
+function writeHighlightCache(key: string, value: string) {
+  if (highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
+    const oldestKey = highlightHtmlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      highlightHtmlCache.delete(oldestKey);
+    }
+  }
+  highlightHtmlCache.set(key, value);
+}
+
+export const HighlightedCode = memo(function HighlightedCode({
   code,
   language,
   className,
@@ -107,16 +132,26 @@ export function HighlightedCode({
       dangerouslySetInnerHTML={{ __html: highlightCodeHtml(code, language) }}
     />
   );
-}
+});
 
 export function highlightCodeHtml(code: string, language: HighlightLanguage): string {
   if (language === 'plaintext') {
     return escapeHtml(code);
   }
-  if (language === 'bash-yaml') {
-    return highlightBashYamlCommand(code);
+  const cacheable = code.length <= MAX_CACHED_CODE_LENGTH;
+  const cacheKey = cacheable ? `${language}\0${code}` : '';
+  if (cacheable) {
+    const cached = readHighlightCache(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
   }
-  return highlightRegisteredLanguage(code, language);
+  const rendered =
+    language === 'bash-yaml' ? highlightBashYamlCommand(code) : highlightRegisteredLanguage(code, language);
+  if (cacheable) {
+    writeHighlightCache(cacheKey, rendered);
+  }
+  return rendered;
 }
 
 export function highlightBashYamlCommand(code: string): string {

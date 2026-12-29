@@ -1,7 +1,8 @@
 import { useEffect, type Dispatch, type SetStateAction } from 'react';
-import { retrieveManagedEntity } from '../api';
+import { retrieveSessionDetailSession } from '../api';
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
+import { sessionEventProcessedTimestamp } from './sessionTraceModel';
 
 export function useSessionBudgetSync(
   session: SessionApiResponse | null,
@@ -21,11 +22,17 @@ export function useSessionBudgetSync(
       ),
     );
   const eventKey = latest ? JSON.stringify(latest) : '';
+  const latestProcessedAtMs = latest ? sessionEventProcessedTimestamp(latest) : 0;
+  const sessionUpdatedAtMs = session?.updated_at ? Date.parse(session.updated_at) : NaN;
+  const alreadyCoveredBySnapshot =
+    latestProcessedAtMs > 0 && Number.isFinite(sessionUpdatedAtMs) && latestProcessedAtMs <= sessionUpdatedAtMs;
   const rejected = isBudgetReachedError(mutationError);
   useEffect(() => {
-    if (!sessionId || !budgetKey || budgetKey === 'null' || (!eventKey && !rejected)) return;
+    if (!sessionId || !budgetKey || budgetKey === 'null' || (!rejected && (!eventKey || alreadyCoveredBySnapshot))) {
+      return;
+    }
     let active = true;
-    void (retrieveManagedEntity('sessions', sessionId, workspaceId) as Promise<SessionApiResponse>)
+    void retrieveSessionDetailSession(sessionId, workspaceId)
       .then((updated) => {
         if (!active) return;
         setSession((current) =>
@@ -36,7 +43,7 @@ export function useSessionBudgetSync(
     return () => {
       active = false;
     };
-  }, [sessionId, workspaceId, budgetKey, eventKey, rejected, setSession]);
+  }, [alreadyCoveredBySnapshot, sessionId, workspaceId, budgetKey, eventKey, rejected, setSession]);
   const budget = session ? sessionBudgetState(session) : null;
   return { budget, budgetReached: Boolean(budget?.reached) };
 }

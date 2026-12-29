@@ -1,8 +1,65 @@
 import clsx from 'clsx';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { useFormatters, useI18n } from '../../../shared/i18n';
 import { ResourceIdButton } from '../components/ResourceIdButton';
-import type { SessionApiResponse } from '../types';
-import type { buildSessionDetailSummary } from './sessionDetailModel';
+import type { QuickstartSessionEvent, SessionApiResponse } from '../types';
+import { buildSessionDetailSummary, sessionStatusIsLive } from './sessionDetailModel';
 import { SessionStatusPill, SessionSummaryChip } from './sessionTimeline';
+
+export const SessionHeaderSummaryClock = memo(function SessionHeaderSummaryClock({
+  session,
+  events,
+  archivedLabel,
+}: {
+  session: SessionApiResponse;
+  events: QuickstartSessionEvent[];
+  archivedLabel: string;
+}) {
+  const { msg } = useI18n();
+  const formatters = useFormatters();
+  const live = sessionStatusIsLive(session.status) && !session.archived_at;
+  const [nowMs, setNowMs] = useState(Date.now);
+
+  useEffect(() => {
+    if (!live) return;
+    let interval: number | null = null;
+    const stop = () => {
+      if (interval !== null) {
+        window.clearInterval(interval);
+        interval = null;
+      }
+    };
+    const sync = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        stop();
+        return;
+      }
+      setNowMs(Date.now());
+      if (interval === null) {
+        interval = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.hidden) {
+            stop();
+            return;
+          }
+          setNowMs(Date.now());
+        }, 1_000);
+      }
+    };
+    sync();
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      stop();
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [live, session.id]);
+
+  const summary = useMemo(
+    () => buildSessionDetailSummary(session, events, formatters, msg, nowMs),
+    [events, formatters, msg, nowMs, session],
+  );
+
+  return <SessionHeaderSummary session={session} summary={summary} archivedLabel={archivedLabel} />;
+});
 
 export function SessionHeaderSummary({
   session,

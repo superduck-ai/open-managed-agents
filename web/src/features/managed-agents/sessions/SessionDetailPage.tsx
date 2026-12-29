@@ -3,7 +3,7 @@ import { useSessionBudgetSync } from './useSessionBudgetSync';
 import { FollowSentSessionMessage } from './FollowSentSessionMessage';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from '@tanstack/react-router';
-import { useFormatters, useI18n } from '../../../shared/i18n';
+import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import {
   DropdownMenu,
@@ -63,11 +63,16 @@ import {
   useRef,
   useState,
 } from 'react';
-import { SessionDetailDeltaFramesContext, useSessionDetailEventData } from './sessionDetailData';
+import {
+  SessionDetailDeltaFramesContext,
+  SessionDetailDeltaStoreContext,
+  useSessionDetailEventData,
+} from './sessionDetailData';
+import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
+import { type SessionTranscriptController } from './sessionVirtualizer';
 import { useSessionTitleSync } from './useSessionTitleSync';
 import {
   buildSessionDetailLaneState,
-  buildSessionDetailSummary,
   buildSessionEventsByLane,
   buildSessionTimeline,
   buildSessionTimelineVisibleIds,
@@ -80,7 +85,6 @@ import {
   resolveSelectedSessionEventEntry,
   scrollSessionEntryIntoView,
   sessionDetailEventCopyPayload,
-  sessionEventEntrySelectionId,
   sessionEventEntryRowId,
   sessionEventThreadId,
   sessionEventUpdateTimestamp,
@@ -115,7 +119,7 @@ import {
   type SessionInspectorTab,
   writeSessionInspectorUrlState,
 } from './sessionInspectorModel';
-import { SessionHeaderSummary } from './SessionHeaderSummary';
+import { SessionHeaderSummaryClock } from './SessionHeaderSummary';
 import { latestSessionIdlePresentationState } from './sessionExecutionState';
 import { buildSessionEntriesByLane } from './sessionLaneEntries';
 import { useSessionContext } from './useSessionContext';
@@ -123,13 +127,29 @@ import { SessionMessageComposer } from './SessionMessageComposer';
 import { SessionStartState } from './SessionStartState';
 import { SessionOutputFiles } from './SessionOutputFiles';
 import { sessionFilesQueryKey } from './sessionFiles';
-import { useSessionResourceRefresh } from './useSessionResourceRefresh';
+import { sessionResourcesQueryKey, useSessionResourceRefresh } from './useSessionResourceRefresh';
 import { SessionRequiresActionCard } from './SessionRequiresActionCard';
 import { SessionTranscriptView } from './SessionTranscriptView';
 import { SessionTraceWorkspaceLayout } from './SessionTraceWorkspaceLayout';
 import { sessionTraceKeyboardTarget } from './sessionTraceInteractions';
 
 const SESSION_CHROME_GUTTER_CLASS_NAME = 'px-4 @min-[640px]:px-6 @min-[1024px]:px-8';
+
+function scrollTranscriptToEntry(
+  scroller: HTMLDivElement | null,
+  controller: SessionTranscriptController | null,
+  entryId: string,
+  align: 'center' | 'start' = 'center',
+) {
+  if (controller?.scrollToEntryId(entryId, align)) {
+    return;
+  }
+  if (align === 'start') {
+    scrollSessionEntryToOffset(scroller, entryId);
+    return;
+  }
+  scrollSessionEntryIntoView(scroller, entryId);
+}
 
 function sessionPendingAction(
   toolCall: ToolCallEntry | null,
@@ -245,7 +265,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const queryClient = useQueryClient();
   const { activeWorkspaceId } = useWorkspace();
   const { msg } = useI18n();
-  const formatters = useFormatters();
   const location = useLocation();
   const { listHref, listLabel, backLabel } = sessionDetailChrome({
     workspaceId: activeWorkspaceId,
@@ -264,18 +283,21 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const [refreshKey, setRefreshKey] = useState(0);
   const [eventRefreshKey, setEventRefreshKey] = useState(0);
   const [sentMessageVersion, setSentMessageVersion] = useState(0);
-  const [summaryClock, setSummaryClock] = useState(Date.now);
   const [query, setQuery] = useState('');
   const [selectedLaneId, setSelectedLaneId] = useState(readSessionDetailInitialLaneId);
   const [showArchivedLanes, setShowArchivedLanesState] = useState(readSessionArchivedLanePreference);
-  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(readSessionDetailInitialEventId);
-  const [hoveredEventId, setHoveredEventId] = useState<string | null>(null);
+  const initialEventIdRef = useRef<string | null>(readSessionDetailInitialEventId());
+  const [defaultScrollPosition] = useState<'start' | 'end'>(() => (initialEventIdRef.current ? 'start' : 'end'));
+  const [autoScrollEnabled, setAutoScrollEnabled] = useState(() => !initialEventIdRef.current);
+  const [selectedEntryId, setSelectedEntryId] = useState<string | null>(() => initialEventIdRef.current);
+  const [hoverStore] = useState(createSessionHoverStore);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<SessionInspectorTab>(readSessionInspectorTab);
   const [confirmAction, setConfirmAction] = useState<'archive' | 'delete' | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [metadataLoaded, setMetadataLoaded] = useState(false);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const transcriptControllerRef = useRef<SessionTranscriptController | null>(null);
   const suppressScrollSeekUntilRef = useRef(0);
   const threadRefreshTimerRef = useRef<number | null>(null);
   const setShowArchivedLanes = (value: boolean) => {
@@ -341,7 +363,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       ) {
         refreshSessionThreads();
       }
-      if (sessionIsToolResultEvent(event)) {
+      if (sessionIsToolResultEvent(event) || type === 'session.status_idle') {
         void refreshSessionResources();
         if (activeSessionId)
           void queryClient.invalidateQueries({ queryKey: sessionFilesQueryKey(activeWorkspaceId, activeSessionId) });
@@ -358,29 +380,35 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMetadataError(null);
     setThreads([]);
     setMetadataLoaded(false);
+    const sessionPromise = retrieveSessionDetailSession(sessionId, activeWorkspaceId);
+    const threadsPromise = listAllSessionThreads(sessionId, activeWorkspaceId)
+      .then((threadsPage) => ({ ok: true as const, data: threadsPage.data ?? [] }))
+      .catch((error: unknown) => ({ ok: false as const, error }));
     void (async () => {
       try {
-        const loadedSession = await retrieveSessionDetailSession(sessionId, activeWorkspaceId);
+        const loadedSession = await sessionPromise;
         if (!active) {
           return;
         }
+        queryClient.setQueryData(sessionResourcesQueryKey(activeWorkspaceId, loadedSession.id), loadedSession);
         setSession(loadedSession);
         setLoading(false);
 
-        try {
-          const threadsPage = await listAllSessionThreads(loadedSession.id, activeWorkspaceId);
-          if (active) {
-            setThreads(threadsPage.data ?? []);
-          }
-        } catch (error) {
-          if (active) {
-            setMetadataError(errorMessage(error));
-          }
-        } finally {
-          if (active) {
-            setMetadataLoaded(true);
-          }
+        const threadsResult =
+          loadedSession.id === sessionId
+            ? await threadsPromise
+            : await listAllSessionThreads(loadedSession.id, activeWorkspaceId)
+                .then((threadsPage) => ({ ok: true as const, data: threadsPage.data ?? [] }))
+                .catch((error: unknown) => ({ ok: false as const, error }));
+        if (!active) {
+          return;
         }
+        if (threadsResult.ok) {
+          setThreads(threadsResult.data);
+        } else {
+          setMetadataError(errorMessage(threadsResult.error));
+        }
+        setMetadataLoaded(true);
       } catch (error) {
         if (active) {
           setSession(null);
@@ -397,14 +425,17 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         threadRefreshTimerRef.current = null;
       }
     };
-  }, [activeWorkspaceId, refreshKey, sessionId]);
+  }, [activeWorkspaceId, queryClient, refreshKey, sessionId]);
 
   useEffect(() => {
-    if (!session?.id || !sessionShouldStreamEvents(session)) {
+    if (!session?.id || session.archived_at || !sessionStatusIsLive(session.status)) {
       return;
     }
     let active = true;
     const syncThreads = () => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        return;
+      }
       void listAllSessionThreads(session.id, activeWorkspaceId)
         .then((threadsPage) => {
           if (!active) {
@@ -425,12 +456,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       window.clearInterval(interval);
     };
   }, [activeWorkspaceId, session?.archived_at, session?.id, session?.status]);
-
-  useEffect(() => {
-    setSummaryClock(Date.now());
-    const interval = window.setInterval(() => setSummaryClock(Date.now()), sessionSummaryRefreshInterval(session));
-    return () => window.clearInterval(interval);
-  }, [session?.archived_at, session?.id, session?.status]);
 
   const laneState = useMemo(
     () => buildSessionDetailLaneState(threads, msg, showArchivedLanes),
@@ -508,8 +533,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   );
   const allEntries = useMemo(() => flattenSessionEntriesByLane(lanes, entriesByLaneId), [entriesByLaneId, lanes]);
   const inspectorEventEntries = useMemo(
-    () => buildSessionEventEntries(events, 'debug', traceStartMs, msg),
-    [events, msg, traceStartMs],
+    () => (inspectorOpen || selectedEntryId ? buildSessionEventEntries(events, 'debug', traceStartMs, msg) : []),
+    [events, inspectorOpen, msg, selectedEntryId, traceStartMs],
   );
   const filteredEntries = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -527,17 +552,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     () => resolveSelectedSessionEventEntry(inspectorEventEntries, selectedEntryId) ?? selectedEntryInAnyLane,
     [inspectorEventEntries, selectedEntryId, selectedEntryInAnyLane],
   );
-  const hoveredEntryInAnyLane = useMemo(
-    () => resolveSelectedSessionEventEntry(allEntries, hoveredEventId),
-    [allEntries, hoveredEventId],
-  );
-  const hoveredInspectorEntry = useMemo(
-    () => resolveSelectedSessionEventEntry(inspectorEventEntries, hoveredEventId) ?? hoveredEntryInAnyLane,
-    [hoveredEntryInAnyLane, hoveredEventId, inspectorEventEntries],
-  );
-  const hoveredInspectorEventId = hoveredInspectorEntry
-    ? sessionEventEntrySelectionId(hoveredInspectorEntry)
-    : hoveredEventId;
   const hasFilter = query.trim().length > 0 || activeLane !== SESSION_MAIN_LANE_ID;
   const timeline = useMemo(
     () => buildSessionTimeline(lanes, entriesByLaneId, laneIdByThreadId),
@@ -547,12 +561,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     () => buildSessionTimelineVisibleIds(filteredEntries, timeline, activeLane, query),
     [activeLane, filteredEntries, query, timeline],
   );
-  const summary = useMemo(
-    () => (session ? buildSessionDetailSummary(session, events, formatters, msg, summaryClock) : null),
-    [events, formatters, msg, session, summaryClock],
-  );
-  const currentViewCopyPayload = useMemo(() => sessionDetailEventCopyPayload(filteredEntries), [filteredEntries]);
-  const fullTranscriptCopyPayload = useMemo(() => sessionDetailEventCopyPayload(entries), [entries]);
   const actionEntries = activeLane === SESSION_MAIN_LANE_ID ? allEntries : entries;
   const requiresActionEventIDs = useMemo(() => latestRequiresActionEventIDs(events), [events]);
   const activeAwaitingToolCall = useMemo(
@@ -613,6 +621,29 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   }, [eventsLoading, metadataLoaded, selectedEntry, selectedEntryId, selectedEntryInAnyLane]);
 
   useEffect(() => {
+    const targetId = initialEventIdRef.current;
+    if (!targetId || eventsLoading || !filteredEntries.length) {
+      return;
+    }
+    const target = resolveSelectedSessionEventEntry(filteredEntries, targetId);
+    if (!target) {
+      return;
+    }
+    initialEventIdRef.current = null;
+    suppressScrollSeekUntilRef.current = sessionTimelineNow() + 250;
+    const rowId = sessionEventEntryRowId(target);
+    scrollTranscriptToEntry(scrollerRef.current, transcriptControllerRef.current, rowId, 'center');
+    const rafId = window.requestAnimationFrame(() =>
+      scrollTranscriptToEntry(scrollerRef.current, transcriptControllerRef.current, rowId, 'center'),
+    );
+    const settleTimer = window.setTimeout(() => setAutoScrollEnabled(true), 300);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+    };
+  }, [eventsLoading, filteredEntries]);
+
+  useEffect(() => {
     if (!selectedEntryId) {
       return;
     }
@@ -633,30 +664,42 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       setMutationError(errorMessage(error));
     }
   };
-  const handleThreadClick = (threadId: string, processedAtMs: number, eventType: string) => {
-    const laneId =
-      laneIdByThreadId.get(threadId) ?? (lanes.some((lane) => lane.id === threadId) ? threadId : undefined);
-    if (laneId === undefined) {
-      return;
-    }
-    suppressScrollSeekUntilRef.current = sessionTimelineNow() + 200;
-    setSelectedLaneId(laneId);
-    const laneEntries = (entriesByLaneId.get(laneId) ?? []).filter(
-      (entry): entry is Extract<SessionEventListEntry, { event: QuickstartSessionEvent }> => 'event' in entry,
-    );
-    const timedEntries = laneEntries.filter((entry) => hasWallClockMs(entry.processedAtMs));
-    const matchingEntries = timedEntries.filter(
-      (entry) => sessionEventType(entry.event) === eventType && Math.abs(entry.processedAtMs - processedAtMs) <= 2000,
-    );
-    const targetEntry = nearestSessionEventEntry(
-      matchingEntries.length ? matchingEntries : timedEntries,
-      processedAtMs,
-    );
-    setSelectedEntryId(targetEntry?.id ?? null);
-    if (targetEntry) {
-      window.setTimeout(() => scrollSessionEntryIntoView(scrollerRef.current, sessionEventEntryRowId(targetEntry)), 0);
-    }
-  };
+  const handleThreadClick = useCallback(
+    (threadId: string, processedAtMs: number, eventType: string) => {
+      const laneId =
+        laneIdByThreadId.get(threadId) ?? (lanes.some((lane) => lane.id === threadId) ? threadId : undefined);
+      if (laneId === undefined) {
+        return;
+      }
+      suppressScrollSeekUntilRef.current = sessionTimelineNow() + 200;
+      setSelectedLaneId(laneId);
+      const laneEntries = (entriesByLaneId.get(laneId) ?? []).filter(
+        (entry): entry is Extract<SessionEventListEntry, { event: QuickstartSessionEvent }> => 'event' in entry,
+      );
+      const timedEntries = laneEntries.filter((entry) => hasWallClockMs(entry.processedAtMs));
+      const matchingEntries = timedEntries.filter(
+        (entry) => sessionEventType(entry.event) === eventType && Math.abs(entry.processedAtMs - processedAtMs) <= 2000,
+      );
+      const targetEntry = nearestSessionEventEntry(
+        matchingEntries.length ? matchingEntries : timedEntries,
+        processedAtMs,
+      );
+      setSelectedEntryId(targetEntry?.id ?? null);
+      if (targetEntry) {
+        window.setTimeout(
+          () =>
+            scrollTranscriptToEntry(
+              scrollerRef.current,
+              transcriptControllerRef.current,
+              sessionEventEntryRowId(targetEntry),
+              'center',
+            ),
+          0,
+        );
+      }
+    },
+    [entriesByLaneId, laneIdByThreadId, lanes],
+  );
   const handleSelectLane = useCallback(
     (laneId: string, targetEntryId?: string | null) => {
       suppressScrollSeekUntilRef.current = sessionTimelineNow() + 200;
@@ -666,9 +709,11 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         const targetEntry = resolveSelectedSessionEventEntry(entriesByLaneId.get(laneId) ?? [], targetEntryId);
         window.setTimeout(
           () =>
-            scrollSessionEntryToOffset(
+            scrollTranscriptToEntry(
               scrollerRef.current,
+              transcriptControllerRef.current,
               targetEntry ? sessionEventEntryRowId(targetEntry) : targetEntryId,
+              'start',
             ),
           0,
         );
@@ -681,6 +726,29 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const handleTimelineSeek = useCallback((entryId: string | null) => {
     setSelectedEntryId(entryId);
   }, []);
+  const handleTranscriptSelectEntry = useCallback((entryId: string | null) => {
+    setSelectedEntryId(entryId);
+    if (entryId) {
+      setInspectorOpen(true);
+      setInspectorTab('events');
+    }
+  }, []);
+  const handleInspectorSelectEntry = useCallback(
+    (entryId: string | null) => {
+      setSelectedEntryId(entryId);
+      if (!entryId) return;
+      const target = resolveSelectedSessionEventEntry(filteredEntries, entryId);
+      if (!target) return;
+      suppressScrollSeekUntilRef.current = sessionTimelineNow() + 200;
+      scrollTranscriptToEntry(
+        scrollerRef.current,
+        transcriptControllerRef.current,
+        sessionEventEntryRowId(target),
+        'center',
+      );
+    },
+    [filteredEntries],
+  );
   const handleArchive = async () => {
     if (!session) return;
     setBusyAction('archive');
@@ -735,7 +803,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     );
   }
 
-  if (!session || loadError || !summary) {
+  if (!session || loadError) {
     return <SessionNotFound sessionId={sessionId} listHref={listHref} backLabel={backLabel} loadError={loadError} />;
   }
 
@@ -823,7 +891,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                     className="h-9"
                     onClick={() =>
                       void handleCopy(
-                        currentViewCopyPayload,
+                        sessionDetailEventCopyPayload(filteredEntries),
                         msg('managedAgents.sessions.detail.copiedCurrentView', 'Current view copied'),
                       )
                     }
@@ -854,9 +922,9 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
             </div>
           </div>
 
-          <SessionHeaderSummary
+          <SessionHeaderSummaryClock
             session={session}
-            summary={summary}
+            events={events}
             archivedLabel={msg('common.archived', 'Archived')}
           />
         </header>
@@ -873,144 +941,140 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         />
 
         <div className="min-h-0 flex-1 overflow-hidden pt-1" data-testid="session-viewer">
-          <SessionDetailDeltaFramesContext.Provider value={eventData.deltaFrames}>
-            <EventsTab
-              activeLane={activeLane}
-              archivedLaneCount={archivedLaneCount}
-              childLoading={eventsLoading}
-              composer={
-                <SessionMessageComposer
-                  key={`${activeWorkspaceId}:${session.id}`}
-                  usage={composerUsage}
-                  acceptingMessages={conversationState.acceptingMessages}
-                  awaitingAction={requiresActionEventIDs.size > 0}
-                  disabled={conversationState.composerDisabled}
-                  live={conversationState.live}
-                  onError={setMutationError}
-                  onResourcesChanged={() => {
-                    void queryClient.invalidateQueries({ queryKey: ['files', activeWorkspaceId] });
-                    void queryClient.invalidateQueries({
-                      queryKey: ['managed-agents', 'session-file-options', activeWorkspaceId],
-                    });
-                    void refreshSessionResources();
-                  }}
-                  onEventsChanged={() => setEventRefreshKey((value) => value + 1)}
-                  onMessageSent={(sentEvents) => {
-                    eventData.appendPrimaryEvents(sentEvents);
-                    setSentMessageVersion((version) => version + 1);
-                    setSession((currentSession) =>
-                      currentSession && currentSession.id === session.id
-                        ? { ...currentSession, status: 'running' }
-                        : currentSession,
-                    );
-                  }}
-                  sessionId={session.id}
-                  workspaceId={activeWorkspaceId}
-                />
-              }
-              outputFiles={(children) => (
-                <SessionOutputFiles
-                  session={session}
-                  workspaceId={activeWorkspaceId}
-                  refreshKey={refreshKey}
-                  mainLane={mainLane}
-                  filtered={hasFilter}
-                >
-                  {children}
-                </SessionOutputFiles>
-              )}
-              entries={entries}
-              emptyState={
-                conversationState.acceptingMessages ? (
-                  <SessionStartState
-                    onStart={() =>
-                      scrollerRef.current
-                        ?.closest('section')
-                        ?.querySelector<HTMLTextAreaElement>('[data-testid="session-message-composer"] textarea')
-                        ?.focus()
-                    }
-                  />
-                ) : undefined
-              }
-              events={events}
-              filteredEntries={filteredEntries}
-              hasFilter={hasFilter}
-              hoveredEventId={hoveredEventId}
-              inspector={
-                <SessionInspector
-                  activeTab={inspectorTab}
+          <SessionHoverStoreContext.Provider value={hoverStore}>
+            <SessionDetailDeltaStoreContext.Provider value={eventData.deltaStore}>
+              <SessionDetailDeltaFramesContext.Provider value={eventData.deltaFrames}>
+                <EventsTab
                   activeLane={activeLane}
+                  archivedLaneCount={archivedLaneCount}
+                  childLoading={eventsLoading}
+                  autoScroll={autoScrollEnabled}
+                  defaultScrollPosition={defaultScrollPosition}
+                  composer={
+                    <SessionMessageComposer
+                      key={`${activeWorkspaceId}:${session.id}`}
+                      usage={composerUsage}
+                      acceptingMessages={conversationState.acceptingMessages}
+                      awaitingAction={requiresActionEventIDs.size > 0}
+                      disabled={conversationState.composerDisabled}
+                      live={conversationState.live}
+                      onError={setMutationError}
+                      onResourcesChanged={() => {
+                        void queryClient.invalidateQueries({ queryKey: ['files', activeWorkspaceId] });
+                        void queryClient.invalidateQueries({
+                          queryKey: ['managed-agents', 'session-file-options', activeWorkspaceId],
+                        });
+                        void refreshSessionResources();
+                      }}
+                      onEventsChanged={() => setEventRefreshKey((value) => value + 1)}
+                      onMessageSent={(sentEvents) => {
+                        eventData.appendPrimaryEvents(sentEvents);
+                        setSentMessageVersion((version) => version + 1);
+                        setSession((currentSession) =>
+                          currentSession && currentSession.id === session.id
+                            ? { ...currentSession, status: 'running' }
+                            : currentSession,
+                        );
+                      }}
+                      sessionId={session.id}
+                      workspaceId={activeWorkspaceId}
+                    />
+                  }
+                  outputFiles={(children) => (
+                    <SessionOutputFiles
+                      session={session}
+                      workspaceId={activeWorkspaceId}
+                      refreshKey={refreshKey}
+                      mainLane={mainLane}
+                      filtered={hasFilter}
+                    >
+                      {children}
+                    </SessionOutputFiles>
+                  )}
+                  entries={entries}
+                  emptyState={
+                    conversationState.acceptingMessages ? (
+                      <SessionStartState
+                        onStart={() =>
+                          scrollerRef.current
+                            ?.closest('section')
+                            ?.querySelector<HTMLTextAreaElement>('[data-testid="session-message-composer"] textarea')
+                            ?.focus()
+                        }
+                      />
+                    ) : undefined
+                  }
                   events={events}
-                  eventsByLaneId={eventsByLaneId}
+                  filteredEntries={filteredEntries}
+                  hasFilter={hasFilter}
+                  inspector={
+                    <SessionInspector
+                      activeTab={inspectorTab}
+                      activeLane={activeLane}
+                      events={events}
+                      eventsByLaneId={eventsByLaneId}
+                      lanes={lanes}
+                      onActiveTabChange={(tab) => {
+                        setInspectorTab(tab);
+                        if (tab === 'resources') refreshSessionResources();
+                      }}
+                      onAddFileResource={handleAddFileResource}
+                      onClose={() => setInspectorOpen(false)}
+                      onSelectEntry={handleInspectorSelectEntry}
+                      onSelectLane={(laneId) => handleSelectLane(laneId, null)}
+                      open={inspectorOpen}
+                      refreshKey={refreshKey}
+                      selectedEntry={selectedInspectorEntry}
+                      session={session}
+                      workspaceId={activeWorkspaceId}
+                    />
+                  }
+                  initiallyShowInspector={inspectorTab !== 'session'}
+                  inspectorOpen={inspectorOpen}
+                  isMultiAgent={isMultiAgent}
                   lanes={lanes}
-                  onActiveTabChange={(tab) => {
-                    setInspectorTab(tab);
-                    if (tab === 'resources') refreshSessionResources();
+                  openModelRequest={openModelRequest}
+                  pendingAction={sessionPendingAction(
+                    activeAwaitingToolCall,
+                    handleToolConfirmation,
+                    conversationState.disabled,
+                    threadNameById,
+                    lanes[0].label,
+                  )}
+                  onClearFilters={() => {
+                    setQuery('');
+                    handleSelectLane(SESSION_MAIN_LANE_ID, null);
                   }}
-                  onAddFileResource={handleAddFileResource}
-                  onClose={() => setInspectorOpen(false)}
-                  onHoverEvent={setHoveredEventId}
-                  onSelectEntry={(entryId) => {
-                    setSelectedEntryId(entryId);
-                  }}
-                  onSelectLane={(laneId) => handleSelectLane(laneId, null)}
-                  refreshKey={refreshKey}
-                  selectedEntry={selectedInspectorEntry}
-                  hoveredEventId={hoveredInspectorEventId}
-                  session={session}
-                  workspaceId={activeWorkspaceId}
+                  onCopyAll={() =>
+                    void handleCopy(
+                      sessionDetailEventCopyPayload(entries),
+                      msg('managedAgents.sessions.detail.copiedFullTranscript', 'Full transcript copied'),
+                    )
+                  }
+                  onCloseInspector={() => setInspectorOpen(false)}
+                  onOpenInspector={() => setInspectorOpen(true)}
+                  onQueryChange={setQuery}
+                  onSelectEntry={handleTranscriptSelectEntry}
+                  onSelectLane={handleSelectLane}
+                  onThreadClick={handleThreadClick}
+                  onTimelineSeek={handleTimelineSeek}
+                  onToggleArchivedLanes={(nextPressed) => setShowArchivedLanes(nextPressed)}
+                  query={query}
+                  scrollerRef={scrollerRef}
+                  selectedEntry={selectedEntry}
+                  selectedEntryId={selectedEntryId}
+                  sentMessageVersion={sentMessageVersion}
+                  showArchivedLanes={showArchivedLanes}
+                  suppressScrollSeekUntilRef={suppressScrollSeekUntilRef}
+                  threadNameById={threadNameById}
+                  timeline={timeline}
+                  timelineVisibleIds={timelineVisibleIds}
+                  traceStartMs={traceStartMs}
+                  transcriptControllerRef={transcriptControllerRef}
                 />
-              }
-              initiallyShowInspector={inspectorTab !== 'session'}
-              inspectorOpen={inspectorOpen}
-              isMultiAgent={isMultiAgent}
-              lanes={lanes}
-              openModelRequest={openModelRequest}
-              pendingAction={sessionPendingAction(
-                activeAwaitingToolCall,
-                handleToolConfirmation,
-                conversationState.disabled,
-                threadNameById,
-                lanes[0].label,
-              )}
-              onClearFilters={() => {
-                setQuery('');
-                handleSelectLane(SESSION_MAIN_LANE_ID, null);
-              }}
-              onCopyAll={() =>
-                void handleCopy(
-                  fullTranscriptCopyPayload,
-                  msg('managedAgents.sessions.detail.copiedFullTranscript', 'Full transcript copied'),
-                )
-              }
-              onCloseInspector={() => setInspectorOpen(false)}
-              onHoverEvent={setHoveredEventId}
-              onOpenInspector={() => setInspectorOpen(true)}
-              onQueryChange={setQuery}
-              onSelectEntry={(entryId) => {
-                setSelectedEntryId(entryId);
-                if (entryId) {
-                  setInspectorOpen(true);
-                  setInspectorTab('events');
-                }
-              }}
-              onSelectLane={handleSelectLane}
-              onThreadClick={handleThreadClick}
-              onTimelineSeek={handleTimelineSeek}
-              onToggleArchivedLanes={(nextPressed) => setShowArchivedLanes(nextPressed)}
-              query={query}
-              scrollerRef={scrollerRef}
-              selectedEntry={selectedEntry}
-              selectedEntryId={selectedEntryId}
-              sentMessageVersion={sentMessageVersion}
-              showArchivedLanes={showArchivedLanes}
-              suppressScrollSeekUntilRef={suppressScrollSeekUntilRef}
-              threadNameById={threadNameById}
-              timeline={timeline}
-              timelineVisibleIds={timelineVisibleIds}
-              traceStartMs={traceStartMs}
-            />
-          </SessionDetailDeltaFramesContext.Provider>
+              </SessionDetailDeltaFramesContext.Provider>
+            </SessionDetailDeltaStoreContext.Provider>
+          </SessionHoverStoreContext.Provider>
         </div>
       </section>
     </TooltipProvider>
@@ -1040,10 +1104,6 @@ function SessionDetailAlerts({
   );
 }
 
-function sessionSummaryRefreshInterval(session: SessionApiResponse | null) {
-  return session && sessionStatusIsLive(session.status) && !session.archived_at ? 1_000 : 60_000;
-}
-
 function sessionConversationState(
   session: SessionApiResponse,
   events: QuickstartSessionEvent[],
@@ -1066,8 +1126,10 @@ export function EventsTab({
   emptyState,
   activeLane,
   archivedLaneCount,
+  autoScroll = true,
   childLoading,
   composer,
+  defaultScrollPosition = 'end',
   entries,
   events,
   filteredEntries,
@@ -1103,6 +1165,7 @@ export function EventsTab({
   timeline,
   timelineVisibleIds,
   traceStartMs,
+  transcriptControllerRef,
 }: EventsTabProps) {
   const { msg } = useI18n();
   const [minimapControlsSlot, setMinimapControlsSlot] = useState<HTMLSpanElement | null>(null);
@@ -1110,6 +1173,14 @@ export function EventsTab({
   const previousInspectorOpenRef = useRef(inspectorOpen);
   const minimapLoading = childLoading && events.length === 0;
   const hasMinimapEvents = timeline.some((lane) => lane.items.length > 0);
+  const getVisibleRowIds = useCallback(
+    () => transcriptControllerRef?.current?.getVisibleRowIds() ?? null,
+    [transcriptControllerRef],
+  );
+  const handleMinimapScrollToEntry = useCallback(
+    (rowId: string) => transcriptControllerRef?.current?.scrollToEntryId(rowId, 'start') ?? false,
+    [transcriptControllerRef],
+  );
   useLayoutEffect(() => {
     const wasOpen = previousInspectorOpenRef.current;
     previousInspectorOpenRef.current = inspectorOpen;
@@ -1140,7 +1211,12 @@ export function EventsTab({
     event.preventDefault();
     onSelectEntry(target.selectionId);
     window.requestAnimationFrame(() =>
-      scrollSessionEntryIntoView(scrollerRef.current, sessionEventEntryRowId(target.entry)),
+      scrollTranscriptToEntry(
+        scrollerRef.current,
+        transcriptControllerRef?.current ?? null,
+        sessionEventEntryRowId(target.entry),
+        'center',
+      ),
     );
   };
   return (
@@ -1207,11 +1283,15 @@ export function EventsTab({
             lanes={timeline}
             activeLane={activeLane}
             selectedEntryId={selectedEntry?.id ?? selectedEntryId}
-            hoveredEventId={resolveSelectedSessionEventEntry(entries, hoveredEventId)?.id ?? hoveredEventId}
+            hoveredEventId={
+              hoveredEventId ? (resolveSelectedSessionEventEntry(entries, hoveredEventId)?.id ?? hoveredEventId) : null
+            }
             controlsSlot={minimapControlsSlot}
             visibleIds={timelineVisibleIds}
             scrollerRef={scrollerRef}
             suppressScrollSeekUntilRef={suppressScrollSeekUntilRef}
+            getVisibleRowIds={getVisibleRowIds}
+            onScrollToEntry={handleMinimapScrollToEntry}
             onLaneChange={onSelectLane}
             onHoverEvent={onHoverEvent}
             onSeek={onTimelineSeek}
@@ -1242,7 +1322,11 @@ export function EventsTab({
                 onChange={onSelectLane}
                 onToggleArchivedLanes={onToggleArchivedLanes}
               />
-              <MessageScrollerProvider key={activeLane} autoScroll defaultScrollPosition="end">
+              <MessageScrollerProvider
+                key={activeLane}
+                autoScroll={autoScroll}
+                defaultScrollPosition={defaultScrollPosition}
+              >
                 <FollowSentSessionMessage version={sentMessageVersion} />
                 <MessageScroller className="min-h-0 flex-1">
                   <MessageScrollerViewport
@@ -1272,6 +1356,8 @@ export function EventsTab({
                             threadNameById={threadNameById}
                             onThreadClick={onThreadClick}
                             traceStartMs={traceStartMs}
+                            scrollerRef={scrollerRef}
+                            controllerRef={transcriptControllerRef}
                           />,
                         )
                       ) : entries.length === 0 && emptyState ? (

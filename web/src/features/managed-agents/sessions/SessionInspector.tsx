@@ -1,4 +1,5 @@
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { Fragment, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { ResourceIdButton } from '../components/ResourceIdButton';
 import { SessionExecutionStateBadge } from './SessionExecutionStateBadge';
@@ -88,9 +89,14 @@ import { useSessionFileDownload } from './useSessionFileDownload';
 import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './sessionTraceModel';
 import { latestSessionUsage, tokenReading, type SessionUsage } from './sessionUsage';
 import { SessionTrajectory } from '../../observability/SessionTrajectory';
+import { useSessionHoveredEventId, useSessionHoverSetter } from './sessionHoverStore';
+import { measureVirtualItemHeight, observeVirtualScrollRect, scrollVirtualizerToIndex } from './sessionVirtualizer';
 
 const SESSION_INSPECTOR_DETAIL_DEFAULT_HEIGHT = 360;
 const SESSION_INSPECTOR_DETAIL_MIN_HEIGHT = 120;
+const VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD = 60;
+const INSPECTOR_VIRTUAL_OVERSCAN = 10;
+const INSPECTOR_EVENT_ROW_HEIGHT = 24;
 
 function SessionResourceDownload({
   file,
@@ -119,7 +125,163 @@ function SessionResourceDownload({
   );
 }
 
-export function SessionInspector({
+function inspectorScopedToolLanes(
+  lanes: SessionDetailLane[],
+  activeToolLane: SessionDetailLane | undefined,
+  toolScope: InspectorToolScope,
+  active: boolean,
+) {
+  if (!active) return [];
+  if (toolScope === 'all') return lanes;
+  if (toolScope === 'thread') return activeToolLane ? [activeToolLane] : [];
+  return activeToolLane ? lanes.filter((lane) => lane.group === activeToolLane.group) : [];
+}
+
+function inspectorScopedToolEvents(
+  events: QuickstartSessionEvent[],
+  eventsByLaneId: Map<string, QuickstartSessionEvent[]>,
+  scopedToolLanes: SessionDetailLane[],
+  toolScope: InspectorToolScope,
+  active: boolean,
+) {
+  if (!active) return [];
+  if (toolScope === 'all') return events;
+  const allowedEvents = new Set(scopedToolLanes.flatMap((lane) => eventsByLaneId.get(lane.id) ?? []));
+  return events.filter((event) => allowedEvents.has(event));
+}
+
+function SessionInspectorPanels({
+  activeLane,
+  activeTab,
+  activeToolLane,
+  events,
+  filenamesByFileId,
+  hoveredEventId,
+  onAddFileResource,
+  onHoverEvent,
+  onSelectEntry,
+  onSelectLane,
+  related,
+  scopedToolEvents,
+  scopedToolLanes,
+  selectedEntry,
+  session,
+  sessionAgentId,
+  showToolScope,
+  threadRows,
+  toolRows,
+  toolScope,
+  onToolScopeChange,
+  workspaceId,
+}: {
+  activeLane: string;
+  activeTab: SessionInspectorTab;
+  activeToolLane: SessionDetailLane | undefined;
+  events: QuickstartSessionEvent[];
+  filenamesByFileId: Record<string, SessionFileSummary>;
+  hoveredEventId: string | null;
+  onAddFileResource: (resource: SessionFileResourceFormValue) => Promise<void>;
+  onHoverEvent: (eventId: string | null) => void;
+  onSelectEntry: (entryId: string | null) => void;
+  onSelectLane: (laneId: string) => void;
+  related: SessionInspectorEntities;
+  scopedToolEvents: QuickstartSessionEvent[];
+  scopedToolLanes: SessionDetailLane[];
+  selectedEntry: SessionEventListEntry | null;
+  session: SessionApiResponse;
+  sessionAgentId: string;
+  showToolScope: boolean;
+  threadRows: InspectorThreadRow[];
+  toolRows: InspectorToolRow[];
+  toolScope: InspectorToolScope;
+  onToolScopeChange: (scope: InspectorToolScope) => void;
+  workspaceId: string;
+}) {
+  return (
+    <>
+      <TabsContent value="session" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'session' ? (
+          <ScrollArea>
+            <SessionOverviewPanel
+              events={events}
+              hoveredEventId={hoveredEventId}
+              related={related}
+              selectedEntry={selectedEntry}
+              session={session}
+              workspaceId={workspaceId}
+              onHoverEvent={onHoverEvent}
+              onSelectEntry={onSelectEntry}
+            />
+          </ScrollArea>
+        ) : null}
+      </TabsContent>
+      <TabsContent value="events" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'events' ? (
+          <InspectorEventsPanel
+            events={events}
+            hoveredEventId={hoveredEventId}
+            selectedEntry={selectedEntry}
+            onHoverEvent={onHoverEvent}
+            onSelectEntry={onSelectEntry}
+          />
+        ) : null}
+      </TabsContent>
+      <TabsContent value="tools" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'tools' ? (
+          <InspectorToolsPanel
+            events={scopedToolEvents}
+            hoveredEventId={hoveredEventId}
+            rows={toolRows}
+            selectedEntry={selectedEntry}
+            showThread={scopedToolLanes.length > 1}
+            scope={toolScope}
+            showScope={showToolScope}
+            onHoverEvent={onHoverEvent}
+            onSelectEntry={onSelectEntry}
+            onScopeChange={onToolScopeChange}
+          />
+        ) : null}
+      </TabsContent>
+      <TabsContent value="resources" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'resources' ? (
+          <ScrollArea>
+            <InspectorResourcesPanel
+              filenamesByFileId={filenamesByFileId}
+              session={session}
+              workspaceId={workspaceId}
+              onAddFileResource={onAddFileResource}
+            />
+          </ScrollArea>
+        ) : null}
+      </TabsContent>
+      <TabsContent value="threads" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'threads' ? (
+          <InspectorThreadsPanel
+            activeLane={activeLane}
+            agent={related.agent}
+            agentId={sessionAgentId}
+            hoveredEventId={hoveredEventId}
+            rows={threadRows}
+            workspaceId={workspaceId}
+            onHoverEvent={onHoverEvent}
+            onSelectLane={onSelectLane}
+          />
+        ) : null}
+      </TabsContent>
+      <TabsContent value="trajectory" className="mt-0 min-h-0 min-w-0 overflow-hidden">
+        {activeTab === 'trajectory' ? (
+          <SessionTrajectory
+            sessionId={session.id}
+            threadId={activeLane || undefined}
+            laneLabel={showToolScope ? activeToolLane?.label : undefined}
+          />
+        ) : null}
+      </TabsContent>
+    </>
+  );
+}
+
+export const SessionInspector = memo(function SessionInspector({
   activeTab,
   activeLane,
   events,
@@ -128,9 +290,10 @@ export function SessionInspector({
   onActiveTabChange,
   onAddFileResource = () => Promise.resolve(),
   onClose,
-  onHoverEvent = () => {},
+  onHoverEvent,
   onSelectEntry,
   onSelectLane,
+  open = true,
   refreshKey,
   hoveredEventId = null,
   selectedEntry,
@@ -148,6 +311,7 @@ export function SessionInspector({
   onHoverEvent?: (eventId: string | null) => void;
   onSelectEntry: (entryId: string | null) => void;
   onSelectLane: (laneId: string) => void;
+  open?: boolean;
   refreshKey: number;
   hoveredEventId?: string | null;
   selectedEntry: SessionEventListEntry | null;
@@ -155,10 +319,13 @@ export function SessionInspector({
   workspaceId: string;
 }) {
   const { msg } = useI18n();
-  const related = useSessionInspectorEntities(session, workspaceId, refreshKey);
+  const resolvedHoveredEventId = useSessionHoveredEventId(hoveredEventId);
+  const resolvedOnHoverEvent = useSessionHoverSetter(onHoverEvent);
+  const needsEntities = open && (activeTab === 'session' || activeTab === 'tools' || activeTab === 'threads');
+  const related = useSessionInspectorEntities(session, workspaceId, refreshKey, needsEntities);
   const agentReference = objectRecord(session.agent);
   const sessionAgentId = typeof agentReference.id === 'string' ? agentReference.id : '';
-  const filenamesByFileId = useSessionFileMetadata(session, workspaceId);
+  const filenamesByFileId = useSessionFileMetadata(session, workspaceId, open);
   const tabsListRef = useRef<HTMLDivElement>(null);
   const [toolScope, setToolScope] = useState<InspectorToolScope>('all');
   const showToolScope = lanes.length > 1;
@@ -166,29 +333,31 @@ export function SessionInspector({
     if (!showToolScope) setToolScope('all');
   }, [showToolScope]);
   const activeToolLane = lanes.find((lane) => lane.id === activeLane);
-  const scopedToolLanes = useMemo(() => {
-    if (toolScope === 'all') return lanes;
-    if (toolScope === 'thread') return activeToolLane ? [activeToolLane] : [];
-    return activeToolLane ? lanes.filter((lane) => lane.group === activeToolLane.group) : [];
-  }, [activeToolLane, lanes, toolScope]);
-  const scopedToolEvents = useMemo(() => {
-    if (toolScope === 'all') return events;
-    const allowedEvents = new Set(scopedToolLanes.flatMap((lane) => eventsByLaneId.get(lane.id) ?? []));
-    return events.filter((event) => allowedEvents.has(event));
-  }, [events, eventsByLaneId, scopedToolLanes, toolScope]);
+  const toolsTabActive = open && activeTab === 'tools';
+  const threadsTabActive = open && activeTab === 'threads';
+  const scopedToolLanes = useMemo(
+    () => inspectorScopedToolLanes(lanes, activeToolLane, toolScope, toolsTabActive),
+    [activeToolLane, lanes, toolScope, toolsTabActive],
+  );
+  const scopedToolEvents = useMemo(
+    () => inspectorScopedToolEvents(events, eventsByLaneId, scopedToolLanes, toolScope, toolsTabActive),
+    [events, eventsByLaneId, scopedToolLanes, toolScope, toolsTabActive],
+  );
   const scopedToolAgent = related.agent;
   const toolRows = useMemo(
-    () => buildInspectorToolRows(scopedToolEvents, scopedToolAgent),
-    [scopedToolAgent, scopedToolEvents],
+    () => (toolsTabActive ? buildInspectorToolRows(scopedToolEvents, scopedToolAgent) : []),
+    [scopedToolAgent, scopedToolEvents, toolsTabActive],
   );
   const threadRows = useMemo(
-    () => buildInspectorThreadRows(lanes, eventsByLaneId, sessionStatusIsLive(session.status)),
-    [eventsByLaneId, lanes, session.status],
+    () =>
+      threadsTabActive ? buildInspectorThreadRows(lanes, eventsByLaneId, sessionStatusIsLive(session.status)) : [],
+    [eventsByLaneId, lanes, session.status, threadsTabActive],
   );
   useEffect(() => {
+    if (!open) return;
     const selectedTab = tabsListRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
     selectedTab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [activeTab]);
+  }, [activeTab, open]);
   return (
     <aside
       aria-label={msg('managedAgents.sessions.inspector.label', 'Session inspector')}
@@ -259,76 +428,36 @@ export function SessionInspector({
           </Tooltip>
         </div>
 
-        <TabsContent value="session" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <ScrollArea>
-            <SessionOverviewPanel
-              events={events}
-              hoveredEventId={hoveredEventId}
-              related={related}
-              selectedEntry={selectedEntry}
-              session={session}
-              workspaceId={workspaceId}
-              onHoverEvent={onHoverEvent}
-              onSelectEntry={onSelectEntry}
-            />
-          </ScrollArea>
-        </TabsContent>
-        <TabsContent value="events" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <InspectorEventsPanel
-            events={events}
-            hoveredEventId={hoveredEventId}
-            selectedEntry={selectedEntry}
-            onHoverEvent={onHoverEvent}
-            onSelectEntry={onSelectEntry}
-          />
-        </TabsContent>
-        <TabsContent value="tools" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <InspectorToolsPanel
-            events={scopedToolEvents}
-            hoveredEventId={hoveredEventId}
-            rows={toolRows}
-            selectedEntry={selectedEntry}
-            showThread={scopedToolLanes.length > 1}
-            scope={toolScope}
-            showScope={showToolScope}
-            onHoverEvent={onHoverEvent}
-            onSelectEntry={onSelectEntry}
-            onScopeChange={setToolScope}
-          />
-        </TabsContent>
-        <TabsContent value="resources" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <ScrollArea>
-            <InspectorResourcesPanel
-              filenamesByFileId={filenamesByFileId}
-              session={session}
-              workspaceId={workspaceId}
-              onAddFileResource={onAddFileResource}
-            />
-          </ScrollArea>
-        </TabsContent>
-        <TabsContent value="threads" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <InspectorThreadsPanel
+        {open ? (
+          <SessionInspectorPanels
             activeLane={activeLane}
-            agent={related.agent}
-            agentId={sessionAgentId}
-            hoveredEventId={hoveredEventId}
-            rows={threadRows}
-            workspaceId={workspaceId}
-            onHoverEvent={onHoverEvent}
+            activeTab={activeTab}
+            activeToolLane={activeToolLane}
+            events={events}
+            filenamesByFileId={filenamesByFileId}
+            hoveredEventId={resolvedHoveredEventId}
+            onAddFileResource={onAddFileResource}
+            onHoverEvent={resolvedOnHoverEvent}
+            onSelectEntry={onSelectEntry}
             onSelectLane={onSelectLane}
+            related={related}
+            scopedToolEvents={scopedToolEvents}
+            scopedToolLanes={scopedToolLanes}
+            selectedEntry={selectedEntry}
+            session={session}
+            sessionAgentId={sessionAgentId}
+            showToolScope={showToolScope}
+            threadRows={threadRows}
+            toolRows={toolRows}
+            toolScope={toolScope}
+            onToolScopeChange={setToolScope}
+            workspaceId={workspaceId}
           />
-        </TabsContent>
-        <TabsContent value="trajectory" className="mt-0 min-h-0 min-w-0 overflow-hidden">
-          <SessionTrajectory
-            sessionId={session.id}
-            threadId={activeLane || undefined}
-            laneLabel={showToolScope ? activeToolLane?.label : undefined}
-          />
-        </TabsContent>
+        ) : null}
       </Tabs>
     </aside>
   );
-}
+});
 
 type SessionInspectorEntities = {
   agent: AgentApiResponse | null;
@@ -772,16 +901,152 @@ function InspectorEventsPanel({
     visibleRows.find((row) => selectedEntry && sessionEventEntryMatchesSelectedId(selectedEntry, row.id))?.id ??
     visibleRows[0]?.id;
   const rowIndexById = useMemo(() => new Map(visibleRows.map((row, index) => [row.id, index])), [visibleRows]);
+  const itemIndexByRowId = useMemo(() => {
+    const map = new Map<string, number>();
+    visibleItems.forEach((item, index) => {
+      if (item.type === 'turn') {
+        item.rows.forEach((row) => map.set(row.id, index));
+      } else {
+        map.set(item.row.id, index);
+      }
+    });
+    return map;
+  }, [visibleItems]);
   const formatters = useFormatters();
   const { msg } = useI18n();
-  const eventRowsRef = useRef<HTMLDivElement>(null);
+  const eventRowsRef = useRef<HTMLDivElement | null>(null);
+  const [scrollViewport, setScrollViewport] = useState<HTMLElement | null>(null);
+  const attachEventRowsRef = useCallback((node: HTMLDivElement | null) => {
+    eventRowsRef.current = node;
+    setScrollViewport(node?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null);
+  }, []);
+  const virtualized = visibleRows.length > VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD && scrollViewport !== null;
+  const virtualizer = useVirtualizer({
+    count: virtualized ? visibleItems.length : 0,
+    enabled: virtualized,
+    useFlushSync: false,
+    getScrollElement: () => scrollViewport,
+    estimateSize: (index) => {
+      const item = visibleItems[index];
+      if (!item) return INSPECTOR_EVENT_ROW_HEIGHT;
+      return item.type === 'turn' ? item.rows.length * INSPECTOR_EVENT_ROW_HEIGHT + 20 : INSPECTOR_EVENT_ROW_HEIGHT;
+    },
+    getItemKey: (index) => {
+      const item = visibleItems[index];
+      if (!item) return index;
+      return item.type === 'turn' ? item.id : item.row.id;
+    },
+    overscan: INSPECTOR_VIRTUAL_OVERSCAN,
+    initialRect: { width: 440, height: 480 },
+    observeElementRect: (instance, callback) => observeVirtualScrollRect(instance, callback, 440, 480),
+    measureElement: measureVirtualItemHeight,
+    scrollToFn: (offset, options, instance) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const targetTop = Math.max(0, offset + (options.adjustments ?? 0));
+      if (typeof element.scrollTo === 'function') {
+        element.scrollTo({ top: targetTop, behavior: options.behavior ?? 'auto' });
+      }
+      if (Math.abs(element.scrollTop - targetTop) > 1 && options.behavior !== 'smooth') {
+        element.scrollTop = targetTop;
+      }
+    },
+  });
   useEffect(() => {
     if (!selectedEntry) return;
+    if (virtualized) {
+      const matchingRow = visibleRows.find((row) => sessionEventEntryMatchesSelectedId(selectedEntry, row.id));
+      const itemIndex = matchingRow ? itemIndexByRowId.get(matchingRow.id) : undefined;
+      if (itemIndex !== undefined) {
+        scrollVirtualizerToIndex(virtualizer, itemIndex, 'auto');
+      }
+      return;
+    }
     const selectedRow = Array.from(eventRowsRef.current?.querySelectorAll<HTMLElement>('[data-event-id]') ?? []).find(
       (row) => row.dataset.eventId && sessionEventEntryMatchesSelectedId(selectedEntry, row.dataset.eventId),
     );
     selectedRow?.scrollIntoView?.({ block: 'nearest' });
-  }, [selectedEntry, visibleRows]);
+  }, [itemIndexByRowId, selectedEntry, virtualized, virtualizer, visibleRows]);
+  const renderRow = (row: (typeof visibleRows)[number]) => {
+    const index = rowIndexById.get(row.id) ?? 0;
+    const selected = selectedEntry ? sessionEventEntryMatchesSelectedId(selectedEntry, row.id) : false;
+    const backed = backingEventIds.has(row.id);
+    const hovered = hoveredEventId === row.id;
+    return (
+      <button
+        key={row.id}
+        type="button"
+        role="option"
+        aria-selected={selected}
+        tabIndex={row.id === tabStopId ? 0 : -1}
+        data-event-id={row.id}
+        data-backed={backed || undefined}
+        data-hovered={hovered || undefined}
+        className={cn(
+          'session-inspector-event-row flex h-6 w-full min-w-0 items-center gap-1.5 rounded-sm px-1 text-left outline-none transition-colors duration-150 ease-out motion-reduce:transition-none hover:bg-accent/50 focus-visible:ring-[0.5px] focus-visible:ring-foreground focus-visible:ring-inset',
+          selected && 'bg-accent text-accent-foreground',
+          !selected && hovered && 'bg-accent/50',
+          backed && 'font-semibold text-foreground',
+          !selected && !backed && 'text-foreground',
+        )}
+        onClick={() => onSelectEntry(row.id)}
+        onMouseEnter={() => onHoverEvent(row.id)}
+        onMouseLeave={() => onHoverEvent(null)}
+        onKeyDown={(event) => {
+          const targetIndex = inspectorEventKeyboardTargetIndex(event.key, index, visibleRows.length);
+          if (targetIndex === null) return;
+          event.preventDefault();
+          const target = visibleRows[targetIndex];
+          onSelectEntry(target.id);
+          if (virtualized) {
+            const targetItemIndex = itemIndexByRowId.get(target.id);
+            if (targetItemIndex !== undefined) {
+              scrollVirtualizerToIndex(virtualizer, targetItemIndex, 'auto');
+            }
+            window.requestAnimationFrame(() => {
+              const targetRow = Array.from(
+                eventRowsRef.current?.querySelectorAll<HTMLElement>('[data-event-id]') ?? [],
+              ).find((element) => element.dataset.eventId === target.id);
+              targetRow?.focus();
+            });
+            return;
+          }
+          const targetRow = Array.from(
+            eventRowsRef.current?.querySelectorAll<HTMLElement>('[data-event-id]') ?? [],
+          ).find((element) => element.dataset.eventId === target.id);
+          targetRow?.focus();
+          targetRow?.scrollIntoView?.({ block: 'nearest' });
+        }}
+      >
+        <span className="min-w-48 flex-none truncate" title={row.type}>
+          <span className={inspectorEventFamilyTone(inspectorEventFamily(row.type))}>
+            {inspectorEventFamily(row.type)}
+          </span>
+          <span>{inspectorEventSuffix(row.type)}</span>
+        </span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground" title={row.preview}>
+          {row.preview}
+        </span>
+        <span className="w-16 flex-none text-right tabular-nums text-muted-foreground">
+          {row.processedAtMs
+            ? formatters.time(row.processedAtMs, { hour12: false, second: '2-digit' })
+            : msg('managedAgents.sessions.state.queued', 'Queued')}
+        </span>
+      </button>
+    );
+  };
+  const renderItem = (item: (typeof visibleItems)[number]) =>
+    item.type === 'turn' ? (
+      <div
+        key={item.id}
+        data-inspector-turn-group={item.id}
+        className="-mx-1 my-1.5 rounded-md border-[0.5px] border-foreground/20 p-[3.5px]"
+      >
+        {item.rows.map(renderRow)}
+      </div>
+    ) : (
+      renderRow(item.row)
+    );
   const eventList = (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       <div className="flex flex-none items-center gap-1.5 px-3 py-2">
@@ -799,7 +1064,7 @@ function InspectorEventsPanel({
           className="[&_[data-slot=scroll-area-content]]:!w-full [&_[data-slot=scroll-area-content]]:!max-w-full [&_[data-slot=scroll-area-content]]:!min-w-0"
         >
           <div
-            ref={eventRowsRef}
+            ref={attachEventRowsRef}
             className="w-full max-w-full overflow-hidden px-3 pb-1 font-mono text-[12px] leading-[17px]"
           >
             {visibleRows.length ? (
@@ -815,74 +1080,35 @@ function InspectorEventsPanel({
               </div>
             ) : null}
             <div role="listbox" aria-label={msg('managedAgents.sessions.detail.eventsTab', 'Events')} className="pt-1">
-              {visibleItems.map((item) => {
-                const renderRow = (row: (typeof visibleRows)[number]) => {
-                  const index = rowIndexById.get(row.id) ?? 0;
-                  const selected = selectedEntry ? sessionEventEntryMatchesSelectedId(selectedEntry, row.id) : false;
-                  const backed = backingEventIds.has(row.id);
-                  const hovered = hoveredEventId === row.id;
-                  return (
-                    <button
-                      key={row.id}
-                      type="button"
-                      role="option"
-                      aria-selected={selected}
-                      tabIndex={row.id === tabStopId ? 0 : -1}
-                      data-event-id={row.id}
-                      data-backed={backed || undefined}
-                      data-hovered={hovered || undefined}
-                      className={cn(
-                        'session-inspector-event-row flex h-6 w-full min-w-0 items-center gap-1.5 rounded-sm px-1 text-left outline-none transition-colors duration-150 ease-out motion-reduce:transition-none hover:bg-accent/50 focus-visible:ring-[0.5px] focus-visible:ring-foreground focus-visible:ring-inset',
-                        selected && 'bg-accent text-accent-foreground',
-                        !selected && hovered && 'bg-accent/50',
-                        backed && 'font-semibold text-foreground',
-                        !selected && !backed && 'text-foreground',
-                      )}
-                      onClick={() => onSelectEntry(row.id)}
-                      onMouseEnter={() => onHoverEvent(row.id)}
-                      onMouseLeave={() => onHoverEvent(null)}
-                      onKeyDown={(event) => {
-                        const targetIndex = inspectorEventKeyboardTargetIndex(event.key, index, visibleRows.length);
-                        if (targetIndex === null) return;
-                        event.preventDefault();
-                        const target = visibleRows[targetIndex];
-                        onSelectEntry(target.id);
-                        const targetRow = Array.from(
-                          eventRowsRef.current?.querySelectorAll<HTMLElement>('[data-event-id]') ?? [],
-                        ).find((element) => element.dataset.eventId === target.id);
-                        targetRow?.focus();
-                        targetRow?.scrollIntoView?.({ block: 'nearest' });
-                      }}
-                    >
-                      <span className="min-w-48 flex-none truncate" title={row.type}>
-                        <span className={inspectorEventFamilyTone(inspectorEventFamily(row.type))}>
-                          {inspectorEventFamily(row.type)}
-                        </span>
-                        <span>{inspectorEventSuffix(row.type)}</span>
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-muted-foreground" title={row.preview}>
-                        {row.preview}
-                      </span>
-                      <span className="w-16 flex-none text-right tabular-nums text-muted-foreground">
-                        {row.processedAtMs
-                          ? formatters.time(row.processedAtMs, { hour12: false, second: '2-digit' })
-                          : msg('managedAgents.sessions.state.queued', 'Queued')}
-                      </span>
-                    </button>
-                  );
-                };
-                return item.type === 'turn' ? (
-                  <div
-                    key={item.id}
-                    data-inspector-turn-group={item.id}
-                    className="-mx-1 my-1.5 rounded-md border-[0.5px] border-foreground/20 p-[3.5px]"
-                  >
-                    {item.rows.map(renderRow)}
-                  </div>
-                ) : (
-                  renderRow(item.row)
-                );
-              })}
+              {virtualized ? (
+                <div
+                  data-testid="session-inspector-events-virtual-list"
+                  style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
+                >
+                  {virtualizer.getVirtualItems().map((virtualItem) => {
+                    const item = visibleItems[virtualItem.index];
+                    if (!item) return null;
+                    return (
+                      <div
+                        key={virtualItem.key}
+                        data-index={virtualItem.index}
+                        ref={virtualizer.measureElement}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          transform: `translateY(${virtualItem.start}px)`,
+                        }}
+                      >
+                        {renderItem(item)}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                visibleItems.map(renderItem)
+              )}
               {!visibleRows.length ? (
                 <p className="px-3 py-9 text-center font-sans text-xs text-muted-foreground">
                   {rows.length
@@ -2049,21 +2275,27 @@ function ContextUsageChart({
   );
 }
 
-function useSessionInspectorEntities(session: SessionApiResponse, workspaceId: string, refreshKey: number) {
+function useSessionInspectorEntities(
+  session: SessionApiResponse,
+  workspaceId: string,
+  refreshKey: number,
+  enabled = true,
+) {
   const [related, setRelated] = useState<SessionInspectorEntities>({ agent: null, environment: null, vaults: [] });
+  const reference = objectRecord(session.agent);
+  const agentId = typeof reference.id === 'string' ? reference.id : '';
+  const agentVersion = typeof reference.version === 'number' ? reference.version : null;
+  const environmentId = session.environment_id ?? '';
+  const vaultIdsKey = Array.isArray(session.vault_ids)
+    ? session.vault_ids.filter((value): value is string => typeof value === 'string' && value.length > 0).join('\0')
+    : '';
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
-    const reference = objectRecord(session.agent);
-    const agentId = typeof reference.id === 'string' ? reference.id : '';
-    const version = typeof reference.version === 'number' ? reference.version : null;
-    const vaultIds = Array.isArray(session.vault_ids)
-      ? session.vault_ids.filter((value): value is string => typeof value === 'string' && value.length > 0)
-      : [];
+    const vaultIds = vaultIdsKey ? vaultIdsKey.split('\0') : [];
     void Promise.allSettled([
-      agentId ? retrieveAgent(agentId, workspaceId, version) : Promise.resolve(null),
-      session.environment_id
-        ? retrieveManagedEntity('environments', session.environment_id, workspaceId)
-        : Promise.resolve(null),
+      agentId ? retrieveAgent(agentId, workspaceId, agentVersion) : Promise.resolve(null),
+      environmentId ? retrieveManagedEntity('environments', environmentId, workspaceId) : Promise.resolve(null),
       Promise.allSettled(vaultIds.map((vaultId) => retrieveManagedEntity('credential-vaults', vaultId, workspaceId))),
     ]).then((results) => {
       if (!active) return;
@@ -2079,7 +2311,7 @@ function useSessionInspectorEntities(session: SessionApiResponse, workspaceId: s
     return () => {
       active = false;
     };
-  }, [refreshKey, session.agent, session.environment_id, session.vault_ids, workspaceId]);
+  }, [agentId, agentVersion, enabled, environmentId, refreshKey, vaultIdsKey, workspaceId]);
   return related;
 }
 

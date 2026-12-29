@@ -41,21 +41,47 @@ export function apply(ctx: Context, config: Config): void {
     name: "AskUserQuestion",
     description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. Wait for their answer before continuing.",
     parameters,
-    output: { schema: output, render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }] },
+    output: { schema: output, render: (_args, value) => renderQuestionAnswers(value) },
     execute: async (args, exec) => {
-      if (!args.questions.length || args.questions.some(question => !question.id || !question.question)) throw new Error("Questions require non-empty ids and text");
-      if (new Set(args.questions.map(question => question.id)).size !== args.questions.length) throw new Error("Question ids must be unique");
+      validateQuestionArgs(args.questions);
       const decision = await approveToolCall(config.bridge, {
         callId: exec.callId, toolName: "AskUserQuestion", input: args, available: true,
       }, exec.signal);
       exec.signal.throwIfAborted();
       if (!decision.allowed) throw new Error(decision.reason || "User question was denied");
       if (!decision.externalResult) throw new Error("Missing user question result");
-      const text = toolText(decision.externalResult);
-      if (decision.externalResult.isError) throw new Error(text || "User question was cancelled");
-      return questionAnswers(args.questions, JSON.parse(text));
+      return resolveQuestionExternalResult(args.questions, decision.externalResult);
     },
   }));
+}
+
+export function validateQuestionArgs(questions: InferArgs<typeof parameters>["questions"]): void {
+  if (!questions.length || questions.some(question => !question || typeof question !== "object" || typeof question.id !== "string" || !question.id || typeof question.question !== "string" || !question.question))
+    throw new Error("Questions require non-empty ids and text");
+  if (new Set(questions.map(question => question.id)).size !== questions.length)
+    throw new Error("Question ids must be unique");
+}
+
+export function parseAskUserQuestionArgs(raw: unknown): InferArgs<typeof parameters>["questions"] {
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray((parsed as { questions?: unknown }).questions))
+    throw new Error("Invalid AskUserQuestion arguments");
+  const questions = (parsed as InferArgs<typeof parameters>).questions;
+  validateQuestionArgs(questions);
+  return questions;
+}
+
+export function resolveQuestionExternalResult(
+  questions: InferArgs<typeof parameters>["questions"],
+  externalResult: { content: { type: "text"; text: string }[]; isError: boolean },
+): InferValue<typeof output> {
+  const text = toolText(externalResult);
+  if (externalResult.isError) throw new Error(text || "User question was cancelled");
+  return questionAnswers(questions, JSON.parse(text));
+}
+
+export function renderQuestionAnswers(value: InferValue<typeof output>): [{ type: "text"; text: string }] {
+  return [{ type: "text", text: JSON.stringify(value) }];
 }
 
 export function questionAnswers(questions: InferArgs<typeof parameters>["questions"], value: unknown): InferValue<typeof output> {

@@ -62,6 +62,7 @@ func (h *Handler) registerCodeSessionRoutes(router chi.Router) {
 				h.imageAttachments.RegisterRoutes(workerRouter)
 			}
 			workerRouter.Get("/", h.handleGetCodeSessionWorker)
+			workerRouter.Get("/question-result", h.handleGetCodeSessionWorkerQuestionResult)
 			workerRouter.Get("/subagent-threads/{thread_id}", h.handleGetCodeSessionSubagentThread)
 			workerRouter.Put("/", h.handlePutCodeSessionWorker)
 			workerRouter.HandleFunc("/internal-events", h.handleCodeSessionWorkerInternalEvents)

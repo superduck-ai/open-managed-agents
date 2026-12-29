@@ -147,7 +147,7 @@ func renderFinalReplyWithLimit(r contracts.Reply, maxTextRunes int) string {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": cmp.Or(r.Title, r.Status, "已完成")})
 	}
 	summary := finalReplySummary(r)
-	title := cmp.Or(r.Title, r.Status, "已完成")
+	title := cmp.Or(r.Status, "已完成")
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{

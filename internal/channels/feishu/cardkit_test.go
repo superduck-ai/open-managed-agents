@@ -231,6 +231,7 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 	id, err := adapter.SendFinalReply(t.Context(), &contracts.Message{ChatType: "p2p", ChatID: "oc_1"}, contracts.Reply{
 		Ended:       true,
 		Status:      "已完成",
+		Title:       "已完成 · 2s",
 		DeliveryKey: "final-abc123",
 		Blocks:      []contracts.ReplyBlock{{Text: "结论：问题已经完全修复。"}},
 	})
@@ -238,7 +239,7 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 		t.Fatalf("发送最终回复失败: id=%q err=%v", id, err)
 	}
 	content, _ := sentBody["content"].(string)
-	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || !strings.Contains(content, `"template":"blue"`) {
+	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || !strings.Contains(content, `"template":"blue"`) || strings.Contains(content, "已完成 · 2s") {
 		t.Fatalf("最终回复卡片格式不符合预期: uuid=%v content=%s", sentBody["uuid"], content)
 	}
 }

@@ -90,15 +90,15 @@ func TestSessionSetUsageAndUpdatedAtSortingPostgreSQL(t *testing.T) {
 	if err := sqlDB.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&valid); err != nil || valid {
 		t.Fatalf("failed concurrent build must leave an invalid index: valid=%t err=%v", valid, err)
 	}
-	if _, err := provider.ApplyVersion(ctx, 190, true); err != nil {
-		t.Fatalf("apply migration 190 after failed concurrent build: %v", err)
+	if _, err := provider.ApplyVersion(ctx, 191, true); err != nil {
+		t.Fatalf("apply migration 191 after failed concurrent build: %v", err)
 	}
 	var definition string
 	if err := sqlDB.QueryRowContext(ctx, `SELECT pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&definition, &valid); err != nil {
-		t.Fatalf("inspect migration 190 index: %v", err)
+		t.Fatalf("inspect migration 191 index: %v", err)
 	}
 	if !valid || !strings.Contains(definition, "(workspace_uuid, updated_at DESC, uuid DESC)") || !strings.Contains(definition, "WHERE (deleted_at IS NULL)") {
-		t.Fatalf("unexpected migration 190 index: valid=%t def=%q", valid, definition)
+		t.Fatalf("unexpected migration 191 index: valid=%t def=%q", valid, definition)
 	}
 
 	if err := database.SetSessionUsage(ctx, wsUUID, "sesn_a", json.RawMessage(`{"output_tokens":5,"input_tokens":10}`)); err != nil {

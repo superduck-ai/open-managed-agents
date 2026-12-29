@@ -109,7 +109,6 @@ type EnvOAuthAuthorizationRequiredError struct {
 	VaultID           string
 	CredentialID      string
 	CredentialVersion int64
-	Reason            string
 	Cause             error
 }
 

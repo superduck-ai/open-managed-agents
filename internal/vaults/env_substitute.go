@@ -234,7 +234,6 @@ func (s *EgressSubstitutor) planEnvOAuthSubstitutions(
 					VaultID:           item.row.VaultExternalID,
 					CredentialID:      item.row.ExternalID,
 					CredentialVersion: item.row.SecretVersion,
-					Reason:            "reauthorization_required",
 					Cause:             err,
 				}
 			}

@@ -28,15 +28,24 @@ func (s *durableReplyStream) Update(ctx context.Context, reply contracts.Reply) 
 	if reply.Ended {
 		s.finalAccepted = true
 	}
-	s.persistCardState(ctx)
+	s.worker.persistCardState(ctx, s.task, s.stream)
 	return nil
 }
 
-func (s *durableReplyStream) persistCardState(ctx context.Context) {
-	if s.task == nil || s.task.delivery == nil {
+func loadArtifactDelivery(raw string) (channelArtifactDelivery, error) {
+	var artifacts channelArtifactDelivery
+	if raw == "" {
+		return artifacts, nil
+	}
+	err := json.Unmarshal([]byte(raw), &artifacts)
+	return artifacts, err
+}
+
+func (w *channelWorker) persistCardState(ctx context.Context, task *channelReplyTask, stream channelReplyStream) {
+	if task == nil || task.delivery == nil {
 		return
 	}
-	stateful, ok := s.stream.(contracts.StatefulReplyStream)
+	stateful, ok := stream.(contracts.StatefulReplyStream)
 	if !ok {
 		return
 	}
@@ -44,26 +53,24 @@ func (s *durableReplyStream) persistCardState(ctx context.Context) {
 	if state.CardID == "" {
 		return
 	}
-	var artifacts channelArtifactDelivery
-	if s.task.delivery.ArtifactDelivery != "" && json.Unmarshal([]byte(s.task.delivery.ArtifactDelivery), &artifacts) != nil {
+	artifacts, err := loadArtifactDelivery(task.delivery.ArtifactDelivery)
+	if err != nil {
 		return
 	}
-	if artifacts.CardState != nil && artifacts.CardState.CardID == state.CardID && artifacts.CardState.Sequence == state.Sequence {
+	if artifacts.CardState != nil && *artifacts.CardState == state {
 		return
 	}
 	artifacts.CardState = &state
-	_ = s.worker.saveArtifactDelivery(ctx, s.task, &artifacts)
+	_ = w.saveArtifactDelivery(ctx, task, &artifacts)
 }
 func (s *durableReplyStream) Close(ctx context.Context) error {
 	if err := s.stream.Close(ctx); err != nil {
 		return err
 	}
 	if s.task.terminal {
-		var artifacts channelArtifactDelivery
-		if s.task.delivery.ArtifactDelivery != "" {
-			if err := json.Unmarshal([]byte(s.task.delivery.ArtifactDelivery), &artifacts); err != nil {
-				return err
-			}
+		artifacts, err := loadArtifactDelivery(s.task.delivery.ArtifactDelivery)
+		if err != nil {
+			return err
 		}
 		if s.task.normalEnd && !s.finalAccepted {
 			return nil
@@ -155,15 +162,7 @@ func (w *channelWorker) openReply(ctx context.Context, task *channelReplyTask, m
 			return nil, err
 		}
 		task.delivery.ReplyMessageID = stream.Receipt()
-		if stateful, ok := stream.(contracts.StatefulReplyStream); ok {
-			if state := stateful.StreamState(); state.CardID != "" {
-				var artifacts channelArtifactDelivery
-				if task.delivery.ArtifactDelivery == "" || json.Unmarshal([]byte(task.delivery.ArtifactDelivery), &artifacts) == nil {
-					artifacts.CardState = &state
-					_ = w.saveArtifactDelivery(ctx, task, &artifacts)
-				}
-			}
-		}
+		w.persistCardState(ctx, task, stream)
 	}
 	if err := w.completeInput(ctx, msg); err != nil {
 		return nil, err
@@ -173,9 +172,8 @@ func (w *channelWorker) openReply(ctx context.Context, task *channelReplyTask, m
 }
 
 func (w *channelWorker) resumeStream(row db.ChannelReplyDelivery) channelReplyStream {
-	if resumer, ok := w.adapter.(contracts.StatefulReplyResumer); ok && row.ArtifactDelivery != "" {
-		var artifacts channelArtifactDelivery
-		if json.Unmarshal([]byte(row.ArtifactDelivery), &artifacts) == nil && artifacts.CardState != nil && artifacts.CardState.CardID != "" {
+	if resumer, ok := w.adapter.(contracts.StatefulReplyResumer); ok {
+		if artifacts, err := loadArtifactDelivery(row.ArtifactDelivery); err == nil && artifacts.CardState != nil && artifacts.CardState.CardID != "" {
 			return resumer.ResumeReplyWithState(row.ReplyMessageID, *artifacts.CardState)
 		}
 	}
@@ -256,11 +254,10 @@ func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 }
 
 func (w *channelWorker) resumeArtifactsOnly(task *channelReplyTask, msg *channelMessage, apiKey string) bool {
-	if task.delivery == nil || task.delivery.ArtifactDelivery == "" {
+	if task.delivery == nil {
 		return false
 	}
-	var artifacts channelArtifactDelivery
-	if json.Unmarshal([]byte(task.delivery.ArtifactDelivery), &artifacts) != nil || !artifacts.CardCompleted {
+	if artifacts, err := loadArtifactDelivery(task.delivery.ArtifactDelivery); err != nil || !artifacts.CardCompleted {
 		return false
 	}
 	claimed, ok, err := w.supervisor.store.ClaimChannelReplyDelivery(task.ctx, w.deliveryScope(), task.inputEventID, w.deliveryOwner)

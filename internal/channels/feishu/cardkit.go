@@ -11,14 +11,11 @@ import (
 )
 
 const (
-	cardKitStreamingTTL   = 8*time.Minute + 30*time.Second
-	cardKitSequenceJump   = 100
-	cardKitErrClosed      = 300309
-	cardKitErrSequence    = 300317
-	cardKitErrNotFound    = 200740
-	cardKitErrPermission1 = 99991672
-	cardKitErrPermission2 = 99991663
-	cardKitErrPermission3 = 99991679
+	cardKitStreamingTTL = 8*time.Minute + 30*time.Second
+	cardKitSequenceJump = 100
+	cardKitErrClosed    = 300309
+	cardKitErrSequence  = 300317
+	cardKitErrNotFound  = 200740
 )
 
 func (w *Adapter) createCardEntity(ctx context.Context, cardJSON string) (string, bool, error) {
@@ -36,7 +33,8 @@ func (w *Adapter) createCardEntity(ctx context.Context, cardJSON string) (string
 		return "", false, err
 	}
 	if !resp.Success() {
-		if isCardKitFallbackError(resp.Code) {
+		switch resp.Code {
+		case 99991672, 99991663, 99991679:
 			return "", true, nil
 		}
 		return "", false, fmt.Errorf("飞书创建卡片实体失败: %d %s", resp.Code, resp.Msg)
@@ -55,29 +53,11 @@ func cardRefContent(cardID string) string {
 	return string(encoded)
 }
 
-func isCardKitFallbackError(code int) bool {
-	switch code {
-	case cardKitErrPermission1, cardKitErrPermission2, cardKitErrPermission3:
-		return true
-	default:
-		return false
-	}
-}
-
 func (s *ReplyStream) StreamState() contracts.ReplyStreamState {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	return contracts.ReplyStreamState{CardID: s.cardID, Sequence: s.sequence}
 }
 
-func (s *ReplyStream) nextSequence() int {
-	s.sequence++
-	return s.sequence
-}
-
 func (s *ReplyStream) updateCardKit(ctx context.Context, reply contracts.Reply) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if customContent, custom := RenderWithMeta(reply); custom {
 		if customContent != s.rejectedCard {
 			s.streaming = false
@@ -85,7 +65,6 @@ func (s *ReplyStream) updateCardKit(ctx context.Context, reply contracts.Reply) 
 			if err == nil {
 				s.rejectedCard = ""
 				s.lastLayoutKey = ""
-				s.lastStreamElementID = ""
 				s.lastStreamText = ""
 				return nil
 			}
@@ -103,14 +82,13 @@ func (s *ReplyStream) updateCardKit(ctx context.Context, reply contracts.Reply) 
 		wantStreaming = false
 		s.streaming = false
 	}
-	rendered := buildCard(reply, wantStreaming)
+	rendered := buildCard(reply, wantStreaming, "")
 	if wantStreaming && rendered.layoutKey == s.lastLayoutKey && rendered.streamElementID != "" && rendered.streamText != "" {
 		if rendered.streamText == s.lastStreamText {
 			return nil
 		}
 		closed, err := s.streamElementContent(ctx, rendered.streamElementID, rendered.streamText)
 		if err == nil && !closed {
-			s.lastStreamElementID = rendered.streamElementID
 			s.lastStreamText = rendered.streamText
 			return nil
 		}
@@ -118,29 +96,28 @@ func (s *ReplyStream) updateCardKit(ctx context.Context, reply contracts.Reply) 
 			return err
 		}
 		s.streaming = false
-		rendered = buildCard(reply, false)
+		rendered = buildCard(reply, false, "")
 	}
 	if reply.Ended || reply.Interrupted {
 		s.streaming = false
 	}
-	if err := s.updateCardEntity(ctx, rendered.json); err != nil {
+	if err, _ := s.updateCardEntityWithCode(ctx, rendered.json); err != nil {
 		return err
 	}
 	s.lastLayoutKey = rendered.layoutKey
-	s.lastStreamElementID = rendered.streamElementID
 	s.lastStreamText = rendered.streamText
 	return nil
 }
 
 func (s *ReplyStream) streamElementContent(ctx context.Context, elementID, content string) (bool, error) {
 	for attempt := range 2 {
-		seq := s.nextSequence()
+		s.sequence++
 		req := larkcardkit.NewContentCardElementReqBuilder().
 			CardId(s.cardID).
 			ElementId(elementID).
 			Body(larkcardkit.NewContentCardElementReqBodyBuilder().
 				Content(content).
-				Sequence(seq).
+				Sequence(s.sequence).
 				Build()).
 			Build()
 		resp, err := s.Client.Cardkit.V1.CardElement.Content(ctx, req)
@@ -162,14 +139,9 @@ func (s *ReplyStream) streamElementContent(ctx context.Context, elementID, conte
 	return false, nil
 }
 
-func (s *ReplyStream) updateCardEntity(ctx context.Context, cardJSON string) error {
-	err, _ := s.updateCardEntityWithCode(ctx, cardJSON)
-	return err
-}
-
 func (s *ReplyStream) updateCardEntityWithCode(ctx context.Context, cardJSON string) (error, int) {
 	for attempt := range 2 {
-		seq := s.nextSequence()
+		s.sequence++
 		req := larkcardkit.NewUpdateCardReqBuilder().
 			CardId(s.cardID).
 			Body(larkcardkit.NewUpdateCardReqBodyBuilder().
@@ -177,7 +149,7 @@ func (s *ReplyStream) updateCardEntityWithCode(ctx context.Context, cardJSON str
 					Type("card_json").
 					Data(cardJSON).
 					Build()).
-				Sequence(seq).
+				Sequence(s.sequence).
 				Build()).
 			Build()
 		resp, err := s.Client.Cardkit.V1.Card.Update(ctx, req)

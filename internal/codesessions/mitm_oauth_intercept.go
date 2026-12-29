@@ -1,6 +1,7 @@
 package codesessions
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,28 +11,6 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
-)
-
-type mitmPendingAction int
-
-const (
-	mitmPendingNone mitmPendingAction = iota
-	mitmPendingResolved
-	mitmPendingQueued
-	mitmPendingRejected
-)
-
-type mitmPendingOutcome struct {
-	action  mitmPendingAction
-	message string
-}
-
-type mitmQueueStatus int
-
-const (
-	mitmQueueFailed mitmQueueStatus = iota
-	mitmQueuePending
-	mitmQueueAuthorized
 )
 
 func (h *Handler) handleMITMReauthRequired(
@@ -58,9 +37,22 @@ func (h *Handler) handleMITMReauthRequired(
 	if err != nil || !access.allows(reauthErr.ProviderKey) {
 		return "", false
 	}
-	providerName := h.mitmOAuthProviderName(ctx, reauthErr.ProviderKey)
-	status, msg := h.queueMITMOAuthTurn(ctx, code, reauthErr.ProviderKey, providerName, reauthErr.SecretName, targetHost, "reauthorization_required", reauthErr.CredentialID, reauthErr.CredentialVersion)
-	return msg, status == mitmQueuePending
+	providerName := ""
+	if h.envOAuthProviders != nil && reauthErr.ProviderKey != "" {
+		if provider, err := h.envOAuthProviders.ResolveEnvOAuthProvider(ctx, reauthErr.ProviderKey); err == nil {
+			providerName = provider.Name
+		}
+	}
+	msg, _ := h.queueMITMOAuthTurn(ctx, code, OAuthRequest{
+		Provider:                reauthErr.ProviderKey,
+		ProviderName:            providerName,
+		SecretName:              reauthErr.SecretName,
+		TargetHost:              targetHost,
+		Reason:                  "reauthorization_required",
+		FailedCredentialID:      reauthErr.CredentialID,
+		FailedCredentialVersion: reauthErr.CredentialVersion,
+	})
+	return msg, msg != ""
 }
 
 func (h *Handler) handleMITMPendingOAuth(
@@ -69,24 +61,24 @@ func (h *Handler) handleMITMPendingOAuth(
 	target string,
 	targetHost string,
 	request *http.Request,
-) mitmPendingOutcome {
+) (string, bool) {
 	if !vaults.RequestContainsPendingEnvOAuthPlaceholder(request) {
-		return mitmPendingOutcome{action: mitmPendingNone}
+		return "", false
 	}
 	if h.db == nil || h.envOAuthProviders == nil || h.mitmEgress == nil {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	code, found, err := h.db.GetScopedCodeSession(ctx, identity.organizationUUID, identity.workspaceUUID, identity.codeSessionExternalID)
 	if err != nil || !found || code.SessionExternalID == "" {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	session, found, err := h.db.GetSessionCore(ctx, code.WorkspaceUUID, code.SessionExternalID)
 	if err != nil || !found {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	candidates, err := h.mitmPendingCandidates(ctx, code)
 	if err != nil || len(candidates) == 0 {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	_, port, err := net.SplitHostPort(target)
 	if err != nil || port == "" {
@@ -94,32 +86,23 @@ func (h *Handler) handleMITMPendingOAuth(
 	}
 	matches := vaults.MatchPendingEnvOAuthCandidates(request, session.UUID, targetHost, port, candidates)
 	if len(matches) == 0 {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	return h.resolveOrQueuePendingMatches(ctx, code, targetHost, port, request, matches)
 }
 
-func (h *Handler) mitmPendingCandidates(ctx context.Context, code db.CodeSession) ([]vaults.PendingEnvOAuthCandidate, error) {
+func (h *Handler) mitmPendingCandidates(ctx context.Context, code db.CodeSession) ([]vaults.EnvOAuthProviderSnapshot, error) {
 	access, err := h.service.envOAuthAccess(ctx, code)
 	if err != nil || !access.Restricted || len(access.Providers) == 0 {
 		return nil, err
 	}
-	candidates := make([]vaults.PendingEnvOAuthCandidate, 0, len(access.Providers))
+	candidates := make([]vaults.EnvOAuthProviderSnapshot, 0, len(access.Providers))
 	for _, key := range access.Providers {
 		provider, err := h.envOAuthProviders.ResolveEnvOAuthProvider(ctx, key)
-		if err != nil {
+		if err != nil || !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
 			continue
 		}
-		if !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
-			continue
-		}
-		candidates = append(candidates, vaults.PendingEnvOAuthCandidate{
-			ProviderKey:    provider.ProviderKey,
-			ProviderName:   provider.Name,
-			SecretName:     provider.DefaultSecretName,
-			NetworkingType: provider.NetworkingType,
-			AllowedHosts:   provider.DefaultAllowedHosts,
-		})
+		candidates = append(candidates, provider)
 	}
 	return candidates, nil
 }
@@ -131,31 +114,28 @@ func (h *Handler) resolveOrQueuePendingMatches(
 	targetPort string,
 	request *http.Request,
 	matches []vaults.MatchedPendingEnvOAuth,
-) mitmPendingOutcome {
+) (string, bool) {
 	scope, err := h.db.GetCodeSessionCredentialScope(ctx, code.ExternalID, code.OrganizationUUID, code.WorkspaceUUID)
 	if err != nil {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
 	credentials, err := h.db.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, scope.VaultIDs)
 	if err != nil {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
-	replacements := make([]vaults.HeaderPlaceholderReplacement, 0, len(matches))
+	pairs := make([]string, 0, len(matches)*2)
 	for _, match := range matches {
-		token, outcome := h.resolveSinglePendingMatch(ctx, code, scope, credentials, targetHost, targetPort, match.Candidate)
-		if outcome.action != mitmPendingResolved {
-			return outcome
+		token, queuedMsg, rejected := h.resolveSinglePendingMatch(ctx, code, scope, credentials, targetHost, targetPort, match.Provider)
+		if queuedMsg != "" || rejected {
+			return queuedMsg, rejected
 		}
-		replacements = append(replacements, vaults.HeaderPlaceholderReplacement{
-			Placeholder: match.Placeholder,
-			SecretValue: token,
-		})
+		pairs = append(pairs, match.Placeholder, token)
 	}
-	vaults.ReplaceRequestHeaderPlaceholders(request, replacements)
+	vaults.ReplaceRequestHeaderPlaceholders(request, pairs)
 	if vaults.RequestContainsPendingEnvOAuthPlaceholder(request) {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", true
 	}
-	return mitmPendingOutcome{action: mitmPendingResolved}
+	return "", false
 }
 
 func (h *Handler) resolveSinglePendingMatch(
@@ -165,45 +145,37 @@ func (h *Handler) resolveSinglePendingMatch(
 	credentials []db.VaultCredential,
 	targetHost string,
 	targetPort string,
-	candidate vaults.PendingEnvOAuthCandidate,
-) (string, mitmPendingOutcome) {
-	credential, blocked := findBoundEnvOAuthCredential(scope, credentials, candidate.ProviderKey, candidate.SecretName)
+	provider vaults.EnvOAuthProviderSnapshot,
+) (string, string, bool) {
+	credential, blocked := findBoundEnvOAuthCredential(scope, credentials, provider.ProviderKey, provider.DefaultSecretName)
 	if blocked {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
 	if credential != nil {
-		return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, candidate, true)
+		return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, provider, true)
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, mitmOAuthTargetHost(targetHost, targetPort), "missing", "", 0)
-	if status == mitmQueuePending {
-		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
+	queuedMsg, authorized := h.queueMITMOAuthTurn(ctx, code, OAuthRequest{
+		Provider:     provider.ProviderKey,
+		ProviderName: provider.Name,
+		SecretName:   provider.DefaultSecretName,
+		TargetHost:   mitmOAuthTargetHost(targetHost, targetPort),
+		Reason:       "missing",
+	})
+	if queuedMsg != "" {
+		return "", queuedMsg, false
 	}
-	if status == mitmQueueAuthorized {
-		return h.retryAuthorizedPendingMatch(ctx, code, scope, targetHost, targetPort, candidate)
-	}
-	return "", mitmPendingOutcome{action: mitmPendingRejected}
-}
-
-func (h *Handler) retryAuthorizedPendingMatch(
-	ctx context.Context,
-	code db.CodeSession,
-	scope db.CredentialScope,
-	targetHost string,
-	targetPort string,
-	candidate vaults.PendingEnvOAuthCandidate,
-) (string, mitmPendingOutcome) {
-	if h.db == nil {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+	if !authorized || h.db == nil {
+		return "", "", true
 	}
 	refreshed, err := h.db.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, scope.VaultIDs)
 	if err != nil {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
-	credential, blocked := findBoundEnvOAuthCredential(scope, refreshed, candidate.ProviderKey, candidate.SecretName)
+	credential, blocked = findBoundEnvOAuthCredential(scope, refreshed, provider.ProviderKey, provider.DefaultSecretName)
 	if blocked || credential == nil {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
-	return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, candidate, false)
+	return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, provider, false)
 }
 
 func (h *Handler) resolveBoundPendingCredential(
@@ -213,32 +185,40 @@ func (h *Handler) resolveBoundPendingCredential(
 	credential *db.VaultCredential,
 	targetHost string,
 	targetPort string,
-	candidate vaults.PendingEnvOAuthCandidate,
+	provider vaults.EnvOAuthProviderSnapshot,
 	allowQueue bool,
-) (string, mitmPendingOutcome) {
+) (string, string, bool) {
 	covers, err := vaults.EnvOAuthCredentialCoversHost(*credential, targetHost, targetPort)
 	if err != nil || !covers {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
 	token, err := h.mitmEgress.ResolveEnvOAuthToken(ctx, credential)
 	if err == nil {
 		covers, err = vaults.EnvOAuthCredentialCoversHost(*credential, targetHost, targetPort)
 		if err != nil || !covers {
-			return "", mitmPendingOutcome{action: mitmPendingRejected}
+			return "", "", true
 		}
-		return token, mitmPendingOutcome{action: mitmPendingResolved}
+		return token, "", false
 	}
 	if !allowQueue || !errors.Is(err, vaults.ErrEnvOAuthReauthorizationRequired) {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
 	if scope.PinBindings && credential.VaultExternalID != scope.OAuthVaultID {
-		return "", mitmPendingOutcome{action: mitmPendingRejected}
+		return "", "", true
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, mitmOAuthTargetHost(targetHost, targetPort), "reauthorization_required", credential.ExternalID, credential.SecretVersion)
-	if status == mitmQueuePending {
-		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
+	queuedMsg, _ := h.queueMITMOAuthTurn(ctx, code, OAuthRequest{
+		Provider:                provider.ProviderKey,
+		ProviderName:            provider.Name,
+		SecretName:              provider.DefaultSecretName,
+		TargetHost:              mitmOAuthTargetHost(targetHost, targetPort),
+		Reason:                  "reauthorization_required",
+		FailedCredentialID:      credential.ExternalID,
+		FailedCredentialVersion: credential.SecretVersion,
+	})
+	if queuedMsg != "" {
+		return "", queuedMsg, false
 	}
-	return "", mitmPendingOutcome{action: mitmPendingRejected}
+	return "", "", true
 }
 
 func mitmOAuthTargetHost(targetHost, targetPort string) string {
@@ -274,72 +254,32 @@ func findBoundEnvOAuthCredential(scope db.CredentialScope, credentials []db.Vaul
 	return nil, false
 }
 
-func (h *Handler) queueMITMOAuthTurn(
-	ctx context.Context,
-	code db.CodeSession,
-	providerKey string,
-	providerName string,
-	secretName string,
-	targetHost string,
-	reason string,
-	failedCredentialID string,
-	failedCredentialVersion int64,
-) (mitmQueueStatus, string) {
+func (h *Handler) queueMITMOAuthTurn(ctx context.Context, code db.CodeSession, input OAuthRequest) (string, bool) {
 	if h.oauthCredentials == nil || h.prepareEnvOAuth == nil || !h.service.allowsToolOAuth(ctx, code) {
-		return mitmQueueFailed, ""
+		return "", false
 	}
-	input := OAuthRequest{
-		Kind:                    "env_oauth",
-		Provider:                providerKey,
-		ProviderName:            providerName,
-		SecretName:              secretName,
-		TargetHost:              targetHost,
-		ParentCallID:            "mitm-egress",
-		Reason:                  reason,
-		NextTurn:                true,
-		FailedCredentialID:      failedCredentialID,
-		FailedCredentialVersion: failedCredentialVersion,
-	}
+	input.Kind = "env_oauth"
+	input.ParentCallID = "mitm-egress"
+	input.NextTurn = true
 	raw, err := h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
 	if err != nil {
 		h.logger.WarnContext(ctx, "upstream proxy MITM OAuth turn queue failed",
 			"code_session_id", code.ExternalID,
-			"provider", providerKey,
-			"host", targetHost,
+			"provider", input.Provider,
+			"host", input.TargetHost,
 			"error", err,
 		)
-		return mitmQueueFailed, ""
+		return "", false
 	}
 	var payload struct {
 		AuthorizationPending bool `json:"authorization_pending"`
 		Authorized           bool `json:"authorized"`
 	}
 	if json.Unmarshal(raw, &payload) != nil {
-		return mitmQueueFailed, ""
+		return "", false
 	}
 	if payload.AuthorizationPending {
-		return mitmQueuePending, mitmOAuthPendingMessage(providerName)
+		return fmt.Sprintf("%s授权已请求，本次请求已被拦截，未发送至目标服务。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。", cmp.Or(input.ProviderName, "OAuth ")), false
 	}
-	if payload.Authorized {
-		return mitmQueueAuthorized, ""
-	}
-	return mitmQueueFailed, ""
-}
-
-func (h *Handler) mitmOAuthProviderName(ctx context.Context, providerKey string) string {
-	if h.envOAuthProviders == nil || providerKey == "" {
-		return ""
-	}
-	provider, err := h.envOAuthProviders.ResolveEnvOAuthProvider(ctx, providerKey)
-	if err != nil {
-		return ""
-	}
-	return provider.Name
-}
-
-func mitmOAuthPendingMessage(providerName string) string {
-	if providerName == "" {
-		return "OAuth 授权已请求，本次请求已被拦截，未发送至目标服务。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。"
-	}
-	return fmt.Sprintf("%s授权已请求，本次请求已被拦截，未发送至目标服务。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。", providerName)
+	return "", payload.Authorized
 }

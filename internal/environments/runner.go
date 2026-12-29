@@ -78,7 +78,7 @@ type RunnerDependencies struct {
 	UpstreamProxyCACertificatePEM []byte
 }
 
-type PendingEnvOAuthResolver func(context.Context, db.Session) ([]vaults.PendingEnvOAuthCandidate, error)
+type PendingEnvOAuthResolver func(context.Context, db.Session) ([]vaults.EnvOAuthProviderSnapshot, error)
 
 type Runner struct {
 	db                 *db.DB
@@ -90,22 +90,12 @@ type Runner struct {
 	managerArtifacts   *managerArtifactSource
 	logger             *slog.Logger
 	upstreamProxyCAPEM []byte
-	pendingEnvOAuthMu  sync.RWMutex
 	pendingEnvOAuth    PendingEnvOAuthResolver
 }
 
 func (r *Runner) WithPendingEnvOAuth(resolver PendingEnvOAuthResolver) *Runner {
-	r.pendingEnvOAuthMu.Lock()
 	r.pendingEnvOAuth = resolver
-	r.pendingEnvOAuthMu.Unlock()
 	return r
-}
-
-func (r *Runner) pendingEnvOAuthResolver() PendingEnvOAuthResolver {
-	r.pendingEnvOAuthMu.RLock()
-	resolver := r.pendingEnvOAuth
-	r.pendingEnvOAuthMu.RUnlock()
-	return resolver
 }
 
 type managedAgentLaunchPreparation struct {
@@ -825,33 +815,30 @@ func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session d
 	if err != nil {
 		return nil, err
 	}
-	if r.cfg.CodeSession.UpstreamProxyMITMEnabled {
-		if resolver := r.pendingEnvOAuthResolver(); resolver != nil {
-			candidates, err := resolver(ctx, session)
-			if err != nil {
-				r.logger.WarnContext(ctx, "resolve pending env oauth placeholders failed",
-					"session_id", session.ExternalID,
-					"error", err,
-				)
-			} else {
-				configuredVars, cfgErr := environmentVariablesFromConfig(envConfig)
-				if cfgErr == nil {
-					candidates = filterPendingEnvOAuthByConfiguredEnv(candidates, configuredVars)
-				}
-				placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
+	if r.cfg.CodeSession.UpstreamProxyMITMEnabled && r.pendingEnvOAuth != nil {
+		candidates, err := r.pendingEnvOAuth(ctx, session)
+		if err != nil {
+			r.logger.WarnContext(ctx, "resolve pending env oauth placeholders failed",
+				"session_id", session.ExternalID,
+				"error", err,
+			)
+		} else {
+			if configuredVars, cfgErr := environmentVariablesFromConfig(envConfig); cfgErr == nil {
+				candidates = filterPendingEnvOAuthByConfiguredEnv(candidates, configuredVars)
 			}
+			placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
 		}
 	}
 	return placeholders, nil
 }
 
-func filterPendingEnvOAuthByConfiguredEnv(candidates []vaults.PendingEnvOAuthCandidate, configured map[string]string) []vaults.PendingEnvOAuthCandidate {
+func filterPendingEnvOAuthByConfiguredEnv(candidates []vaults.EnvOAuthProviderSnapshot, configured map[string]string) []vaults.EnvOAuthProviderSnapshot {
 	if len(candidates) == 0 || len(configured) == 0 {
 		return candidates
 	}
-	filtered := make([]vaults.PendingEnvOAuthCandidate, 0, len(candidates))
+	filtered := make([]vaults.EnvOAuthProviderSnapshot, 0, len(candidates))
 	for _, candidate := range candidates {
-		if value, exists := configured[candidate.SecretName]; exists && value != "" {
+		if value, exists := configured[candidate.DefaultSecretName]; exists && value != "" {
 			continue
 		}
 		filtered = append(filtered, candidate)

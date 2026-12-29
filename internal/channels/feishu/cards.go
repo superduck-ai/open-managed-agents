@@ -3,8 +3,6 @@ package feishu
 import (
 	"bytes"
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -16,7 +14,7 @@ import (
 
 const (
 	feishuCompactToolLimit = 20
-	feishuTruncatedNotice  = "\n\n…（内容过长已截断，完整内容请在 OMA 会话中查看）"
+	feishuTruncatedNotice  = "…（内容过长已截断，完整内容请在 OMA 会话中查看）"
 )
 
 type renderedCard struct {
@@ -103,7 +101,7 @@ func renderNativeCard(r contracts.Reply, card *cardDocument, index int, abnormal
 }
 
 func RenderFallback(r contracts.Reply) string {
-	return buildCard(r, false).json
+	return buildCard(r, false, "").json
 }
 
 func RenderFinalReply(r contracts.Reply) string {
@@ -116,7 +114,7 @@ func RenderFinalReply(r contracts.Reply) string {
 	final.Thinking = false
 	final.StopValue = nil
 	final.Interactions = nil
-	return buildCardWithSummary(final, false, finalReplySummary(r)).json
+	return buildCard(final, false, finalReplySummary(r)).json
 }
 
 func finalReplySummary(r contracts.Reply) string {
@@ -132,33 +130,22 @@ func finalReplySummary(r contracts.Reply) string {
 	return cmp.Or(r.Title, r.Status, "已完成")
 }
 
-func buildCard(r contracts.Reply, streaming bool) renderedCard {
-	return buildCardWithSummary(r, streaming, "")
-}
-
-func buildCardWithSummary(r contracts.Reply, streaming bool, summaryOverride string) renderedCard {
-	card := renderCardWithLimits(r, streaming, 0, 0, summaryOverride)
-	if len(card.json) <= maxCardBytes {
-		return card
-	}
-	card = renderCardWithLimits(r, streaming, feishuCompactToolLimit, 0, summaryOverride)
-	if len(card.json) <= maxCardBytes {
-		return card
-	}
-	for _, limit := range []int{6000, 3000, 1500, 600} {
-		card = renderCardWithLimits(r, streaming, 5, limit, summaryOverride)
-		if len(card.json) <= maxCardBytes {
+func buildCard(r contracts.Reply, streaming bool, summaryOverride string) renderedCard {
+	for _, step := range [][2]int{{0, 0}, {feishuCompactToolLimit, 0}, {5, 6000}, {5, 3000}, {5, 1500}, {5, 600}, {1, 200}} {
+		if card := renderCardWithLimits(r, streaming, step[0], step[1], summaryOverride); len(card.json) <= maxCardBytes {
 			return card
 		}
 	}
-	card = renderCardWithLimits(r, streaming, 1, 200, summaryOverride)
-	if len(card.json) <= maxCardBytes {
-		return card
+	compact := stripToolBlocks(r)
+	for _, limit := range []int{6000, 3000, 1500, 600, 200} {
+		if card := renderCardWithLimits(compact, streaming, 0, limit, summaryOverride); len(card.json) <= maxCardBytes {
+			return card
+		}
 	}
-	return renderCompactReplyWithoutTools(r, streaming, summaryOverride)
+	return renderCardWithLimits(compact, streaming, 0, 80, summaryOverride)
 }
 
-func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool, summaryOverride string) renderedCard {
+func stripToolBlocks(r contracts.Reply) contracts.Reply {
 	compact := r
 	toolCount := 0
 	textBlocks := make([]contracts.ReplyBlock, 0, len(r.Blocks)+1)
@@ -176,13 +163,7 @@ func renderCompactReplyWithoutTools(r contracts.Reply, streaming bool, summaryOv
 		textBlocks = append([]contracts.ReplyBlock{{Text: notice}}, textBlocks...)
 	}
 	compact.Blocks = textBlocks
-	for _, limit := range []int{6000, 3000, 1500, 600, 200} {
-		card := renderCardWithLimits(compact, streaming, 0, limit, summaryOverride)
-		if len(card.json) <= maxCardBytes {
-			return card
-		}
-	}
-	return renderCardWithLimits(compact, streaming, 0, 80, summaryOverride)
+	return compact
 }
 
 func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRunes int, summaryOverride string) renderedCard {
@@ -345,8 +326,7 @@ func cardLayoutKey(config map[string]any, title, color string, elements []map[st
 		skeleton[i] = el
 	}
 	encoded, _ := json.Marshal(map[string]any{"config": config, "title": title, "color": color, "elements": skeleton}, json.Deterministic(true))
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return string(encoded)
 }
 
 func trimMarkdownElements(elements []map[string]any, textIndices []int, budget int) []map[string]any {
@@ -385,7 +365,7 @@ func trimMarkdownElements(elements []map[string]any, textIndices []int, budget i
 		out = append(out, el)
 	}
 	if omitted || remaining == 0 {
-		out = append(out, map[string]any{"tag": "markdown", "content": strings.TrimSpace(feishuTruncatedNotice), "text_size": "notation"})
+		out = append(out, map[string]any{"tag": "markdown", "content": feishuTruncatedNotice, "text_size": "notation"})
 	}
 	return out
 }

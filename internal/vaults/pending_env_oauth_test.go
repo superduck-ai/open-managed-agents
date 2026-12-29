@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -14,7 +15,7 @@ func TestPendingEnvOAuthPlaceholderDeterministicAndScoped(t *testing.T) {
 	second := PendingEnvOAuthPlaceholder("sess-1", "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
 	otherSession := PendingEnvOAuthPlaceholder("sess-2", "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
 	otherProvider := PendingEnvOAuthPlaceholder("sess-1", "custom:gitlab", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
-	if !IsPendingEnvOAuthPlaceholder(first) {
+	if !strings.HasPrefix(first, PendingEnvOAuthPlaceholderPrefix) {
 		t.Fatalf("placeholder = %q, want prefix %q", first, PendingEnvOAuthPlaceholderPrefix)
 	}
 	if first != second {
@@ -29,12 +30,12 @@ func TestMergePendingEnvOAuthPlaceholders(t *testing.T) {
 	existing := map[string]string{
 		"EXISTING_TOKEN": "oma_ph_existing",
 	}
-	got := MergePendingEnvOAuthPlaceholders(existing, "sess-1", []PendingEnvOAuthCandidate{
-		{ProviderKey: "builtin:feishu", SecretName: "LARKSUITE_CLI_USER_ACCESS_TOKEN"},
-		{ProviderKey: "custom:existing", SecretName: "EXISTING_TOKEN"},
-		{ProviderKey: "custom:reserved", SecretName: "ANTHROPIC_API_KEY"},
-		{ProviderKey: "custom:dup1", SecretName: "DUP_TOKEN"},
-		{ProviderKey: "custom:dup2", SecretName: "DUP_TOKEN"},
+	got := MergePendingEnvOAuthPlaceholders(existing, "sess-1", []EnvOAuthProviderSnapshot{
+		{ProviderKey: "builtin:feishu", DefaultSecretName: "LARKSUITE_CLI_USER_ACCESS_TOKEN"},
+		{ProviderKey: "custom:existing", DefaultSecretName: "EXISTING_TOKEN"},
+		{ProviderKey: "custom:reserved", DefaultSecretName: "ANTHROPIC_API_KEY"},
+		{ProviderKey: "custom:dup1", DefaultSecretName: "DUP_TOKEN"},
+		{ProviderKey: "custom:dup2", DefaultSecretName: "DUP_TOKEN"},
 	})
 	if got["EXISTING_TOKEN"] != "oma_ph_existing" {
 		t.Fatalf("EXISTING_TOKEN = %q, want preserved", got["EXISTING_TOKEN"])
@@ -54,20 +55,20 @@ func TestMergePendingEnvOAuthPlaceholders(t *testing.T) {
 func TestMatchPendingEnvOAuthCandidatesAndReplaceMultiple(t *testing.T) {
 	firstPlaceholder := PendingEnvOAuthPlaceholder("sess-1", "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
 	secondPlaceholder := PendingEnvOAuthPlaceholder("sess-1", "custom:feishu-extra", "FEISHU_EXTRA_TOKEN")
-	candidates := []PendingEnvOAuthCandidate{
+	candidates := []EnvOAuthProviderSnapshot{
 		{
-			ProviderKey:    "builtin:feishu",
-			ProviderName:   "飞书",
-			SecretName:     "LARKSUITE_CLI_USER_ACCESS_TOKEN",
-			NetworkingType: "limited",
-			AllowedHosts:   []string{"open.feishu.cn"},
+			ProviderKey:         "builtin:feishu",
+			Name:                "飞书",
+			DefaultSecretName:   "LARKSUITE_CLI_USER_ACCESS_TOKEN",
+			NetworkingType:      "limited",
+			DefaultAllowedHosts: []string{"open.feishu.cn"},
 		},
 		{
-			ProviderKey:    "custom:feishu-extra",
-			ProviderName:   "飞书扩展",
-			SecretName:     "FEISHU_EXTRA_TOKEN",
-			NetworkingType: "limited",
-			AllowedHosts:   []string{"open.feishu.cn"},
+			ProviderKey:         "custom:feishu-extra",
+			Name:                "飞书扩展",
+			DefaultSecretName:   "FEISHU_EXTRA_TOKEN",
+			NetworkingType:      "limited",
+			DefaultAllowedHosts: []string{"open.feishu.cn"},
 		},
 	}
 
@@ -81,12 +82,12 @@ func TestMatchPendingEnvOAuthCandidatesAndReplaceMultiple(t *testing.T) {
 		t.Fatalf("unexpected matches for disallowed host: %+v", matches)
 	}
 	matches := MatchPendingEnvOAuthCandidates(req, "sess-1", "open.feishu.cn", "443", candidates)
-	if len(matches) != 2 || matches[0].Candidate.ProviderKey != "builtin:feishu" || matches[1].Candidate.ProviderKey != "custom:feishu-extra" {
+	if len(matches) != 2 || matches[0].Provider.ProviderKey != "builtin:feishu" || matches[1].Provider.ProviderKey != "custom:feishu-extra" {
 		t.Fatalf("MatchPendingEnvOAuthCandidates = %+v", matches)
 	}
-	ReplaceRequestHeaderPlaceholders(req, []HeaderPlaceholderReplacement{
-		{Placeholder: matches[0].Placeholder, SecretValue: "u-real-token"},
-		{Placeholder: matches[1].Placeholder, SecretValue: "u-extra-token"},
+	ReplaceRequestHeaderPlaceholders(req, []string{
+		matches[0].Placeholder, "u-real-token",
+		matches[1].Placeholder, "u-extra-token",
 	})
 	if got := req.Header.Get("Authorization"); got != "Bearer u-real-token" {
 		t.Fatalf("Authorization = %q, want Bearer u-real-token", got)
@@ -119,7 +120,6 @@ func TestEnvOAuthAuthorizationRequiredErrorUnwraps(t *testing.T) {
 		ProviderKey: "builtin:feishu",
 		SecretName:  "LARKSUITE_CLI_USER_ACCESS_TOKEN",
 		VaultID:     "vlt_personal",
-		Reason:      "reauthorization_required",
 		Cause:       ErrEnvOAuthReauthorizationRequired,
 	}
 	if !errors.Is(err, ErrSubstitutionRejected) {

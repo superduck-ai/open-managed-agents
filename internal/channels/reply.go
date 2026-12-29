@@ -172,14 +172,12 @@ func (r *replyRunner) open(ctx context.Context) error {
 	if isDirectTopicScope(r.msg.ChatType, r.task.scopeKey) {
 		r.msg.ThreadReplyTo = opened.Receipt()
 	}
-	if r.task.delivery != nil && r.task.delivery.ArtifactDelivery != "" {
-		var receipts channelArtifactDelivery
-		if err := json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &receipts); err != nil {
+	if r.task.delivery != nil {
+		receipts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery)
+		if err != nil {
 			return err
 		}
 		r.oauthCards = receipts.OAuthCards
-	}
-	if r.task.delivery != nil {
 		r.presentation.IncludeThinking = r.task.delivery.IncludeThinking
 		r.presentation.IncludeToolCalls = r.task.delivery.IncludeToolCalls
 	}
@@ -251,10 +249,6 @@ func (r *replyRunner) consumeEventWithReplay(ctx context.Context, event omaEvent
 		return true, nil
 	}
 	return false, nil
-}
-
-func (r *replyRunner) write(ctx context.Context, event omaEvent) error {
-	return r.writeEvent(ctx, event, false)
 }
 
 func (r *replyRunner) writeEvent(ctx context.Context, event omaEvent, replaying bool) error {
@@ -336,7 +330,9 @@ func (r *replyRunner) update(ctx context.Context) error {
 	}
 	if view.Ended && r.task.normalEnd && hasFinalTextBlock(view) {
 		if notifier, ok := r.worker.adapter.(contracts.FinalReplyNotifier); ok {
-			if err := updateChannelReply(ctx, r.stream, processSummaryView(view)); err != nil {
+			summary := view
+			summary.Blocks = nil
+			if err := updateChannelReply(ctx, r.stream, summary); err != nil {
 				return err
 			}
 			if err := r.deliverFinalReply(ctx, notifier, view); err != nil {
@@ -357,9 +353,8 @@ func (r *replyRunner) update(ctx context.Context) error {
 }
 
 func (r *replyRunner) deliverFinalReply(ctx context.Context, notifier contracts.FinalReplyNotifier, view contracts.Reply) error {
-	if r.task.delivery != nil && r.task.delivery.ArtifactDelivery != "" {
-		var artifacts channelArtifactDelivery
-		if json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &artifacts) == nil && artifacts.FinalMessageID != "" {
+	if r.task.delivery != nil {
+		if artifacts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery); err == nil && artifacts.FinalMessageID != "" {
 			return nil
 		}
 	}
@@ -367,36 +362,22 @@ func (r *replyRunner) deliverFinalReply(ctx context.Context, notifier contracts.
 	finalView.DeliveryKey = finalReplyDeliveryKey(r.task.inputEventID)
 	finalView.StopValue = nil
 	finalView.Interactions = nil
-	messageID, err := sendFinalReplyWithRetry(ctx, notifier, r.msg, finalView)
+	var messageID string
+	err := retryChannelDelivery(ctx, func() error {
+		var sendErr error
+		messageID, sendErr = notifier.SendFinalReply(ctx, r.msg, finalView)
+		return sendErr
+	})
 	if err != nil {
 		return err
 	}
 	if r.task.delivery != nil && messageID != "" {
-		var artifacts channelArtifactDelivery
-		if r.task.delivery.ArtifactDelivery == "" || json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &artifacts) == nil {
+		if artifacts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery); err == nil {
 			artifacts.FinalMessageID = messageID
 			_ = r.worker.saveArtifactDelivery(ctx, r.task, &artifacts)
 		}
 	}
 	return nil
-}
-
-func sendFinalReplyWithRetry(ctx context.Context, notifier contracts.FinalReplyNotifier, msg *channelMessage, view contracts.Reply) (string, error) {
-	for attempt := range channelAskAttempts {
-		id, err := notifier.SendFinalReply(ctx, msg, view)
-		if err == nil {
-			return id, nil
-		}
-		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || attempt == channelAskAttempts-1 {
-			return "", err
-		}
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(channelAskRetryBase * time.Duration(1<<attempt)):
-		}
-	}
-	return "", nil
 }
 
 func hasFinalTextBlock(view contracts.Reply) bool {
@@ -416,12 +397,6 @@ func finalReplyDeliveryKey(inputEventID string) string {
 	return fmt.Sprintf("final-%x", sum[:16])
 }
 
-func processSummaryView(view contracts.Reply) contracts.Reply {
-	summary := view
-	summary.Blocks = nil
-	return summary
-}
-
 func (r *replyRunner) markUpdated() {
 	now := time.Now()
 	r.lastUpdate = now
@@ -437,15 +412,16 @@ func intermediateUpdateBackoff(failures int) time.Duration {
 }
 
 func updateChannelReply(ctx context.Context, stream channelReplyStream, view contracts.Reply) error {
+	return retryChannelDelivery(ctx, func() error { return stream.Update(ctx, view) })
+}
+
+func retryChannelDelivery(ctx context.Context, fn func() error) error {
 	for attempt := range channelAskAttempts {
-		err := stream.Update(ctx, view)
+		err := fn()
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || errors.Is(err, db.ErrInvalidState) {
-			return err
-		}
-		if attempt == channelAskAttempts-1 {
+		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || errors.Is(err, db.ErrInvalidState) || attempt == channelAskAttempts-1 {
 			return err
 		}
 		select {

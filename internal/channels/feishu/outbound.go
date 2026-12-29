@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -15,17 +14,15 @@ import (
 )
 
 type ReplyStream struct {
-	Client              *lark.Client
-	messageID           string
-	rejectedCard        string
-	mu                  sync.Mutex
-	cardID              string
-	sequence            int
-	streaming           bool
-	streamingStartedAt  time.Time
-	lastLayoutKey       string
-	lastStreamElementID string
-	lastStreamText      string
+	Client             *lark.Client
+	messageID          string
+	rejectedCard       string
+	cardID             string
+	sequence           int
+	streaming          bool
+	streamingStartedAt time.Time
+	lastLayoutKey      string
+	lastStreamText     string
 }
 
 func (s *ReplyStream) Update(ctx context.Context, reply contracts.Reply) error {
@@ -91,43 +88,45 @@ func (w *Adapter) SendFinalReply(ctx context.Context, msg *contracts.Message, re
 	if w.Client == nil {
 		return "", errors.New("飞书客户端未初始化")
 	}
-	content := RenderFinalReply(reply)
+	return w.sendInteractiveCard(ctx, msg, RenderFinalReply(reply), reply.DeliveryKey, "最终回复")
+}
+
+func (w *Adapter) sendInteractiveCard(ctx context.Context, msg *contracts.Message, content, deliveryKey, label string) (string, error) {
 	if target := w.threadReplyTarget(msg); target != "" {
-		return w.replyMessage(ctx, target, "interactive", content, reply.DeliveryKey)
+		return w.replyMessage(ctx, target, "interactive", content, deliveryKey)
 	}
 	idType, recipient := "chat_id", msg.ChatID
 	if msg.ChatType == "p2p" && msg.ChatID == "" {
 		idType, recipient = "open_id", msg.UserID
 	}
 	body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(recipient).MsgType("interactive").Content(content)
-	if reply.DeliveryKey != "" {
-		body.Uuid(reply.DeliveryKey)
+	if deliveryKey != "" {
+		body.Uuid(deliveryKey)
 	}
 	sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType(idType).Body(body.Build()).Build())
 	if err != nil {
 		return "", err
 	}
 	if !sent.Success() {
-		return "", fmt.Errorf("飞书发送最终回复失败: %d %s", sent.Code, sent.Msg)
+		return "", fmt.Errorf("飞书发送%s失败: %d %s", label, sent.Code, sent.Msg)
 	}
 	if sent.Data == nil || sent.Data.MessageId == nil {
-		return "", errors.New("飞书最终回复缺少 message_id")
+		return "", fmt.Errorf("飞书%s缺少 message_id", label)
 	}
 	return *sent.Data.MessageId, nil
 }
+
 func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial ...contracts.Reply) (contracts.ReplyStream, error) {
 	initialReply := contracts.Reply{Thinking: w.Config.IncludeThinking}
 	var deliveryKey string
-	useCardKit := len(initial) == 0 && w.Client != nil
 	if len(initial) > 0 {
 		initialReply = initial[0]
 		deliveryKey = initial[0].DeliveryKey
 	}
-	var cardID string
-	var cardContent string
+	var cardID, cardContent string
 	var initialRendered renderedCard
-	if useCardKit {
-		initialRendered = buildCard(initialReply, true)
+	if len(initial) == 0 && w.Client != nil {
+		initialRendered = buildCard(initialReply, true, "")
 		createdID, fallback, err := w.createCardEntity(ctx, initialRendered.json)
 		if err != nil {
 			return nil, err
@@ -141,38 +140,18 @@ func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial
 		cardContent = Render(initialReply)
 	}
 	var messageID string
-	if target := w.threadReplyTarget(msg); target != "" {
-		id, err := w.replyMessage(ctx, target, "interactive", cardContent, deliveryKey)
-		if err != nil {
-			return nil, err
-		}
-		messageID = id
-	} else if deliveryKey != "" || cardID != "" {
-		idType, recipient := "chat_id", msg.ChatID
-		if msg.ChatType == "p2p" && msg.ChatID == "" {
-			idType, recipient = "open_id", msg.UserID
-		}
-		body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(recipient).MsgType("interactive").Content(cardContent)
-		if deliveryKey != "" {
-			body.Uuid(deliveryKey)
-		}
-		sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType(idType).Body(body.Build()).Build())
-		if err != nil {
-			return nil, err
-		}
-		if !sent.Success() {
-			return nil, fmt.Errorf("飞书发送卡片失败: %d %s", sent.Code, sent.Msg)
-		}
-		if sent.Data == nil || sent.Data.MessageId == nil {
-			return nil, errors.New("飞书卡片缺少 message_id")
-		}
-		messageID = *sent.Data.MessageId
+	var err error
+	if w.threadReplyTarget(msg) != "" || deliveryKey != "" || cardID != "" {
+		messageID, err = w.sendInteractiveCard(ctx, msg, cardContent, deliveryKey, "卡片")
 	} else {
-		sent, err := w.Channel.Send(ctx, &channeltypes.SendInput{ChatID: msg.ChatID, Card: cardContent})
-		if err != nil {
-			return nil, err
+		var sent *channeltypes.SendResult
+		sent, err = w.Channel.Send(ctx, &channeltypes.SendInput{ChatID: msg.ChatID, Card: cardContent})
+		if err == nil {
+			messageID = sent.MessageID
 		}
-		messageID = sent.MessageID
+	}
+	if err != nil {
+		return nil, err
 	}
 	stream := &ReplyStream{Client: w.Client, messageID: messageID}
 	if cardID != "" {
@@ -180,7 +159,6 @@ func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial
 		stream.streaming = true
 		stream.streamingStartedAt = time.Now()
 		stream.lastLayoutKey = initialRendered.layoutKey
-		stream.lastStreamElementID = initialRendered.streamElementID
 		stream.lastStreamText = initialRendered.streamText
 	}
 	return stream, nil

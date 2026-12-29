@@ -11,31 +11,14 @@ import (
 
 const PendingEnvOAuthPlaceholderPrefix = "oma_ph_od_"
 
-type PendingEnvOAuthCandidate struct {
-	ProviderKey    string
-	ProviderName   string
-	SecretName     string
-	NetworkingType string
-	AllowedHosts   []string
-}
-
 type MatchedPendingEnvOAuth struct {
-	Candidate   PendingEnvOAuthCandidate
+	Provider    EnvOAuthProviderSnapshot
 	Placeholder string
-}
-
-type HeaderPlaceholderReplacement struct {
-	Placeholder string
-	SecretValue string
 }
 
 func PendingEnvOAuthPlaceholder(sessionUUID, providerKey, secretName string) string {
 	sum := sha256.Sum256([]byte("oma:pending_env_oauth\x00" + sessionUUID + "\x00" + providerKey + "\x00" + secretName))
 	return PendingEnvOAuthPlaceholderPrefix + hex.EncodeToString(sum[:16])
-}
-
-func IsPendingEnvOAuthPlaceholder(value string) bool {
-	return strings.HasPrefix(value, PendingEnvOAuthPlaceholderPrefix)
 }
 
 func RequestContainsPendingEnvOAuthPlaceholder(req *http.Request) bool {
@@ -52,51 +35,48 @@ func RequestContainsPendingEnvOAuthPlaceholder(req *http.Request) bool {
 	return false
 }
 
-func MergePendingEnvOAuthPlaceholders(placeholders map[string]string, sessionUUID string, candidates []PendingEnvOAuthCandidate) map[string]string {
+func MergePendingEnvOAuthPlaceholders(placeholders map[string]string, sessionUUID string, candidates []EnvOAuthProviderSnapshot) map[string]string {
 	if sessionUUID == "" || len(candidates) == 0 {
 		return placeholders
 	}
 	counts := make(map[string]int, len(candidates))
+	valid := make([]EnvOAuthProviderSnapshot, 0, len(candidates))
 	for _, candidate := range candidates {
-		if candidate.ProviderKey == "" || candidate.SecretName == "" || PlatformReservedSecretName(candidate.SecretName) {
+		if candidate.ProviderKey == "" || candidate.DefaultSecretName == "" || PlatformReservedSecretName(candidate.DefaultSecretName) {
 			continue
 		}
-		counts[candidate.SecretName]++
+		counts[candidate.DefaultSecretName]++
+		valid = append(valid, candidate)
 	}
-	for _, candidate := range candidates {
-		if candidate.ProviderKey == "" || candidate.SecretName == "" || PlatformReservedSecretName(candidate.SecretName) {
+	for _, candidate := range valid {
+		if counts[candidate.DefaultSecretName] != 1 {
 			continue
 		}
-		if counts[candidate.SecretName] != 1 {
+		if placeholders == nil {
+			placeholders = make(map[string]string, len(valid))
+		} else if _, exists := placeholders[candidate.DefaultSecretName]; exists {
 			continue
 		}
-		if placeholders != nil {
-			if _, exists := placeholders[candidate.SecretName]; exists {
-				continue
-			}
-		} else {
-			placeholders = make(map[string]string, len(candidates))
-		}
-		placeholders[candidate.SecretName] = PendingEnvOAuthPlaceholder(sessionUUID, candidate.ProviderKey, candidate.SecretName)
+		placeholders[candidate.DefaultSecretName] = PendingEnvOAuthPlaceholder(sessionUUID, candidate.ProviderKey, candidate.DefaultSecretName)
 	}
 	return placeholders
 }
 
-func MatchPendingEnvOAuthCandidates(req *http.Request, sessionUUID, host, port string, candidates []PendingEnvOAuthCandidate) []MatchedPendingEnvOAuth {
+func MatchPendingEnvOAuthCandidates(req *http.Request, sessionUUID, host, port string, candidates []EnvOAuthProviderSnapshot) []MatchedPendingEnvOAuth {
 	if req == nil || sessionUUID == "" || len(candidates) == 0 {
 		return nil
 	}
 	location := credentialInjectionLocation{Header: true, Body: false}
 	var matched []MatchedPendingEnvOAuth
 	for _, candidate := range candidates {
-		if candidate.ProviderKey == "" || candidate.SecretName == "" {
+		if candidate.ProviderKey == "" || candidate.DefaultSecretName == "" {
 			continue
 		}
-		placeholder := PendingEnvOAuthPlaceholder(sessionUUID, candidate.ProviderKey, candidate.SecretName)
+		placeholder := PendingEnvOAuthPlaceholder(sessionUUID, candidate.ProviderKey, candidate.DefaultSecretName)
 		if !requestNeedsPlaceholder(req, nil, placeholder, location) {
 			continue
 		}
-		allowedHosts := candidate.AllowedHosts
+		allowedHosts := candidate.DefaultAllowedHosts
 		networking := credentialAuthNetworking{
 			Type:         candidate.NetworkingType,
 			AllowedHosts: &allowedHosts,
@@ -109,7 +89,7 @@ func MatchPendingEnvOAuthCandidates(req *http.Request, sessionUUID, host, port s
 			continue
 		}
 		matched = append(matched, MatchedPendingEnvOAuth{
-			Candidate:   candidate,
+			Provider:    candidate,
 			Placeholder: placeholder,
 		})
 	}
@@ -124,21 +104,14 @@ func EnvOAuthCredentialCoversHost(credential db.VaultCredential, host, port stri
 	return credentialNetworkingCoversHost(auth.Networking, host, port)
 }
 
-func ReplaceRequestHeaderPlaceholders(req *http.Request, replacements []HeaderPlaceholderReplacement) {
-	if req == nil || len(replacements) == 0 {
+func ReplaceRequestHeaderPlaceholders(req *http.Request, pairs []string) {
+	if req == nil || len(pairs) < 2 {
 		return
 	}
-	substitutions := make([]egressSubstitution, 0, len(replacements))
-	for _, item := range replacements {
-		if item.Placeholder == "" {
-			continue
+	replacer := strings.NewReplacer(pairs...)
+	for key, values := range req.Header {
+		for i, value := range values {
+			req.Header[key][i] = replacer.Replace(value)
 		}
-		substitutions = append(substitutions, egressSubstitution{
-			placeholder: item.Placeholder,
-			secretValue: item.SecretValue,
-			header:      true,
-			body:        false,
-		})
 	}
-	applyEgressSubstitutions(req, nil, substitutions)
 }

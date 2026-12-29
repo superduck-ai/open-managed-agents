@@ -273,7 +273,7 @@ func TestGroupOAuthContinuesWithoutPrivateCard(t *testing.T) {
 	runner.oauthCards = map[string]string{"request": "private"}
 	runner.reply.consumeInteraction(omaEvent{ID: "request", Type: "agent.custom_tool_use", Name: "RequestOAuth", Input: []byte(`{"kind":"mcp_oauth","mcp_server_name":"catalog"}`)})
 	event := omaEvent{Type: "user.custom_tool_result", CustomToolUseID: "request", Content: []byte(`"{\"authorized\":true}"`)}
-	if err := runner.write(t.Context(), event); err != nil || adapter.opens != 1 || adapter.recipient.ChatID != msg.ChatID || adapter.recipient.RootID != msg.RootID {
+	if err := runner.writeEvent(t.Context(), event, false); err != nil || adapter.opens != 1 || adapter.recipient.ChatID != msg.ChatID || adapter.recipient.RootID != msg.RootID {
 		t.Fatalf("私聊卡片不可用时群聊未续答: %+v %v", adapter.recipient, err)
 	}
 	if !adapter.continued || adapter.updates != 1 {

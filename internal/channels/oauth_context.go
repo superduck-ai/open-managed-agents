@@ -82,7 +82,7 @@ func (s *Service) AllowedEnvOAuthProviders(ctx context.Context, code db.CodeSess
 	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
 }
 
-func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Session) ([]vaults.PendingEnvOAuthCandidate, error) {
+func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Session) ([]vaults.EnvOAuthProviderSnapshot, error) {
 	if s.oauthProviders == nil || session.ArchivedAt != nil || session.Status == "terminated" || len(session.Metadata) == 0 {
 		return nil, nil
 	}
@@ -112,22 +112,13 @@ func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Sess
 	if len(mounts.PersonalOAuthProviders) == 0 {
 		return nil, nil
 	}
-	candidates := make([]vaults.PendingEnvOAuthCandidate, 0, len(mounts.PersonalOAuthProviders))
+	candidates := make([]vaults.EnvOAuthProviderSnapshot, 0, len(mounts.PersonalOAuthProviders))
 	for _, item := range mounts.PersonalOAuthProviders {
 		provider, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, item.Provider)
-		if err != nil {
+		if err != nil || !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
 			continue
 		}
-		if !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
-			continue
-		}
-		candidates = append(candidates, vaults.PendingEnvOAuthCandidate{
-			ProviderKey:    provider.ProviderKey,
-			ProviderName:   provider.Name,
-			SecretName:     provider.DefaultSecretName,
-			NetworkingType: provider.NetworkingType,
-			AllowedHosts:   provider.DefaultAllowedHosts,
-		})
+		candidates = append(candidates, provider)
 	}
 	return candidates, nil
 }

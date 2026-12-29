@@ -230,16 +230,14 @@ func (h *Handler) serveUpstreamProxyMITMHTTP(connection net.Conn, transport http
 			}
 			tripper = prepared
 		}
-		pending := h.handleMITMPendingOAuth(request.Context(), identity, target, targetHost, request)
-		if pending.action == mitmPendingQueued {
+		if queuedMsg, rejected := h.handleMITMPendingOAuth(request.Context(), identity, target, targetHost, request); queuedMsg != "" {
 			h.logger.InfoContext(request.Context(), "upstream proxy MITM queued OAuth turn",
 				"code_session_id", identity.codeSessionExternalID,
 				"host", targetHost,
 			)
-			http.Error(w, pending.message, http.StatusUnauthorized)
+			http.Error(w, queuedMsg, http.StatusUnauthorized)
 			return
-		}
-		if pending.action == mitmPendingRejected {
+		} else if rejected {
 			h.logger.WarnContext(request.Context(), "upstream proxy MITM pending OAuth placeholder rejected",
 				"code_session_id", identity.codeSessionExternalID,
 				"host", targetHost,

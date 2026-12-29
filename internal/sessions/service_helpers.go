@@ -538,22 +538,8 @@ func appendOutcomeEvaluation(raw json.RawMessage, outcomeID string, maxIteration
 	return httpapi.MarshalRaw(outcomes)
 }
 
-func (h *Handler) loadSessionsPage(ctx context.Context, params db.ListSessionsPageParams) ([]db.Session, bool, error) {
-	if h.listSessionsPage != nil {
-		return h.listSessionsPage(ctx, params)
-	}
-	return h.db.ListSessionsPage(ctx, params)
-}
-
-func (h *Handler) loadSessionResources(ctx context.Context, workspaceUUID, sessionID string) ([]db.SessionResource, error) {
-	if h.listSessionResources != nil {
-		return h.listSessionResources(ctx, workspaceUUID, sessionID)
-	}
-	return h.db.ListSessionResources(ctx, workspaceUUID, sessionID)
-}
-
 func (h *Handler) responseFromSession(r *http.Request, session db.Session, refreshUsage bool) (sessionResponse, error) {
-	resources, err := h.loadSessionResources(r.Context(), session.WorkspaceUUID, session.ExternalID)
+	resources, err := h.db.ListSessionResources(r.Context(), session.WorkspaceUUID, session.ExternalID)
 	if err != nil {
 		return sessionResponse{}, err
 	}

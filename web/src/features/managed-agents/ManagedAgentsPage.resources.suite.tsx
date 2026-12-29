@@ -3576,6 +3576,121 @@ export function registerManagedAgentsResourceTests() {
     );
   });
 
+  test('prevents an earlier delete refill from overwriting a second delete on the same page', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const baseTime = Date.now() - 60 * 60 * 1000;
+    const sessionA = {
+      id: 'sesn_del_a',
+      agent: { type: 'agent' as const, id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(baseTime + 3 * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'idle' as const,
+      title: 'Delete A',
+      type: 'session' as const,
+      updated_at: new Date(baseTime + 3 * 60_000).toISOString(),
+      vault_ids: [],
+    };
+    const sessionB = {
+      ...sessionA,
+      id: 'sesn_del_b',
+      created_at: new Date(baseTime + 2 * 60_000).toISOString(),
+      title: 'Delete B',
+      updated_at: new Date(baseTime + 2 * 60_000).toISOString(),
+    };
+    const sessionC = {
+      ...sessionA,
+      id: 'sesn_del_c',
+      created_at: new Date(baseTime + 60_000).toISOString(),
+      title: 'Delete C',
+      updated_at: new Date(baseTime + 60_000).toISOString(),
+    };
+    api.resources.sessions = [sessionA, sessionB, sessionC];
+    const baseFetch = globalThis.fetch;
+    let deleteCount = 0;
+    let releaseRefillA: (() => void) | undefined;
+    let releaseRefillB: (() => void) | undefined;
+    const seenConsolePages: Array<{ sortBy: string | null; page: string | null }> = [];
+    globalThis.fetch = (input, init) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      if (url.startsWith('/v1/sessions/') && method === 'DELETE') {
+        deleteCount += 1;
+        return baseFetch(input, init);
+      }
+      if (url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') && method === 'GET') {
+        const params = new URL(url, 'https://oma.duck.ai').searchParams;
+        seenConsolePages.push({ sortBy: params.get('sort_by'), page: params.get('page') });
+        if (deleteCount === 0 && !params.get('page')) {
+          return Promise.resolve(
+            Response.json({
+              data: [sessionA, sessionB, sessionC],
+              next_page: 'cursor_initial',
+            }),
+          );
+        }
+        if (deleteCount === 1 && !releaseRefillA) {
+          return new Promise<Response>((resolve) => {
+            releaseRefillA = () =>
+              resolve(
+                Response.json({
+                  data: [sessionB, sessionC],
+                  next_page: 'cursor_after_a',
+                }),
+              );
+          });
+        }
+        if (deleteCount === 2 && !releaseRefillB) {
+          return new Promise<Response>((resolve) => {
+            releaseRefillB = () =>
+              resolve(
+                Response.json({
+                  data: [sessionC],
+                  next_page: 'cursor_after_b',
+                }),
+              );
+          });
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    renderManagedAgentsPage('sessions');
+    expect(await screen.findByText('Delete A')).toBeTruthy();
+    expect(screen.getByText('Delete B')).toBeTruthy();
+    expect(screen.getByText('Delete C')).toBeTruthy();
+
+    fireEvent.click(within(screen.getByText('Delete A').closest('tr')!).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(releaseRefillA).toBeDefined());
+
+    fireEvent.click(within(screen.getByText('Delete B').closest('tr')!).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(releaseRefillB).toBeDefined());
+
+    await act(async () => {
+      releaseRefillB?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Delete C')).toBeTruthy();
+    expect(screen.queryByText('Delete A')).toBeNull();
+    expect(screen.queryByText('Delete B')).toBeNull();
+
+    await act(async () => {
+      releaseRefillA?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Delete C')).toBeTruthy();
+    expect(screen.queryByText('Delete B')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(seenConsolePages.at(-1)).toEqual({ sortBy: 'updated_at', page: 'cursor_after_b' }));
+  });
+
   test('resets to page 1 when title refresh moves the only page 2 session above the cursor', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();

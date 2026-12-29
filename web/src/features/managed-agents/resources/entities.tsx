@@ -115,6 +115,10 @@ function hasNonInitialPage(cursor: PageCursor, historyLength: number) {
   return cursor !== null || historyLength > 0;
 }
 
+function clearBusyAction(actionKey: string) {
+  return (current: string | null) => (current === actionKey ? null : current);
+}
+
 async function refillAfterDroppedRow({
   section,
   orgUuid,
@@ -887,7 +891,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       return;
     }
     const { action, entity } = confirmState;
-    setBusyAction(`${action}:${entity.id}`);
+    const actionKey = `${action}:${entity.id}`;
+    setBusyAction(actionKey);
     setMutationError(null);
     try {
       try {
@@ -907,7 +912,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
-        const refillGeneration = listRequestGeneration.current;
+        const refillGeneration = ++listRequestGeneration.current;
         try {
           const refilled = await refillAfterDroppedRow({
             section: config.section,
@@ -948,7 +953,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         setEntities((current) => current.filter((item) => item.id !== entity.id));
       }
     } finally {
-      setBusyAction(null);
+      setBusyAction(clearBusyAction(actionKey));
     }
   };
 

@@ -26,33 +26,31 @@ const maxSessionBodySize = 4 << 20
 const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
-	queueOAuthTurn       func(context.Context, db.CodeSession, codesessions.OAuthRequest) error
-	attachments          codesessions.SessionAttachmentStore
-	secretService        *secrets.Service
-	eventPayloads        *eventpayload.Store
-	cfg                  config.Config
-	db                   *db.DB
-	codeSessions         *codesessions.Service
-	webhooks             webhookEnqueuer
-	sandboxReclaims      sandboxReclaimer
-	logger               *slog.Logger
-	errorAdapter         *httpapi.ErrorAdapter
-	router               chi.Router
-	streams              *streamHub
-	eventBus             sessionfanout.EventBus
-	previews             *workerPreviewConverter
-	eventObserver        SessionEventObserver
-	admitExecution       func(context.Context, string, string, string, bool) error
-	resolveIdentity      func(context.Context, auth.Principal, string) (string, error)
-	enqueueTitle         db.SessionTitleEnqueuer
-	ports                *sessionports.Settings
-	modelCapabilities    *modelcaps.Store
-	loadAgent            func(context.Context, string, string, int) (db.Agent, error)
-	lookupModel          func(context.Context, string, string) (llmproviders.CatalogModel, error)
-	listSessionsPage     func(context.Context, db.ListSessionsPageParams) ([]db.Session, bool, error)
-	listSessionResources func(context.Context, string, string) ([]db.SessionResource, error)
-	budgetStore          sessionBudgetStore
-	appendCodeEvents     func(context.Context, db.Session, []db.SessionEvent, *db.CodeSessionClaim) (db.SessionEventChanges, error)
+	queueOAuthTurn    func(context.Context, db.CodeSession, codesessions.OAuthRequest) error
+	attachments       codesessions.SessionAttachmentStore
+	secretService     *secrets.Service
+	eventPayloads     *eventpayload.Store
+	cfg               config.Config
+	db                *db.DB
+	codeSessions      *codesessions.Service
+	webhooks          webhookEnqueuer
+	sandboxReclaims   sandboxReclaimer
+	logger            *slog.Logger
+	errorAdapter      *httpapi.ErrorAdapter
+	router            chi.Router
+	streams           *streamHub
+	eventBus          sessionfanout.EventBus
+	previews          *workerPreviewConverter
+	eventObserver     SessionEventObserver
+	admitExecution    func(context.Context, string, string, string, bool) error
+	resolveIdentity   func(context.Context, auth.Principal, string) (string, error)
+	enqueueTitle      db.SessionTitleEnqueuer
+	ports             *sessionports.Settings
+	modelCapabilities *modelcaps.Store
+	loadAgent         func(context.Context, string, string, int) (db.Agent, error)
+	lookupModel       func(context.Context, string, string) (llmproviders.CatalogModel, error)
+	budgetStore       sessionBudgetStore
+	appendCodeEvents  func(context.Context, db.Session, []db.SessionEvent, *db.CodeSessionClaim) (db.SessionEventChanges, error)
 }
 
 type SessionEventObserver interface {

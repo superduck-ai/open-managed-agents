@@ -1,10 +1,10 @@
-import { Suspense, lazy, useEffect, type ComponentType } from 'react';
+import { lazy, useEffect, type ComponentType } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
 import { preloadRouteForHref } from './route-preload';
 import { AuthProvider } from '../shared/auth/AuthProvider';
-import { I18nProvider, useI18n } from '../shared/i18n';
+import { I18nProvider, useI18n, type Locale } from '../shared/i18n';
 import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
 import { ThemeProvider } from '../shared/theme/ThemeProvider';
 import { OptionalLazyBoundary } from '../shared/ui/optional-lazy-boundary';
@@ -36,7 +36,7 @@ function currentWorkspaceTarget() {
   return startupWorkspaceId({ pathname: location.pathname, search: location.searchStr });
 }
 
-export function App() {
+export function App({ initialLocale }: { initialLocale?: Locale } = {}) {
   useEffect(() => {
     registerSpaNavigator((href, options) => router.navigate({ href, replace: options?.replace }));
     registerSpaPreloader(preloadRouteForHref);
@@ -47,7 +47,7 @@ export function App() {
   }, []);
 
   return (
-    <I18nProvider>
+    <I18nProvider initialLocale={initialLocale}>
       <ThemeProvider>
         <AppToaster />
         <QueryClientProvider client={queryClient}>
@@ -76,14 +76,12 @@ export function AppToaster({
 
   return (
     <OptionalLazyBoundary>
-      <Suspense fallback={null}>
-        <ToasterComponent
-          duration={4000}
-          closeButton
-          containerAriaLabel={msg('common.notifications', 'Notifications')}
-          toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
-        />
-      </Suspense>
+      <ToasterComponent
+        duration={4000}
+        closeButton
+        containerAriaLabel={msg('common.notifications', 'Notifications')}
+        toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
+      />
     </OptionalLazyBoundary>
   );
 }

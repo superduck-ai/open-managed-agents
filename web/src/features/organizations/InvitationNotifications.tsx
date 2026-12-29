@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useRef, useState } from 'react';
+import { lazy, useCallback, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Bell } from 'lucide-react';
 import { useAuth } from '../../shared/auth/context';
@@ -67,18 +67,16 @@ export function InvitationNotifications() {
       </Button>
       {activated && (
         <OptionalLazyBoundary>
-          <Suspense fallback={null}>
-            <LazyInvitationNotificationsInteractive
-              open={open}
-              onOpenChange={handleOpenChange}
-              triggerRef={trigger}
-              invitations={query.data?.data}
-              count={count}
-              isLoading={query.isLoading}
-              isError={query.isError}
-              refetch={refetch}
-            />
-          </Suspense>
+          <LazyInvitationNotificationsInteractive
+            open={open}
+            onOpenChange={handleOpenChange}
+            triggerRef={trigger}
+            invitations={query.data?.data}
+            count={count}
+            isLoading={query.isLoading}
+            isError={query.isError}
+            refetch={refetch}
+          />
         </OptionalLazyBoundary>
       )}
     </>

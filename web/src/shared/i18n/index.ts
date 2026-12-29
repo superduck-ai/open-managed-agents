@@ -5,6 +5,7 @@ export {
   normalizeLocale,
   preloadLocale,
   readLocale,
+  resolveInitialLocale,
   seedLocaleCatalog,
   setLocaleLoaderForTest,
 } from './I18nProvider';

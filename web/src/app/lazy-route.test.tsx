@@ -2,16 +2,19 @@ import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { lazy } from 'react';
 import { resetTestDom } from '../test/setup';
 import { I18nProvider } from '../shared/i18n';
+import { useScopeUnsavedChanges } from '../shared/organizations/unsaved';
+import { useScopeConfirmation } from '../features/organizations/useScopeConfirmation';
+import { OptionalLazyBoundary } from '../shared/ui/optional-lazy-boundary';
 import { AppToaster } from './App';
 import {
   attemptChunkErrorReload,
-  clearChunkErrorReloadAttempt,
+  clearChunkErrorReloadOnDeparture,
   isChunkLoadError,
   lazyRoute,
   RouteChunkErrorBoundary,
 } from './lazy-route';
 
-const { cleanup, render, screen, waitFor } = await import('@testing-library/react');
+const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 
 afterEach(() => {
   cleanup();
@@ -32,7 +35,7 @@ describe('lazy-route chunk recovery', () => {
     expect(isChunkLoadError(null)).toBe(false);
   });
 
-  test('reloads at most once per route and build without time-based loop expiry until cleared', () => {
+  test('tracks a bounded set of builds per URL across alternating deploys A, B, A, B and resets only on URL departure', () => {
     const store = new Map<string, string>();
     const storage = {
       getItem: (key: string) => store.get(key) ?? null,
@@ -46,17 +49,102 @@ describe('lazy-route chunk recovery', () => {
     const reload = mock(() => undefined);
 
     expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-a')).toBe(true);
-    expect(reload).toHaveBeenCalledTimes(1);
-
-    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-a')).toBe(false);
-    expect(reload).toHaveBeenCalledTimes(1);
-
     expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-b')).toBe(true);
+    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-a')).toBe(false);
+    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-b')).toBe(false);
     expect(reload).toHaveBeenCalledTimes(2);
 
-    clearChunkErrorReloadAttempt(storage, 'https://oma.duck.ai/dashboard', 'build-b');
-    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-b')).toBe(true);
+    clearChunkErrorReloadOnDeparture(storage, 'https://oma.duck.ai/dashboard');
+    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-a')).toBe(false);
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    clearChunkErrorReloadOnDeparture(storage, 'https://oma.duck.ai/agents');
+    expect(attemptChunkErrorReload(storage, 'https://oma.duck.ai/dashboard', reload, 'build-a')).toBe(true);
     expect(reload).toHaveBeenCalledTimes(3);
+  });
+
+  test('outer lazy parent mount does not clear reload guard for a failing nested lazy child across 3 mounts', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const originalError = console.error;
+    console.error = () => undefined;
+    const reload = mock(() => undefined);
+    const originalReload = window.location.reload;
+    Object.defineProperty(window.location, 'reload', { value: reload, configurable: true });
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const NestedChild = lazyRoute(
+          async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            throw new TypeError('Failed to fetch dynamically imported module: /assets/DashboardSectionRouter-stale.js');
+          },
+          (module: { Child: () => null }) => module.Child,
+        );
+        const OuterParent = lazyRoute(
+          async () => ({
+            Parent: function ParentView() {
+              return (
+                <div>
+                  <h1>Outer Loaded</h1>
+                  <NestedChild />
+                </div>
+              );
+            },
+          }),
+          (module) => module.Parent,
+        );
+        const view = render(<OuterParent />);
+        await screen.findByText('Outer Loaded');
+        await screen.findByText('A new version of the console is available.');
+        view.unmount();
+      }
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window.location, 'reload', { value: originalReload, configurable: true });
+      console.error = originalError;
+    }
+  });
+
+  test('handles blocked sessionStorage getter gracefully for both successful and failed lazy imports', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const originalError = console.error;
+    console.error = () => undefined;
+    const reload = mock(() => undefined);
+    const originalReload = window.location.reload;
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'sessionStorage');
+    Object.defineProperty(window.location, 'reload', { value: reload, configurable: true });
+    Object.defineProperty(window, 'sessionStorage', {
+      get() {
+        throw new DOMException('Blocked storage', 'SecurityError');
+      },
+      configurable: true,
+    });
+    try {
+      const OkRoute = lazyRoute(
+        async () => ({
+          Page: () => <h1>Loaded Without Storage</h1>,
+        }),
+        (module) => module.Page,
+      );
+      const okView = render(<OkRoute />);
+      await screen.findByText('Loaded Without Storage');
+      okView.unmount();
+
+      const FailingRoute = lazyRoute(
+        async () => {
+          throw new TypeError('Failed to fetch dynamically imported module: /assets/Broken-stale.js');
+        },
+        (module: { Page: () => null }) => module.Page,
+      );
+      render(<FailingRoute />);
+      await screen.findByText('A new version of the console is available.');
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, 'sessionStorage', originalDescriptor);
+      }
+      Object.defineProperty(window.location, 'reload', { value: originalReload, configurable: true });
+      console.error = originalError;
+    }
   });
 
   test('does not trigger reload when user navigates away before a slow lazy chunk rejects', async () => {
@@ -128,6 +216,68 @@ describe('lazy-route chunk recovery', () => {
       await waitFor(() => expect(screen.getByRole('heading', { name: 'Console Still Mounted' })).toBeTruthy());
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(screen.getByRole('heading', { name: 'Console Still Mounted' })).toBeTruthy();
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  test('renders visible dismissible error fallback and keeps switch blocked when scope confirmation dialog chunk rejects', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const originalError = console.error;
+    console.error = () => undefined;
+    const onSwitch = mock(() => undefined);
+    const FailingConfirmDialog = lazy(() =>
+      Promise.reject(new TypeError('Failed to fetch dynamically imported module: /assets/ScopeConfirmationDialog.js')),
+    );
+    function DirtySwitchHarness() {
+      useScopeUnsavedChanges(true);
+      const confirmation = useScopeConfirmation(FailingConfirmDialog);
+      return (
+        <div>
+          <button type="button" onClick={() => confirmation.request(onSwitch)}>
+            Switch workspace
+          </button>
+          {confirmation.dialog}
+        </div>
+      );
+    }
+    try {
+      render(
+        <I18nProvider initialLocale="en">
+          <DirtySwitchHarness />
+        </I18nProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Switch workspace' }));
+      expect(await screen.findByRole('alertdialog')).toBeTruthy();
+      expect(screen.getByText('Could not load confirmation dialog')).toBeTruthy();
+      expect(onSwitch).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+      expect(onSwitch).not.toHaveBeenCalled();
+    } finally {
+      console.error = originalError;
+    }
+  });
+
+  test('logs unexpected non-chunk runtime errors inside OptionalLazyBoundary', () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const originalError = console.error;
+    const logged: unknown[] = [];
+    console.error = (...args: unknown[]) => {
+      logged.push(...args);
+    };
+    const bug = new Error('Unexpected null dereference');
+    function BuggyWidget(): never {
+      throw bug;
+    }
+    try {
+      render(
+        <OptionalLazyBoundary>
+          <BuggyWidget />
+        </OptionalLazyBoundary>,
+      );
+      expect(logged).toContain(bug);
     } finally {
       console.error = originalError;
     }

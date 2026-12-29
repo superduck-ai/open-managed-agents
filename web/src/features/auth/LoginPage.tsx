@@ -1,5 +1,5 @@
 import { BrandLogo } from '@/shared/brand/BrandLogo';
-import { useNavigate } from '@tanstack/react-router';
+import { useLocation, useNavigate } from '@tanstack/react-router';
 import { ArrowLeft, CircleAlert, Loader2, MailCheck } from 'lucide-react';
 import { type FormEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, AlertDescription } from '@/shared/ui/alert';
@@ -35,8 +35,12 @@ const topNavItems = [
 
 export function LoginPage() {
   const { status, refresh } = useAuth();
+  const location = useLocation();
   const navigate = useNavigate();
-  const returnTo = useMemo(() => returnToFromSearch(window.location.search), []);
+  const returnTo = useMemo(
+    () => returnToFromSearch(location.searchStr || window.location.search),
+    [location.searchStr],
+  );
   const { msg } = useI18n();
 
   useEffect(() => {

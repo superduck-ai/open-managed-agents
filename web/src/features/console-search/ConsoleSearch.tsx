@@ -1,4 +1,4 @@
-import { Suspense, lazy, useContext, useEffect, useRef, useState } from 'react';
+import { lazy, useContext, useEffect, useRef, useState } from 'react';
 import { Search } from 'lucide-react';
 import { AuthContext } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
@@ -69,22 +69,20 @@ export function ConsoleSearch({
       </Button>
       {hasOpened && (
         <OptionalLazyBoundary>
-          <Suspense fallback={null}>
-            <LazyConsoleSearchContent
-              open={open}
-              onOpenChange={setDialogOpen}
-              triggerRef={trigger}
-              platform={Boolean(platform)}
-              searchTitle={searchTitle}
-              recent={history.records}
-              onRecent={(records) => setHistory({ scope, records })}
-              currentPath={currentPath}
-              query={query}
-              onQuery={setQuery}
-              onNavigate={onNavigate}
-              onClose={() => setOpen(false)}
-            />
-          </Suspense>
+          <LazyConsoleSearchContent
+            open={open}
+            onOpenChange={setDialogOpen}
+            triggerRef={trigger}
+            platform={Boolean(platform)}
+            searchTitle={searchTitle}
+            recent={history.records}
+            onRecent={(records) => setHistory({ scope, records })}
+            currentPath={currentPath}
+            query={query}
+            onQuery={setQuery}
+            onNavigate={onNavigate}
+            onClose={() => setOpen(false)}
+          />
         </OptionalLazyBoundary>
       )}
     </>

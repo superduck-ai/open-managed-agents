@@ -32,19 +32,35 @@ export function InvitationEntryGate() {
   );
 }
 
+const INTERACTIVE_EDIT_SELECTOR =
+  'button, [role="button"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="checkbox"], [role="radio"], [contenteditable="true"]';
+
+function isInteractiveEditTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest(INTERACTIVE_EDIT_SELECTOR));
+}
+
 function AuthenticatedInvitationEntry({ accountUuid }: { accountUuid: string }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [checked, setChecked] = useState(location.pathname === '/invites');
   const redirecting = useRef(false);
   const initialHref = useRef(location.href);
+  const pendingLoginReturnHref = useRef<string | null>(
+    location.pathname === '/login' ? returnToFromSearch(location.searchStr) : null,
+  );
   const userMovedOrEdited = useRef(false);
 
   useEffect(() => {
     if (checked) return;
-    if (location.href !== initialHref.current) {
-      userMovedOrEdited.current = true;
+    if (location.href === initialHref.current) return;
+    if (pendingLoginReturnHref.current !== null && location.href === pendingLoginReturnHref.current) {
+      initialHref.current = location.href;
+      pendingLoginReturnHref.current = null;
+      return;
     }
+    pendingLoginReturnHref.current = null;
+    userMovedOrEdited.current = true;
   }, [checked, location.href]);
 
   useEffect(() => {
@@ -52,11 +68,18 @@ function AuthenticatedInvitationEntry({ accountUuid }: { accountUuid: string }) 
     const markEdited = () => {
       userMovedOrEdited.current = true;
     };
+    const markInteractiveClick = (event: Event) => {
+      if (isInteractiveEditTarget(event.target)) {
+        userMovedOrEdited.current = true;
+      }
+    };
     document.addEventListener('input', markEdited, true);
     document.addEventListener('change', markEdited, true);
+    document.addEventListener('click', markInteractiveClick, true);
     return () => {
       document.removeEventListener('input', markEdited, true);
       document.removeEventListener('change', markEdited, true);
+      document.removeEventListener('click', markInteractiveClick, true);
     };
   }, [checked]);
 
@@ -77,7 +100,10 @@ function AuthenticatedInvitationEntry({ accountUuid }: { accountUuid: string }) 
       setChecked(true);
       return;
     }
-    if (userMovedOrEdited.current || location.href !== initialHref.current || hasScopeUnsavedChanges()) {
+    const matchesInitialOrLoginReturn =
+      location.href === initialHref.current ||
+      (pendingLoginReturnHref.current !== null && location.href === pendingLoginReturnHref.current);
+    if (userMovedOrEdited.current || !matchesInitialOrLoginReturn || hasScopeUnsavedChanges()) {
       setChecked(true);
       return;
     }

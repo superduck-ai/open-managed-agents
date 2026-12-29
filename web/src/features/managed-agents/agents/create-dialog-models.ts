@@ -1,4 +1,4 @@
-import { consoleApi } from '../../../shared/api/client';
+import { anthropicV1Api } from '../../../shared/api/client';
 import { type AgentModelOption } from './create-dialog-model';
 import { parseModelEffort } from './model-effort-parse';
 
@@ -7,8 +7,7 @@ type ModelsResponse = {
 };
 
 export async function listCreateAgentModels(workspaceId: string): Promise<AgentModelOption[]> {
-  const response = await consoleApi<ModelsResponse>('/v1/models?limit=1000', {
-    headers: { 'anthropic-version': '2023-06-01' },
+  const response = await anthropicV1Api<ModelsResponse>('/v1/models?limit=1000', {
     context: workspaceId ? { workspaceId } : undefined,
   });
   return (response.data ?? []).flatMap((model): AgentModelOption[] => {

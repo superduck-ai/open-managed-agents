@@ -9,30 +9,18 @@ import {
   type ReactNode,
 } from 'react';
 import { Button } from '../shared/ui/button';
+import { isChunkLoadError } from '../shared/ui/optional-lazy-boundary';
 import { Skeleton } from '../shared/ui/skeleton';
 
+export { isChunkLoadError };
+
 const CHUNK_RELOAD_STORAGE_KEY = 'oma.chunkReloadAttempt';
+const MAX_TRACKED_BUILDS = 6;
 
-const CHUNK_ERROR_PATTERNS = [
-  /Failed to fetch dynamically imported module/i,
-  /Importing a module script failed/i,
-  /error loading dynamically imported module/i,
-  /Loading chunk [\w-]+ failed/i,
-  /ChunkLoadError/i,
-  /Unable to preload CSS/i,
-];
-
-export function isChunkLoadError(error: unknown): boolean {
-  if (!error) return false;
-  const name = typeof error === 'object' && 'name' in error ? String(error.name ?? '') : '';
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === 'object' && 'message' in error
-        ? String(error.message ?? '')
-        : String(error);
-  return CHUNK_ERROR_PATTERNS.some((pattern) => pattern.test(name) || pattern.test(message));
-}
+type ChunkReloadState = {
+  href: string;
+  builds: string[];
+};
 
 export function currentBuildIdentifier(): string {
   if (typeof document === 'undefined') return 'ssr';
@@ -40,29 +28,58 @@ export function currentBuildIdentifier(): string {
   return entryScript?.getAttribute('src') || 'dev';
 }
 
-function chunkReloadMarkerKey(locationHref: string, buildId: string): string {
-  return `${buildId}|${locationHref}`;
+function safeSessionStorage(): Storage | undefined {
+  if (typeof window === 'undefined') return undefined;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function currentLocationHref(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.location.href;
+  } catch {
+    return '';
+  }
+}
+
+function readChunkReloadState(storage: Pick<Storage, 'getItem'>): ChunkReloadState | null {
+  try {
+    const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { href?: unknown; builds?: unknown };
+    if (typeof parsed.href !== 'string' || !Array.isArray(parsed.builds)) return null;
+    const builds = parsed.builds.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+    return { href: parsed.href, builds };
+  } catch {
+    return null;
+  }
 }
 
 export function attemptChunkErrorReload(
-  storage: Pick<Storage, 'getItem' | 'setItem'> | undefined = typeof window !== 'undefined'
-    ? window.sessionStorage
-    : undefined,
-  locationHref: string = typeof window !== 'undefined' ? window.location.href : '',
+  storage?: Pick<Storage, 'getItem' | 'setItem'>,
+  locationHref?: string,
   reload: () => void = () => window.location.reload(),
   buildId: string = currentBuildIdentifier(),
 ): boolean {
-  if (!storage || !locationHref) return false;
-  const markerKey = chunkReloadMarkerKey(locationHref, buildId);
+  const targetStorage = storage ?? safeSessionStorage();
+  const targetHref = locationHref ?? currentLocationHref();
+  if (!targetStorage || !targetHref) return false;
   try {
-    const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { key?: string };
-      if (parsed.key === markerKey) {
+    const previous = readChunkReloadState(targetStorage);
+    let nextBuilds: string[];
+    if (previous && previous.href === targetHref) {
+      if (previous.builds.includes(buildId) || previous.builds.length >= MAX_TRACKED_BUILDS) {
         return false;
       }
+      nextBuilds = [...previous.builds, buildId];
+    } else {
+      nextBuilds = [buildId];
     }
-    storage.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ key: markerKey }));
+    targetStorage.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ href: targetHref, builds: nextBuilds }));
   } catch {
     return false;
   }
@@ -70,21 +87,17 @@ export function attemptChunkErrorReload(
   return true;
 }
 
-export function clearChunkErrorReloadAttempt(
-  storage: Pick<Storage, 'getItem' | 'removeItem'> | undefined = typeof window !== 'undefined'
-    ? window.sessionStorage
-    : undefined,
-  locationHref: string = typeof window !== 'undefined' ? window.location.href : '',
-  buildId: string = currentBuildIdentifier(),
+export function clearChunkErrorReloadOnDeparture(
+  storage?: Pick<Storage, 'getItem' | 'removeItem'>,
+  locationHref?: string,
 ) {
-  if (!storage || !locationHref) return;
-  const markerKey = chunkReloadMarkerKey(locationHref, buildId);
+  const targetStorage = storage ?? safeSessionStorage();
+  const targetHref = locationHref ?? currentLocationHref();
+  if (!targetStorage || !targetHref) return;
   try {
-    const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as { key?: string };
-    if (parsed.key === markerKey) {
-      storage.removeItem(CHUNK_RELOAD_STORAGE_KEY);
+    const previous = readChunkReloadState(targetStorage);
+    if (previous && previous.href !== targetHref) {
+      targetStorage.removeItem(CHUNK_RELOAD_STORAGE_KEY);
     }
   } catch {
     return;
@@ -171,9 +184,9 @@ export class RouteChunkErrorBoundary extends Component<BoundaryProps, BoundarySt
   }
 }
 
-function RouteChunkLoadedMarker() {
+function RouteDepartureMarker() {
   useEffect(() => {
-    clearChunkErrorReloadAttempt();
+    clearChunkErrorReloadOnDeparture();
   }, []);
   return null;
 }
@@ -191,7 +204,7 @@ export function lazyRoute<TProps extends object, TModule>(
     return (
       <RouteChunkErrorBoundary>
         <Suspense fallback={<RouteSuspenseFallback />}>
-          <RouteChunkLoadedMarker />
+          <RouteDepartureMarker />
           <LazyComponent {...props} />
         </Suspense>
       </RouteChunkErrorBoundary>

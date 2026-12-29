@@ -10,6 +10,7 @@ export function useCreateAgentDraft(initialDraft: CreateAgentInput) {
   const [rawText, setRawText] = useState(() => createAgentConfigText(normalizeCreateAgentDraft(initialDraft), 'YAML'));
   const [rawError, setRawError] = useState<string | null>(null);
   const [replacementRevision, setReplacementRevision] = useState(0);
+  const [dirty, setDirty] = useState(false);
 
   const draftError = useMemo(() => {
     const result = createAgentDraftSchema.safeParse(draft);
@@ -22,12 +23,14 @@ export function useCreateAgentDraft(initialDraft: CreateAgentInput) {
   }, [draft]);
 
   const setDraft = useCallback((next: CreateAgentInput | ((current: CreateAgentInput) => CreateAgentInput)) => {
+    setDirty(true);
     setDraftState((current) => (typeof next === 'function' ? next(current) : next));
   }, []);
 
   const replaceDraft = useCallback(
     (next: CreateAgentInput) => {
       const normalized = normalizeCreateAgentDraft(next);
+      setDirty(true);
       setDraftState(normalized);
       setRawText(createAgentConfigText(normalized, format));
       setRawError(null);
@@ -58,6 +61,7 @@ export function useCreateAgentDraft(initialDraft: CreateAgentInput) {
 
   const updateRawText = useCallback(
     (text: string) => {
+      setDirty(true);
       setRawText(text);
       const parsed = parseCreateAgentConfigText(text, format);
       if (!parsed.ok) {
@@ -101,5 +105,6 @@ export function useCreateAgentDraft(initialDraft: CreateAgentInput) {
     validateRawText,
     draftError,
     replacementRevision,
+    dirty,
   };
 }

@@ -100,8 +100,8 @@ test('创建工作区前确认未保存内容，取消保持草稿且不创建�
 test.each([false, true])('创建成功只导航一次并移除旧详情ID，未保存内容：%s', async (dirty) => {
   const { createRequest, scopeNavigation, shellNavigation } = mount(dirty);
   await openCreate();
-  if (dirty) fireEvent.click(screen.getByRole('button', { name: 'Discard and switch' }));
-  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'new' } });
+  if (dirty) fireEvent.click(await screen.findByRole('button', { name: 'Discard and switch' }));
+  fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'new' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create', exact: true }));
   await waitFor(() => expect(screen.getByRole('button', { name: 'new', exact: true })).toBeTruthy());
   expect(createRequest).toHaveBeenCalledTimes(1);
@@ -117,8 +117,8 @@ test('创建失败保留当前工作区和草稿，重试成功后只导航一�
     Response.json({ error: { message: 'create unavailable' } }, { status: 503 }),
   );
   await openCreate();
-  fireEvent.click(screen.getByRole('button', { name: 'Discard and switch' }));
-  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'new' } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Discard and switch' }));
+  fireEvent.change(await screen.findByLabelText('Name'), { target: { value: 'new' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create', exact: true }));
   await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('create unavailable'));
   expect(screen.getByRole('button', { name: 'Default', exact: true, hidden: true })).toBeTruthy();

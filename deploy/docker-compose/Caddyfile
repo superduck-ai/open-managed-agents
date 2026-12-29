@@ -23,19 +23,25 @@
 		}
 	}
 
+	@brandAssets {
+		path /brand/* /favicon.ico
+	}
+	handle @brandAssets {
+		@existingBrand file
+		handle @existingBrand {
+			encode zstd gzip
+			header Cache-Control "public, max-age=86400"
+			file_server
+		}
+		handle {
+			header Cache-Control "no-store"
+			respond "Not Found" 404
+		}
+	}
+
 	handle {
 		encode zstd gzip
-
-		@brandAssets {
-			path /brand/* /favicon.ico
-		}
-		header @brandAssets Cache-Control "public, max-age=86400"
-
-		@htmlFallback {
-			not path /brand/* /favicon.ico
-		}
-		header @htmlFallback Cache-Control "no-cache"
-
+		header Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

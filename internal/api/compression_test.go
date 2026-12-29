@@ -300,10 +300,13 @@ func TestCaddyfileSeparatesMissingAssetsFromSPAFallback(t *testing.T) {
 		"handle /assets/*",
 		"@existingAsset file",
 		`header Cache-Control "public, max-age=31536000, immutable"`,
+		"handle @brandAssets",
+		"@existingBrand file",
+		`header Cache-Control "public, max-age=86400"`,
 		`header Cache-Control "no-store"`,
 		`respond "Not Found" 404`,
 		"encode zstd gzip",
-		`header @htmlFallback Cache-Control "no-cache"`,
+		`header Cache-Control "no-cache"`,
 		"try_files {path} /index.html",
 	} {
 		if !strings.Contains(content, required) {
@@ -311,8 +314,9 @@ func TestCaddyfileSeparatesMissingAssetsFromSPAFallback(t *testing.T) {
 		}
 	}
 	assetsIdx := strings.Index(content, "handle /assets/*")
+	brandIdx := strings.Index(content, "handle @brandAssets")
 	fallbackIdx := strings.Index(content, "try_files {path} /index.html")
-	if assetsIdx == -1 || fallbackIdx == -1 || assetsIdx >= fallbackIdx {
-		t.Fatalf("expected /assets/* handler before SPA fallback")
+	if assetsIdx == -1 || brandIdx == -1 || fallbackIdx == -1 || assetsIdx >= fallbackIdx || brandIdx >= fallbackIdx {
+		t.Fatalf("expected /assets/* and @brandAssets handlers before SPA fallback")
 	}
 }

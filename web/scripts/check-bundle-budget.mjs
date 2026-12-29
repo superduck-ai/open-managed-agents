@@ -114,14 +114,15 @@ const allJsAssets = readdirSync(ASSETS_DIR).filter((name) => name.endsWith('.js'
 const dashboardRouterChunk = allJsAssets.find((name) => /^DashboardSectionRouter-[^/]+\.js$/.test(name));
 const dashboardHomeChunk = allJsAssets.find((name) => /^home-[^/]+\.js$/.test(name));
 const enLocaleChunk = allJsAssets.find((name) => /^en-[^/]+\.js$/.test(name));
+const toasterChunk = allJsAssets.find((name) => /^sonner-[^/]+\.js$/.test(name));
 
-if (!dashboardRouterChunk || !dashboardHomeChunk || !enLocaleChunk) {
-  failures.push('Missing expected Dashboard or locale chunks in dist/assets');
+if (!dashboardRouterChunk || !dashboardHomeChunk || !enLocaleChunk || !toasterChunk) {
+  failures.push('Missing expected Dashboard, toaster, or locale chunks in dist/assets');
 }
 
 const entryJsNames = assetPaths.filter((asset) => asset.endsWith('.js')).map((asset) => basename(asset));
 const dashboardGraph = walkChunkGraph(
-  [...entryJsNames, dashboardRouterChunk, dashboardHomeChunk, enLocaleChunk].filter(Boolean),
+  [...entryJsNames, dashboardRouterChunk, dashboardHomeChunk, enLocaleChunk, toasterChunk].filter(Boolean),
 );
 
 let dashboardRaw = 0;

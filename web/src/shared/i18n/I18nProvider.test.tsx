@@ -7,6 +7,7 @@ import {
   normalizeLocale,
   preloadLocale,
   readLocale,
+  resolveInitialLocale,
   seedLocaleCatalog,
   setLocaleLoaderForTest,
   useI18n,
@@ -144,6 +145,66 @@ describe('i18n locale handling', () => {
       expect(document.documentElement.lang).toBe('en');
       expect(window.localStorage.getItem('oma.locale')).toBe('en');
       expect(screen.getByText('Dashboard')).toBeTruthy();
+    } finally {
+      setLocaleLoaderForTest(null);
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
+  });
+
+  test('falls back to English and commits en when initial startup zh-CN catalog fails on empty cache', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    clearLocaleCatalogCacheForTest();
+    setLocaleLoaderForTest({
+      'zh-CN': () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+      en: () => Promise.resolve({ default: enMessages }),
+    });
+    try {
+      const resolved = await resolveInitialLocale('zh-CN');
+      expect(resolved).toBe('en');
+
+      clearLocaleCatalogCacheForTest();
+      render(
+        <I18nProvider initialLocale="zh-CN">
+          <LocaleProbe />
+        </I18nProvider>,
+      );
+      await waitFor(() => expect(document.documentElement.lang).toBe('en'));
+      expect(window.localStorage.getItem('oma.locale')).toBe('en');
+      expect(screen.getByText('Dashboard')).toBeTruthy();
+    } finally {
+      setLocaleLoaderForTest(null);
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
+  });
+
+  test('renders retry UI when both startup locale and default English catalog fail on empty cache', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    clearLocaleCatalogCacheForTest();
+    let shouldFail = true;
+    setLocaleLoaderForTest({
+      'zh-CN': () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+      en: () =>
+        shouldFail
+          ? Promise.reject(new TypeError('Failed to fetch dynamically imported module'))
+          : Promise.resolve({ default: enMessages }),
+    });
+    try {
+      render(
+        <I18nProvider initialLocale="zh-CN">
+          <LocaleProbe />
+        </I18nProvider>,
+      );
+      expect(await screen.findByRole('alert')).toBeTruthy();
+      expect(screen.getByText('Could not load language resources.')).toBeTruthy();
+      expect(window.localStorage.getItem('oma.locale')).toBeNull();
+
+      shouldFail = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() => expect(screen.getByText('Dashboard')).toBeTruthy());
+      expect(document.documentElement.lang).toBe('en');
+      expect(window.localStorage.getItem('oma.locale')).toBe('en');
     } finally {
       setLocaleLoaderForTest(null);
       seedLocaleCatalog('en', enMessages);

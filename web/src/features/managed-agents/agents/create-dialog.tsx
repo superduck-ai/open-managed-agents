@@ -8,6 +8,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../../sh
 import { InputGroup, InputGroupTextarea } from '../../../shared/ui/input-group';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { useWorkspace } from '../../../shared/workspaces/context';
+import { useScopeUnsavedChanges } from '../../../shared/organizations/unsaved';
 import { isModelConfigurationUnavailable } from '../../../shared/api/client';
 import { useQuery } from '@tanstack/react-query';
 import clsx from 'clsx';
@@ -144,6 +145,13 @@ function CreateAgentEditorContent({
   const [createError, setCreateError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
+  useScopeUnsavedChanges(
+    !isCreating &&
+      (draftState.dirty ||
+        selectedTemplateId !== blankAgentTemplate.id ||
+        description.trim().length > 0 ||
+        generatedConfig !== null),
+  );
   const [mcpTunnelChannelPending, setMcpTunnelChannelPending] = useState(false);
   const generateAbortRef = useRef<AbortController | null>(null);
   const rawErrorRef = useRef(draftState.rawError);

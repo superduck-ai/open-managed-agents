@@ -175,11 +175,9 @@ function Sidebar({
     if (!openMobile) return null;
     return (
       <OptionalLazyBoundary>
-        <React.Suspense fallback={null}>
-          <LazyMobileSidebarSheet open={openMobile} onOpenChange={setOpenMobile} dir={dir} side={side}>
-            {children}
-          </LazyMobileSidebarSheet>
-        </React.Suspense>
+        <LazyMobileSidebarSheet open={openMobile} onOpenChange={setOpenMobile} dir={dir} side={side}>
+          {children}
+        </LazyMobileSidebarSheet>
       </OptionalLazyBoundary>
     );
   }

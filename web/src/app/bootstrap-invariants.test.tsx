@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
+import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   createMemoryHistory,
@@ -17,6 +18,7 @@ import { useWorkspace } from '../shared/workspaces/context';
 import { getConsoleRequestContext, setConsoleRequestContext } from '../shared/api/client';
 import { InvitationEntryGate } from '../features/organizations/InvitationEntryGate';
 import { invitationReturnTo } from '../features/organizations/api';
+import { LoginPage } from '../features/auth/LoginPage';
 
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
@@ -339,4 +341,218 @@ describe('cold-load bootstrap and non-blocking invitation invariants', () => {
     expect(screen.queryByText('Invites View')).toBeNull();
     expect(input.value).toBe('Unsaved prompt text');
   });
+
+  test('does not discard button-driven template edits when delayed /api/invitations resolves', async () => {
+    resetTestDom('https://oma.duck.ai/agents/new');
+    Object.assign(globalThis, { scrollTo: () => {} });
+    let resolveInvitations!: (value: Response) => void;
+
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/bootstrap') {
+        return Promise.resolve(
+          Response.json({
+            account: {
+              uuid: 'acct-template',
+              email_address: 'template@example.com',
+              default_organization_uuid: 'org-a',
+              memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+            },
+            csrf_token: 'csrf-a',
+            organization_access: {
+              source: 'organization_member',
+              organization: { uuid: 'org-a', name: 'Org A' },
+              organization_role: 'admin',
+              workspace_role: 'workspace_admin',
+            },
+          }),
+        );
+      }
+      if (url === '/api/console/organizations/org-a/workspaces') {
+        return Promise.resolve(
+          Response.json([
+            { id: 'ws-a', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
+          ]),
+        );
+      }
+      if (url === '/api/invitations') {
+        return new Promise<Response>((resolve) => {
+          resolveInvitations = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({}));
+    }) as typeof fetch;
+
+    function TemplatePickerDraft() {
+      const [selected, setSelected] = useState('Blank');
+      return (
+        <div>
+          <output data-testid="selected-template">{selected}</output>
+          <button type="button" onClick={() => setSelected('Deep researcher')}>
+            Deep researcher
+          </button>
+        </div>
+      );
+    }
+
+    const root = createRootRoute({ component: InvitationEntryGate });
+    const createAgent = createRoute({
+      getParentRoute: () => root,
+      path: '/agents/new',
+      component: TemplatePickerDraft,
+    });
+    const invites = createRoute({
+      getParentRoute: () => root,
+      path: '/invites',
+      component: () => <h1>Invites View</h1>,
+      validateSearch: (search: Record<string, unknown>) => ({
+        returnTo: invitationReturnTo(typeof search.returnTo === 'string' ? search.returnTo : undefined),
+      }),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([createAgent, invites]),
+      history: createMemoryHistory({ initialEntries: ['/agents/new'] }),
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <WorkspaceProvider>
+              <RouterProvider router={router} />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    const templateBtn = await screen.findByRole('button', { name: 'Deep researcher' });
+    await waitFor(() => expect(resolveInvitations).toBeDefined());
+    fireEvent.click(templateBtn);
+    expect(screen.getByTestId('selected-template').textContent).toBe('Deep researcher');
+
+    resolveInvitations(
+      Response.json({
+        data: [
+          {
+            id: 'inv-template',
+            organization_uuid: 'org-invited',
+            organization_name: 'Invited Org',
+            role: 'user',
+            invited_at: '2026-09-01',
+            expires_at: '2027-01-01',
+          },
+        ],
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(router.state.location.pathname).toBe('/agents/new');
+    expect(screen.queryByText('Invites View')).toBeNull();
+    expect(screen.getByTestId('selected-template').textContent).toBe('Deep researcher');
+  });
+
+  test.each(['immediate', 'after-login-redirect'] as const)(
+    'redirects signed-in user from /login?returnTo=/dashboard to /invites when invitations arrive %s',
+    async (arrival) => {
+      resetTestDom('https://oma.duck.ai/login?returnTo=%2Fdashboard');
+      Object.assign(globalThis, { scrollTo: () => {} });
+      let resolveInvitations!: (value: Response) => void;
+      const invitationPayload = {
+        data: [
+          {
+            id: 'inv-login',
+            organization_uuid: 'org-invited',
+            organization_name: 'Invited Org',
+            role: 'user',
+            invited_at: '2026-09-01',
+            expires_at: '2027-01-01',
+          },
+        ],
+      };
+
+      globalThis.fetch = mock((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/bootstrap') {
+          return Promise.resolve(
+            Response.json({
+              account: {
+                uuid: `acct-login-${arrival}`,
+                email_address: 'login@example.com',
+                default_organization_uuid: 'org-a',
+                memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+              },
+              csrf_token: 'csrf-a',
+              organization_access: {
+                source: 'organization_member',
+                organization: { uuid: 'org-a', name: 'Org A' },
+                organization_role: 'admin',
+                workspace_role: 'workspace_admin',
+              },
+            }),
+          );
+        }
+        if (url === '/api/console/organizations/org-a/workspaces') {
+          return Promise.resolve(
+            Response.json([
+              { id: 'ws-a', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
+            ]),
+          );
+        }
+        if (url === '/api/invitations') {
+          if (arrival === 'immediate') {
+            return Promise.resolve(Response.json(invitationPayload));
+          }
+          return new Promise<Response>((resolve) => {
+            resolveInvitations = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({}));
+      }) as typeof fetch;
+
+      const root = createRootRoute({ component: InvitationEntryGate });
+      const login = createRoute({ getParentRoute: () => root, path: '/login', component: LoginPage });
+      const dashboard = createRoute({
+        getParentRoute: () => root,
+        path: '/dashboard',
+        component: () => <h1>Dashboard Landing</h1>,
+      });
+      const invites = createRoute({
+        getParentRoute: () => root,
+        path: '/invites',
+        component: () => <h1>Invites View</h1>,
+        validateSearch: (search: Record<string, unknown>) => ({
+          returnTo: invitationReturnTo(typeof search.returnTo === 'string' ? search.returnTo : undefined),
+        }),
+      });
+      const router = createRouter({
+        routeTree: root.addChildren([login, dashboard, invites]),
+        history: createMemoryHistory({ initialEntries: ['/login?returnTo=/dashboard'] }),
+      });
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+      render(
+        <I18nProvider initialLocale="en">
+          <QueryClientProvider client={queryClient}>
+            <AuthProvider>
+              <WorkspaceProvider>
+                <RouterProvider router={router} />
+              </WorkspaceProvider>
+            </AuthProvider>
+          </QueryClientProvider>
+        </I18nProvider>,
+      );
+
+      if (arrival === 'after-login-redirect') {
+        await screen.findByText('Dashboard Landing');
+        await waitFor(() => expect(resolveInvitations).toBeDefined());
+        resolveInvitations(Response.json(invitationPayload));
+      }
+
+      await screen.findByText('Invites View');
+      expect(router.state.location.pathname).toBe('/invites');
+      expect((router.state.location.search as { returnTo?: string }).returnTo).toBe('/dashboard');
+    },
+  );
 });

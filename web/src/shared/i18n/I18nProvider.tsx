@@ -74,13 +74,70 @@ export function initializeLocale() {
   applyLocale(readLocale());
 }
 
+export async function resolveInitialLocale(preferredLocale?: Locale): Promise<Locale> {
+  const target = preferredLocale ?? readLocale();
+  try {
+    await preloadLocale(target);
+    if (typeof window !== 'undefined') applyLocale(target);
+    return target;
+  } catch {
+    if (target !== defaultLocale) {
+      try {
+        await preloadLocale(defaultLocale);
+      } catch {
+        if (typeof window !== 'undefined') applyLocale(defaultLocale);
+        return defaultLocale;
+      }
+    }
+    if (typeof window !== 'undefined') applyLocale(defaultLocale);
+    return defaultLocale;
+  }
+}
+
+function persistLocale(locale: Locale) {
+  applyLocale(locale);
+  try {
+    window.localStorage.setItem(storageKey, locale);
+  } catch {
+    return;
+  }
+}
+
+function StartupLocaleErrorFallback({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div role="alert" className="flex min-h-screen flex-col items-center justify-center gap-3 p-6 text-foreground">
+      <h1 className="text-base font-medium">Could not load language resources.</h1>
+      <p className="text-sm text-muted-foreground">Check your connection and retry or reload the page.</p>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          className="rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"
+          onClick={onRetry}
+        >
+          Retry
+        </button>
+        <button
+          type="button"
+          className="rounded-md border border-border bg-background px-4 py-2 text-sm font-medium text-foreground"
+          onClick={() => window.location.reload()}
+        >
+          Reload page
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
   const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
   const [catalogRevision, setCatalogRevision] = useState(0);
+  const [startupLoadFailed, setStartupLoadFailed] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
   const activeRef = useRef(true);
   const switchVersionRef = useRef(0);
   const cachedMessages = loadedCatalogs.get(locale);
   const messages = cachedMessages ?? emptyMessages;
+  const hasLoadedCatalog = cachedMessages !== undefined;
 
   useEffect(() => {
     activeRef.current = true;
@@ -91,20 +148,37 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
 
   useEffect(() => {
     if (loadedCatalogs.has(locale)) {
+      setStartupLoadFailed(false);
       return;
     }
     let active = true;
     void preloadLocale(locale)
       .then(() => {
-        if (active) {
-          setCatalogRevision((value) => value + 1);
-        }
+        if (!active) return;
+        setStartupLoadFailed(false);
+        setCatalogRevision((value) => value + 1);
       })
-      .catch(() => undefined);
+      .catch(async () => {
+        if (!active) return;
+        if (locale !== defaultLocale) {
+          try {
+            await preloadLocale(defaultLocale);
+            if (!active) return;
+            setStartupLoadFailed(false);
+            setLocaleState(defaultLocale);
+            setCatalogRevision((value) => value + 1);
+            return;
+          } catch {
+            if (!active) return;
+            setLocaleState(defaultLocale);
+          }
+        }
+        setStartupLoadFailed(true);
+      });
     return () => {
       active = false;
     };
-  }, [locale]);
+  }, [locale, retryNonce]);
 
   const intl = useMemo(
     () =>
@@ -121,23 +195,23 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
   );
 
   useEffect(() => {
-    applyLocale(locale);
-    try {
-      window.localStorage.setItem(storageKey, locale);
-    } catch {
+    if (!hasLoadedCatalog) {
       return;
     }
-  }, [locale]);
+    persistLocale(locale);
+  }, [hasLoadedCatalog, locale]);
 
   const setLocale = useCallback((nextLocale: Locale) => {
     const requestVersion = ++switchVersionRef.current;
     if (loadedCatalogs.has(nextLocale)) {
+      setStartupLoadFailed(false);
       setLocaleState(nextLocale);
       return;
     }
     void preloadLocale(nextLocale)
       .then(() => {
         if (activeRef.current && switchVersionRef.current === requestVersion) {
+          setStartupLoadFailed(false);
           setLocaleState(nextLocale);
         }
       })
@@ -158,6 +232,17 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     }),
     [locale, msg, setLocale],
   );
+
+  if (startupLoadFailed && !hasLoadedCatalog) {
+    return (
+      <StartupLocaleErrorFallback
+        onRetry={() => {
+          setStartupLoadFailed(false);
+          setRetryNonce((value) => value + 1);
+        }}
+      />
+    );
+  }
 
   return (
     <IntlProvider locale={locale} defaultLocale={defaultLocale} messages={messages} onError={handleIntlError}>

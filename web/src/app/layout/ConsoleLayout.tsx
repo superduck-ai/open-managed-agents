@@ -23,7 +23,6 @@ import { useOrganizations } from '../../shared/organizations/context';
 import { Building2, ChevronDown, Globe2, LogOut, Plus, Settings } from 'lucide-react';
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import {
-  Suspense,
   lazy,
   useCallback,
   useContext,
@@ -55,7 +54,7 @@ import {
   useSidebar,
 } from '@/shared/ui/sidebar';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/shared/ui/tooltip';
-import { OptionalLazyBoundary } from '@/shared/ui/optional-lazy-boundary';
+import { LazyDialogErrorFallback, OptionalLazyBoundary } from '@/shared/ui/optional-lazy-boundary';
 import { Skeleton } from '@/shared/ui/skeleton';
 import {
   DropdownMenu,
@@ -245,15 +244,13 @@ function ConsoleSidebar({ account, currentPath = '/', onLogout, onNavigate }: Om
       <AppSidebarContent className="console-sidebar-content scrollbar-none px-2 py-2" data-sidebar-scroll-area="true">
         {settings ? (
           <OptionalLazyBoundary>
-            <Suspense fallback={null}>
-              <LazySettingsNavigation
-                key={orgUuid}
-                account={account}
-                currentPath={currentPath}
-                onNavigate={navigate}
-                returnHref={history.returnHref}
-              />
-            </Suspense>
+            <LazySettingsNavigation
+              key={orgUuid}
+              account={account}
+              currentPath={currentPath}
+              onNavigate={navigate}
+              returnHref={history.returnHref}
+            />
           </OptionalLazyBoundary>
         ) : (
           <nav data-sidebar-navigation="main" aria-label={msg('nav.consoleNavigation', 'Console navigation')}>
@@ -551,10 +548,24 @@ function WorkspaceSwitcher({ currentPath, onNavigate }: { currentPath: string; o
       </SidebarMenuItem>
 
       {createOpen ? (
-        <OptionalLazyBoundary>
-          <Suspense fallback={null}>
-            <LazyCreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
-          </Suspense>
+        <OptionalLazyBoundary
+          fallback={(reset) => (
+            <LazyDialogErrorFallback
+              title={msg('workspace.create.loadFailedTitle', 'Could not load create workspace dialog')}
+              description={msg(
+                'workspace.create.loadFailedBody',
+                'Reload the page to try again, or close this message to continue.',
+              )}
+              dismissLabel={msg('common.close', 'Close')}
+              reloadLabel={msg('common.reloadPage', 'Reload page')}
+              onDismiss={() => {
+                setCreateOpen(false);
+                reset();
+              }}
+            />
+          )}
+        >
+          <LazyCreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
         </OptionalLazyBoundary>
       ) : null}
     </SidebarMenu>
@@ -740,9 +751,7 @@ export function AccountMenu({
 
             {open ? (
               <OptionalLazyBoundary>
-                <Suspense fallback={null}>
-                  <LazyOrganizationMenu />
-                </Suspense>
+                <LazyOrganizationMenu />
               </OptionalLazyBoundary>
             ) : null}
 

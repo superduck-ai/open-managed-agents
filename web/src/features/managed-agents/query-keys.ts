@@ -120,6 +120,31 @@ export function invalidateAgentsCaches(queryClient: QueryClient, workspaceId: st
   });
 }
 
+export function invalidateScopedSiblingQueries(
+  queryClient: QueryClient,
+  scopePrefix: readonly unknown[],
+  keepKey?: readonly unknown[],
+  staleOnlyKey?: readonly unknown[],
+) {
+  const keepSerialized = keepKey ? JSON.stringify(keepKey) : null;
+  const staleOnlySerialized = staleOnlyKey ? JSON.stringify(staleOnlyKey) : null;
+  if (staleOnlySerialized && staleOnlySerialized !== keepSerialized) {
+    void queryClient.invalidateQueries({
+      queryKey: staleOnlyKey,
+      exact: true,
+      refetchType: 'none',
+    });
+  }
+  return queryClient.invalidateQueries({
+    queryKey: scopePrefix,
+    predicate: (query) => {
+      const serialized = JSON.stringify(query.queryKey);
+      return serialized !== keepSerialized && serialized !== staleOnlySerialized;
+    },
+    refetchType: 'active',
+  });
+}
+
 type AgentDetailSnapshotLike = {
   agent: AgentApiResponse;
   configAgent: AgentApiResponse | null;

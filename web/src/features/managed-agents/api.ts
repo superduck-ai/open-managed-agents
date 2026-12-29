@@ -672,12 +672,32 @@ export const SESSION_DETAIL_STREAM_IDLE_TIMEOUT_MS = 90_000;
 export const SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS = 5000;
 
 export const sessionDetailRequestInFlight = new Map<string, Promise<unknown>>();
-const sessionDetailRequestStartedAt = new Map<string, number>();
+const sessionDetailRequestStartedSeq = new Map<string, number>();
+const sessionDetailRequestPending = new Map<string, Promise<unknown>>();
+let sessionDetailRequestSequence = 0;
+
+export function nextSessionDetailRequestSequence(): number {
+  sessionDetailRequestSequence += 1;
+  return sessionDetailRequestSequence;
+}
 
 export type SessionDetailSingleFlightOptions = {
   fresh?: boolean;
-  minStartedAt?: number;
+  minSequence?: number;
 };
+
+function startSessionDetailRequest<T>(key: string, load: () => Promise<T>): Promise<T> {
+  const startedSeq = nextSessionDetailRequestSequence();
+  const request = load().finally(() => {
+    if (sessionDetailRequestInFlight.get(key) === request) {
+      sessionDetailRequestInFlight.delete(key);
+      sessionDetailRequestStartedSeq.delete(key);
+    }
+  });
+  sessionDetailRequestInFlight.set(key, request);
+  sessionDetailRequestStartedSeq.set(key, startedSeq);
+  return request;
+}
 
 export function sessionDetailSingleFlight<T>(
   key: string,
@@ -685,23 +705,30 @@ export function sessionDetailSingleFlight<T>(
   options?: SessionDetailSingleFlightOptions,
 ): Promise<T> {
   const current = sessionDetailRequestInFlight.get(key) as Promise<T> | undefined;
-  const currentStartedAt = sessionDetailRequestStartedAt.get(key) ?? 0;
-  const minStartedAt = options?.minStartedAt;
-  if (!options?.fresh && current && (minStartedAt === undefined || currentStartedAt >= minStartedAt)) {
+  const currentStartedSeq = sessionDetailRequestStartedSeq.get(key) ?? 0;
+  const minSequence = options?.minSequence;
+  if (!options?.fresh && current && (minSequence === undefined || currentStartedSeq >= minSequence)) {
     return current;
   }
-  const startedAt = Math.max(Date.now(), minStartedAt ?? 0);
-  const start =
-    !options?.fresh && current && minStartedAt !== undefined ? () => current.catch(() => undefined).then(load) : load;
-  const request = start().finally(() => {
-    if (sessionDetailRequestInFlight.get(key) === request) {
-      sessionDetailRequestInFlight.delete(key);
-      sessionDetailRequestStartedAt.delete(key);
+  if (!options?.fresh) {
+    const pending = sessionDetailRequestPending.get(key) as Promise<T> | undefined;
+    if (pending) {
+      return pending;
     }
-  });
-  sessionDetailRequestInFlight.set(key, request);
-  sessionDetailRequestStartedAt.set(key, startedAt);
-  return request;
+    if (current && minSequence !== undefined) {
+      const followUp: Promise<T> = current
+        .catch(() => undefined)
+        .then(() => {
+          if (sessionDetailRequestPending.get(key) === followUp) {
+            sessionDetailRequestPending.delete(key);
+          }
+          return startSessionDetailRequest(key, load);
+        });
+      sessionDetailRequestPending.set(key, followUp);
+      return followUp;
+    }
+  }
+  return startSessionDetailRequest(key, load);
 }
 
 export function retrieveSessionDetailSession(

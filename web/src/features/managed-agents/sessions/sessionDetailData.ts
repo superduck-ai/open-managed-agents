@@ -138,19 +138,18 @@ function syncInFlightFramesFromCache(
   const deltaCache = queryClient.getQueryData<SessionDetailDeltaFrames>(
     sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId),
   );
-  if (!deltaCache) {
-    const incompleteIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
-    for (const eventId of Array.from(inFlightFrames.keys())) {
+  const keys = eventIds
+    ? new Set(eventIds)
+    : new Set([...inFlightFrames.keys(), ...(deltaCache ? Object.keys(deltaCache) : [])]);
+  let incompleteIds: ReadonlySet<string> | undefined;
+  for (const eventId of keys) {
+    const frame = deltaCache?.[eventId];
+    if (!frame) {
+      incompleteIds ??= sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
       if (!incompleteIds.has(eventId)) {
         inFlightFrames.delete(eventId);
       }
-    }
-    return;
-  }
-  const keys = eventIds ? new Set(eventIds) : new Set([...inFlightFrames.keys(), ...Object.keys(deltaCache)]);
-  for (const eventId of keys) {
-    const frame = deltaCache[eventId];
-    if (!frame || isFrameCompleted(frame)) {
+    } else if (isFrameCompleted(frame)) {
       inFlightFrames.delete(eventId);
     } else {
       inFlightFrames.set(eventId, frame);
@@ -158,46 +157,19 @@ function syncInFlightFramesFromCache(
   }
 }
 
-function useSettledLaneTracker() {
-  const [settledLaneKeys, setSettledLaneKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const markLaneSettled = useCallback((laneKey: string | null) => {
-    if (!laneKey) return;
-    setSettledLaneKeys((current) => {
-      if (current.has(laneKey)) return current;
-      const next = new Set(current);
-      next.add(laneKey);
-      return next;
-    });
-  }, []);
-  const clearLaneSettled = useCallback((laneKey: string | null) => {
-    if (!laneKey) return;
-    setSettledLaneKeys((current) => {
-      if (!current.has(laneKey)) return current;
-      const next = new Set(current);
-      next.delete(laneKey);
-      return next;
-    });
-  }, []);
-  return { settledLaneKeys, markLaneSettled, clearLaneSettled };
-}
-
-function computeActiveLaneSettled({
-  currentScope,
-  activeLaneId,
-  settledLaneKeys,
-  hasSelectedChild,
-  selectedHistory,
-}: {
-  currentScope: string | null;
-  activeLaneId: string;
-  settledLaneKeys: ReadonlySet<string>;
-  hasSelectedChild: boolean;
-  selectedHistory?: { isLoading: boolean; isPending: boolean; isFetched: boolean };
-}) {
+function isActiveLaneSettled(
+  currentScope: string | null,
+  activeLaneId: string,
+  settledMainScope: string | null,
+  settledStreamLane: string | null,
+  hasSelectedChild: boolean,
+  streamThreadId: string | undefined,
+  selectedHistory?: { isLoading: boolean; isPending: boolean; isFetched: boolean },
+) {
   if (!currentScope) return false;
-  if (activeLaneId === '') return settledLaneKeys.has(`${currentScope}:`);
+  if (activeLaneId === '') return settledMainScope === currentScope;
   if (!hasSelectedChild) return false;
-  if (settledLaneKeys.has(`${currentScope}:${activeLaneId}`)) return true;
+  if (streamThreadId === activeLaneId) return settledStreamLane === `${currentScope}:${activeLaneId}`;
   return Boolean(
     selectedHistory && !selectedHistory.isLoading && !selectedHistory.isPending && selectedHistory.isFetched,
   );
@@ -229,7 +201,8 @@ export function useSessionDetailEventData({
   const [childError, setChildError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectedScope, setConnectedScope] = useState<string | null>(null);
-  const { settledLaneKeys, markLaneSettled, clearLaneSettled } = useSettledLaneTracker();
+  const [settledMainScope, setSettledMainScope] = useState<string | null>(null);
+  const [settledStreamLane, setSettledStreamLane] = useState<string | null>(null);
   const previousRefreshKeyRef = useRef(refreshKey);
   const currentScope = sessionId ? `${workspaceId}:${sessionId}` : null;
   const children = useMemo(
@@ -331,7 +304,6 @@ export function useSessionDetailEventData({
                   mode: queryClient.getQueryData(queryKey) ? 'poll' : 'refresh',
                 });
                 if (!signal.aborted && current !== updated) bumpEvents();
-                if (!signal.aborted && currentScope) markLaneSettled(`${currentScope}:${threadId}`);
               }),
             refetchInterval: (query) => {
               if (readOnly || isDocumentHidden()) return false;
@@ -363,14 +335,13 @@ export function useSessionDetailEventData({
         .catch((syncError) => {
           if (!controller.signal.aborted) setError(errorMessage(syncError));
         });
-    const mainLaneKey = currentScope ? `${currentScope}:` : null;
     setLoading(true);
     setError(null);
-    clearLaneSettled(mainLaneKey);
+    setSettledMainScope(null);
     void sync(refreshKey !== previousRefreshKeyRef.current ? 'reset' : 'resume').finally(() => {
       if (!controller.signal.aborted) {
         setLoading(false);
-        markLaneSettled(mainLaneKey);
+        setSettledMainScope(currentScope);
       }
     });
     previousRefreshKeyRef.current = refreshKey;
@@ -384,18 +355,7 @@ export function useSessionDetailEventData({
       window.removeEventListener('online', handleRefetch);
       document.removeEventListener('visibilitychange', handleRefetch);
     };
-  }, [
-    bumpEvents,
-    clearLaneSettled,
-    currentScope,
-    live,
-    markLaneSettled,
-    notifyDeltas,
-    queryClient,
-    refreshKey,
-    sessionId,
-    workspaceId,
-  ]);
+  }, [bumpEvents, currentScope, live, notifyDeltas, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live) {
@@ -405,10 +365,9 @@ export function useSessionDetailEventData({
     const controller = new AbortController();
     const inFlightFrames = new Map<string, SessionDetailDeltaFrame>();
     inFlightByThreadRef.current.set('', inFlightFrames);
-    const mainLaneKey = currentScope ? `${currentScope}:` : null;
     setLoading(true);
     setError(null);
-    clearLaneSettled(mainLaneKey);
+    setSettledMainScope(null);
     void runSessionEventStreamLoop({
       queryClient,
       sessionId,
@@ -422,7 +381,7 @@ export function useSessionDetailEventData({
         bumpEvents();
         notifyDeltas();
         setLoading(false);
-        markLaneSettled(mainLaneKey);
+        setSettledMainScope(currentScope);
       },
       onPrimaryEvent,
       onConnectionChange: (connected) => {
@@ -435,7 +394,7 @@ export function useSessionDetailEventData({
       .finally(() => {
         if (!controller.signal.aborted) {
           setLoading(false);
-          markLaneSettled(mainLaneKey);
+          setSettledMainScope(currentScope);
         }
       });
     return () => {
@@ -445,24 +404,13 @@ export function useSessionDetailEventData({
       setConnectedScope(null);
       controller.abort();
     };
-  }, [
-    bumpEvents,
-    clearLaneSettled,
-    currentScope,
-    live,
-    markLaneSettled,
-    notifyDeltas,
-    onPrimaryEvent,
-    queryClient,
-    refreshKey,
-    sessionId,
-    workspaceId,
-  ]);
+  }, [bumpEvents, currentScope, live, notifyDeltas, onPrimaryEvent, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     setChildError(null);
     if (!sessionId || !streamThreadId) {
       setChildLoading(false);
+      setSettledStreamLane(null);
       return;
     }
     const controller = new AbortController();
@@ -470,7 +418,7 @@ export function useSessionDetailEventData({
     inFlightByThreadRef.current.set(streamThreadId, inFlightFrames);
     const childLaneKey = currentScope ? `${currentScope}:${streamThreadId}` : null;
     setChildLoading(true);
-    clearLaneSettled(childLaneKey);
+    setSettledStreamLane(null);
     void runSessionEventStreamLoop({
       queryClient,
       sessionId,
@@ -482,7 +430,7 @@ export function useSessionDetailEventData({
       onDeltaChange: notifyDeltas,
       onHistorySynced: () => {
         setChildLoading(false);
-        markLaneSettled(childLaneKey);
+        setSettledStreamLane(childLaneKey);
       },
     })
       .catch((streamError: unknown) => {
@@ -491,7 +439,7 @@ export function useSessionDetailEventData({
       .finally(() => {
         if (!controller.signal.aborted) {
           setChildLoading(false);
-          markLaneSettled(childLaneKey);
+          setSettledStreamLane(childLaneKey);
         }
       });
     return () => {
@@ -499,38 +447,27 @@ export function useSessionDetailEventData({
       inFlightByThreadRef.current.delete(streamThreadId);
       controller.abort();
     };
-  }, [
-    bumpEvents,
-    clearLaneSettled,
-    currentScope,
-    markLaneSettled,
-    notifyDeltas,
-    streamThreadId,
-    queryClient,
-    refreshKey,
-    sessionId,
-    workspaceId,
-  ]);
+  }, [bumpEvents, currentScope, notifyDeltas, streamThreadId, queryClient, refreshKey, sessionId, workspaceId]);
 
   const events = useMemo(
     () => (sessionId ? sessionDetailScopeEvents(queryClient, workspaceId, sessionId, scopeThreadIds) : []),
     [queryClient, scopeKey, sessionId, eventsVersion, workspaceId],
   );
   const activeLaneId = selectedThreadId ?? '';
-  const mainLaneSettled = Boolean(currentScope && settledLaneKeys.has(`${currentScope}:`));
-  const activeLaneSettled = computeActiveLaneSettled({
+  const activeLaneSettled = isActiveLaneSettled(
     currentScope,
     activeLaneId,
-    settledLaneKeys,
-    hasSelectedChild: Boolean(selected),
+    settledMainScope,
+    settledStreamLane,
+    Boolean(selected),
+    streamThreadId,
     selectedHistory,
-  });
+  );
 
   return {
     events,
     deltaStore: deltaChannel.store,
     loading,
-    eventsSettled: mainLaneSettled,
     activeLaneSettled,
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),
     error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
@@ -592,31 +529,6 @@ function createDeltaBatchScheduler(flush: () => void, signal: AbortSignal) {
   return { schedule, cancel, dispose };
 }
 
-function flushDeltaChunks({
-  pendingDeltas,
-  queryClient,
-  workspaceId,
-  sessionId,
-  threadId,
-  inFlightFrames,
-}: {
-  pendingDeltas: QuickstartSessionEvent[];
-  queryClient: QueryClient;
-  workspaceId: string;
-  sessionId: string;
-  threadId: string;
-  inFlightFrames: Map<string, SessionDetailDeltaFrame>;
-}) {
-  const allTouched = new Set<string>();
-  for (let offset = 0; offset < pendingDeltas.length; offset += MAX_DELTA_FLUSH_CHUNK) {
-    const chunk = pendingDeltas.slice(offset, offset + MAX_DELTA_FLUSH_CHUNK);
-    const touched = mergeSessionDeltaFramesBatch(queryClient, workspaceId, sessionId, threadId, chunk, inFlightFrames);
-    touched.forEach((eventId) => allTouched.add(eventId));
-    syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames, touched);
-  }
-  return allTouched;
-}
-
 export async function runSessionEventStreamLoop({
   queryClient,
   sessionId,
@@ -655,14 +567,8 @@ export async function runSessionEventStreamLoop({
     if (!pendingDeltas.length) return;
     const batch = pendingDeltas;
     pendingDeltas = [];
-    const touched = flushDeltaChunks({
-      pendingDeltas: batch,
-      queryClient,
-      workspaceId,
-      sessionId,
-      threadId,
-      inFlightFrames,
-    });
+    const touched = mergeSessionDeltaFramesBatch(queryClient, workspaceId, sessionId, threadId, batch, inFlightFrames);
+    syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames, touched);
     if (touched.size && !signal.aborted) {
       emitDeltaChange(touched);
     }

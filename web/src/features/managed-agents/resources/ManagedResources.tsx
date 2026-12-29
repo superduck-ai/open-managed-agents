@@ -2,6 +2,7 @@ import { productIcons } from '@/shared/icons/product-icons';
 import { useI18n } from '../../../shared/i18n';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../../shared/ui/empty';
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
+import { useWorkspace } from '../../../shared/workspaces/context';
 import { Bot, Brain } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { lazyRoute } from '../../../app/lazy-route';
@@ -201,6 +202,7 @@ export function ManagedResourcePage({
   config: ResourceConfig;
   routeWorkspaceId?: string;
 }) {
+  const { activeWorkspaceId } = useWorkspace();
   const trackedPathname = useWindowPathname(config.section === 'sessions');
   const pathname = config.section === 'sessions' ? trackedPathname : currentPathname();
   if (config.section !== 'agents') {
@@ -208,7 +210,13 @@ export function ManagedResourcePage({
     const detailId = managedEntityIdFromPath(entityConfig.section, pathname);
     if (detailId) {
       if (entityConfig.section === 'sessions') {
-        return <LazySessionDetailPage config={entityConfig} sessionId={detailId} />;
+        return (
+          <LazySessionDetailPage
+            key={`${routeWorkspaceId ?? activeWorkspaceId}:${detailId}`}
+            config={entityConfig}
+            sessionId={detailId}
+          />
+        );
       }
       return <LazyManagedEntityDetailPage config={entityConfig} entityId={detailId} />;
     }

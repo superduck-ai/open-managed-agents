@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createBrowserHistory, createRootRoute, createRouter, RouterProvider } from '@tanstack/react-router';
 import { Profiler } from 'react';
 import hljs from 'highlight.js/lib/core';
 import {
@@ -11,6 +12,8 @@ import {
   resetTestDom,
   screen,
   waitFor,
+  WorkspaceContext,
+  workspaceContextValue,
 } from '../ManagedAgentsPage.test-utils';
 import {
   clearHighlightCache,
@@ -30,6 +33,7 @@ import {
   sessionDetailScopeEvents,
 } from '../api';
 import { budgetWireBody } from '../resources/budget';
+import { resourceConfigs } from '../resources/ManagedResources';
 import type { QuickstartSessionEvent } from '../types';
 import { navigateToInternalHref } from '../utils';
 import { EventDeltasDetail } from './EventDeltasDetail';
@@ -38,10 +42,9 @@ import {
   SessionDetailDeltaStoreContext,
   useSessionDetailEventData,
 } from './sessionDetailData';
-import * as sessionDetailModel from './sessionDetailModel';
 import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
+import { SessionDetailPage } from './SessionDetailPage';
 import { SessionInspector } from './SessionInspector';
-import * as sessionInspectorModel from './sessionInspectorModel';
 import { buildSessionEventEntries } from './sessionTraceModel';
 import { SessionTranscriptView } from './SessionTranscriptView';
 import type { SessionTranscriptController } from './sessionVirtualizer';
@@ -1679,54 +1682,89 @@ test('streaming 20 flushed delta batches on mounted 1,000-event SessionDetailPag
     return baseFetch(input, init);
   };
 
-  const laneStateSpy = spyOn(sessionDetailModel, 'buildSessionDetailLaneState');
-  const inspectorRowsSpy = spyOn(sessionInspectorModel, 'buildInspectorEventRows');
+  let pageRenderCount = 0;
+  function CountedSessionDetailPage() {
+    pageRenderCount += 1;
+    return SessionDetailPage({ config: resourceConfigs.sessions, sessionId: 'sesn_one123456' });
+  }
+  const inspectorRenderSpy = spyOn(SessionInspector as unknown as { type: (...args: unknown[]) => unknown }, 'type');
 
-  const page = renderManagedAgentsPage('sessions');
-  await page.findByTestId('session-transcript-virtual-list');
-  fireEvent.click(page.getByRole('tab', { name: 'Events', exact: true }));
-  await page.findByTestId('session-inspector-events-virtual-list');
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const history = createBrowserHistory({ window });
+  const rootRoute = createRootRoute({ component: CountedSessionDetailPage });
+  const router = createRouter({ history, routeTree: rootRoute });
+  const page = render(
+    <QueryClientProvider client={queryClient}>
+      <I18nProvider initialLocale="en">
+        <WorkspaceContext.Provider value={workspaceContextValue('default')}>
+          <RouterProvider router={router} />
+        </WorkspaceContext.Provider>
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
 
-  act(() => {
-    sse.push({
-      type: 'event_start',
-      event: { id: 'sevt_stream_1001', type: 'agent.message', content: [] },
-    });
-  });
-  await waitFor(() => {
-    expect(
-      sessionDetailScopeEvents(page.queryClient, 'default', 'sesn_one123456', ['']).some(
-        (e) => e.id === 'sevt_stream_1001',
-      ),
-    ).toBe(true);
-  });
-  await act(async () => Bun.sleep(40));
+  try {
+    await page.findByTestId('session-transcript-virtual-list');
+    fireEvent.click(page.getByRole('tab', { name: 'Events', exact: true }));
+    await page.findByTestId('session-inspector-events-virtual-list');
 
-  const pageComputesBefore = laneStateSpy.mock.calls.length;
-  const inspectorComputesBefore = inspectorRowsSpy.mock.calls.length;
-
-  for (let batch = 1; batch <= 20; batch += 1) {
     act(() => {
       sse.push({
-        type: 'event_delta',
-        event_id: 'sevt_stream_1001',
-        delta: { index: 0, content: { type: 'text', text: `b${batch} ` } },
+        type: 'event_start',
+        event: { id: 'sevt_stream_1001', type: 'agent.message', content: [] },
       });
     });
-    await act(async () => await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    await waitFor(() => {
+      expect(
+        sessionDetailScopeEvents(queryClient, 'default', 'sesn_one123456', ['']).some(
+          (e) => e.id === 'sevt_stream_1001',
+        ),
+      ).toBe(true);
+    });
+    const viewport = page.getByTestId('session-trace-list-pane');
+    const virtualList = page.getByTestId('session-transcript-virtual-list');
+    const totalHeight = parseFloat(virtualList.style.height || '0') || 120_000;
+    viewport.scrollTop = Math.max(0, totalHeight - 400);
+    fireEvent.scroll(viewport);
+    await waitFor(() => {
+      expect(page.container.querySelector('[data-event-id^="sevt_stream_1001"]')).toBeTruthy();
+    });
+    await act(async () => Bun.sleep(40));
+
+    const pageRendersBefore = pageRenderCount;
+    const inspectorRendersBefore = inspectorRenderSpy.mock.calls.length;
+    expect(pageRendersBefore).toBeGreaterThan(0);
+    expect(inspectorRendersBefore).toBeGreaterThan(0);
+
+    for (let batch = 1; batch <= 20; batch += 1) {
+      act(() => {
+        sse.push({
+          type: 'event_delta',
+          event_id: 'sevt_stream_1001',
+          delta: { index: 0, content: { type: 'text', text: `b${batch} ` } },
+        });
+      });
+      await act(async () => await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      if (batch === 1 || batch === 10 || batch === 20) {
+        await waitFor(() => {
+          expect(page.getByTestId('session-trace-column').textContent).toContain(`b${batch}`);
+        });
+      }
+    }
+
+    await waitFor(() => {
+      const frame = sessionDetailDeltaFrames(queryClient, 'default', 'sesn_one123456', ['']).sevt_stream_1001;
+      const text = (frame?.message.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? '';
+      expect(text).toContain('b20');
+      expect(page.getByTestId('session-trace-column').textContent).toContain('b20');
+    });
+
+    expect(pageRenderCount).toBe(pageRendersBefore);
+    expect(inspectorRenderSpy.mock.calls.length).toBe(inspectorRendersBefore);
+  } finally {
+    inspectorRenderSpy.mockRestore();
+    sse.close();
   }
-
-  await waitFor(() => {
-    const frame = sessionDetailDeltaFrames(page.queryClient, 'default', 'sesn_one123456', ['']).sevt_stream_1001;
-    const text = (frame?.message.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? '';
-    expect(text).toContain('b20');
-  });
-
-  expect(laneStateSpy.mock.calls.length).toBe(pageComputesBefore);
-  expect(inspectorRowsSpy.mock.calls.length).toBe(inspectorComputesBefore);
-  laneStateSpy.mockRestore();
-  inspectorRowsSpy.mockRestore();
-  sse.close();
 });
 
 test('MemoTranscriptBlock updates rendered token count and inference duration when span.model_request_end arrives', async () => {
@@ -2050,4 +2088,379 @@ test('getVisibleRowIds excludes offscreen rows inside a tall inline agent group 
   expect(visibleIds?.has(groupedRowElements[4].dataset.eventId!)).toBe(false);
   view.unmount();
   scroller.remove();
+});
+
+test('20 burst session.usage updates plus budget_reached while a 0-cost GET is held coalesce to one follow-up GET and disable composer', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  Object.assign(api.resources.sessions[0], {
+    status: 'running',
+    budget: budgetWireBody(100),
+    usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+    updated_at: '2026-10-14T06:00:00.000Z',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push({
+    id: 'sevt_burst_start',
+    type: 'user.message',
+    processed_at: '2026-10-14T06:00:00.000Z',
+    content: [{ type: 'text', text: 'Burst budget task' }],
+  });
+
+  const sse = makeSseStream();
+  let sessionGetCount = 0;
+  let resolveSlowPreStopGet: ((response: Response) => void) | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+      sessionGetCount += 1;
+      if (sessionGetCount === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowPreStopGet = resolve;
+        });
+      }
+      if (sessionGetCount >= 3) {
+        return Response.json({
+          ...api.resources.sessions[0],
+          status: 'idle',
+          usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:05:00.000Z',
+        });
+      }
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Burst budget task');
+  expect(sessionGetCount).toBe(1);
+
+  fireEvent.click(page.getByRole('tab', { name: 'Resources', exact: true }));
+  await waitFor(() => expect(resolveSlowPreStopGet).toBeDefined());
+
+  const baseMs = Date.parse('2026-10-14T06:01:00.000Z');
+  for (let index = 0; index < 20; index += 1) {
+    act(() => {
+      sse.push({
+        id: `sevt_burst_usage_${index}`,
+        type: 'session.usage',
+        processed_at: new Date(baseMs + index * 1000).toISOString(),
+        usage: { list_cost: { amount: ((index + 1) * 0.05).toFixed(2), currency: 'USD' } },
+      });
+    });
+    await act(async () => Bun.sleep(0));
+  }
+  act(() => {
+    sse.push({
+      id: 'sevt_burst_budget_idle',
+      type: 'session.status_idle',
+      processed_at: '2026-10-14T06:05:00.000Z',
+      stop_reason: { type: 'budget_reached' },
+    });
+  });
+  await act(async () => Bun.sleep(20));
+  expect(sessionGetCount).toBe(2);
+
+  await act(async () => {
+    resolveSlowPreStopGet?.(
+      Response.json({
+        ...api.resources.sessions[0],
+        status: 'running',
+        usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+        updated_at: '2026-10-14T06:00:30.000Z',
+      }),
+    );
+  });
+
+  await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+  await waitFor(() => {
+    expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+  });
+  await act(async () => Bun.sleep(30));
+  expect(sessionGetCount).toBe(3);
+  sse.close();
+});
+
+test('frozen Date.now() equal-timestamp budget_reached stop still triggers fresh post-stop read after stale GET', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  Object.assign(api.resources.sessions[0], {
+    status: 'running',
+    budget: budgetWireBody(100),
+    usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+    updated_at: '2026-10-14T06:00:00.000Z',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push({
+    id: 'sevt_frozen_start',
+    type: 'user.message',
+    processed_at: '2026-10-14T06:00:00.000Z',
+    content: [{ type: 'text', text: 'Frozen clock task' }],
+  });
+
+  const sse = makeSseStream();
+  let sessionGetCount = 0;
+  let resolveSlowPreStopGet: ((response: Response) => void) | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+      sessionGetCount += 1;
+      if (sessionGetCount === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowPreStopGet = resolve;
+        });
+      }
+      if (sessionGetCount >= 3) {
+        return Response.json({
+          ...api.resources.sessions[0],
+          status: 'idle',
+          usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:05:00.000Z',
+        });
+      }
+    }
+    return baseFetch(input, init);
+  };
+
+  const frozenNow = Date.parse('2026-10-14T06:05:00.000Z');
+  const nowSpy = spyOn(Date, 'now').mockReturnValue(frozenNow);
+  try {
+    const page = renderManagedAgentsPage('sessions');
+    await page.findByText('Frozen clock task');
+    expect(sessionGetCount).toBe(1);
+
+    fireEvent.click(page.getByRole('tab', { name: 'Resources', exact: true }));
+    await waitFor(() => expect(resolveSlowPreStopGet).toBeDefined());
+
+    act(() => {
+      sse.push({
+        id: 'sevt_frozen_budget_idle',
+        type: 'session.status_idle',
+        processed_at: '2026-10-14T06:05:00.000Z',
+        stop_reason: { type: 'budget_reached' },
+      });
+    });
+    await act(async () => Bun.sleep(20));
+
+    await act(async () => {
+      resolveSlowPreStopGet?.(
+        Response.json({
+          ...api.resources.sessions[0],
+          status: 'running',
+          usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:01:00.000Z',
+        }),
+      );
+    });
+
+    await waitFor(() => expect(sessionGetCount).toBe(3));
+    await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+    await waitFor(() => {
+      expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+    });
+  } finally {
+    nowSpy.mockRestore();
+    sse.close();
+  }
+});
+
+test('explicit Actions -> Refresh on terminated session with Resources open cannot be overwritten by stale in-flight resource GET in either resolution order', async () => {
+  for (const order of ['old-before-new', 'old-after-new'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    Object.assign(api.resources.sessions[0], {
+      status: 'terminated',
+      resources: [
+        {
+          id: 'sres_initial',
+          type: 'file',
+          file_id: 'file_initial',
+          mount_path: '/mnt/initial.txt',
+          created_at: '2026-10-14T06:00:00Z',
+          updated_at: '2026-10-14T06:00:00Z',
+        },
+      ],
+    });
+    api.resources.sessionThreads.length = 0;
+    api.resources.sessionEvents.length = 0;
+    api.resources.sessionEvents.push(...buildSyntheticEvents(4));
+
+    let sessionGetCount = 0;
+    let resolveOldResourcesGet: ((response: Response) => void) | undefined;
+    let resolveFreshRefreshGet: ((response: Response) => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+        sessionGetCount += 1;
+        if (sessionGetCount === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveOldResourcesGet = resolve;
+          });
+        }
+        if (sessionGetCount === 3) {
+          return new Promise<Response>((resolve) => {
+            resolveFreshRefreshGet = resolve;
+          });
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    const page = renderManagedAgentsPage('sessions');
+    await page.findByText('Answer line 3 unique-marker-3');
+
+    fireEvent.click(page.getByRole('tab', { name: 'Resources', exact: true }));
+    await waitFor(() => expect(resolveOldResourcesGet).toBeDefined());
+
+    fireEvent.click(page.getByRole('button', { name: 'Actions' }));
+    fireEvent.click(await page.findByRole('menuitem', { name: 'Refresh' }));
+    await waitFor(() => expect(resolveFreshRefreshGet).toBeDefined());
+
+    const staleResponse = () =>
+      Response.json({
+        ...api.resources.sessions[0],
+        resources: [
+          {
+            id: 'sres_stale',
+            type: 'file',
+            file_id: 'file_stale',
+            mount_path: '/mnt/stale-order.txt',
+            created_at: '2026-10-14T06:01:00Z',
+            updated_at: '2026-10-14T06:01:00Z',
+          },
+        ],
+      });
+    const freshResponse = () =>
+      Response.json({
+        ...api.resources.sessions[0],
+        resources: [
+          {
+            id: 'sres_fresh',
+            type: 'file',
+            file_id: 'file_fresh',
+            mount_path: `/mnt/fresh-${order}.txt`,
+            created_at: '2026-10-14T06:02:00Z',
+            updated_at: '2026-10-14T06:02:00Z',
+          },
+        ],
+      });
+
+    if (order === 'old-before-new') {
+      await act(async () => {
+        resolveOldResourcesGet?.(staleResponse());
+      });
+      await act(async () => {
+        resolveFreshRefreshGet?.(freshResponse());
+      });
+      await page.findByText(`/mnt/fresh-${order}.txt`);
+    } else {
+      await act(async () => {
+        resolveFreshRefreshGet?.(freshResponse());
+      });
+      await page.findByText(`/mnt/fresh-${order}.txt`);
+      await act(async () => {
+        resolveOldResourcesGet?.(staleResponse());
+      });
+      await act(async () => Bun.sleep(40));
+    }
+
+    expect(page.queryByText(`/mnt/fresh-${order}.txt`)).toBeTruthy();
+    expect(page.queryByText('/mnt/stale-order.txt')).toBeNull();
+  }
+});
+
+test('in-app route-to-route child deep link from session A to session B?lane=sthr_A&event=child_100 selects Thread A and mounts child_100', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  api.resources.sessions[0].status = 'terminated';
+  api.resources.sessions.push({
+    ...api.resources.sessions[0],
+    id: 'sesn_two987654',
+    title: 'Session B Deep Link',
+    status: 'terminated',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push(...buildSyntheticEvents(6));
+
+  const childEvents: QuickstartSessionEvent[] = Array.from({ length: 160 }, (_, index) => ({
+    id: `child_${index}`,
+    type: index % 2 === 0 ? 'user.message' : 'agent.message',
+    thread_id: 'sthr_A',
+    processed_at: new Date(Date.parse('2026-10-14T06:05:00.000Z') + index * 1000).toISOString(),
+    content: [{ type: 'text', text: `Session B child entry ${index}` }],
+  }));
+
+  let resolveThreadsB: ((response: Response) => void) | undefined;
+  let resolveChildEventsB: ((response: Response) => void) | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/sessions/sesn_two987654/threads?')) {
+      return new Promise<Response>((resolve) => {
+        resolveThreadsB = resolve;
+      });
+    }
+    if (url.includes('/sessions/sesn_two987654/threads/sthr_A/events?')) {
+      return new Promise<Response>((resolve) => {
+        resolveChildEventsB = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Answer line 5 unique-marker-5');
+
+  act(() => {
+    navigateToInternalHref('/workspaces/default/sessions/sesn_two987654?lane=sthr_A&event=child_100');
+  });
+  await page.findByText('Session B Deep Link');
+  await waitFor(() => expect(resolveThreadsB).toBeDefined());
+
+  await act(async () => {
+    resolveThreadsB?.(
+      Response.json({
+        data: [
+          {
+            id: 'sthr_A',
+            type: 'session_thread',
+            parent_thread_id: 'sthr_root',
+            name: 'Thread A',
+            status: 'idle',
+            created_at: '2026-10-14T06:01:00Z',
+          },
+        ],
+        next_page: null,
+      }),
+    );
+  });
+  await waitFor(() => expect(resolveChildEventsB).toBeDefined());
+
+  await act(async () => {
+    resolveChildEventsB?.(Response.json({ data: childEvents, next_page: null }));
+  });
+
+  const threadATab = await page.findByRole('tab', { name: /Thread A/ });
+  await waitFor(() => {
+    expect(threadATab.getAttribute('aria-selected')).toBe('true');
+    const targetRow = page.container.querySelector('[data-testid="session-trace-column"] [data-event-id^="child_100"]');
+    expect(targetRow).toBeTruthy();
+  });
+  const viewport = page.getByTestId('session-trace-list-pane');
+  expect(viewport.scrollTop).toBeGreaterThan(1000);
 });

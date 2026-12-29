@@ -27,7 +27,11 @@ export function useSessionResourceRefresh(
   const terminal = isTerminalStatus(session?.status);
   const { data, error, refetch } = useQuery({
     queryKey: sessionResourcesQueryKey(workspaceId, sessionId),
-    queryFn: () => retrieveSessionDetailSession(sessionId!, workspaceId),
+    queryFn: async ({ signal }) => {
+      const response = await retrieveSessionDetailSession(sessionId!, workspaceId);
+      signal.throwIfAborted();
+      return response;
+    },
     select: (response) => response.resources,
     enabled: Boolean(sessionId),
     staleTime: 5_000,

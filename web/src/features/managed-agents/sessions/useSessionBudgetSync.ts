@@ -1,5 +1,5 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
-import { retrieveSessionDetailSession } from '../api';
+import { nextSessionDetailRequestSequence, retrieveSessionDetailSession } from '../api';
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
 import { toRecord } from '../utils';
@@ -58,8 +58,8 @@ export function useSessionBudgetSync(
       return;
     }
     let active = true;
-    const minStartedAt = Date.now();
-    void retrieveSessionDetailSession(sessionId, workspaceId, { minStartedAt })
+    const minSequence = nextSessionDetailRequestSequence();
+    void retrieveSessionDetailSession(sessionId, workspaceId, { minSequence })
       .then((updated) => {
         if (!active) return;
         const updatedMs = updated.updated_at ? Date.parse(updated.updated_at) : NaN;

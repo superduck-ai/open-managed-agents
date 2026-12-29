@@ -546,6 +546,12 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     const isExplicitRefresh = refreshKey !== previousLoadRefreshKeyRef.current;
     previousLoadRefreshKeyRef.current = refreshKey;
     const requestOptions = isExplicitRefresh ? { fresh: true } : undefined;
+    if (isExplicitRefresh) {
+      void queryClient.cancelQueries({
+        queryKey: sessionResourcesQueryKey(activeWorkspaceId, sessionId),
+        exact: true,
+      });
+    }
     const sessionPromise = retrieveSessionDetailSession(sessionId, activeWorkspaceId, requestOptions);
     const threadsPromise = listAllSessionThreads(sessionId, activeWorkspaceId, requestOptions)
       .then((threadsPage) => ({ ok: true as const, data: threadsPage.data ?? [] }))
@@ -555,6 +561,12 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         const loadedSession = await sessionPromise;
         if (!active || scopeGenerationRef.current !== generation) {
           return;
+        }
+        if (isExplicitRefresh && loadedSession.id !== sessionId) {
+          void queryClient.cancelQueries({
+            queryKey: sessionResourcesQueryKey(activeWorkspaceId, loadedSession.id),
+            exact: true,
+          });
         }
         queryClient.setQueryData(sessionResourcesQueryKey(activeWorkspaceId, loadedSession.id), loadedSession);
         recordServerSnapshot(loadedSession.updated_at);

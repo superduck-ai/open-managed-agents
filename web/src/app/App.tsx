@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
 import { preloadRouteForHref } from './route-preload';
-import { AuthProvider } from '../shared/auth/AuthProvider';
+import { AuthProvider, STARTUP_BOOTSTRAP_MAX_AGE_MS } from '../shared/auth/AuthProvider';
 import { fetchBootstrap } from '../shared/auth/api';
 import { I18nProvider, useI18n, type Locale } from '../shared/i18n';
 import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
@@ -37,6 +37,7 @@ export function prefetchInitialBootstrap(client: QueryClient = queryClient) {
     queryKey: ['auth', 'bootstrap'],
     queryFn: () => fetchBootstrap(),
     retry: false,
+    staleTime: STARTUP_BOOTSTRAP_MAX_AGE_MS,
   });
 }
 

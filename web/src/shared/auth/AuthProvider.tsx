@@ -1,16 +1,52 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, type ReactNode } from 'react';
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { cancelScopeRequests, onApiAuthFailure, setConsoleRequestContext, type ApiError } from '../api/client';
 import { clearPlatformScope } from '../organizations/platform-scope';
 import { fetchBootstrap, logout, type BootstrapResponse } from './api';
 import { AuthContext, type AuthContextValue, type AuthStatus } from './context';
 
+export const STARTUP_BOOTSTRAP_MAX_AGE_MS = 15_000;
+
+const bootstrapQueryKey = ['auth', 'bootstrap'] as const;
+
+function isBootstrapAuthUnauthorized(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as Partial<ApiError>).status === 401);
+}
+
+function clearUnauthorizedBootstrapState(queryClient: QueryClient) {
+  clearPlatformScope();
+  cancelScopeRequests();
+  setConsoleRequestContext({});
+  queryClient.setQueryData<BootstrapResponse>(bootstrapQueryKey, { account: null });
+}
+
+export function discardExpiredStartupBootstrap(queryClient: QueryClient, now: number = Date.now()): boolean {
+  const state = queryClient.getQueryState<BootstrapResponse>(bootstrapQueryKey);
+  if (!state || state.fetchStatus === 'fetching') {
+    return false;
+  }
+  const settledAt = state.status === 'error' ? state.errorUpdatedAt : state.dataUpdatedAt;
+  if (settledAt > 0 && now - settledAt >= STARTUP_BOOTSTRAP_MAX_AGE_MS) {
+    queryClient.removeQueries({ queryKey: bootstrapQueryKey, exact: true });
+    return true;
+  }
+  return false;
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
+  const initializedRef = useRef(false);
+  if (!initializedRef.current) {
+    initializedRef.current = true;
+    discardExpiredStartupBootstrap(queryClient);
+  }
+
   const bootstrapQuery = useQuery({
-    queryKey: ['auth', 'bootstrap'],
+    queryKey: bootstrapQueryKey,
     queryFn: () => fetchBootstrap(),
     retry: false,
+    retryOnMount: false,
+    staleTime: STARTUP_BOOTSTRAP_MAX_AGE_MS,
   });
 
   const account = bootstrapQuery.data?.account ?? null;
@@ -18,14 +54,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () =>
       onApiAuthFailure((status) => {
         if (status !== 401) return;
-        clearPlatformScope();
-        cancelScopeRequests();
-        setConsoleRequestContext({});
-        queryClient.setQueryData(['auth', 'bootstrap'], { account: null });
+        clearUnauthorizedBootstrapState(queryClient);
       }),
     [queryClient],
   );
-  const failed = bootstrapQuery.isError && (bootstrapQuery.error as unknown as ApiError).status !== 401;
+  useEffect(() => {
+    if (bootstrapQuery.isError && isBootstrapAuthUnauthorized(bootstrapQuery.error)) {
+      clearUnauthorizedBootstrapState(queryClient);
+    }
+  }, [bootstrapQuery.error, bootstrapQuery.isError, queryClient]);
+
+  const failed = bootstrapQuery.isError && !isBootstrapAuthUnauthorized(bootstrapQuery.error);
   const status: AuthStatus = bootstrapQuery.isLoading
     ? 'loading'
     : account
@@ -50,7 +89,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         cancelScopeRequests();
         setConsoleRequestContext({});
         queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== 'auth' });
-        queryClient.setQueryData<BootstrapResponse>(['auth', 'bootstrap'], {
+        queryClient.setQueryData<BootstrapResponse>(bootstrapQueryKey, {
           account: null,
         });
       },

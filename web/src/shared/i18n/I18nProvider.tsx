@@ -155,6 +155,9 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
       setStartupLoadFailed(false);
       return;
     }
+    if (startupLoadFailed) {
+      return;
+    }
     let active = true;
     void preloadLocale(locale)
       .then(() => {
@@ -182,7 +185,7 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     return () => {
       active = false;
     };
-  }, [locale, retryNonce]);
+  }, [locale, retryNonce, startupLoadFailed]);
 
   const intl = useMemo(
     () =>

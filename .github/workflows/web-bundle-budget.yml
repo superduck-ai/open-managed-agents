@@ -42,5 +42,5 @@ jobs:
       - name: Build production bundle
         run: bun run build
 
-      - name: Verify bundle budget
+      - name: Verify bundle budget, cycles, and runtime smoke
         run: bun run lint:bundle

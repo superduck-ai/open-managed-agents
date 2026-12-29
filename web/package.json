@@ -15,7 +15,7 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "lint:i18n": "bun scripts/check-i18n.mjs",
-    "lint:bundle": "bun scripts/check-bundle-budget.mjs"
+    "lint:bundle": "bun scripts/check-bundle-budget.mjs && bun scripts/smoke-dist-bundle.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.106.0",

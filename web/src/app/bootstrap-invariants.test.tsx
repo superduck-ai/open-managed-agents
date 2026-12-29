@@ -21,6 +21,7 @@ import zhCnMessages from '../shared/i18n/messages/zh-CN.json';
 import { prefetchInitialBootstrap } from './App';
 import { AuthProvider } from '../shared/auth/AuthProvider';
 import { useAuth } from '../shared/auth/context';
+import { readPlatformScope, savePlatformScope } from '../shared/organizations/platform-scope';
 import { useOrganizations } from '../shared/organizations/context';
 import { WorkspaceProvider } from '../shared/workspaces/WorkspaceProvider';
 import { useWorkspace } from '../shared/workspaces/context';
@@ -648,4 +649,233 @@ describe('cold-load bootstrap and non-blocking invitation invariants', () => {
       seedLocaleCatalog('zh-CN', zhCnMessages);
     }
   });
+
+  test.each([
+    { ageMs: 14_999, expectReused: true, secondResponse: 'signed-out' as const },
+    { ageMs: 15_000, expectReused: false, secondResponse: 'signed-out' as const },
+    { ageMs: 15_001, expectReused: false, secondResponse: 'error-503' as const },
+  ])(
+    'handles startup bootstrap prefetch age $ageMs ms (reused=$expectReused, followUp=$secondResponse)',
+    async ({ ageMs, expectReused, secondResponse }) => {
+      resetTestDom('https://oma.duck.ai/');
+      const originalDateNow = Date.now;
+      let fakeNow = 1_700_000_000_000;
+      Date.now = () => fakeNow;
+
+      let bootstrapCalls = 0;
+      let resolveSecondBootstrap!: (value: Response) => void;
+      const observedStatuses: string[] = [];
+
+      function AuthStatusProbe() {
+        const auth = useAuth();
+        observedStatuses.push(auth.status);
+        return <output data-testid="auth-status">{auth.status}</output>;
+      }
+
+      globalThis.fetch = mock((input: RequestInfo | URL) => {
+        if (String(input) === '/api/bootstrap') {
+          bootstrapCalls += 1;
+          if (bootstrapCalls === 1) {
+            return Promise.resolve(
+              Response.json({
+                account: {
+                  uuid: 'acct-stale',
+                  email_address: 'stale@example.com',
+                  default_organization_uuid: 'org-a',
+                  memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+                },
+                csrf_token: 'csrf-stale',
+              }),
+            );
+          }
+          return new Promise<Response>((resolve) => {
+            resolveSecondBootstrap = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({}));
+      }) as typeof fetch;
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false, staleTime: 15_000 } },
+      });
+
+      try {
+        await prefetchInitialBootstrap(queryClient);
+        expect(bootstrapCalls).toBe(1);
+
+        fakeNow += ageMs;
+
+        render(
+          <I18nProvider initialLocale="en">
+            <QueryClientProvider client={queryClient}>
+              <AuthProvider>
+                <AuthStatusProbe />
+              </AuthProvider>
+            </QueryClientProvider>
+          </I18nProvider>,
+        );
+
+        if (expectReused) {
+          expect(screen.getByTestId('auth-status').textContent).toBe('authenticated');
+          expect(bootstrapCalls).toBe(1);
+        } else {
+          expect(screen.getByTestId('auth-status').textContent).toBe('loading');
+          expect(observedStatuses).not.toContain('authenticated');
+          await waitFor(() => expect(bootstrapCalls).toBe(2));
+          expect(observedStatuses).not.toContain('authenticated');
+
+          if (secondResponse === 'signed-out') {
+            resolveSecondBootstrap(Response.json({ account: null }));
+            await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('anonymous'));
+          } else {
+            resolveSecondBootstrap(Response.json({ error: { message: 'bootstrap unavailable' } }, { status: 503 }));
+            await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('error'));
+          }
+          expect(observedStatuses).not.toContain('authenticated');
+        }
+      } finally {
+        Date.now = originalDateNow;
+      }
+    },
+  );
+
+  test('does not fire duplicate bootstrap on fast 401 prefetch and runs scope cleanup on mount', async () => {
+    resetTestDom('https://oma.duck.ai/');
+    savePlatformScope({ accountUuid: 'acct-prior', targetOrganizationUuid: 'org-prior' });
+    setConsoleRequestContext({ organizationUuid: 'org-prior', workspaceId: 'ws-prior', csrfToken: 'csrf-prior' });
+    let bootstrapCalls = 0;
+
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      if (String(input) === '/api/bootstrap') {
+        bootstrapCalls += 1;
+        return Promise.resolve(Response.json({ error: { message: 'unauthorized' } }, { status: 401 }));
+      }
+      return Promise.resolve(Response.json({}));
+    }) as typeof fetch;
+
+    function StatusProbe() {
+      const auth = useAuth();
+      return <output data-testid="auth-status">{auth.status}</output>;
+    }
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await prefetchInitialBootstrap(queryClient);
+    expect(bootstrapCalls).toBe(1);
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <StatusProbe />
+          </AuthProvider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('anonymous'));
+    expect(bootstrapCalls).toBe(1);
+    expect(readPlatformScope('acct-prior')).toBeUndefined();
+    expect(getConsoleRequestContext()).toEqual({});
+  });
+
+  test.each(['before-catalog', 'after-catalog', 'after-dual-locale-failure'] as const)(
+    'avoids duplicate bootstrap on 503 prefetch (%s) and recovers on explicit retry',
+    async (mode) => {
+      resetTestDom('https://oma.duck.ai/');
+      clearLocaleCatalogCacheForTest();
+      let bootstrapCalls = 0;
+      let resolveFirstBootstrap!: (value: Response) => void;
+      let localeAttempt = 0;
+
+      if (mode === 'after-dual-locale-failure') {
+        setLocaleLoaderForTest({
+          'zh-CN': () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+          en: () => {
+            localeAttempt += 1;
+            return localeAttempt === 1
+              ? Promise.reject(new TypeError('Failed to fetch dynamically imported module'))
+              : Promise.resolve({ default: enMessages });
+          },
+        });
+      } else {
+        seedLocaleCatalog('en', enMessages);
+      }
+
+      globalThis.fetch = mock((input: RequestInfo | URL) => {
+        if (String(input) === '/api/bootstrap') {
+          bootstrapCalls += 1;
+          if (bootstrapCalls === 1) {
+            if (mode === 'after-catalog') {
+              return new Promise<Response>((resolve) => {
+                resolveFirstBootstrap = resolve;
+              });
+            }
+            return Promise.resolve(Response.json({ error: { message: 'service unavailable' } }, { status: 503 }));
+          }
+          return Promise.resolve(
+            Response.json({
+              account: {
+                uuid: 'acct-recovered',
+                email_address: 'recovered@example.com',
+                default_organization_uuid: 'org-a',
+                memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+              },
+              csrf_token: 'csrf-recovered',
+            }),
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      }) as typeof fetch;
+
+      function RetryProbe() {
+        const auth = useAuth();
+        return (
+          <div>
+            <output data-testid="auth-status">{auth.status}</output>
+            <button type="button" onClick={() => void auth.refresh().catch(() => undefined)}>
+              Retry bootstrap
+            </button>
+          </div>
+        );
+      }
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      try {
+        const prefetchPromise = prefetchInitialBootstrap(queryClient);
+        if (mode !== 'after-catalog') {
+          await prefetchPromise;
+        }
+        expect(bootstrapCalls).toBe(1);
+
+        render(
+          <I18nProvider initialLocale={mode === 'after-dual-locale-failure' ? 'zh-CN' : 'en'}>
+            <QueryClientProvider client={queryClient}>
+              <AuthProvider>
+                <RetryProbe />
+              </AuthProvider>
+            </QueryClientProvider>
+          </I18nProvider>,
+        );
+
+        if (mode === 'after-dual-locale-failure') {
+          expect(await screen.findByRole('alert')).toBeTruthy();
+          fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+        } else if (mode === 'after-catalog') {
+          await waitFor(() => expect(resolveFirstBootstrap).toBeDefined());
+          resolveFirstBootstrap(Response.json({ error: { message: 'service unavailable' } }, { status: 503 }));
+        }
+
+        await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('error'));
+        expect(bootstrapCalls).toBe(1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Retry bootstrap' }));
+        await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('authenticated'));
+        expect(bootstrapCalls).toBe(2);
+      } finally {
+        setLocaleLoaderForTest(null);
+        seedLocaleCatalog('en', enMessages);
+        seedLocaleCatalog('zh-CN', zhCnMessages);
+      }
+    },
+  );
 });

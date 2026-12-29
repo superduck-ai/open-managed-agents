@@ -10,8 +10,9 @@ import { appendPluginRecord, pluginRecordOf, Session, SessionId, SessionSeq, typ
 import { createToolResultMessage } from "@deepseek-ai/dsh-llm";
 import { HttpError } from "../api.ts";
 import { CANCELLATION_UNCONFIRMED, type SandboxCalls } from "./client.ts";
-import { type SandboxRecovery, type ThreadMcpContext } from "../runtime/contracts.ts";
+import { SessionParkedError, validatedExternalToolResult, type RecoveredQuestionResult, type SandboxRecovery, type ThreadMcpContext } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
+import { parseAskUserQuestionArgs, renderQuestionAnswers, resolveQuestionExternalResult } from "../user-questions/index.ts";
 import { object, type Payload } from "../json.ts";
 
 const names = new Set(sandboxToolDefinitions().map(tool => tool.name));
@@ -32,9 +33,58 @@ async function settledCall(sandbox: SandboxCalls, callId: string, signal: AbortS
   }
 }
 
+function recoveredQuestionResult(
+  event: Extract<SessionEvent, { type: "tool/call" }>,
+  response: Exclude<RecoveredQuestionResult, { status: "pending" }>,
+): { result: Payload; code?: string; verified: boolean; interrupted: boolean } {
+  if (response.status === "not_requested") {
+    return {
+      result: { isError: true, content: [{ type: "text", text: "User question was not submitted before the previous owner exited." }] },
+      code: "TOOL_NOT_STARTED",
+      verified: false,
+      interrupted: false,
+    };
+  }
+  if (response.status === "interrupted") {
+    return {
+      result: { isError: true, content: [{ type: "text", text: "User question was interrupted before completion." }] },
+      code: "TOOL_INTERRUPTED",
+      verified: false,
+      interrupted: true,
+    };
+  }
+  try {
+    const external = validatedExternalToolResult({ content: response.content, isError: response.is_error });
+    if (external.isError) {
+      const text = toolText(external);
+      return {
+        result: { isError: true, content: [{ type: "text", text: text || "User question was cancelled" }] },
+        verified: true,
+        interrupted: response.interrupted_after,
+      };
+    }
+    const questions = parseAskUserQuestionArgs(event.data.arguments);
+    const validated = resolveQuestionExternalResult(questions, external);
+    return {
+      result: { isError: false, content: renderQuestionAnswers(validated) },
+      verified: true,
+      interrupted: response.interrupted_after,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Invalid user question answers";
+    return {
+      result: { isError: true, content: [{ type: "text", text: message }] },
+      code: "INVALID_QUESTION_ANSWER",
+      verified: false,
+      interrupted: response.interrupted_after,
+    };
+  }
+}
+
 export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, id: string, signal: AbortSignal, threadId?: string, recovery?: SandboxRecovery, mcp?: ThreadMcpContext): Promise<void> {
   if (!await ctx.get("sessionPersistence")!.stat(SessionId(id))) return;
   const handle = await ctx.get("sessionPersistence")!.open(SessionId(id), "write");
+  let appended = false;
   try {
     const { events } = await handle.read();
     const authorizations = new Map<string, Payload>();
@@ -48,6 +98,26 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
       if (event.type === "tool/call") pending.set(event.data.callId, event);
       if (event.type === "tool/result") pending.delete(event.data.message.toolCallId);
     }
+    const questionCalls = !threadId && recovery?.questionResult
+      ? [...pending].filter(([, event]) => event.data.name === "AskUserQuestion")
+      : [];
+    const questionSettled: { event: Extract<SessionEvent, { type: "tool/call" }>; result: Payload; code?: string }[] = [];
+    if (questionCalls.length) {
+      const queried = await Promise.all(questionCalls.map(async ([callId, event]) => ({
+        callId,
+        event,
+        response: await recovery!.questionResult!(callId, signal),
+      })));
+      if (queried.some(entry => entry.response.status === "pending")) {
+        throw new SessionParkedError();
+      }
+      for (const { callId, event, response } of queried) {
+        if (response.status === "pending") continue;
+        const recovered = recoveredQuestionResult(event, response);
+        recovery!.onQuestionRecovered?.(callId, { verified: recovered.verified, interrupted: recovered.interrupted });
+        questionSettled.push({ event, result: recovered.result, code: recovered.code });
+      }
+    }
     let detached: Session | undefined;
     async function markDispatched(callId: string) {
       detached ??= Session.create(SessionId(id), events, handle.header);
@@ -56,10 +126,11 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
       await handle.flush();
       await ctx.ccrReplication.flush(id);
     }
-    const calls = [...pending].filter(([id, event]) => {
+    const calls = [...pending].filter(([callId, event]) => {
       const name = event.data.name;
-      if (name.startsWith("mcp__")) return !!mcp && authorizations.has(id);
-      return names.has(name) || authorizations.has(id);
+      if (name === "AskUserQuestion") return false;
+      if (name.startsWith("mcp__")) return !!mcp && authorizations.has(callId);
+      return names.has(name) || authorizations.has(callId);
     });
     const servers = externalServers(mcp?.config);
     const settled = await Promise.all(calls.map(async ([callId, event]) => {
@@ -78,8 +149,9 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
         return { event, result, code: "TOOL_NOT_STARTED" as string | undefined };
       }
     }));
+    const allSettled = [...questionSettled, ...settled].sort((a, b) => a.event.seq - b.event.seq);
     const restored: SessionEvent[] = [];
-    for (const { event, result, code } of settled) {
+    for (const { event, result, code } of allSettled) {
       restored.push({
         type: "tool/result", seq: SessionSeq((detached?.snapshotEvents().length ?? events.length) + restored.length), time: Date.now(),
         data: { turn: event.data.turn, step: event.data.step,
@@ -88,8 +160,13 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
         }, surfaceOp: "append", sourceEventSeqs: [event.seq],
       });
     }
-    if (restored.length) { await handle.append(restored); await handle.flush(); }
+    if (restored.length) {
+      await handle.append(restored);
+      await handle.flush();
+      appended = true;
+    }
   } finally { await handle.close(); }
+  if (appended) await ctx.ccrReplication.flush(id);
 }
 
 async function recoveredToolContent(ctx:Context,id:string,result:Payload):Promise<ContentBlock[]> {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
@@ -30,20 +31,22 @@ func sessionInputRequest(key string, events []byte) (*db.SessionInputRequest, er
 }
 
 func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Request, session db.Session, changes db.SessionEventChanges, request *db.SessionInputRequest) error {
+	ctx, cancel := sessionInputHandoffContext(r.Context())
+	defer cancel()
 	if !changes.Replayed {
-		h.codeSessions.PurgeWorkerEvents(r.Context(), changes.RetiredCodeSessionIDs)
-		recordAcceptedSessionEvents(r.Context(), changes.Events)
-		h.publishSessionEvents(r.Context(), changes.Events)
-		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
+		h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+		recordAcceptedSessionEvents(ctx, changes.Events)
+		h.publishSessionEvents(ctx, changes.Events)
+		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
 	}
 	if !changes.InputHandoffCompleted {
-		if err := queueSessionInputChanges(r.Context(), session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
-			h.logger.ErrorContext(r.Context(), "queue session events for code session", "session_id", session.ExternalID, "error", err)
-			recordSessionHandoffFailure(r.Context(), err)
+		if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEventsWithBatchMessages); err != nil {
+			h.logger.ErrorContext(ctx, "queue session events for code session", "session_id", session.ExternalID, "error", err)
+			recordSessionHandoffFailure(ctx, err)
 			return queueCodeSessionEventsError(err)
 		}
 		if request != nil {
-			if err := h.db.CompleteSessionInputRequestHandoff(r.Context(), session, *request); err != nil {
+			if err := h.db.CompleteSessionInputRequestHandoff(ctx, session, *request); err != nil {
 				return mapSessionLoadError(err, session.ExternalID)
 			}
 		}
@@ -58,19 +61,48 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 	return nil
 }
 
-func queueSessionInputChanges(ctx context.Context, session db.Session, changes db.SessionEventChanges, enqueue func(context.Context, db.Session, []db.SessionEvent) error) error {
-	if !changes.Replayed {
-		return enqueue(ctx, session, changes.WorkerInputEvents())
+func isReplayToolControlEvent(eventType string) bool {
+	return eventType == "user.tool_confirmation" || eventType == "user.custom_tool_result" || eventType == "user.tool_result"
+}
+
+func unprocessedBatchMessageIDs(events []db.SessionEvent) []string {
+	ids := make([]string, 0, len(events))
+	for _, event := range events {
+		if event.EventType == "user.message" && event.ExternalID != "" && event.ProcessedAt.IsZero() {
+			ids = append(ids, event.ExternalID)
+		}
 	}
-	for _, event := range changes.WorkerInputEvents() {
-		err := enqueue(ctx, session, []db.SessionEvent{event})
-		control := event.EventType == "user.tool_confirmation" || event.EventType == "user.custom_tool_result" || event.EventType == "user.tool_result"
-		if control && (errors.Is(err, db.ErrSessionToolUseNotPending) || errors.Is(err, db.ErrSessionInputConflict)) {
+	return ids
+}
+
+func queueSessionInputChanges(ctx context.Context, session db.Session, changes db.SessionEventChanges, enqueue func(context.Context, db.Session, []db.SessionEvent, []string) error) error {
+	events := changes.WorkerInputEvents()
+	batchMessageIDs := unprocessedBatchMessageIDs(events)
+	if !changes.Replayed {
+		return enqueue(ctx, session, events, batchMessageIDs)
+	}
+	for i := 0; i < len(events); {
+		event := events[i]
+		if isReplayToolControlEvent(event.EventType) {
+			err := enqueue(ctx, session, []db.SessionEvent{event}, batchMessageIDs)
+			if err != nil && !errors.Is(err, db.ErrSessionToolUseNotPending) && !errors.Is(err, db.ErrSessionInputConflict) {
+				return err
+			}
+			i++
 			continue
 		}
-		if err != nil {
+		end := i + 1
+		for end < len(events) && !isReplayToolControlEvent(events[end].EventType) {
+			end++
+		}
+		if err := enqueue(ctx, session, events[i:end], batchMessageIDs); err != nil {
 			return err
 		}
+		i = end
 	}
 	return nil
+}
+
+func sessionInputHandoffContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 }

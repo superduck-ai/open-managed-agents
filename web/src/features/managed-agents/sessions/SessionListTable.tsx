@@ -223,7 +223,7 @@ export function SessionListTable({
               href={href}
               onClick={(event) => handleInternalLinkClick(event, href)}
               title={row.original.title || undefined}
-              className="block max-w-[320px] truncate font-medium text-foreground"
+              className="block max-w-[200px] truncate font-medium text-foreground"
             >
               {row.original.title || '—'}
             </DataTableResourceLink>
@@ -295,6 +295,11 @@ export function SessionListTable({
         id: 'created',
         header: msg('common.created', 'Created'),
         cell: ({ row }) => <RelativeTimeText value={row.original.created_at} />,
+      },
+      {
+        id: 'updated',
+        header: msg('common.updated', 'Updated'),
+        cell: ({ row }) => <RelativeTimeText value={row.original.updated_at} />,
       },
       {
         id: 'actions',
@@ -377,14 +382,15 @@ export function SessionListTable({
 }
 
 const sessionColumnWidthClasses: Record<string, string> = {
-  id: dataTableIdColumnClassName,
-  name: dataTablePrimaryColumnClassName,
-  status: dataTableMetaColumnClassName,
-  agent: cn(dataTableMetaColumnClassName, 'max-w-[220px]'),
-  cost: cn(dataTableNumericColumnClassName, 'pl-4'),
-  tokens: cn(dataTableNumericColumnClassName, 'pl-4'),
-  created: cn(dataTableTimeColumnClassName, 'pl-6'),
-  actions: dataTableActionsColumnClassName,
+  id: cn(dataTableIdColumnClassName, 'pr-2'),
+  name: cn(dataTablePrimaryColumnClassName, 'min-w-[140px] max-w-[200px]'),
+  status: cn(dataTableMetaColumnClassName, 'px-2'),
+  agent: cn(dataTableMetaColumnClassName, 'max-w-[160px] px-2.5'),
+  cost: cn(dataTableNumericColumnClassName, 'px-2.5'),
+  tokens: cn(dataTableNumericColumnClassName, 'px-2.5'),
+  created: cn(dataTableTimeColumnClassName, 'px-2.5'),
+  updated: cn(dataTableTimeColumnClassName, 'px-2.5'),
+  actions: cn(dataTableActionsColumnClassName, 'px-1.5'),
 };
 
 function sessionColumnWidthClassName(columnId: string) {

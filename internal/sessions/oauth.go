@@ -58,11 +58,16 @@ func (h *Handler) ResolveOAuthResult(ctx context.Context, sessionID, requestID s
 	if err != nil {
 		return err
 	}
+	ctx, cancel := sessionInputHandoffContext(ctx)
+	defer cancel()
 	if !changes.Replayed {
 		h.publishSessionEvents(ctx, changes.Events)
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, sessionID, changes.Events)
 	}
-	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
+	if changes.InputHandoffCompleted {
+		return nil
+	}
+	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEventsWithBatchMessages); err != nil {
 		return err
 	}
 	return h.db.CompleteSessionInputRequestHandoff(ctx, session, *idempotency)

@@ -89,6 +89,7 @@ export function ResourceFilterDropdown<TValue extends string, TMenu extends stri
   menu,
   open,
   menuWidthClass,
+  searchable,
   onOpenChange,
   onSelect,
 }: {
@@ -99,6 +100,7 @@ export function ResourceFilterDropdown<TValue extends string, TMenu extends stri
   menu: TMenu;
   open: boolean;
   menuWidthClass: string;
+  searchable?: boolean;
   onOpenChange: (menu: TMenu | null) => void;
   onSelect: (value: TValue) => void;
 }) {
@@ -107,6 +109,7 @@ export function ResourceFilterDropdown<TValue extends string, TMenu extends stri
       value={value}
       items={options}
       open={open}
+      searchable={searchable}
       onOpenChange={(nextOpen) => onOpenChange(nextOpen ? menu : null)}
       onValueChange={(nextValue) => nextValue !== null && onSelect(nextValue)}
     >

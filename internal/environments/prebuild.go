@@ -30,6 +30,7 @@ type Prebuilds struct {
 	cfg         config.EnvironmentPrebuildConfig
 	packages    config.EnvironmentPackageConfig
 	providerKey string
+	apiURL      string
 	logger      *slog.Logger
 	images      imageBuilder
 	templates   templateBuilder
@@ -38,10 +39,12 @@ type Prebuilds struct {
 
 func NewPrebuilds(database *db.DB, cfg config.Config, logger *slog.Logger) *Prebuilds {
 	settings := cfg.EnvironmentPrebuilds
+	apiURL := config.NormalizeEndpointURL(cfg.E2B.APIURL)
 	return &Prebuilds{db: database, cfg: settings, packages: cfg.EnvironmentPackages, providerKey: prebuildProviderKey(cfg),
+		apiURL:    apiURL,
 		logger:    logging.LoggerOrDefault(logger),
 		images:    &aliyunFlowImageBuilder{http: newBuildHTTP("x-yunxiao-token", settings.Image.Flow.Token), pipelineURL: settings.Image.Flow.PipelineURL},
-		templates: &cubeSandboxTemplateBuilder{http: newBuildHTTP("Authorization", "Bearer "+cfg.E2B.APIKey), apiURL: strings.TrimRight(cfg.E2B.APIURL, "/"), cfg: settings.Template}}
+		templates: &cubeSandboxTemplateBuilder{http: newBuildHTTP("Authorization", "Bearer "+cfg.E2B.APIKey), apiURL: apiURL, cfg: settings.Template}}
 }
 func (svc *Prebuilds) Register(workers *river.Workers) {
 	river.AddWorker(workers, &prebuildWorker{service: svc})
@@ -78,6 +81,7 @@ type prebuildJobOutput struct {
 type prebuildTask struct {
 	job    *river.Job[prebuildJobArgs]
 	output prebuildJobOutput
+	failed bool
 }
 
 func (task prebuildTask) stage() string {
@@ -280,11 +284,11 @@ func (svc *Prebuilds) saveCheckpoint(ctx context.Context, task *prebuildTask) er
 func (svc *Prebuilds) persistCheckpoint(ctx context.Context, task *prebuildTask) (bool, error) {
 	superseded := false
 	err := svc.db.EnvironmentTransaction(ctx, func(tx *yourbatis.Tx) error {
-		env, found, err := svc.db.LockEnvironmentByUUIDTx(ctx, tx, task.job.Args.WorkspaceUUID, task.job.Args.EnvironmentUUID)
+		env, found, err := svc.db.LockEnvironmentByUUIDIncludingDeletedTx(ctx, tx, task.job.Args.WorkspaceUUID, task.job.Args.EnvironmentUUID)
 		if err != nil {
 			return err
 		}
-		superseded = !found || env.BuildJobID == nil || *env.BuildJobID != task.job.ID
+		superseded = prebuildSuperseded(env, found, task.job.ID)
 		row, err := svc.client.JobGetTx(ctx, tx.SQLTx(), task.job.ID)
 		if err != nil {
 			return err
@@ -309,9 +313,11 @@ func (svc *Prebuilds) persistCheckpoint(ctx context.Context, task *prebuildTask)
 					return err
 				}
 			}
-			return svc.db.ResolveEnvironmentPrebuildTx(ctx, tx, env.WorkspaceUUID, env.UUID, task.job.ID, task.output.TemplateID, packages)
+			if err := svc.db.ResolveEnvironmentPrebuildTx(ctx, tx, env.WorkspaceUUID, env.UUID, task.job.ID, task.output.TemplateID, packages); err != nil {
+				return err
+			}
 		}
-		return nil
+		return svc.recordCheckpointTemplate(ctx, tx, env, found, *task)
 	})
 	return superseded, err
 }
@@ -335,12 +341,15 @@ func (svc *Prebuilds) StartOrRetryPrebuild(ctx context.Context, env db.Environme
 		if spec == nil {
 			return errPrebuildConflict
 		}
+		previousBuildJobID := current.BuildJobID
 		if err := svc.enqueue(ctx, tx, &current, spec); err != nil {
 			return err
 		}
 		current.UpdatedAt = time.Now().UTC()
-		_, _, err = svc.db.UpdateEnvironmentTx(ctx, tx, current)
-		return err
+		if _, _, err = svc.db.UpdateEnvironmentTx(ctx, tx, current); err != nil {
+			return err
+		}
+		return svc.releaseSupersededBuild(ctx, tx, current, previousBuildJobID, current.UpdatedAt)
 	})
 }
 

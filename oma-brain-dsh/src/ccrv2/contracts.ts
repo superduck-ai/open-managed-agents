@@ -1,7 +1,7 @@
 import type { SessionRuntimeConfig, SubagentConfig, SubagentDefinition } from "../runtime/contracts.ts";
 import type { CcrPersistArgs } from "./persistence-contracts.ts";
 import type { Payload } from "./protocol.ts";
-import type { DeliveryUpdate, RequiresActionDetails, SessionState, SessionExternalMetadata, WorkerStateReadResult } from "./wire.ts";
+import type { DeliveryUpdate, QuestionResultResponse, RequiresActionDetails, SessionState, SessionExternalMetadata, WorkerStateReadResult } from "./wire.ts";
 
 export interface CcrSubagentDefinition extends SubagentDefinition {
   agentSnapshot?: Payload;
@@ -22,6 +22,7 @@ export interface CcrSessionConfig extends SessionRuntimeConfig {
  */
 export interface CcrBackend {
   getSubagentThread?(id: string, threadId: string, signal?: AbortSignal): Promise<{id: string; status: string; archived: boolean}>;
+  getQuestionResult?(id: string, callId: string, signal?: AbortSignal): Promise<QuestionResultResponse>;
   getWorkerState(id: string, workerEpoch?: number, signal?: AbortSignal): Promise<WorkerStateReadResult>;
   isToolConfirmationPending(id: string, requestId: string, signal?: AbortSignal): Promise<boolean>;
   privateEvents(id: string, options?: { subagents?: boolean; agentId?: string; signal?: AbortSignal }): Promise<Payload[]>;

@@ -9,6 +9,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -16,9 +17,10 @@ import (
 type catalogLoader func(ctx context.Context, organizationUUID string) (llmproviders.Catalog, error)
 
 type Handler struct {
-	loadCatalog  catalogLoader
-	router       chi.Router
-	errorAdapter *httpapi.ErrorAdapter
+	loadCatalog       catalogLoader
+	modelCapabilities *modelcaps.Store
+	router            chi.Router
+	errorAdapter      *httpapi.ErrorAdapter
 }
 
 type listResponse struct {
@@ -32,6 +34,11 @@ func NewHandler(database *db.DB) *Handler {
 	return newHandler(func(ctx context.Context, organizationUUID string) (llmproviders.Catalog, error) {
 		return llmproviders.LoadCatalog(ctx, database, organizationUUID)
 	})
+}
+
+func (h *Handler) WithModelCapabilities(capabilities *modelcaps.Store) *Handler {
+	h.modelCapabilities = capabilities
+	return h
 }
 
 func newHandler(loadCatalog catalogLoader) *Handler {
@@ -60,7 +67,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	modelIDs := catalog.ModelIDs()
-	response := listResponse{Data: modelResponses(catalog)}
+	response := listResponse{Data: modelResponses(catalog, h.modelCapabilities)}
 	if len(modelIDs) > 0 {
 		response.FirstID = &modelIDs[0]
 		response.LastID = &modelIDs[len(modelIDs)-1]
@@ -82,7 +89,7 @@ func (h *Handler) retrieve(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return modelLookupFailed(modelID, err)
 	}
-	httpapi.WriteJSON(w, http.StatusOK, newModelResponse(selected))
+	httpapi.WriteJSON(w, http.StatusOK, newModelResponse(selected, h.modelCapabilities.Snapshot()))
 	return nil
 }
 

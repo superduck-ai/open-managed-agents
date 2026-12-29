@@ -5,6 +5,21 @@ import {
   type ContentBlock, type FinishReason, type StreamChunk, type TokenUsage,
 } from "@deepseek-ai/dsh-llm";
 
+export const UNSUPPORTED_EFFORT_CODE = "UNSUPPORTED_EFFORT";
+
+export interface ModelErrorContext {
+  model?: string;
+  backend?: string;
+  reasoningEffort?: string;
+}
+
+const VALID_WIRE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const BACKEND_EFFORT_PARAMS: Record<string, string> = {
+  messages: "output_config.effort",
+  chat_completions: "reasoning_effort",
+  responses: "reasoning.effort",
+};
+
 interface BlockState {
   index: number;
   block: ContentBlock;
@@ -22,7 +37,11 @@ export class AiSdkStream {
   private usage?: TokenUsage;
   private finishReason?: LanguageModelV4FinishReason;
 
-  constructor(private readonly replayFormat: string, private readonly requestID?: string) {}
+  constructor(
+    private readonly replayFormat: string,
+    private readonly requestID?: string,
+    private readonly errorContext?: ModelErrorContext,
+  ) {}
 
   accept(part: LanguageModelV4StreamPart): StreamChunk[] {
     switch (part.type) {
@@ -38,7 +57,7 @@ export class AiSdkStream {
       case "tool-input-delta": return this.toolInput(part.id, part.delta);
       case "tool-call": return [...this.toolCall(part.toolCallId, part.toolName, part.input), ...this.end(part.toolCallId, "tool-call")];
       case "finish": this.usage = tokenUsage(part.usage); this.finishReason = part.finishReason; return [];
-      case "error": throw modelError(part.error);
+      case "error": throw modelError(part.error, undefined, this.errorContext);
       default: throw new LlmError(`Unsupported model stream part: ${part.type}`, "TRANSPORT");
     }
   }
@@ -128,15 +147,78 @@ export class AiSdkStream {
   }
 }
 
-export function modelError(error: unknown, signal?: AbortSignal): unknown {
+export function modelError(error: unknown, signal?: AbortSignal, context?: ModelErrorContext): unknown {
   if (signal?.aborted || error instanceof LlmError) return error;
   if (APICallError.isInstance(error)) {
     const message = apiErrorMessage(error);
-    return billingError(error.responseBody, error.statusCode) ?? providerError(message, error.statusCode, retryAfterMs(error.responseHeaders), inputRangeOverflow(error, message));
+    const billing = billingError(error.responseBody, error.statusCode);
+    if (billing) return billing;
+    const overflow = inputRangeOverflow(error, message);
+    const effort = !overflow && !isContextWindowExceededError(message) && !isQuotaExceededError(message)
+      ? unsupportedEffortError(error, context)
+      : undefined;
+    if (effort) return effort;
+    return providerError(message, error.statusCode, retryAfterMs(error.responseHeaders), overflow);
   }
   if (error instanceof Error) return providerError(error.message);
   const message = typeof error === "object" && error && "message" in error ? String(error.message) : String(error);
   return providerError(message);
+}
+
+function unsupportedEffortError(error: APICallError, context?: ModelErrorContext): LlmError | undefined {
+  if (error.statusCode !== 400 && error.statusCode !== 422) return undefined;
+  const effort = context?.reasoningEffort;
+  if (!effort || !VALID_WIRE_EFFORTS.has(effort)) return undefined;
+  if (!isEffortRejection(error, context?.backend)) return undefined;
+  const model = context?.model || "unknown";
+  const backend = context?.backend || "unknown";
+  return new LlmError(
+    `Model "${model}" rejected thinking effort "${effort}" on the "${backend}" API (HTTP ${error.statusCode}). Remove or change model.effort (or set it to Default) and retry.`,
+    UNSUPPORTED_EFFORT_CODE,
+    { status: error.statusCode },
+  );
+}
+
+function isEffortRejection(error: APICallError, backend?: string): boolean {
+  const parsed = parseJsonRecord(error.responseBody);
+  const errorObj = asRecord(parsed?.error);
+  const param = typeof errorObj?.param === "string" ? errorObj.param.trim() : "";
+  if (param) return isEffortParamName(param, backend);
+  if (Array.isArray(parsed?.detail)) {
+    return parsed.detail.some((item) => {
+      const loc = asRecord(item)?.loc;
+      return Array.isArray(loc) && isEffortDetailLoc(loc, backend);
+    });
+  }
+  return false;
+}
+
+function isEffortParamName(param: string, backend?: string): boolean {
+  const normalized = param.trim().toLowerCase().replace(/^body\./, "");
+  if (normalized === "effort") return true;
+  if (backend && backend in BACKEND_EFFORT_PARAMS) return normalized === BACKEND_EFFORT_PARAMS[backend];
+  return Object.values(BACKEND_EFFORT_PARAMS).includes(normalized);
+}
+
+function isEffortDetailLoc(loc: unknown[], backend?: string): boolean {
+  const parts = loc
+    .filter((part): part is string | number => typeof part === "string" || typeof part === "number")
+    .map((part) => String(part).toLowerCase());
+  const trimmed = parts[0] === "body" ? parts.slice(1) : parts;
+  return trimmed.length > 0 && isEffortParamName(trimmed.join("."), backend);
+}
+
+function parseJsonRecord(body: string | undefined): Record<string, unknown> | undefined {
+  if (!body) return undefined;
+  try {
+    return asRecord(JSON.parse(body));
+  } catch {
+    return undefined;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
 function apiErrorMessage(error: APICallError): string {

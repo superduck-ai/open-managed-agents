@@ -53,6 +53,14 @@ func (d *DB) LockEnvironmentByUUIDTx(ctx context.Context, tx *yourbatis.Tx, work
 	return row.environment(), true, nil
 }
 
+func (d *DB) LockEnvironmentByUUIDIncludingDeletedTx(ctx context.Context, tx *yourbatis.Tx, workspaceUUID, environmentUUID string) (Environment, bool, error) {
+	row, found, err := NewEnvironmentMapper(tx).LockByUUIDIncludingDeleted(ctx, workspaceUUID, environmentUUID)
+	if err != nil || !found {
+		return Environment{}, false, err
+	}
+	return row.environment(), true, nil
+}
+
 func (d *DB) ResolveEnvironmentPrebuildTx(ctx context.Context, tx *yourbatis.Tx, workspaceUUID, environmentUUID string, jobID int64, template string, packages json.RawMessage) error {
 	rows, err := NewEnvironmentMapper(tx).ResolvePrebuild(ctx, workspaceUUID, environmentUUID, jobID, template, agentJSONArg(packages))
 	if err != nil {

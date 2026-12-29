@@ -407,6 +407,13 @@ func (s *Service) queueControlResponseForToolConfirmation(ctx context.Context, c
 	request, err := toolPermissionRequestFromMetadata(codeSession.WorkerExternalMetadata, codeSession.ExternalID, toolUseID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
+			settled, settledErr := s.hasSettledToolControlInput(ctx, codeSession, event.ExternalID, toolUseID, toolPermissionSessionThreadID(payload))
+			if settledErr != nil {
+				return false, settledErr
+			}
+			if settled {
+				return true, nil
+			}
 			return false, db.ErrSessionToolUseNotPending
 		}
 		return false, err
@@ -432,7 +439,7 @@ func (s *Service) queueControlResponseForToolConfirmation(ctx context.Context, c
 		if err != nil {
 			return false, err
 		}
-		return true, s.publishControlResponse(ctx, codeSession.ExternalID, codeSession.CurrentWorkerEpoch, ack, "self-hosted-tool-confirmation", "external-confirmation:"+event.ExternalID, "", false)
+		return true, s.publishControlResponse(ctx, codeSession.ExternalID, codeSession.CurrentWorkerEpoch, ack, "self-hosted-tool-confirmation", "external-confirmation:"+event.ExternalID, "", false, nil, "")
 	}
 	denyMessage := stringField(payload, "deny_message")
 	sessionThreadID := firstNonEmpty(toolPermissionSessionThreadID(payload), request.SessionThreadID)
@@ -516,6 +523,13 @@ func (s *Service) queueControlResponseForCustomToolResult(ctx context.Context, c
 	}
 	request, err := toolPermissionRequestFromMetadata(codeSession.WorkerExternalMetadata, codeSession.ExternalID, payload.CustomToolUseID)
 	if errors.Is(err, db.ErrNotFound) {
+		settled, settledErr := s.hasSettledToolControlInput(ctx, codeSession, event.ExternalID, payload.CustomToolUseID, payload.SessionThreadID)
+		if settledErr != nil {
+			return false, settledErr
+		}
+		if settled {
+			return true, nil
+		}
 		return false, db.ErrSessionInputConflict
 	}
 	if err != nil {
@@ -530,7 +544,7 @@ func (s *Service) queueControlResponseForCustomToolResult(ctx context.Context, c
 		}
 	}
 	if sandboxOAuthRequest(request) {
-		return true, s.publishToolHandoff(ctx, codeSession, request.PublicEventID, true, func(db.CodeSession) error { return nil })
+		return true, s.publishInboundHandoff(ctx, codeSession, db.CodeSessionHandoffOptions{CompletedToolID: request.PublicEventID, WakeWithoutInterrupts: true}, true, func(db.CodeSession, map[string]bool) error { return nil })
 	}
 	if payload.IsError && len(payload.Content) == 0 {
 		payload.Content = []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}
@@ -604,10 +618,13 @@ func (s *Service) sendToolDecision(ctx context.Context, codeSessionID string, wo
 		return err
 	}
 	completedToolID := ""
+	var expectedRequest *toolPermissionRequest
 	if inputEventID != "" {
 		completedToolID = request.PublicEventID
+		expectedRequest = &request
 	}
-	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, request.ToolName == "RequestOAuth")
+	wake := inputEventID != "" || request.ToolName == "RequestOAuth"
+	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
 }
 
 // controlResponseUUID preserves the UUIDv5 output previously produced with the

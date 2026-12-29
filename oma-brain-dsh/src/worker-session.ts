@@ -1,4 +1,4 @@
-import { consumeInbound, type CcrClient, type CcrSession } from "./ccrv2/index.ts";
+import { consumeInbound, SessionParkedError, type CcrClient, type CcrSession } from "./ccrv2/index.ts";
 import type { TaskAdmissionStage } from "./claim.ts";
 
 export async function openWorkerSession(
@@ -7,6 +7,7 @@ export async function openWorkerSession(
   watch: (task: Promise<void>) => void,
   retire: (session: CcrSession) => Promise<void>,
   stage: (stage: TaskAdmissionStage) => void,
+  retireParked?: (session: CcrSession) => Promise<void>,
 ): Promise<void> {
   let inbound: Promise<void> | undefined;
   const startInbound = () => {
@@ -15,8 +16,17 @@ export async function openWorkerSession(
     watch(inbound);
   };
   session.onRecoveryBlocked(startInbound);
+  session.onRecoveryContinuation(watch);
   stage("open_session");
-  await session.open();
+  try {
+    await session.open();
+  } catch (error) {
+    if (error instanceof SessionParkedError) {
+      await (retireParked ?? retire)(session);
+      return;
+    }
+    throw error;
+  }
   stage("start_inbound");
   startInbound();
 }

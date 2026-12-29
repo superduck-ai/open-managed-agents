@@ -1,6 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { SessionCapacity, type CapacityMember } from "../src/capacity.ts";
 import { CapacityExhaustedError } from "../src/claim.ts";
+import { readMaxActiveSessions } from "../src/config.ts";
 
 function harness(maxSessions: number, members: CapacityMember[], maxActiveSessions?: number) {
   const sessions = new Map(members.map((member) => [member.id, member]));
@@ -22,6 +23,21 @@ test("rejects admission when every session is busy", () => {
   expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
   expect(evicted).toEqual([]);
   expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
+});
+
+test("an unset active limit admits all one thousand configured protected sessions", () => {
+  const { capacity, sessions, evicted } = harness(1000, [], readMaxActiveSessions(1000, {}));
+  const protectedUntil = Date.now() + 15_000;
+  for (let index = 0; index < 1000; index++) {
+    const release = capacity.reserve();
+    const id = `session-${index}`;
+    sessions.set(id, { id, busy: false, lastIdle: 0, awaitingInboundUntil: protectedUntil });
+    release();
+  }
+  expect(sessions.size).toBe(1000);
+  expect(capacity.available()).toBe(0);
+  expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
+  expect(evicted).toEqual([]);
 });
 
 test("concurrent admissions evict distinct idle sessions and never exceed capacity", () => {
@@ -101,4 +117,26 @@ test("awaitingInboundUntil counts as occupied and is skipped by capacity evictio
   expect(capacity.available()).toBe(0);
   expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
   expect(evicted).toEqual([]);
+});
+
+test("inbound grace stays protected until its exact deadline then permits oldest idle eviction", () => {
+  let now = 100_000;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    const { capacity, evicted } = harness(1000, [
+      { id: "oldest", busy: false, lastIdle: 1, awaitingInboundUntil: now + 15_000 },
+      { id: "newer", busy: false, lastIdle: 2, awaitingInboundUntil: now + 15_000 },
+    ], 2);
+    now += 14_999;
+    expect(capacity.available()).toBe(0);
+    expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
+    expect(evicted).toEqual([]);
+    now++;
+    expect(capacity.available()).toBe(2);
+    const release = capacity.reserve();
+    expect(evicted).toEqual(["oldest"]);
+    release();
+  } finally {
+    clock.mockRestore();
+  }
 });

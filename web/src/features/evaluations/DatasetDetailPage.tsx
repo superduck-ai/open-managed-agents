@@ -1,9 +1,8 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { MoreHorizontal } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 
-import { listManagedEntities } from '../managed-agents/api';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import { CopyButton } from '../../shared/ui/copy-button';
@@ -35,6 +34,7 @@ import {
   type EvaluationCase,
 } from './api';
 import { AcceptanceChecklist } from './AcceptanceChecklist';
+import { EvaluationSessionSelectField } from './EvaluationResourceSelects';
 import { SessionTurnTransfer } from './SessionTurnTransfer';
 import { CaseEditorDialog } from './CaseEditorDialog';
 import { CaseGenerateDialog } from './CaseGenerateDialog';
@@ -321,13 +321,6 @@ function ImportSessionDialog({
   const [polarity, setPolarity] = useState('');
   const [checkpoints, setCheckpoints] = useState<string[]>(['']);
   const [error, setError] = useState('');
-  const sessions = useInfiniteQuery({
-    queryKey: ['evaluation-import-sessions', workspaceId],
-    queryFn: ({ pageParam }) => listManagedEntities('sessions', workspaceId, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (last) => last.next_page,
-    enabled: open && Boolean(workspaceId),
-  });
   const turns = useQuery({
     queryKey: ['evaluation-session-turns', orgUuid, workspaceId, datasetId, sessionId],
     queryFn: () => listSessionTurns(orgUuid, workspaceId, datasetId, sessionId),
@@ -382,12 +375,6 @@ function ImportSessionDialog({
     },
     onError: (cause) => setError(evaluationError(cause)),
   });
-  const sessionOptions = (sessions.data?.pages ?? [])
-    .flatMap((page) => page.data)
-    .map((item) => ({
-      id: item.id,
-      label: sessionOptionLabel(item),
-    }));
 
   function chooseSession(next: string) {
     setSessionId(next);
@@ -425,34 +412,12 @@ function ImportSessionDialog({
           <div className="grid min-h-0 flex-1 content-start gap-5 overflow-y-auto px-6 py-6">
             <Field>
               <FieldTitle>{msg('evaluations.chooseSession', 'Choose a session')}</FieldTitle>
-              <Select
-                value={sessionId || null}
-                items={sessionOptions.map((option) => ({ value: option.id, label: option.label }))}
+              <EvaluationSessionSelectField
+                workspaceId={workspaceId}
+                value={sessionId}
                 disabled={importSession.isPending}
-                onValueChange={(value) => chooseSession(value ?? '')}
-                emptyLabel={msg('evaluations.emptySessions', 'No sessions yet')}
-              >
-                <SelectTrigger aria-label={msg('evaluations.chooseSession', 'Choose a session')} className="w-full">
-                  <SelectValue placeholder={msg('evaluations.chooseSession', 'Choose a session')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {sessionOptions.map((option) => (
-                    <SelectItem key={option.id} value={option.id}>
-                      {option.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              {sessions.hasNextPage ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={sessions.isFetchingNextPage || importSession.isPending}
-                  onClick={() => void sessions.fetchNextPage()}
-                >
-                  {msg('evaluations.loadMoreSessions', 'Load more sessions')}
-                </Button>
-              ) : null}
+                onChange={chooseSession}
+              />
             </Field>
             <SessionTurnTransfer
               key={sessionId || 'none'}
@@ -522,8 +487,4 @@ function transferStatus(sessionId: string, loading: boolean, failed: boolean, co
   if (failed) return 'error' as const;
   if (count === 0) return 'empty' as const;
   return 'ready' as const;
-}
-
-function sessionOptionLabel(item: { id: string; title?: unknown }) {
-  return typeof item.title === 'string' && item.title.trim() ? item.title.trim() : item.id;
 }

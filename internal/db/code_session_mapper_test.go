@@ -168,6 +168,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"metadata"},
 			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "CASE WHEN $2 THEN NULL", "workspace_uuid = $3", "external_id = $4", "deleted_at IS NULL"},
 		}},
+		{"reset stopped worker tool metadata", mapperBuilderContract{
+			statement: codeSessionMapperResetStoppedWorkerToolMetadataStatement,
+			bound:     buildCodeSessionMapperResetStoppedWorkerToolMetadata(yourbatis.DialectPostgres, "workspace-uuid", "codeses_test", []byte(`{"task_summary":"keep"}`)),
+			wantID:    "CodeSessionMapper.ResetStoppedWorkerToolMetadata", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"metadata", "workspaceUUID", "externalID"},
+			wantSensitiveArgumentNames: []string{"metadata"},
+			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "worker_requires_action_details = NULL", "CASE WHEN worker_status = 'requires_action' THEN 'idle' ELSE worker_status END", "workspace_uuid = $2", "external_id = $3", "deleted_at IS NULL"},
+		}},
 		{"update worker state", mapperBuilderContract{
 			statement: codeSessionMapperUpdateWorkerStateStatement,
 			bound: buildCodeSessionMapperUpdateWorkerState(yourbatis.DialectPostgres, updateCodeSessionWorkerStateParams{
@@ -177,10 +185,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionMapper.UpdateWorkerState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
 				"params.WorkerStatus", "params.Now", "params.WorkerStatus", "params.TurnStarted", "params.RequiresActionDetails", "params.ExternalMetadata",
-				"params.Now", "params.Now", "params.Now", "params.UUID",
+				"params.Now", "params.Now", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.Now", "params.UUID",
 			},
 			wantSensitiveArgumentNames: []string{"params.RequiresActionDetails", "params.ExternalMetadata"},
-			wantSQLFragments:           []string{"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)", "RETURNING uuid"},
+			wantSQLFragments: []string{
+				"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)",
+				"WHEN worker_turn_started OR $9 OR $10 THEN 0 ELSE worker_claim_attempts END",
+				"WHEN $11 OR $12 THEN NULL ELSE worker_claim_requested_at END", "RETURNING uuid",
+			},
 		}},
 	}
 	for _, test := range tests {

@@ -41,6 +41,15 @@ func consoleContextUsage(raw json.RawMessage) *contextUsage {
 	return usage
 }
 
+func (h *Handler) ConsoleRoutes() http.Handler {
+	router := chi.NewRouter()
+	router.NotFound(h.errorAdapter.Wrap(h.notFound))
+	router.MethodNotAllowed(h.errorAdapter.Wrap(h.notFound))
+	router.Get("/", h.errorAdapter.Wrap(h.consoleList))
+	router.Get("/{session_id}/context", h.ConsoleContext())
+	return router
+}
+
 func (h *Handler) ConsoleContext() http.HandlerFunc {
 	return h.errorAdapter.Wrap(func(w http.ResponseWriter, r *http.Request) error {
 		session, err := h.authorizeSession(r, chi.URLParam(r, "session_id"), sessionAccessRead)

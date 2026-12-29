@@ -24,6 +24,9 @@ func settleCompletedToolRequestTx(ctx context.Context, executor yourbatis.Execut
 	if event.EventType == "agent.mcp_tool_result" {
 		reference = result.MCPToolUseID
 	}
+	if reference == "" && event.ToolUseID != nil {
+		reference = *event.ToolUseID
+	}
 	if reference == "" {
 		return nil
 	}

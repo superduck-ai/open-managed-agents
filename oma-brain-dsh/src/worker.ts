@@ -29,7 +29,7 @@ export async function startWorkers(
   ctx: Context, api: OmaApi, client: CcrClient, claims: ClaimClient, options: WorkerOptions,
 ): Promise<void> {
   const { maxSessions } = options;
-  const maxActiveSessions = options.maxActiveSessions ?? maxSessions;
+  const maxActiveSessions = Math.min(maxSessions, options.maxActiveSessions ?? maxSessions);
   const abort = new AbortController();
   const sessions = new Map<string, CcrSession>();
   const running = new Set<Promise<void>>();
@@ -116,7 +116,14 @@ export async function startWorkers(
       releaseSlot();
     }
     try {
-      await openWorkerSession(session, client, (task) => watch(task, session.id), (opened) => retire(opened, "inbound_ended"), stage);
+      await openWorkerSession(
+        session,
+        client,
+        (task) => watch(task, session.id),
+        (opened) => retire(opened, "inbound_ended"),
+        stage,
+        (parked) => retireIdle(parked, "idle"),
+      );
     } catch (error) {
       await retire(session, "admission_failed");
       throw error;
@@ -139,12 +146,15 @@ export async function startWorkers(
   };
   ctx.on("oma/shutdown-drain", () => draining ??= drainSessions());
   ctx.effect(() => async () => {
-    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxSessions);
+    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxActiveSessions);
     abort.abort();
     clearInterval(timer);
-    const current = [...sessions.values()];
-    const handoff = current.filter((session) => session.busy).map(claimedTask).filter((task) => task !== undefined);
-    const idle = current.filter((session) => !session.busy && !session.abort.signal.aborted && !retiring.has(session.id))
+    const current = [...sessions.values()].filter((session) => !session.initializing);
+    const active = current.filter((session) => !session.abort.signal.aborted && !retiring.has(session.id));
+    const parked = new Set(active.filter((session) => session.parkedOnApproval));
+    const handoff = current.filter((session) => session.busy && !parked.has(session))
+      .map(claimedTask).filter((task) => task !== undefined);
+    const idle = active.filter((session) => !session.busy || parked.has(session))
       .map(claimedTask).filter((task) => task !== undefined);
     for (const session of sessions.values()) session.stop();
     await Promise.allSettled(handoff.map((task) => releaseClaim(claims, task, "shutdown")));
@@ -160,7 +170,7 @@ export async function startWorkers(
   await ready.promise;
   console.info("oma-brain-dsh ready");
   brainMetrics().sessionsActive.add(0);
-  brainMetrics().sessionsCapacity.add(maxSessions);
+  brainMetrics().sessionsCapacity.add(maxActiveSessions);
   capacityReported = true;
   workerDiagnostic("info", "oma_brain_ready", {
     max_sessions: maxSessions,

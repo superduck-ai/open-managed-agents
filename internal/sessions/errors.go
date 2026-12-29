@@ -32,6 +32,9 @@ var errInvalidSessionAgentType = errors.New("agent.type must be agent or agent_w
 var errInvalidSessionSystemOverride = errors.New("agent.system override must be a string of at most 100000 characters or null")
 var errSessionOverrideModelsUnavailable = errors.New("workspace model configuration is unavailable")
 var errSessionOverrideModelNotConfigured = errors.New("session override model is not configured for this workspace")
+var errInvalidSessionSortBy = errors.New("sort_by must be created_at or updated_at")
+var errInvalidSessionCursor = errors.New("page cursor is invalid")
+var errSessionCursorSortOrderMismatch = errors.New("page cursor does not match request sort or order")
 
 func invalidRequest(err error) error {
 	return apperr.New(apperr.InvalidArgument, err.Error(), err)
@@ -64,6 +67,10 @@ func sessionRouteNotFound() error {
 
 func sessionAuthenticationRequired() error {
 	return apperr.New(apperr.Unauthenticated, "Missing API key", nil)
+}
+
+func consoleSessionAccessDenied() error {
+	return apperr.New(apperr.PermissionDenied, "Console session access denied", nil)
 }
 
 func environmentKeyCannotAccessSession() error {

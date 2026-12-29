@@ -1536,7 +1536,11 @@ export function mockManagedResourceApi(options: MockManagedResourceApiOptions = 
         version: Number.isFinite(requestedVersion) && requestedVersion > 0 ? requestedVersion : agent.version,
       });
     }
-    if (url.startsWith('/v1/sessions?') && method === 'GET') {
+    if (
+      (url.startsWith('/v1/sessions?') ||
+        /^\/api\/console\/organizations\/[^/?]+\/workspaces\/[^/?]+\/sessions\?/.test(url)) &&
+      method === 'GET'
+    ) {
       if (resources.failSessionList) {
         resources.failSessionList = false;
         return jsonResponse({ error: { message: 'list failed' } }, 500);
@@ -1546,22 +1550,29 @@ export function mockManagedResourceApi(options: MockManagedResourceApiOptions = 
       const deploymentId = params.get('deployment_id');
       const includeArchived = params.get('include_archived') === 'true';
       const statuses = sessionStatusValuesFromSearchParams(params);
-      const filteredSessions = resources.sessions.filter((session) => {
-        const sessionAgentId = objectIdFromRef(session.agent);
-        if (agentId && sessionAgentId !== agentId) {
-          return false;
-        }
-        if (deploymentId && session.deployment_id !== deploymentId) {
-          return false;
-        }
-        if (statuses.length && !statuses.includes(session.status ?? 'idle')) {
-          return false;
-        }
-        if (!includeArchived && session.archived_at) {
-          return false;
-        }
-        return matchesCreatedAtParams(session, params);
-      });
+      const sortBy = params.get('sort_by') === 'updated_at' ? 'updated_at' : 'created_at';
+      const filteredSessions = resources.sessions
+        .filter((session) => {
+          const sessionAgentId = objectIdFromRef(session.agent);
+          if (agentId && sessionAgentId !== agentId) {
+            return false;
+          }
+          if (deploymentId && session.deployment_id !== deploymentId) {
+            return false;
+          }
+          if (statuses.length && !statuses.includes(session.status ?? 'idle')) {
+            return false;
+          }
+          if (!includeArchived && session.archived_at) {
+            return false;
+          }
+          return matchesCreatedAtParams(session, params);
+        })
+        .sort((left, right) => {
+          const leftValue = Date.parse(String((sortBy === 'updated_at' ? left.updated_at : left.created_at) ?? ''));
+          const rightValue = Date.parse(String((sortBy === 'updated_at' ? right.updated_at : right.created_at) ?? ''));
+          return (Number.isFinite(rightValue) ? rightValue : 0) - (Number.isFinite(leftValue) ? leftValue : 0);
+        });
       const limit = Number(params.get('limit') ?? filteredSessions.length) || filteredSessions.length;
       return jsonResponse(pageResourceRows(filteredSessions, limit, params.get('page')));
     }

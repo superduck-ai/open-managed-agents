@@ -65,8 +65,8 @@ export class SessionRuntime {
   private async install(agentScope: Context): Promise<void> {
     const scope = agentScope.isolate("sandboxExecutor", this.sandboxScope);
     scope.effect(() => () => this.externalMcp.close());
-    if (!this.parent) {
-      await this.config.setup?.(scope);
+    if (!this.parent?.handle) {
+      await (this.config.setup ?? this.parent?.config.setup)?.(scope);
     }
     if (!scope.get("sandboxExecutor")) throw new Error("Session requires a SandboxExecutor provider");
     scope.systemPrompt.section({
@@ -174,7 +174,7 @@ export class SessionRuntime {
     const options = {
       agentOptions: selectedModel(this.config),
       setup: (scope: Context) => this.install(scope),
-      parentAgent: this.parent?.agent,
+      parentAgent: this.parent?.handle?.agent,
       signal: this.abort.signal,
     };
     await this.ctx.get("ccrReplication")?.ensure(this.config.id);

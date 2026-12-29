@@ -303,6 +303,40 @@ export function createAgentDetailDeployment(
   );
 }
 
+export function listConsoleSessions(
+  orgUuid: string,
+  workspaceId: string,
+  page?: PageCursor,
+  filters?: ManagedEntityListFilters,
+) {
+  const context = getConsoleRequestContext();
+  const resolvedOrgUuid = orgUuid || context.organizationUuid || '';
+  const params = new URLSearchParams({
+    limit: String(managedEntityListLimit),
+    include_archived: String(filters?.includeArchived ?? false),
+    sort_by: filters?.sortBy ?? 'updated_at',
+  });
+  if (page) params.set('page', page);
+  if (filters?.created) {
+    const createdRange = agentDetailCreatedRange(filters.created);
+    if (createdRange.gte) params.set('created_at[gte]', createdRange.gte);
+    if (createdRange.lte) params.set('created_at[lte]', createdRange.lte);
+  }
+  if (filters?.agentId) params.set('agent_id', filters.agentId);
+  if (filters?.deploymentId) params.set('deployment_id', filters.deploymentId);
+  for (const status of filters?.statuses ?? []) {
+    params.append('statuses[]', status);
+  }
+  const path = `/api/console/organizations/${encodeURIComponent(resolvedOrgUuid)}/workspaces/${encodeURIComponent(workspaceId)}/sessions?${params.toString()}`;
+  return consoleApi<PageResponse<SessionApiResponse>>(path, {
+    context: {
+      ...context,
+      organizationUuid: resolvedOrgUuid || undefined,
+      workspaceId: workspaceId || undefined,
+    },
+  });
+}
+
 export function listManagedEntities(
   section: ManagedEntitySection,
   workspaceId: string,
@@ -368,33 +402,6 @@ export function listManagedEntities(
       return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
-  }
-}
-
-export const memoryStorePickerPageLimit = 100;
-
-export async function listMemoryStoreOptions(workspaceId: string): Promise<PageResponse<MemoryStoreApiResponse>> {
-  const data: MemoryStoreApiResponse[] = [];
-  let cursor: PageCursor = null;
-
-  for (;;) {
-    const page = (await anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(
-      {
-        limit: memoryStorePickerPageLimit,
-        include_archived: false,
-        ...(cursor ? { page: cursor } : {}),
-      },
-      workspaceId,
-    )) as PageResponse<MemoryStoreApiResponse>;
-    data.push(...(page.data ?? []));
-    const nextPage = page.next_page ?? null;
-    if (!nextPage) {
-      return { data, next_page: null };
-    }
-    if (nextPage === cursor) {
-      throw new Error('Memory store pagination did not return a new cursor');
-    }
-    cursor = nextPage;
   }
 }
 

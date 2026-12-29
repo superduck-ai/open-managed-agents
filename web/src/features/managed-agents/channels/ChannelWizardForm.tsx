@@ -13,7 +13,8 @@ import { Label } from '../../../shared/ui/label';
 import { RadioGroup, RadioGroupItem } from '../../../shared/ui/radio-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
 import { Switch } from '../../../shared/ui/switch';
-import type { AgentApiResponse, EnvironmentApiResponse } from '../types';
+import { AgentSelectField } from '../agents/AgentSelectField';
+import { EnvironmentSelectField } from '../resources/async-pickers';
 import type { Channel, ChannelInput, ChannelQr } from './api';
 import { ChannelResourceFields } from './ChannelResourceFields';
 import { ChannelAgentVersionField } from './ChannelAgentVersionField';
@@ -465,27 +466,17 @@ export function StepStrategy<T extends ChannelInput>({
 export function StepMa({
   value,
   onChange,
-  agents,
-  environments,
   agentLocked,
   workspaceId,
 }: {
   workspaceId: string;
   value: WizardValue;
   onChange: (value: WizardValue) => void;
-  agents: AgentApiResponse[];
-  environments: EnvironmentApiResponse[];
   agentLocked: boolean;
 }) {
   return (
     <div className="space-y-5">
-      <ChannelTargetFields
-        value={value}
-        onChange={onChange}
-        agents={agents}
-        environments={environments}
-        agentLocked={agentLocked}
-      />
+      <ChannelTargetFields workspaceId={workspaceId} value={value} onChange={onChange} agentLocked={agentLocked} />
       <ChannelAgentVersionField
         workspaceId={workspaceId}
         agentId={value.agentId}
@@ -499,68 +490,36 @@ export function StepMa({
 }
 
 function ChannelTargetFields({
+  workspaceId,
   value,
   onChange,
-  agents,
-  environments,
   agentLocked,
 }: {
+  workspaceId: string;
   value: WizardValue;
   onChange: (value: WizardValue) => void;
-  agents: AgentApiResponse[];
-  environments: EnvironmentApiResponse[];
   agentLocked: boolean;
 }) {
   const { msg } = useI18n();
   return (
     <>
-      <div className="space-y-2">
-        <Label>
-          <span className="text-destructive">*</span> {msg('managedAgents.channels.columnAgent', '智能体')}
-        </Label>
-        <Select
-          value={value.agentId || null}
-          disabled={agentLocked}
-          onValueChange={(next) => onChange({ ...value, agentId: next ?? '', agent_version: null })}
-          items={agents.map((agent) => ({ value: agent.id, label: `${agent.name} (${agent.id})` }))}
-        >
-          <SelectTrigger className="h-10 w-full">
-            <SelectValue placeholder={msg('managedAgents.channels.selectAgent', '选择智能体')} />
-          </SelectTrigger>
-          <SelectContent>
-            {agents.map((agent) => (
-              <SelectItem key={agent.id} value={agent.id} label={`${agent.name} (${agent.id})`}>
-                {agent.name} ({agent.id})
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      <div className="space-y-2">
-        <Label>
-          <span className="text-destructive">*</span>{' '}
-          {msg('managedAgents.channels.defaultEnvironment', '默认 Environment')}
-        </Label>
-        <Select
-          value={value.environmentId || null}
-          onValueChange={(next) => onChange({ ...value, environmentId: next ?? '' })}
-          items={environments.map((environment) => ({
-            value: environment.id,
-            label: environment.name || environment.id,
-          }))}
-        >
-          <SelectTrigger className="h-10 w-full">
-            <SelectValue placeholder={msg('managedAgents.quickstart.selectEnvironment', '请选择环境')} />
-          </SelectTrigger>
-          <SelectContent>
-            {environments.map((environment) => (
-              <SelectItem key={environment.id} value={environment.id} label={environment.name || environment.id}>
-                {environment.name || environment.id}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+      <AgentSelectField
+        workspaceId={workspaceId}
+        label={msg('managedAgents.channels.columnAgent', '智能体')}
+        placeholder={msg('managedAgents.channels.selectAgent', '选择智能体')}
+        value={value.agentId}
+        disabled={agentLocked}
+        required
+        onChange={(next) => onChange({ ...value, agentId: next, agent_version: null })}
+      />
+      <EnvironmentSelectField
+        workspaceId={workspaceId}
+        label={msg('managedAgents.channels.defaultEnvironment', '默认 Environment')}
+        placeholder={msg('managedAgents.quickstart.selectEnvironment', '请选择环境')}
+        value={value.environmentId}
+        required
+        onChange={(next) => onChange({ ...value, environmentId: next })}
+      />
     </>
   );
 }

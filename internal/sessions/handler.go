@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -46,6 +47,10 @@ type Handler struct {
 	enqueueTitle      db.SessionTitleEnqueuer
 	ports             *sessionports.Settings
 	modelCapabilities *modelcaps.Store
+	loadAgent         func(context.Context, string, string, int) (db.Agent, error)
+	lookupModel       func(context.Context, string, string) (llmproviders.CatalogModel, error)
+	budgetStore       sessionBudgetStore
+	appendCodeEvents  func(context.Context, db.Session, []db.SessionEvent, *db.CodeSessionClaim) (db.SessionEventChanges, error)
 }
 
 type SessionEventObserver interface {

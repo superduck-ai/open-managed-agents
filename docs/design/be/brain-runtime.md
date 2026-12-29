@@ -101,6 +101,14 @@ Runner 在 brain 模式下把 `metadata.config.worker_transport` 写为 `claim`�
 
 Brain 会话收到新输入时不再通过 sandbox 续期路径延长 worker 租约或安排 Work 恢复；沙箱由工具调用提交入口按需准备。
 
+### AskUserQuestion 与 requires_action 跨重启恢复
+
+当 Brain 在等待 `AskUserQuestion`（或确认审批）期间发生重启、SIGTERM 或崩溃时，服务端和 DSH 以现有公开 `session_events`、待审批元数据、epoch 租约与私有 DSH 日志为唯一事实来源完成恢复，不新增公开 `/v1` 契约或数据库迁移：
+
+- **在线交接与唤醒**：用户提交工具确认、`user.custom_tool_result`、`user.tool_result` 或未结案中断时，`insertSessionEventsTx` 在提交公开事件的同一事务内先为活跃 `claim` 会话登记领取请求（防止提交后、发布前进程崩溃导致离线会话死锁）；随后 `sendToolDecision` 在 `claim` 模式下设置唤醒标记，`publishControlResponse` 在行锁内按规范公开 ID、请求 ID、provider call、事件类型与归一化线程归属重新校验待审批条目，不因并发 `worker_epoch` 递增而误拒，若待审批键已被快路径恢复结案且对应输入事件已落库结案则幂等返回成功，同时保留自动策略决定的严格 epoch 校验。转发 `control_request`/`interrupt` 时单独触发唤醒，若目标线程已在更新的 `user.message` 轮次则跳过过时中断发布；成功发布后的同一行锁事务中按中断事件创建时间仅清除目标作用域中不晚于该中断的待审批键，并按实际被移除的 `request_id` 清理 `worker_requires_action_details`，避免误清其他线程或后续轮次的新审批。
+- **停靠释放与关闭抑制**：SIGTERM 时 DSH 在取消前快照仅等待用户确认的会话（`parkedOnApproval`：存在 `confirmation` 审批、无在途派发或模型请求、无未暂停子线程），停止后以 `idle` 释放领取（活跃工作仍以 `shutdown` 交还）。`CcrSession.stop()` 显式标记停机状态，抑制延迟取消（`SHUTDOWN_CANCEL`）导致的审批 `finally` 状态覆盖及 `afterRun`/`replay` 提前完成、发布与 ACK，同时保留底层持久化/租约异常并拒绝 `receive()`。
+- **离线恢复接口与单次续跑**：新增 Worker 专用只读端点 `GET /v1/code/sessions/{code_session_id}/worker/question-result?worker_epoch=N&call_id=X`（`Cache-Control: no-store`，严格校验当前正 epoch 与租户/会话归属，仅暴露主线程 `AskUserQuestion` 的回答内容块、`is_error` 与输入窗口内中断标记，对非 `AskUserQuestion` 或 `RequestOAuth` 返回 `not_requested`，还原外置大对象失败返回非 2xx）。DSH 在根会话 `agents.resume()` 前查询开放步中的所有 `AskUserQuestion` 调用：任一仍为 `pending` 时若存在运行中子线程先修复并发布子线程空闲状态再停靠（保持无入站流回调并保留中断子线程标记供重开后抑制根续跑），随后抛出 `SessionParkedError` 并通过 `retireIdle` 释放 `idle` 且不写根状态或打开入站流；全部落定后按实时相同 `validatedExternalToolResult`、校验与拒答兜底逻辑写入 `tool/result`、落盘并复制到远端，再交由原生恢复。`replay()` 仅在最后实质结果为已验证的 `AskUserQuestion` 回答或拒答、无子线程/根中断或预算暂停、同步无不安全兄弟工具且其后无新的 `step/start` 时，使用确定性 `MessageId` 去重入队并续跑一次，在 Worker 模式下通过任务跟踪器后台执行不阻塞领取循环且避免停机重复释放；`receive()` 在检查重复输入前等待后台恢复续跑完成，确保重投原输入在续跑结束后正确 ACK 且后续新输入按序执行；停机释放列表排除仍在 `initializing` 阶段的会话，由 `claim.ts` 统一负责准入释放；`beforeModelRequest` 在实时和恢复回答后均强制先复制 `step/start` 再发模型请求；重投或未匹配的 `control_response` 仅确认不提前写 `idle`。缺失 `oma_published_events` 水位时推迟到 `runtime.open()` 之后仅对未完成输入（无 `plugin:oma/input-completion`）补发未发布后缀，不重复发布已完成输入。
+
 ## 活跃会话输入
 
 遵循 CMA 的输入队列契约：正常 running/rescheduling 时接收 `user.message`，不再返回忙时 409；同一请求也可以提交多条消息。输入在已有 `session_events` 中持久化，排队期间 `processed_at` 为 null。迁移 80 恢复该列可空，不增加表。
@@ -135,7 +143,7 @@ DSH 开始模型执行前等待首个 `processing` 回执确认；后端通过�
 
 启动数据统一放在 `code_sessions.metadata.config`。公共 `GET /v2/sessions/{id}` 返回 `{ "session_context": { ... } }`。执行端必须从 `session_context` 对象读取以下字段；缺失或非对象的响应应拒绝启动：
 
-- `cwd`、`model`、`model_effort`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。`model_effort` 仅在会话 Agent 快照含合法 `model.effort` 时出现，取值为 `low`、`medium`、`high`、`xhigh` 或 `max`。Brain 把它写入启动配置。模型能力目录按该路由的 `api_backend` 取出一列 `efforts` 后仍以字符串数组发布，这才是该模型在当前接口上允许的档位，且不设默认值，因此只有显式选择才会进入请求。Messages 写成 `output_config.effort`，Chat Completions 写成 `reasoning_effort`，Responses 写成 `reasoning.effort`。目录没有该模型或档位不在列表里时，请求不带该参数。省略时不改写提供商默认。会话 `model` 覆盖会整体替换模型对象，因此覆盖里省略 effort 不会保留智能体原来的级别。档位在 step 开始前通过 `model.select()` 写入；`agent/request` 不改已经确定的档位。每次用户输入开始前先按当前目录重选。`set_model` 同样按新模型目录重选：仍列出原档位就保留，否则后续请求不带该参数。同一次 step 内目录刚拿掉已选定的档位时，这一次请求仍发送进入 step 时的档位，模型信息暂时仍声明该档位，避免这一步被拒绝。请求回调先固定本次正文，再记录下一步的选择。
+- `cwd`、`model`、`model_effort`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。`model_effort` 仅在会话 Agent 快照含合法 `model.effort` 时出现，取值为 `low`、`medium`、`high`、`xhigh` 或 `max`。Brain 把它写入启动配置。服务端通过统一解析器按该路由的 `(upstream_model_id, api_backend)` 发布 `efforts` 字符串数组：命中人工目录时发布精确子集，未命中或未配置目录时发布 5 档透传列表 `["low","medium","high","xhigh","max"]`（永不发 `[]` 或 `null`），且不设默认值，因此只有显式选择才会进入请求。Messages 写成 `output_config.effort`，Chat Completions 写成 `reasoning_effort`，Responses 写成 `reasoning.effort`。档位不在列表里时，请求不带该参数；省略时不改写提供商默认。当携带 `reasoningEffort` 的请求收到上游 HTTP 400/422 明确拒绝 effort 参数时，Brain 不重试也不静默降级，直接以 `UNSUPPORTED_EFFORT` 结束本轮，并向用户输出包含模型引用、协议后端与档位名的安全可操作提示（不泄露上游原始响应体或凭据），而不吞为通用失败兜底；无关 400/422 仍按普通 `HTTP_ERROR` 处理。会话 `model` 覆盖会整体替换模型对象，因此覆盖里省略 effort 不会保留智能体原来的级别。档位在 step 开始前通过 `model.select()` 写入；`agent/request` 不改已经确定的档位。每次用户输入开始前先按当前目录重选。`set_model` 同样按新模型目录重选：仍列出原档位就保留，否则后续请求不带该参数。同一次 step 内目录刚拿掉已选定的档位时，这一次请求仍发送进入 step 时的档位，模型信息暂时仍声明该档位，避免这一步被拒绝。请求回调先固定本次正文，再记录下一步的选择。
 - `runtime_skills`：Skill 名称、描述、固定版本及沙箱内 `SKILL.md` 路径。Brain 的 OMA Skill provider 通过内部 Session Skills 接口读取相同快照，以 DSH 原生 `skill` 工具加载；目录以持久化 user-role 消息发布，不进入 system prompt。详见 [Skill 运行时](managed-agent-skills-runtime.md)。
 - `runtime_tools`：从 Session 固化的工具配置解析出的内置工具白名单，使用 DSH 工具名。禁用工具不列入，需审批工具仍列入；没有内置 toolset 时返回空数组。
 - `subagents`：由会话 Agent 快照中的固定版本引用解析出的子 Agent 定义及工具权限。

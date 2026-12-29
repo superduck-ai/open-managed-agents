@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,16 +16,18 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 func TestModelResponsesContainOnlyConfiguredIDs(t *testing.T) {
-	models := modelResponses(llmproviders.NewCatalog([]db.LLMProvider{{Slug: "test", Models: db.LLMModels{{ID: "kimi-k2.5", Name: "Kimi"}, {ID: "qwen3-coder-plus"}}}}))
+	models := modelResponses(llmproviders.NewCatalog([]db.LLMProvider{{Slug: "test", Models: db.LLMModels{{ID: "kimi-k2.5", Name: "Kimi"}, {ID: "qwen3-coder-plus"}}}}), nil)
 	if len(models) != 2 {
 		t.Fatalf("modelResponses() len = %d", len(models))
 	}
 	if models[0].Type != "model" || models[0].ID != "test/kimi-k2.5" ||
 		models[0].DisplayName != "Kimi" || models[0].CreatedAt != unknownModelCreatedAt ||
 		models[0].Capabilities != nil || models[0].MaxInputTokens != nil || models[0].MaxTokens != nil ||
+		models[0].OMAEffort.Status != llmproviders.EffortStatusUnknown || models[0].OMAEffort.Levels != nil ||
 		models[1].Type != "model" || models[1].ID != "test/qwen3-coder-plus" ||
 		models[1].DisplayName != "test/qwen3-coder-plus" || models[1].CreatedAt != unknownModelCreatedAt {
 		t.Fatalf("models = %#v", models)
@@ -70,14 +75,14 @@ func retrieveTestCatalog() llmproviders.Catalog {
 	})
 }
 
-func serveModels(t *testing.T, loader catalogLoader, authenticated bool, path string) (int, map[string]any) {
+func serveModels(t *testing.T, loader catalogLoader, capabilities *modelcaps.Store, authenticated bool, path string) (int, map[string]any) {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodGet, path, nil)
 	if authenticated {
 		request = request.WithContext(auth.WithPrincipal(request.Context(), auth.Principal{OrganizationUUID: "org-uuid"}))
 	}
 	recorder := httptest.NewRecorder()
-	http.StripPrefix("/v1/models", newHandler(loader)).ServeHTTP(recorder, request)
+	http.StripPrefix("/v1/models", newHandler(loader).WithModelCapabilities(capabilities)).ServeHTTP(recorder, request)
 	var body map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode %s: %v", recorder.Body.String(), err)
@@ -154,7 +159,7 @@ func TestRetrieveModelFailures(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			status, body := serveModels(t, test.loader, test.authenticated, test.path)
+			status, body := serveModels(t, test.loader, nil, test.authenticated, test.path)
 			errorBody, _ := body["error"].(map[string]any)
 			message, _ := errorBody["message"].(string)
 			if status != test.wantStatus || errorBody["type"] != test.wantType || !strings.Contains(message, test.wantMessage) {
@@ -180,7 +185,7 @@ func TestRetrieveModelReturnsQualifiedModel(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			status, body := serveModels(t, staticCatalog, true, test.path)
+			status, body := serveModels(t, staticCatalog, nil, true, test.path)
 			if status != http.StatusOK || body["type"] != "model" || body["id"] != test.wantID ||
 				body["display_name"] != test.wantDisplayName || body["created_at"] != unknownModelCreatedAt || body["api_backend"] != "" {
 				t.Fatalf("status = %d, body = %#v", status, body)
@@ -196,9 +201,80 @@ func TestRetrieveModelReturnsQualifiedModel(t *testing.T) {
 
 func TestListModelsRouteStillServesCollection(t *testing.T) {
 	staticCatalog := func(context.Context, string) (llmproviders.Catalog, error) { return retrieveTestCatalog(), nil }
-	status, body := serveModels(t, staticCatalog, true, "/v1/models")
+	status, body := serveModels(t, staticCatalog, nil, true, "/v1/models")
 	data, _ := body["data"].([]any)
 	if status != http.StatusOK || len(data) != 4 || body["first_id"] != "test/kimi-k2.5" || body["last_id"] != "router/moonshotai/kimi" {
 		t.Fatalf("status = %d, body = %#v", status, body)
+	}
+}
+
+func TestModelsAPIIncludesOMAEffortOnListAndRetrieve(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model-capabilities.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"models":[{"id":"glm-5.3","efforts":{"messages":["low","high"]}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "zai", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "glm-5.3"}}},
+		{Slug: "pro", APIBackend: llmproviders.Responses, Models: db.LLMModels{{ID: "glm-5.3"}, {ID: "gpt-6.3-astra-ptu"}}},
+	})
+	loader := func(context.Context, string) (llmproviders.Catalog, error) { return catalog, nil }
+
+	status, listBody := serveModels(t, loader, store, true, "/v1/models")
+	if status != http.StatusOK {
+		t.Fatalf("list status = %d, body = %#v", status, listBody)
+	}
+	data, _ := listBody["data"].([]any)
+	if len(data) != 3 {
+		t.Fatalf("data len = %d", len(data))
+	}
+	assertModelOMAEffort(t, data[0].(map[string]any), "zai/glm-5.3", "supported", []string{"low", "high"})
+	assertModelOMAEffort(t, data[1].(map[string]any), "pro/glm-5.3", "unknown", nil)
+	assertModelOMAEffort(t, data[2].(map[string]any), "pro/gpt-6.3-astra-ptu", "unknown", nil)
+
+	status, supportedBody := serveModels(t, loader, store, true, "/v1/models/zai/glm-5.3")
+	if status != http.StatusOK {
+		t.Fatalf("retrieve supported status = %d", status)
+	}
+	assertModelOMAEffort(t, supportedBody, "zai/glm-5.3", "supported", []string{"low", "high"})
+
+	status, unknownBody := serveModels(t, loader, store, true, "/v1/models/pro/gpt-6.3-astra-ptu")
+	if status != http.StatusOK {
+		t.Fatalf("retrieve unknown status = %d", status)
+	}
+	assertModelOMAEffort(t, unknownBody, "pro/gpt-6.3-astra-ptu", "unknown", nil)
+}
+
+func assertModelOMAEffort(t *testing.T, item map[string]any, wantID, wantStatus string, wantLevels []string) {
+	t.Helper()
+	if item["id"] != wantID {
+		t.Fatalf("id = %#v, want %q", item["id"], wantID)
+	}
+	if value, exists := item["capabilities"]; !exists || value != nil {
+		t.Fatalf("capabilities = %#v, want explicit null", value)
+	}
+	effort, ok := item["oma_effort"].(map[string]any)
+	if !ok || effort["status"] != wantStatus {
+		t.Fatalf("%s oma_effort = %#v, want status %q", wantID, item["oma_effort"], wantStatus)
+	}
+	if wantLevels == nil {
+		if _, exists := effort["levels"]; exists {
+			t.Fatalf("%s unknown oma_effort should omit levels: %#v", wantID, effort)
+		}
+		return
+	}
+	rawLevels, ok := effort["levels"].([]any)
+	if !ok {
+		t.Fatalf("%s levels = %#v", wantID, effort["levels"])
+	}
+	levels := make([]string, len(rawLevels))
+	for i, level := range rawLevels {
+		levels[i], _ = level.(string)
+	}
+	if !slices.Equal(levels, wantLevels) {
+		t.Fatalf("%s levels = %v, want %v", wantID, levels, wantLevels)
 	}
 }

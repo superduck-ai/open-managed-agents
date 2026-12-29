@@ -799,6 +799,7 @@ func (d *DB) UpdateCodeSessionWorkerState(ctx context.Context, codeSessionExtern
 			UUID:                  current.UUID,
 			WorkerStatus:          workerStatus,
 			TurnStarted:           input.WorkerStatus != nil && *input.WorkerStatus == "running",
+			RequiresAction:        input.WorkerStatus != nil && *input.WorkerStatus == "requires_action",
 			RequiresActionDetails: requiresActionDetails,
 			ExternalMetadata:      externalMetadata,
 			Now:                   time.Now().UTC(),

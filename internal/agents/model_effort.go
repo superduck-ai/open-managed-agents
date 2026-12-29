@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
@@ -43,10 +44,17 @@ func SnapshotModelEffort(snapshot json.RawMessage) string {
 }
 
 func RejectUnsupportedModelEffort(capabilities *modelcaps.Store, upstreamModelID, backend, level string) error {
-	if level == "" || capabilities.SupportsEffort(upstreamModelID, backend, level) {
+	if level == "" {
 		return nil
 	}
-	return errUnsupportedModelEffort
+	if !modelcaps.ValidEffortLevel(level) {
+		return errInvalidModelEffort
+	}
+	resolution := llmproviders.ResolveModelEffort(upstreamModelID, backend, capabilities)
+	if resolution.Allows(level) {
+		return nil
+	}
+	return unsupportedModelEffortError(resolution.Levels)
 }
 
 func normalizeModelEffort(raw json.RawMessage) (*modelEffort, error) {

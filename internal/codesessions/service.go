@@ -163,6 +163,16 @@ func (s *Service) Billing() *billing.Calculator {
 }
 
 func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {
+	batchMessageIDs := make([]string, 0, len(events))
+	for _, event := range events {
+		if event.EventType == "user.message" && event.ExternalID != "" && event.ProcessedAt.IsZero() {
+			batchMessageIDs = append(batchMessageIDs, event.ExternalID)
+		}
+	}
+	return s.QueuePublicSessionEventsWithBatchMessages(ctx, session, events, batchMessageIDs)
+}
+
+func (s *Service) QueuePublicSessionEventsWithBatchMessages(ctx context.Context, session db.Session, events []db.SessionEvent, batchMessageIDs []string) error {
 	if s == nil || len(events) == 0 {
 		return nil
 	}
@@ -176,7 +186,7 @@ func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Sessi
 	if codeSession.Status != "active" {
 		return nil
 	}
-	payloads := make([]json.RawMessage, 0, len(events))
+	payloads := make([]queuedPublicPayload, 0, len(events))
 	queued := false
 	for _, event := range events {
 		if !maevents.IsPublicWorkerInputEvent(event.EventType) {
@@ -203,14 +213,18 @@ func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Sessi
 		if err != nil {
 			return fmt.Errorf("convert public session event %s: %w", event.ExternalID, err)
 		}
-		payloads = append(payloads, payload)
+		interruptEventID := ""
+		if event.EventType == "user.interrupt" {
+			interruptEventID = event.ExternalID
+		}
+		payloads = append(payloads, queuedPublicPayload{payload: payload, createdAt: event.CreatedAt, interruptEventID: interruptEventID})
 	}
 	if len(payloads) == 0 && !queued {
 		return nil
 	}
 	if len(payloads) > 0 {
 		s.observeInputWorkerAvailability(ctx, codeSession, len(payloads), time.Now())
-		if err := s.QueueRawPublicSessionEvents(ctx, codeSession, payloads); err != nil {
+		if err := s.queuePublicPayloads(ctx, codeSession, payloads, batchMessageIDs); err != nil {
 			return err
 		}
 	}
@@ -296,24 +310,106 @@ func (s *Service) resumeSandbox(ctx context.Context, codeSession db.CodeSession)
 	return "recovery_scheduled", nil
 }
 
+type queuedPublicPayload struct {
+	payload          json.RawMessage
+	createdAt        time.Time
+	interruptEventID string
+}
+
 func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
+	queued := make([]queuedPublicPayload, len(payloads))
+	for i, payload := range payloads {
+		queued[i] = queuedPublicPayload{payload: payload}
+	}
+	return s.queuePublicPayloads(ctx, codeSession, queued, nil)
+}
+
+func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSession, payloads []queuedPublicPayload, batchMessageIDs []string) error {
 	if s == nil || len(payloads) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, workerPublicationTimeout)
 	defer cancel()
-	batch := &inboundPublicationBatch{service: s}
+	batch := &inboundPublicationBatch{service: s, interruptEventIDs: make([]string, 0, len(payloads))}
 	defer batch.cleanupUnpublished(ctx)
-	for _, payload := range payloads {
-		prepared, err := s.prepareInboundEvent(ctx, codeSession, payload, "public-session", "")
+	claimTransport := usesBrainClaimTransport(codeSession)
+	wake := false
+	wakeWithoutInterrupts := false
+	rawInterrupts := make([]db.CodeSessionInterruptScope, 0)
+	for _, item := range payloads {
+		prepared, err := s.prepareInboundEvent(ctx, codeSession, item.payload, "public-session", "")
 		if err != nil {
 			return err
 		}
 		batch.events = append(batch.events, prepared)
+		batch.interruptEventIDs = append(batch.interruptEventIDs, item.interruptEventID)
+		if prepared.envelope.EventType == "user" && claimTransport {
+			batch.brainUserInput = true
+			wake = true
+			wakeWithoutInterrupts = true
+		}
+		if prepared.envelope.EventType == "control_request" {
+			if control, decodeErr := decodeWorkerControlRequestPayload(item.payload); decodeErr == nil && control.Request.Subtype == "interrupt" {
+				rawInterrupts = append(rawInterrupts, db.CodeSessionInterruptScope{EventID: item.interruptEventID, ThreadID: control.SessionThreadID, CreatedAt: item.createdAt})
+				if claimTransport {
+					wake = true
+				}
+			}
+		}
 	}
-	return s.db.WithLockedActiveCodeSession(ctx, codeSession.ExternalID, "", nil, func(db.CodeSession) error {
-		return batch.publish(ctx)
+	options := db.CodeSessionHandoffOptions{
+		BatchMessageIDs:       batchMessageIDs,
+		WakeWithoutInterrupts: wakeWithoutInterrupts,
+	}
+	if len(rawInterrupts) > 0 {
+		primaryThreadID, err := s.resolvePrimaryThreadIDForInterrupt(ctx, codeSession)
+		if err != nil {
+			return err
+		}
+		options.PrimaryThreadID = primaryThreadID
+		options.Interrupts = normalizeInterruptScopes(rawInterrupts, codeSession.ExternalID, primaryThreadID)
+	}
+	return s.publishInboundHandoff(ctx, codeSession, options, wake, func(_ db.CodeSession, superseded map[string]bool) error {
+		return batch.publishSkipping(ctx, superseded)
 	})
+}
+
+func (s *Service) resolvePrimaryThreadIDForInterrupt(ctx context.Context, codeSession db.CodeSession) (string, error) {
+	if codeSession.SessionExternalID == "" {
+		return "", nil
+	}
+	primary, found, err := s.db.GetPrimarySessionThreadExternalID(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", db.ErrNotFound
+	}
+	return primary, nil
+}
+
+func normalizeInterruptScopes(rawScopes []db.CodeSessionInterruptScope, codeSessionID, primaryThreadID string) []db.CodeSessionInterruptScope {
+	scopes := make([]db.CodeSessionInterruptScope, 0, len(rawScopes))
+	byThread := make(map[string]int, len(rawScopes))
+	for _, item := range rawScopes {
+		threadID := item.ThreadID
+		if threadID == codeSessionID {
+			threadID = primaryThreadID
+		}
+		if item.EventID != "" {
+			scopes = append(scopes, db.CodeSessionInterruptScope{EventID: item.EventID, ThreadID: threadID, CreatedAt: item.CreatedAt})
+			continue
+		}
+		if idx, exists := byThread[threadID]; exists {
+			if item.CreatedAt.IsZero() || (!scopes[idx].CreatedAt.IsZero() && item.CreatedAt.After(scopes[idx].CreatedAt)) {
+				scopes[idx].CreatedAt = item.CreatedAt
+			}
+			continue
+		}
+		byThread[threadID] = len(scopes)
+		scopes = append(scopes, db.CodeSessionInterruptScope{ThreadID: threadID, CreatedAt: item.CreatedAt})
+	}
+	return scopes
 }
 
 func (s *Service) AppendWorkerEvent(ctx context.Context, route CodeSessionStreamRoute, raw json.RawMessage) error {

@@ -267,7 +267,7 @@ func NewServer(deps ServerDeps) *Server {
 		filestore:         filestoreHandler,
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),
 		messages:          messagesapi.NewHandler(deps.DB, deps.VaultSecrets, codeSessionService, componentLogger("messages")).WithMetering(billingCalculator).WithFileStore(deps.ObjectStore),
-		models:            modelsapi.NewHandler(deps.DB),
+		models:            modelsapi.NewHandler(deps.DB).WithModelCapabilities(deps.ModelCapabilities),
 		sessions:          sessionsapi.NewHandler(deps.Config, deps.DB, codeSessionService, webhookEnqueuer, deps.SessionEventBus, deps.VaultSecrets, componentLogger("sessions")).WithModelCapabilities(deps.ModelCapabilities).WithSessionAttachments(filestoreService).WithIdentityGate(identityService.AdmitExecution, identityService.ResolveConsoleSessionIdentity),
 		identities:        identityHandler,
 		skills:            skillsapi.NewHandler(deps.DB, deps.ObjectStore, componentLogger("skills")),
@@ -472,7 +472,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 				s.identities.RegisterConsole(r)
 			}
 			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/skills", s.skills.ConsoleRoutes())
-			r.With(s.consoleWorkspaceScope).Get("/workspaces/{workspaceId}/sessions/{session_id}/context", s.sessions.ConsoleContext())
+			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/sessions", s.sessions.ConsoleRoutes())
 			if s.consoleTunnels != nil {
 				r.Mount("/workspaces/{workspaceId}/mcp_tunnels", s.consoleTunnels)
 			}

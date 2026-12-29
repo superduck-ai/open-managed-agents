@@ -162,8 +162,14 @@ type SessionUsageIncrement struct {
 	CacheReadInputTokens       *int64
 }
 
+const (
+	SessionSortByCreatedAt = "created_at"
+	SessionSortByUpdatedAt = "updated_at"
+)
+
 type SessionPageCursor struct {
 	CreatedAt time.Time
+	UpdatedAt time.Time
 	UUID      string
 }
 
@@ -181,6 +187,7 @@ type ListSessionsPageParams struct {
 	Limit           int
 	Cursor          *SessionPageCursor
 	Order           string
+	SortBy          string
 	IncludeArchived bool
 	AgentExternalID string
 	AgentVersion    *int
@@ -864,6 +871,14 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 }
 
 func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID string, sessionExternalID string, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil)
+}
+
+func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim)
+}
+
+func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -873,6 +888,15 @@ func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID stri
 		}
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
+		}
+		if claim != nil {
+			held, err := NewCodeSessionClaimMapper(executor).LockExhausted(ctx, workspaceUUID, session.UUID, claim.CodeSessionUUID, claim.WorkerEpoch)
+			if err != nil {
+				return err
+			}
+			if !held {
+				return ErrPreconditionFailed
+			}
 		}
 		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
@@ -902,6 +926,88 @@ func (d *DB) GetSessionEvent(ctx context.Context, workspaceUUID string, sessionE
 	mapper := NewSessionEventMapper(d.mapperDB)
 	row, err := mapper.FindByExternalID(ctx, workspaceUUID, sessionExternalID, eventExternalID)
 	return row.event(), mapNoRows(err)
+}
+
+type CodeSessionQuestionResultState struct {
+	CodeSession            CodeSession
+	PrimaryThreadID        string
+	Anchor                 *SessionEvent
+	Answer                 *SessionEvent
+	InterruptedAfterAnchor bool
+}
+
+func (d *DB) GetCodeSessionQuestionResultState(
+	ctx context.Context,
+	organizationUUID string,
+	workspaceUUID string,
+	codeSessionExternalID string,
+	sessionExternalID string,
+	workerEpoch int64,
+	anchorExternalID string,
+) (CodeSessionQuestionResultState, error) {
+	if workerEpoch <= 0 {
+		return CodeSessionQuestionResultState{}, ErrWorkerEpochMismatch
+	}
+	var state CodeSessionQuestionResultState
+	err := d.mapperDB.TransactionOptions(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(executor yourbatis.Executor) error {
+		codeRow, found, err := NewCodeSessionMapper(executor).FindScopedByExternalID(ctx, organizationUUID, workspaceUUID, codeSessionExternalID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if sessionExternalID != "" && codeRow.SessionExternalID != sessionExternalID {
+			return ErrNotFound
+		}
+		if codeRow.Status != "active" {
+			return ErrInvalidState
+		}
+		if codeRow.CurrentWorkerEpoch != workerEpoch {
+			return ErrWorkerEpochMismatch
+		}
+		primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, workspaceUUID, codeRow.SessionExternalID)
+		if err != nil {
+			return mapNoRows(err)
+		}
+		state.CodeSession = codeRow.session()
+		state.PrimaryThreadID = primaryRow.ExternalID
+		eventMapper := NewSessionEventMapper(executor)
+		anchorRow, anchorFound, err := eventMapper.FindPrimaryEventByExternalID(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		if !anchorFound {
+			return nil
+		}
+		anchor := anchorRow.event()
+		state.Anchor = &anchor
+		answerRow, answerFound, err := eventMapper.FindQuestionAnswer(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		if answerFound {
+			answer := answerRow.event()
+			state.Answer = &answer
+		}
+		interrupted, err := eventMapper.HasQuestionWindowInterrupt(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		state.InterruptedAfterAnchor = interrupted
+		return nil
+	})
+	if err != nil {
+		return CodeSessionQuestionResultState{}, err
+	}
+	return state, nil
+}
+
+func (d *DB) HasSettledToolControlInput(ctx context.Context, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID string) (bool, error) {
+	if inputEventID == "" || toolRef == "" {
+		return false, nil
+	}
+	return NewSessionEventMapper(d.mapperDB).HasSettledToolControlInput(ctx, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID)
 }
 
 func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEventsPageParams) ([]SessionEvent, bool, error) {

@@ -207,17 +207,15 @@ type EntityListMutationAction = 'archive' | 'delete' | 'edit' | 'pause' | 'unpau
 function deploymentMatchesListFilters(
   deployment: DeploymentApiResponse,
   filters: ManagedEntityListFilters | undefined,
-  deploymentStatus: DeploymentStatusFilter,
 ) {
   const filterAgentId = filters?.agentId;
-  const returnedAgentId = entityAgentId(deployment);
-  if (filterAgentId && returnedAgentId && returnedAgentId !== filterAgentId) {
+  if (filterAgentId && entityAgentId(deployment) !== filterAgentId) {
     return false;
   }
-  if (deploymentStatus === 'active') {
+  if (filters?.status === 'active') {
     return !deployment.archived_at && deployment.status === 'active';
   }
-  if (deploymentStatus === 'paused') {
+  if (filters?.status === 'paused') {
     return !deployment.archived_at && deployment.status === 'paused';
   }
   return true;
@@ -227,20 +225,16 @@ function entityMutationDropsListRow(
   action: EntityListMutationAction,
   section: ManagedEntitySection,
   filters: ManagedEntityListFilters | undefined,
-  deploymentStatus: DeploymentStatusFilter,
   returnedEntity?: ManagedEntityApiResponse | null,
 ) {
   if (action === 'delete') {
     return true;
   }
   if (section === 'deployments') {
-    if (action === 'archive' && deploymentStatus !== 'all') {
+    if (action === 'archive' && filters?.status && filters.status !== 'all') {
       return true;
     }
-    return Boolean(
-      returnedEntity &&
-      !deploymentMatchesListFilters(returnedEntity as DeploymentApiResponse, filters, deploymentStatus),
-    );
+    return Boolean(returnedEntity && !deploymentMatchesListFilters(returnedEntity as DeploymentApiResponse, filters));
   }
   return action === 'archive' && filters?.includeArchived !== true;
 }
@@ -387,7 +381,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   );
   const pageRevision = useRef(0);
   const listRequestGeneration = useRef(0);
-  const refillInFlightRef = useRef<{ generation: number; queryKey: string } | null>(null);
+  const refillInFlightRef = useRef<{
+    generation: number;
+    queryKey: readonly unknown[];
+    serializedKey: string;
+  } | null>(null);
   const [refillError, setRefillError] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [dialogState, setDialogState] = useState<{ mode: 'create' | 'edit'; entity?: ManagedEntityApiResponse } | null>(
@@ -511,13 +509,24 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   );
   const activeListQueryKeyRef = useRef(listQueryKey);
   activeListQueryKeyRef.current = listQueryKey;
+  const retirePendingRefill = useCallback(
+    (invalidatePartialPage: boolean) => {
+      const pending = refillInFlightRef.current;
+      refillInFlightRef.current = null;
+      if (invalidatePartialPage && pending) {
+        void queryClient.invalidateQueries({ queryKey: pending.queryKey, exact: true, refetchType: 'none' });
+      }
+    },
+    [queryClient],
+  );
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      retirePendingRefill(true);
     };
-  }, []);
+  }, [retirePendingRefill]);
   const listQuery = useQuery({
     queryKey: listQueryKey,
     queryFn: () =>
@@ -648,7 +657,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   useEffect(() => {
     listRequestGeneration.current += 1;
-    refillInFlightRef.current = null;
+    retirePendingRefill(true);
     pageRevision.current += 1;
     setCreatedFilter('all_time');
     setPreviewSession(null);
@@ -661,15 +670,18 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setSessionDeploymentFilter('');
     setSessionStatusFilter('active');
     setSessionSort('updated_at');
-  }, [orgUuid, activeWorkspaceId, config.section]);
+  }, [orgUuid, activeWorkspaceId, config.section, retirePendingRefill]);
 
-  const selectEntityPage = useCallback((page: ManagedEntityPageState) => {
-    pageRevision.current += 1;
-    listRequestGeneration.current += 1;
-    refillInFlightRef.current = null;
-    setRefillError(null);
-    setEntityPageState(page);
-  }, []);
+  const selectEntityPage = useCallback(
+    (page: ManagedEntityPageState) => {
+      pageRevision.current += 1;
+      listRequestGeneration.current += 1;
+      retirePendingRefill(true);
+      setRefillError(null);
+      setEntityPageState(page);
+    },
+    [retirePendingRefill],
+  );
 
   const resetEntityPage = useCallback(() => {
     selectEntityPage({
@@ -743,17 +755,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const visibleEntities = useMemo(() => {
     const normalized = search.trim().toLowerCase();
     return entities.filter((entity) => {
-      if (config.section === 'deployments') {
-        const deployment = entity as DeploymentApiResponse;
-        if (deploymentAgentFilter && entityAgentId(entity) !== deploymentAgentFilter) {
-          return false;
-        }
-        if (deploymentStatusFilter === 'active' && (entity.archived_at || deployment.status !== 'active')) {
-          return false;
-        }
-        if (deploymentStatusFilter === 'paused' && (entity.archived_at || deployment.status !== 'paused')) {
-          return false;
-        }
+      if (
+        config.section === 'deployments' &&
+        !deploymentMatchesListFilters(entity as DeploymentApiResponse, managedEntityListFilters)
+      ) {
+        return false;
       }
       if (!normalized) {
         return true;
@@ -771,7 +777,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         .toLowerCase()
         .includes(normalized);
     });
-  }, [config.section, deploymentAgentFilter, deploymentStatusFilter, entities, search, sessionAgentNames]);
+  }, [config.section, entities, managedEntityListFilters, search, sessionAgentNames]);
   const sessionIdSearch = useSessionIdSearch(
     activeWorkspaceId,
     search,
@@ -835,7 +841,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const reload = (resetPage = false) => {
     listRequestGeneration.current += 1;
-    refillInFlightRef.current = null;
+    retirePendingRefill(false);
     setRefillError(null);
     if (resetPage) {
       const scopePrefix = managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section);
@@ -1062,7 +1068,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     scopeCursor: displayedCursor,
     scopeHistory: displayedHistory,
     scopeFilters: managedEntityListFilters,
-    scopeDeploymentStatus: deploymentStatusFilter,
     targetQueryKey: displayedQueryKey,
   });
 
@@ -1073,7 +1078,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     const { scopePrefix, targetQueryKey, scopeCursor, scopeHistory, scopeFilters } = scope;
     const serializedTargetKey = JSON.stringify(targetQueryKey);
     const refillGeneration = ++listRequestGeneration.current;
-    refillInFlightRef.current = { generation: refillGeneration, queryKey: serializedTargetKey };
+    refillInFlightRef.current = {
+      generation: refillGeneration,
+      queryKey: targetQueryKey,
+      serializedKey: serializedTargetKey,
+    };
     applyOptimisticUpdate();
     void invalidateScopedSiblingQueries(queryClient, scopePrefix, targetQueryKey, activeListQueryKeyRef.current);
     const isStaleRefill = () => {
@@ -1147,14 +1156,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       void invalidateScopedSiblingQueries(queryClient, scope.scopePrefix);
       return false;
     }
-    const dropsRow = entityMutationDropsListRow(
-      action,
-      config.section,
-      scope.scopeFilters,
-      scope.scopeDeploymentStatus,
-      returnedEntity,
-    );
-    const hasPendingRefill = refillInFlightRef.current?.queryKey === JSON.stringify(scope.targetQueryKey);
+    const dropsRow = entityMutationDropsListRow(action, config.section, scope.scopeFilters, returnedEntity);
+    const hasPendingRefill = refillInFlightRef.current?.serializedKey === JSON.stringify(scope.targetQueryKey);
     const applyRowPatch = () => {
       if (dropsRow || !patchedEntity) {
         setEntities((current) => current.filter((item) => item.id !== entity.id));
@@ -1212,6 +1215,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [entityAgentId(created)]);
     }
     toast.success(managedToastMessage(config.section, 'created', msg));
+    onSaved?.();
     if (config.section === 'credential-vaults') {
       navigateToInternalHref(
         `${managedEntityDetailHref(activeWorkspaceId, config.section, created.id)}?addCredential=1`,
@@ -1236,7 +1240,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setBusyAction(actionKey);
     setMutationError(null);
     const scope = captureMutationScope();
-    const mutationGeneration = listRequestGeneration.current;
     let archivedEntity: ManagedEntityApiResponse | null = null;
     try {
       try {
@@ -1261,15 +1264,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       ]);
       if (action === 'delete') {
         pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
-      }
-      const stillShowing = isShowingQueryKey(scope.targetQueryKey);
-      if (!stillShowing || mutationGeneration !== listRequestGeneration.current) {
-        void invalidateScopedSiblingQueries(
-          queryClient,
-          scope.scopePrefix,
-          stillShowing ? scope.targetQueryKey : undefined,
-        );
-        return;
       }
       const archivedAt = archivedEntity?.archived_at ?? new Date().toISOString();
       const patchedArchivedDeployment =
@@ -1511,6 +1505,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
       {dialogState ? (
         <ManagedEntityDialog
+          key={dialogState.entity ? `${dialogState.mode}:${dialogState.entity.id}` : dialogState.mode}
           section={config.section}
           title={
             dialogState.mode === 'create'
@@ -1526,8 +1521,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           onClose={() => setDialogState(null)}
           onSubmit={async (values) => {
             const editedKey = displayedQueryKey;
-            const outcome = await handleSubmitEntity(values, dialogState.entity, () => setDialogState(null));
-            setDialogState(null);
+            const submittedDialog = dialogState;
+            const outcome = await handleSubmitEntity(values, dialogState.entity, () =>
+              setDialogState((current) => (current === submittedDialog ? null : current)),
+            );
             if (outcome === 'reload-reset') {
               reload(true);
             } else if (

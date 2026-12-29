@@ -244,6 +244,11 @@ export function AgentConfigRenderedEditor({
           loading={skillsQuery.isLoading}
           error={skillsQuery.isError}
           onRetry={() => void skillsQuery.refetch()}
+          onOpen={() => {
+            if (!skillsQuery.isFetching) {
+              void skillsQuery.refetch();
+            }
+          }}
           onToggle={(id) => {
             const skill = skillOptions.find((candidate) => candidate.id === id);
             if (skill) {
@@ -278,6 +283,14 @@ export function AgentConfigRenderedEditor({
           workspaceServersError={workspaceServersQuery.isError}
           onRetryWorkspaceServers={() => void workspaceServersQuery.refetch()}
           onCreateWorkspaceServer={() => openInNewTab(mcpServerCreateHref(workspaceId))}
+          onOpen={() => {
+            if (orgUuid && workspaceId && !workspaceServersQuery.isFetching) {
+              void workspaceServersQuery.refetch();
+            }
+            if (orgUuid && workspaceId && !tunnelsQuery.isFetching) {
+              void tunnelsQuery.refetch();
+            }
+          }}
           onRetryDirectory={() => {
             void directoryQuery.refetch();
             void tunnelsQuery.refetch();

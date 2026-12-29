@@ -146,11 +146,7 @@ type blobKey struct {
 }
 
 func (s *Store) RestorePublicPage(ctx context.Context, events []db.SessionEvent) ([]db.SessionEvent, error) {
-	return s.restorePublicPageWithLoader(ctx, events, s.listEventPayloadBlobs)
-}
-
-func (s *Store) listEventPayloadBlobs(ctx context.Context, workspaceUUID string, blobUUIDs []string) (map[string]db.EventPayloadBlob, error) {
-	return s.database.ListEventPayloadBlobs(ctx, workspaceUUID, blobUUIDs)
+	return s.restorePublicPageWithLoader(ctx, events, s.database.ListEventPayloadBlobs)
 }
 
 func (s *Store) restorePublicPageWithLoader(
@@ -163,6 +159,9 @@ func (s *Store) restorePublicPageWithLoader(
 	seenKeys := map[blobKey]int{}
 	uniqueKeys := make([]blobKey, 0)
 	for i := range restored {
+		if err := liftTraceContext(&restored[i]); err != nil {
+			return nil, err
+		}
 		if restored[i].PayloadBlobUUID == nil {
 			continue
 		}
@@ -174,60 +173,51 @@ func (s *Store) restorePublicPageWithLoader(
 		uniqueKeys = append(uniqueKeys, key)
 		blobsByWorkspace[key.workspaceUUID] = append(blobsByWorkspace[key.workspaceUUID], key.blobUUID)
 	}
-	if len(uniqueKeys) == 0 {
-		for i := range restored {
-			if err := liftTraceContext(&restored[i]); err != nil {
-				return nil, err
-			}
-			event, err := stripEchoFields(restored[i], restored[i].Payload)
+	var hydrated [][]byte
+	if len(uniqueKeys) > 0 {
+		if s.objects == nil {
+			return nil, errStorageUnavailable
+		}
+		resolvedBlobs := make([]db.EventPayloadBlob, len(uniqueKeys))
+		for workspaceUUID, blobUUIDs := range blobsByWorkspace {
+			found, err := loadBlobs(ctx, workspaceUUID, blobUUIDs)
 			if err != nil {
 				return nil, err
 			}
-			restored[i] = event
+			for _, blobUUID := range blobUUIDs {
+				blob, ok := found[blobUUID]
+				if !ok {
+					return nil, db.ErrNotFound
+				}
+				if blob.Bucket != s.objects.Name() {
+					return nil, errStorageUnavailable
+				}
+				resolvedBlobs[seenKeys[blobKey{workspaceUUID: workspaceUUID, blobUUID: blobUUID}]] = blob
+			}
 		}
-		return restored, nil
-	}
-	if s.objects == nil {
-		return nil, errStorageUnavailable
-	}
-	for i := range restored {
-		if err := liftTraceContext(&restored[i]); err != nil {
+		hydrated = make([][]byte, len(uniqueKeys))
+		group, groupCtx := errgroup.WithContext(ctx)
+		group.SetLimit(maxBlobHydrationConcurrency)
+		for idx, blob := range resolvedBlobs {
+			if groupCtx.Err() != nil {
+				break
+			}
+			idx, blob := idx, blob
+			group.Go(func() error {
+				if groupCtx.Err() != nil {
+					return groupCtx.Err()
+				}
+				payload, err := readBlob(groupCtx, s.objects, blob)
+				if err != nil {
+					return err
+				}
+				hydrated[idx] = payload
+				return nil
+			})
+		}
+		if err := group.Wait(); err != nil {
 			return nil, err
 		}
-	}
-	resolvedBlobs := make([]db.EventPayloadBlob, len(uniqueKeys))
-	for workspaceUUID, blobUUIDs := range blobsByWorkspace {
-		found, err := loadBlobs(ctx, workspaceUUID, blobUUIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, blobUUID := range blobUUIDs {
-			blob, ok := found[blobUUID]
-			if !ok {
-				return nil, db.ErrNotFound
-			}
-			if blob.Bucket != s.objects.Name() {
-				return nil, errStorageUnavailable
-			}
-			resolvedBlobs[seenKeys[blobKey{workspaceUUID: workspaceUUID, blobUUID: blobUUID}]] = blob
-		}
-	}
-	hydrated := make([][]byte, len(uniqueKeys))
-	group, groupCtx := errgroup.WithContext(ctx)
-	group.SetLimit(maxBlobHydrationConcurrency)
-	for idx, blob := range resolvedBlobs {
-		idx, blob := idx, blob
-		group.Go(func() error {
-			payload, err := readBlob(groupCtx, s.objects, blob)
-			if err != nil {
-				return err
-			}
-			hydrated[idx] = payload
-			return nil
-		})
-	}
-	if err := group.Wait(); err != nil {
-		return nil, err
 	}
 	for i := range restored {
 		payload := restored[i].Payload

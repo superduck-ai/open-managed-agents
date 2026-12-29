@@ -42,15 +42,15 @@ func (s *concurrentBlobStore) Open(ctx context.Context, key string, _ *storage.B
 		}
 	}
 	defer s.inFlight.Add(-1)
+	if s.failOnKey != "" && key == s.failOnKey {
+		return storage.Object{}, s.failOnErr
+	}
 	if s.delay > 0 {
 		select {
 		case <-time.After(s.delay):
 		case <-ctx.Done():
 			return storage.Object{}, ctx.Err()
 		}
-	}
-	if s.failOnKey != "" && key == s.failOnKey {
-		return storage.Object{}, s.failOnErr
 	}
 	body, ok := s.bodies[key]
 	if !ok {
@@ -156,5 +156,56 @@ func TestRestorePublicPagePropagatesErrorAndMissingBlob(t *testing.T) {
 		return map[string]db.EventPayloadBlob{}, nil
 	}); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("missing blob err = %v, want db.ErrNotFound", err)
+	}
+}
+
+func TestRestorePublicPageStopsSchedulingAfterCancellation(t *testing.T) {
+	const (
+		totalBlobs = 16
+		bucket     = "event-bucket"
+		ws         = "ws-1"
+	)
+	sentinelErr := errors.New("early s3 failure")
+	bodies := make(map[string][]byte, totalBlobs)
+	blobs := make(map[string]db.EventPayloadBlob, totalBlobs)
+	events := make([]db.SessionEvent, 0, totalBlobs)
+	for i := 0; i < totalBlobs; i++ {
+		blobUUID := fmt.Sprintf("blob-%02d", i)
+		key := fmt.Sprintf("event-payload/%s.json", blobUUID)
+		body := []byte(fmt.Sprintf(`{"type":"agent.tool_result","index":%d}`, i))
+		digest := sha256.Sum256(body)
+		bodies[key] = body
+		blobs[blobUUID] = db.EventPayloadBlob{
+			UUID:          blobUUID,
+			WorkspaceUUID: ws,
+			Bucket:        bucket,
+			Key:           key,
+			Size:          int64(len(body)),
+			SHA256:        hex.EncodeToString(digest[:]),
+		}
+		ref := blobUUID
+		events = append(events, db.SessionEvent{
+			ExternalID:      fmt.Sprintf("sevt_%02d", i),
+			WorkspaceUUID:   ws,
+			Payload:         []byte(`{}`),
+			PayloadBlobUUID: &ref,
+		})
+	}
+	objStore := &concurrentBlobStore{
+		name:      bucket,
+		bodies:    bodies,
+		delay:     50 * time.Millisecond,
+		failOnKey: "event-payload/blob-00.json",
+		failOnErr: sentinelErr,
+	}
+	store := New(nil, objStore)
+	_, err := store.restorePublicPageWithLoader(context.Background(), events, func(context.Context, string, []string) (map[string]db.EventPayloadBlob, error) {
+		return blobs, nil
+	})
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("err = %v, want %v", err, sentinelErr)
+	}
+	if opened := objStore.openCalls.Load(); opened >= totalBlobs {
+		t.Fatalf("openCalls = %d, expected early cancellation to prevent opening all %d keys", opened, totalBlobs)
 	}
 }

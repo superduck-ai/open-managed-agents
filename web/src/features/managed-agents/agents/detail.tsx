@@ -109,10 +109,10 @@ import { AgentModelSummary } from './model-summary';
 import { useAgentEditDraft } from './use-agent-edit-draft';
 import { AgentStartSessionDialog } from './AgentStartSessionDialog';
 import {
+  invalidateAgentsCaches,
+  invalidateManagedEntitiesCache,
   keepScopedPreviousData,
   MANAGED_LIST_STALE_TIME_MS,
-  managedAgentsListScopePrefix,
-  managedAgentsLookupQueryKey,
 } from '../query-keys';
 
 type AgentDetailSnapshot = {
@@ -215,7 +215,6 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
     queryFn: () => fetchAgentDetailSnapshot(agentId, workspaceId, selectedVersion),
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
-    placeholderData: keepScopedPreviousData(detailScopeKey),
   });
   const { agent, configAgent, configLoadError, versions, loading, loadError } = selectAgentDetailState(detailQuery);
 
@@ -263,9 +262,8 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
     writeDetailUrl(detailTab, null);
     setEditOpen(false);
     toast.success(msg('managedAgents.agents.toastUpdated', 'Agent updated'));
-    void queryClient.invalidateQueries({ queryKey: detailScopeKey });
-    void queryClient.invalidateQueries({ queryKey: managedAgentsListScopePrefix(orgKey, workspaceId) });
-    void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
+    void queryClient.invalidateQueries({ queryKey: detailScopeKey, refetchType: 'none' });
+    void invalidateAgentsCaches(queryClient, workspaceId);
   };
 
   const handleSelectVersion = (version: number) => {
@@ -286,11 +284,22 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
     setArchiving(true);
     try {
       const archived = await archiveAgent(agent.id, workspaceId);
-      queryClient.setQueryData<AgentDetailSnapshot>(detailQueryKey, (current) =>
-        current ? { ...current, agent: archived } : current,
+      queryClient.setQueriesData<AgentDetailSnapshot>({ queryKey: detailScopeKey }, (current) =>
+        current
+          ? {
+              ...current,
+              agent: archived,
+              configAgent:
+                current.configAgent?.version === archived.version
+                  ? archived
+                  : current.configAgent
+                    ? { ...current.configAgent, archived_at: archived.archived_at }
+                    : current.configAgent,
+            }
+          : current,
       );
-      void queryClient.invalidateQueries({ queryKey: managedAgentsListScopePrefix(orgKey, workspaceId) });
-      void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
+      void queryClient.invalidateQueries({ queryKey: detailScopeKey, refetchType: 'none' });
+      void invalidateAgentsCaches(queryClient, workspaceId);
       toast.success(msg('managedAgents.agents.toastArchived', 'Agent archived'));
       setConfirmArchiveOpen(false);
     } catch (error) {
@@ -941,11 +950,12 @@ export function AgentSessionsTab({
   const sessions = sessionsQuery.data?.data ?? emptyAgentDetailSessions;
   const nextPage = sessionsQuery.data?.next_page ?? null;
   const loading = sessionsQuery.isPending;
-  const loadError = sessionsQuery.isError && !sessionsQuery.data ? errorMessage(sessionsQuery.error) : null;
+  const pagingBusy = loading || sessionsQuery.isPlaceholderData;
+  const loadError = sessionsQuery.isError && sessions.length === 0 ? errorMessage(sessionsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const goNext = () => {
-    if (!nextPage) {
+    if (pagingBusy || !nextPage) {
       return;
     }
     setPageState((current) => ({
@@ -954,7 +964,7 @@ export function AgentSessionsTab({
     }));
   };
   const goPrevious = () => {
-    if (!pageState.history.length) {
+    if (pagingBusy || !pageState.history.length) {
       return;
     }
     setPageState((current) => ({
@@ -1101,7 +1111,7 @@ export function AgentSessionsTab({
       <div className="mt-7 flex items-center gap-2">
         <Button
           type="button"
-          disabled={!pageState.history.length || loading}
+          disabled={!pageState.history.length || pagingBusy}
           variant="outline"
           size="icon-lg"
           aria-label={msg('pagination.previousPage', 'Previous page')}
@@ -1111,7 +1121,7 @@ export function AgentSessionsTab({
         </Button>
         <Button
           type="button"
-          disabled={!nextPage || loading}
+          disabled={!nextPage || pagingBusy}
           variant="outline"
           size="icon-lg"
           aria-label={msg('pagination.nextPage', 'Next page')}
@@ -1188,12 +1198,13 @@ export function AgentDeploymentsTab({
   const deployments = deploymentsQuery.data?.data ?? emptyAgentDetailDeployments;
   const nextPage = deploymentsQuery.data?.next_page ?? null;
   const loading = deploymentsQuery.isPending;
-  const loadError = deploymentsQuery.isError && !deploymentsQuery.data ? errorMessage(deploymentsQuery.error) : null;
+  const pagingBusy = loading || deploymentsQuery.isPlaceholderData;
+  const loadError = deploymentsQuery.isError && deployments.length === 0 ? errorMessage(deploymentsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const openDialog = () => setDialogOpen(true);
   const goNext = () => {
-    if (!nextPage) {
+    if (pagingBusy || !nextPage) {
       return;
     }
     setPageState((current) => ({
@@ -1202,7 +1213,7 @@ export function AgentDeploymentsTab({
     }));
   };
   const goPrevious = () => {
-    if (!pageState.history.length) {
+    if (pagingBusy || !pageState.history.length) {
       return;
     }
     setPageState((current) => ({
@@ -1330,7 +1341,7 @@ export function AgentDeploymentsTab({
         <div className="mt-7 flex items-center gap-2">
           <Button
             type="button"
-            disabled={!pageState.history.length || loading}
+            disabled={!pageState.history.length || pagingBusy}
             variant="outline"
             size="icon-lg"
             aria-label={msg('pagination.previousPage', 'Previous page')}
@@ -1340,7 +1351,7 @@ export function AgentDeploymentsTab({
           </Button>
           <Button
             type="button"
-            disabled={!nextPage || loading}
+            disabled={!nextPage || pagingBusy}
             variant="outline"
             size="icon-lg"
             aria-label={msg('pagination.nextPage', 'Next page')}
@@ -1364,6 +1375,7 @@ export function AgentDeploymentsTab({
             resetPage();
             setRefreshKey((value) => value + 1);
             void queryClient.invalidateQueries({ queryKey: deploymentsScopeKey });
+            void invalidateManagedEntitiesCache(queryClient, workspaceId, 'deployments');
             selectDeployment(deployment.id);
           }}
         />

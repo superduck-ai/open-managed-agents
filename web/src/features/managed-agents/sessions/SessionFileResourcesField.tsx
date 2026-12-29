@@ -188,6 +188,11 @@ export function SessionFileResourcesField({
                       failed={filesQuery.isError}
                       hasMore={Boolean(filesQuery.hasNextPage)}
                       loadingMore={filesQuery.isFetchingNextPage}
+                      onOpen={() => {
+                        if (!filesQuery.isFetching) {
+                          void filesQuery.refetch();
+                        }
+                      }}
                       onLoadMore={() => void filesQuery.fetchNextPage()}
                       value={resource.fileId}
                       onChange={(fileId) => updateResource(index, { fileId })}
@@ -279,6 +284,7 @@ function SessionFileCombobox({
   loadingMore,
   onChange,
   onLoadMore,
+  onOpen,
   value,
 }: {
   failed: boolean;
@@ -289,6 +295,7 @@ function SessionFileCombobox({
   loadingMore: boolean;
   onChange: (fileId: string) => void;
   onLoadMore: () => void;
+  onOpen: () => void;
   value: string;
 }) {
   const { msg } = useI18n();
@@ -309,6 +316,9 @@ function SessionFileCombobox({
       itemToStringValue={(file) => file.id}
       isItemEqualToValue={(file, selected) => file.id === selected.id}
       filter={(file, query) => fileSearchText(file).includes(query.toLocaleLowerCase())}
+      onOpenChange={(open) => {
+        if (open) onOpen();
+      }}
       onValueChange={(file) => onChange(file?.id ?? '')}
     >
       <ComboboxInput

@@ -26,6 +26,7 @@ export type CreateDialogMcpPickerProps = {
   onSelectTunnel: (server: McpDirectoryServer) => void;
   onRetryWorkspaceServers: () => void;
   onCreateWorkspaceServer: () => void;
+  onOpen?: () => void;
   onChange: (next: CreateAgentInput) => void;
 };
 
@@ -41,6 +42,7 @@ export function CreateDialogMcpPicker({
   onRetryWorkspaceServers,
   onCreateWorkspaceServer,
   onSelectTunnel,
+  onOpen,
   onChange,
 }: CreateDialogMcpPickerProps) {
   const { msg } = useI18n();
@@ -87,7 +89,9 @@ export function CreateDialogMcpPicker({
 
   const handleOpenChange = (nextOpen: boolean) => {
     setOpen(nextOpen);
-    if (!nextOpen) {
+    if (nextOpen) {
+      onOpen?.();
+    } else {
       reset();
     }
   };

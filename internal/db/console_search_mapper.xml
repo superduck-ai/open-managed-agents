@@ -178,18 +178,49 @@
         (
             SELECT CAST('skills' AS text) AS resource_type,
                    external_id,
-                   COALESCE(NULLIF(display_title, ''), external_id) AS display_name
-            FROM skills
-            WHERE #{params.IncludeSkills}
-              AND workspace_uuid = #{params.WorkspaceUUID}
-              AND deleted_at IS NULL
-              AND latest_version IS NOT NULL
-              <if test="len(params.Terms) &gt; 0">
-                  <foreach collection="params.Terms" item="term">
-                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(display_title, ''))) &gt; 0)
-                  </foreach>
-              </if>
-            ORDER BY created_at DESC, uuid DESC
+                   display_name
+            FROM (
+                (
+                    SELECT 0 AS source_rank,
+                           external_id,
+                           COALESCE(NULLIF(display_title, ''), external_id) AS display_name,
+                           created_at,
+                           uuid
+                    FROM builtin_skills
+                    WHERE #{params.IncludeSkills}
+                      AND deleted_at IS NULL
+                      AND listed
+                      AND latest_version IS NOT NULL
+                      <if test="len(params.Terms) &gt; 0">
+                          <foreach collection="params.Terms" item="term">
+                              AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(display_title, ''))) &gt; 0)
+                          </foreach>
+                      </if>
+                    ORDER BY created_at DESC, uuid DESC
+                    LIMIT #{params.PerTypeLimit}
+                )
+                UNION ALL
+                (
+                    SELECT 1 AS source_rank,
+                           external_id,
+                           COALESCE(NULLIF(display_title, ''), external_id) AS display_name,
+                           created_at,
+                           uuid
+                    FROM skills
+                    WHERE #{params.IncludeSkills}
+                      AND workspace_uuid = #{params.WorkspaceUUID}
+                      AND deleted_at IS NULL
+                      AND latest_version IS NOT NULL
+                      <if test="len(params.Terms) &gt; 0">
+                          <foreach collection="params.Terms" item="term">
+                              AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(display_title, ''))) &gt; 0)
+                          </foreach>
+                      </if>
+                    ORDER BY created_at DESC, uuid DESC
+                    LIMIT #{params.PerTypeLimit}
+                )
+            ) AS combined_skills
+            ORDER BY source_rank ASC, created_at DESC, uuid DESC
             LIMIT #{params.PerTypeLimit}
         )
         ) AS results

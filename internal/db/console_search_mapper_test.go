@@ -30,7 +30,9 @@ func TestConsoleSearchMapperBindings(t *testing.T) {
 		"params.IncludeCredentialVaults", "params.WorkspaceUUID", "term", "term", "term", "term", "params.PerTypeLimit",
 		"params.IncludeMCPServers", "params.WorkspaceUUID", "term", "term", "term", "term", "params.PerTypeLimit",
 		"params.IncludeFiles", "params.WorkspaceUUID", "term", "term", "term", "term", "params.PerTypeLimit",
+		"params.IncludeSkills", "term", "term", "term", "term", "params.PerTypeLimit",
 		"params.IncludeSkills", "params.WorkspaceUUID", "term", "term", "term", "term", "params.PerTypeLimit",
+		"params.PerTypeLimit",
 	}
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         consoleSearchMapperSearchWorkspaceResourcesStatement,
@@ -47,6 +49,8 @@ func TestConsoleSearchMapperBindings(t *testing.T) {
 			"FROM vaults",
 			"FROM mcp_servers",
 			"FROM files",
+			"FROM builtin_skills",
+			"AND listed",
 			"FROM skills",
 			"UNION ALL",
 			"workspace_uuid =",

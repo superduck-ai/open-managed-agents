@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useWorkspace } from '../../../shared/workspaces/context';
 import clsx from 'clsx';
 import {
@@ -126,6 +127,11 @@ import {
 import { EnvironmentArchivedNotice, EnvironmentReadOnlySections, EnvironmentWorkPanel } from './environment-details';
 import { EnvironmentInlineEditor } from './environment';
 import { environmentErrorMessage, environmentScopeLabel, localizedRelativeTime } from './environment-model';
+import {
+  invalidateAgentDetailDeploymentsCache,
+  invalidateManagedEntitiesCache,
+  pruneManagedEntityFromCache,
+} from '../query-keys';
 
 export function ManagedEntityDetailPage({
   config,
@@ -135,6 +141,7 @@ export function ManagedEntityDetailPage({
   entityId: string;
 }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
   const formatters = useFormatters();
   const { activeWorkspaceId } = useWorkspace();
   const [entity, setEntity] = useState<ManagedEntityApiResponse | null>(null);
@@ -190,6 +197,10 @@ export function ManagedEntityDetailPage({
     try {
       const updated = await archiveManagedEntity(config.section, entity.id, activeWorkspaceId);
       setEntity(updated);
+      void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
+      if (config.section === 'deployments') {
+        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+      }
       setEditing(false);
       setConfirmAction(null);
       toast.success(managedToastMessage(config.section, 'archived', msg));
@@ -211,6 +222,11 @@ export function ManagedEntityDetailPage({
     setMutationError(null);
     try {
       await deleteManagedEntity(config.section, entity.id, activeWorkspaceId);
+      pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
+      void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
+      if (config.section === 'deployments') {
+        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+      }
       setConfirmAction(null);
       setBusyAction(null);
       navigateToInternalHref(listHref);
@@ -230,6 +246,10 @@ export function ManagedEntityDetailPage({
     setMutationError(null);
     const updated = await updateManagedEntity(config.section, entity.id, values, activeWorkspaceId);
     setEntity(updated);
+    void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
+    if (config.section === 'deployments') {
+      void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+    }
     if (config.section !== 'deployments') {
       setEditing(false);
       setRefreshKey((value) => value + 1);
@@ -493,6 +513,7 @@ function VaultDetailPage({
   onBusyAction: (action: 'archive' | 'delete' | null) => void;
 }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
   const formatters = useFormatters();
   const [editing, setEditing] = useState(false);
   const [confirmAction, setConfirmAction] = useState<'archive' | 'delete' | null>(null);
@@ -529,6 +550,7 @@ function VaultDetailPage({
     try {
       const updated = await archiveManagedEntity('credential-vaults', vault.id, workspaceId);
       onVaultUpdated(updated);
+      void invalidateManagedEntitiesCache(queryClient, workspaceId, 'credential-vaults');
       setEditing(false);
       setConfirmAction(null);
       toast.success(managedToastMessage('credential-vaults', 'archived', msg));
@@ -545,6 +567,8 @@ function VaultDetailPage({
     onMutationError(null);
     try {
       await deleteManagedEntity('credential-vaults', vault.id, workspaceId);
+      pruneManagedEntityFromCache(queryClient, workspaceId, 'credential-vaults', vault.id);
+      void invalidateManagedEntitiesCache(queryClient, workspaceId, 'credential-vaults');
       setConfirmAction(null);
       onBusyAction(null);
       navigateToInternalHref(listHref);
@@ -559,6 +583,7 @@ function VaultDetailPage({
     onMutationError(null);
     const updated = await updateManagedEntity('credential-vaults', vault.id, values, workspaceId);
     onVaultUpdated(updated);
+    void invalidateManagedEntitiesCache(queryClient, workspaceId, 'credential-vaults');
     setEditing(false);
     toast.success(managedToastMessage('credential-vaults', 'updated', msg));
     onRefresh();

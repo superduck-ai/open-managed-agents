@@ -109,6 +109,10 @@ export function FilesPage() {
       const succeeded = results.filter((result) => result.status === 'fulfilled').length;
       const failed = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
       if (succeeded > 0) {
+        void queryClient.invalidateQueries({
+          queryKey: ['managed-agents', 'session-file-options', workspaceId],
+          refetchType: 'none',
+        });
         if (pageIndex === 0) {
           await filesQuery.refetch();
         } else {

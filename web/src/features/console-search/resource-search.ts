@@ -38,26 +38,27 @@ function resolveKindFilter(query: string, msg?: I18nContextValue['msg']) {
   if (!msg) {
     return { textQuery: query, types: [] as ResourceSource[] };
   }
-  const words = query.trim().split(/\s+/).filter(Boolean);
-  const labels = sources.map((source) => ({
-    source,
-    label: resourceContextLabel(source, msg).toLocaleLowerCase(),
-  }));
+  const labels = sources
+    .map((source) => ({
+      source,
+      label: resourceContextLabel(source, msg).trim().toLocaleLowerCase(),
+    }))
+    .filter((entry) => entry.label.length > 0)
+    .sort((a, b) => b.label.length - a.label.length);
+  let remaining = query.trim();
   const matchedTypes = new Set<ResourceSource>();
-  const remainingWords: string[] = [];
-  for (const word of words) {
-    const lower = word.toLocaleLowerCase();
-    const matches = labels.filter((entry) => entry.label === lower);
-    if (matches.length > 0) {
-      matches.forEach((entry) => matchedTypes.add(entry.source));
-    } else {
-      remainingWords.push(word);
+  for (const entry of labels) {
+    const escaped = entry.label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(`(?:^|\\s)${escaped}(?=$|\\s)`, 'gi');
+    if (pattern.test(remaining)) {
+      matchedTypes.add(entry.source);
+      remaining = remaining.replace(pattern, ' ').replace(/\s+/g, ' ').trim();
     }
   }
   if (matchedTypes.size === 0) {
     return { textQuery: query, types: [] as ResourceSource[] };
   }
-  return { textQuery: remainingWords.join(' '), types: [...matchedTypes] };
+  return { textQuery: remaining, types: [...matchedTypes] };
 }
 
 export async function searchResourcePage(

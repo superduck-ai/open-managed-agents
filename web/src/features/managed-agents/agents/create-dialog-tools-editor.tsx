@@ -92,6 +92,7 @@ export function CreateDialogToolsEditor({
   onRetryDirectory,
   onRetryWorkspaceServers,
   onCreateWorkspaceServer,
+  onOpen,
   onProbeTunnel,
   onPendingTunnelChange,
   selectionResetKey = 0,
@@ -181,6 +182,7 @@ export function CreateDialogToolsEditor({
           onRetryDirectory={onRetryDirectory}
           onRetryWorkspaceServers={onRetryWorkspaceServers}
           onCreateWorkspaceServer={onCreateWorkspaceServer}
+          onOpen={onOpen}
           onSelectTunnel={selectTunnel}
           onChange={onChange}
         />

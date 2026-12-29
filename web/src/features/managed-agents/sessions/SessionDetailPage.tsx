@@ -65,6 +65,11 @@ import {
   useState,
 } from 'react';
 import { SessionDetailDeltaStoreContext, useSessionDetailEventData } from './sessionDetailData';
+import {
+  invalidateAgentDetailSessionsCache,
+  invalidateManagedEntitiesCache,
+  pruneManagedEntityFromCache,
+} from '../query-keys';
 import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
 import { type SessionTranscriptController } from './sessionVirtualizer';
 import { useSessionTitleSync } from './useSessionTitleSync';
@@ -975,6 +980,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMutationError(null);
     try {
       setSession((await archiveManagedEntity('sessions', session.id, activeWorkspaceId)) as SessionApiResponse);
+      void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
+      void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
       toast.success(msg('managedAgents.sessions.detail.archivedToast', 'Session archived'));
     } catch (error) {
       setMutationError(errorMessage(error));
@@ -989,6 +996,9 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMutationError(null);
     try {
       await deleteManagedEntity('sessions', session.id, activeWorkspaceId);
+      pruneManagedEntityFromCache(queryClient, activeWorkspaceId, 'sessions', session.id);
+      void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
+      void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
       navigateToInternalHref(listHref);
     } catch (error) {
       setMutationError(errorMessage(error));
@@ -1006,6 +1016,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         setSession((current) =>
           current?.id === updated.id ? { ...current, usage: updated.usage, budget: updated.budget } : current,
         );
+        void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
       },
       onError: setMutationError,
       onBusyChange: (busy) => setBusyAction(busy ? 'budget' : null),

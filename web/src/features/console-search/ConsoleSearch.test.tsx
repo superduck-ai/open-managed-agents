@@ -168,6 +168,67 @@ test('resource rows show their kind instead of the workspace name', async () => 
   }
 });
 
+test('multiword localized resource kinds filter types and preserve remaining query terms', async () => {
+  resetTestDom('https://oma.duck.ai/dashboard');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const originalFetch = globalThis.fetch;
+  const searchCalls: URL[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/api/console/organizations/org/workspaces/default/search') {
+      searchCalls.push(url);
+      return Response.json({
+        data: [{ id: 'vlt_1', name: 'Payroll', type: 'credential-vaults' }],
+      });
+    }
+    throw new Error(`unexpected fetch ${url.pathname}`);
+  }) as typeof fetch;
+  try {
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <AuthContext.Provider
+            value={{
+              account: { uuid: 'acct', email_address: 'a@example.com' },
+              status: 'authenticated',
+              refresh: async () => ({ account: null }),
+              logout: async () => undefined,
+            }}
+          >
+            <WorkspaceContext.Provider
+              value={{
+                orgUuid: 'org',
+                activeWorkspaceId: 'default',
+                activeWorkspace: defaultWorkspace,
+                workspaces: [defaultWorkspace],
+                isLoading: false,
+                error: null,
+                selectWorkspace: () => {},
+                createWorkspace: async () => defaultWorkspace,
+                refreshWorkspaces: async () => {},
+              }}
+            >
+              <ConsoleSearch currentPath="/dashboard" onNavigate={() => {}} />
+            </WorkspaceContext.Provider>
+          </AuthContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Search console/ }));
+    fireEvent.change(screen.getByPlaceholderText(/Search console/), {
+      target: { value: 'Credential vaults Payroll' },
+    });
+    const option = await screen.findByRole('option', { name: /Payroll/ });
+    expect(option.textContent).toContain('Credential vaults');
+    expect(searchCalls).toHaveLength(1);
+    expect(searchCalls[0]?.searchParams.get('types')).toBe('credential-vaults');
+    expect(searchCalls[0]?.searchParams.get('q')).toBe('Payroll');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test('superseded search keystrokes abort the previous in-flight search request', async () => {
   resetTestDom('https://oma.duck.ai/dashboard');
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

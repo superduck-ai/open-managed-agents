@@ -50,6 +50,7 @@ export function CreateDialogPicker({
   onSearchChange,
   createLabel,
   onCreate,
+  onOpen,
   closeOnSelect = false,
 }: {
   label: string;
@@ -66,12 +67,14 @@ export function CreateDialogPicker({
   onSearchChange?: (value: string) => void;
   createLabel?: string;
   onCreate?: () => void;
+  onOpen?: () => void;
   closeOnSelect?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const changeOpen = (next: boolean) => {
     setOpen(next);
-    if (!next) onSearchChange?.('');
+    if (next) onOpen?.();
+    else onSearchChange?.('');
   };
   return (
     <Popover open={open} onOpenChange={changeOpen}>

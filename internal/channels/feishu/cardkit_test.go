@@ -238,7 +238,7 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 		t.Fatalf("发送最终回复失败: id=%q err=%v", id, err)
 	}
 	content, _ := sentBody["content"].(string)
-	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || strings.Contains(content, `"header"`) {
+	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || !strings.Contains(content, `"template":"blue"`) {
 		t.Fatalf("最终回复卡片格式不符合预期: uuid=%v content=%s", sentBody["uuid"], content)
 	}
 }
@@ -247,6 +247,10 @@ func TestRenderEmptyEndedProcessCardIsHeaderlessSingleLine(t *testing.T) {
 	rendered := Render(contracts.Reply{Ended: true, Status: "已完成", Title: "已完成 · 3s"})
 	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"token":"yes_outlined"`) || !strings.Contains(rendered, `"content":"已完成 · 3s"`) {
 		t.Fatalf("无工具终态过程卡应为无头原生图标状态卡: %s", rendered)
+	}
+	stopped := Render(contracts.Reply{Ended: true, Interrupted: true, Status: "已停止", Title: "已停止 · 1m 33s", Blocks: []contracts.ReplyBlock{{Text: "已停止本轮任务。"}}})
+	if strings.Contains(stopped, `"header"`) || !strings.Contains(stopped, `"token":"stop_outlined"`) || !strings.Contains(stopped, `"color":"grey"`) || strings.Contains(stopped, "已停止本轮任务。") {
+		t.Fatalf("停止状态卡应为无头灰色停止图标单行卡: %s", stopped)
 	}
 	withTools := Render(contracts.Reply{
 		Ended:  true,

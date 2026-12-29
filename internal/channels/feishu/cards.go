@@ -147,11 +147,16 @@ func renderFinalReplyWithLimit(r contracts.Reply, maxTextRunes int) string {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": cmp.Or(r.Title, r.Status, "已完成")})
 	}
 	summary := finalReplySummary(r)
+	title := cmp.Or(r.Title, r.Status, "已完成")
 	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{
 			"update_multi": true,
 			"summary":      map[string]string{"content": summary},
+		},
+		"header": map[string]any{
+			"title":    map[string]string{"tag": "plain_text", "content": title},
+			"template": "blue",
 		},
 		"body": map[string]any{"elements": elements},
 	}
@@ -295,21 +300,9 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 		}
 	}
 	card := map[string]any{"schema": "2.0", "config": config}
-	if r.Ended && len(textBlocks) == 0 && len(controls) == 0 && r.Status == "已完成" {
-		statusRow := map[string]any{
-			"tag": "div",
-			"text": map[string]any{
-				"tag":       "plain_text",
-				"content":   title,
-				"text_size": "normal",
-			},
-			"icon": map[string]any{
-				"tag":   "standard_icon",
-				"token": "yes_outlined",
-				"color": "green",
-			},
-		}
-		card["body"] = map[string]any{"elements": append([]map[string]any{statusRow}, elements...)}
+	if statusRow, bodyElements, ok := compactEndedProcessBody(r, title, elements, textBlocks, controls); ok {
+		config["width_mode"] = "compact"
+		card["body"] = map[string]any{"elements": append([]map[string]any{statusRow}, bodyElements...)}
 	} else {
 		card["header"] = map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}
 		card["body"] = map[string]any{"elements": elements}
@@ -323,6 +316,42 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 		streamElementID: streamID,
 		streamText:      streamText,
 	}
+}
+
+func compactEndedProcessBody(r contracts.Reply, title string, elements []map[string]any, textBlocks []int, controls []map[string]any) (map[string]any, []map[string]any, bool) {
+	if !r.Ended || len(controls) > 0 {
+		return nil, nil, false
+	}
+	var token, iconColor string
+	bodyElements := elements
+	switch r.Status {
+	case "已完成":
+		if len(textBlocks) > 0 {
+			return nil, nil, false
+		}
+		token, iconColor = "yes_outlined", "green"
+	case "已停止", "已暂停":
+		token, iconColor = "stop_outlined", "grey"
+		if len(bodyElements) == 1 && bodyElements[0]["tag"] == "markdown" && bodyElements[0]["content"] == "已停止本轮任务。" {
+			bodyElements = nil
+		}
+	default:
+		return nil, nil, false
+	}
+	statusRow := map[string]any{
+		"tag": "div",
+		"text": map[string]any{
+			"tag":       "plain_text",
+			"content":   title,
+			"text_size": "normal",
+		},
+		"icon": map[string]any{
+			"tag":   "standard_icon",
+			"token": token,
+			"color": iconColor,
+		},
+	}
+	return statusRow, bodyElements, true
 }
 
 func detectStreamTarget(elements []map[string]any, active, thinking, hasInteractions bool) (int, string, string) {

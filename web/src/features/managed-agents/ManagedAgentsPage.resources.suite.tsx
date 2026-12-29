@@ -3576,6 +3576,80 @@ export function registerManagedAgentsResourceTests() {
     );
   });
 
+  test('keeps an in-flight delete refill when re-selecting the active session sort', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const baseTime = Date.now() - 60 * 60 * 1000;
+    const sessionA = {
+      id: 'sesn_same_sort_a',
+      agent: { type: 'agent' as const, id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(baseTime + 2 * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'idle' as const,
+      title: 'Same sort A',
+      type: 'session' as const,
+      updated_at: new Date(baseTime + 2 * 60_000).toISOString(),
+      vault_ids: [],
+    };
+    const sessionB = {
+      ...sessionA,
+      id: 'sesn_same_sort_b',
+      created_at: new Date(baseTime + 60_000).toISOString(),
+      title: 'Same sort refilled row',
+      updated_at: new Date(baseTime + 60_000).toISOString(),
+    };
+    api.resources.sessions = [sessionA];
+    const baseFetch = globalThis.fetch;
+    let deleted = false;
+    let releaseRefill: (() => void) | undefined;
+    globalThis.fetch = (input, init) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      if (url.startsWith('/v1/sessions/') && method === 'DELETE') {
+        deleted = true;
+        return baseFetch(input, init);
+      }
+      if (
+        url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') &&
+        method === 'GET' &&
+        deleted &&
+        !releaseRefill
+      ) {
+        return new Promise<Response>((resolve) => {
+          releaseRefill = () =>
+            resolve(
+              Response.json({
+                data: [sessionB],
+                next_page: 'updated_cursor_refilled',
+              }),
+            );
+        });
+      }
+      return baseFetch(input, init);
+    };
+
+    renderManagedAgentsPage('sessions');
+    expect(await screen.findByText('Same sort A')).toBeTruthy();
+
+    fireEvent.click(
+      within(screen.getByText('Same sort A').closest('tr')!).getByRole('button', { name: 'More actions' }),
+    );
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(releaseRefill).toBeDefined());
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort Last updated' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Last updated' }));
+
+    await act(async () => {
+      releaseRefill?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByText('Same sort refilled row')).toBeTruthy();
+  });
+
   test.each([
     { label: 'succeeds', secondRefillFails: false },
     { label: 'fails with 500', secondRefillFails: true },

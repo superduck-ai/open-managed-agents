@@ -265,7 +265,7 @@ func parseSessionSortBy(r *http.Request, defaultSortBy string) (string, error) {
 		return defaultSortBy, nil
 	}
 	if raw != db.SessionSortByCreatedAt && raw != db.SessionSortByUpdatedAt {
-		return "", errors.New("sort_by must be created_at or updated_at")
+		return "", errInvalidSessionSortBy
 	}
 	return raw, nil
 }
@@ -353,28 +353,28 @@ func decodeConsoleSessionCursor(raw, sortBy, order string) (*db.SessionPageCurso
 	}
 	data, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	var payload consoleSessionCursor
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	if _, err := uuid.Parse(payload.UUID); err != nil {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	if (payload.SortBy != db.SessionSortByCreatedAt && payload.SortBy != db.SessionSortByUpdatedAt) ||
 		(payload.Order != "asc" && payload.Order != "desc") {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	if payload.SortBy != sortBy || payload.Order != order {
-		return nil, errors.New("page cursor does not match request sort or order")
+		return nil, errSessionCursorSortOrderMismatch
 	}
 	if payload.CursorAt == "" {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	cursorAt, err := time.Parse(time.RFC3339Nano, payload.CursorAt)
 	if err != nil {
-		return nil, errors.New("page cursor is invalid")
+		return nil, errInvalidSessionCursor
 	}
 	cursorAt = cursorAt.UTC()
 	if sortBy == db.SessionSortByUpdatedAt {

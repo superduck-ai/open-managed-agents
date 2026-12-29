@@ -705,8 +705,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   };
 
   const handleSessionSortChange = (value: SessionSortBy) => {
-    setSessionSort(value);
     setOpenFilterMenu(null);
+    if (value === sessionSort) {
+      return;
+    }
+    setSessionSort(value);
     resetEntityPage();
   };
 

@@ -65,8 +65,11 @@ func (s *durableReplyStream) Close(ctx context.Context) error {
 				return err
 			}
 		}
+		if s.task.normalEnd && !s.finalAccepted {
+			return nil
+		}
 		if s.task.normalEnd && artifacts.Baseline != nil {
-			if s.finalAccepted && !artifacts.CardCompleted {
+			if !artifacts.CardCompleted {
 				artifacts.CardCompleted = true
 				return s.worker.saveArtifactDelivery(ctx, s.task, &artifacts)
 			}

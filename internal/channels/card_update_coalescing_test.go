@@ -230,6 +230,76 @@ func TestFailedFinalCardUpdateDoesNotMarkCardCompleted(t *testing.T) {
 	}
 }
 
+type finalNotifierAdapter struct {
+	channelAdapter
+	mu        sync.Mutex
+	sent      []contracts.Reply
+	stream    channelReplyStream
+	messageID string
+}
+
+func (a *finalNotifierAdapter) OpenReply(context.Context, *channelMessage, ...contracts.Reply) (channelReplyStream, error) {
+	return a.stream, nil
+}
+
+func (a *finalNotifierAdapter) ResumeReply(string) channelReplyStream { return a.stream }
+
+func (a *finalNotifierAdapter) SendFinalReply(_ context.Context, _ *channelMessage, reply contracts.Reply) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sent = append(a.sent, reply)
+	return a.messageID, nil
+}
+
+func TestFinalReplySendsNewMessageAndCollapsesProcessCard(t *testing.T) {
+	store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_1"}}
+	worker, _ := testWorker(t, store, "http://unused")
+	worker.record.IncludeToolCalls = true
+	stream := &countingReplyStream{receipt: "om_process"}
+	adapter := &finalNotifierAdapter{channelAdapter: worker.adapter, stream: stream, messageID: "om_final_1"}
+	worker.adapter = adapter
+	stateBytes, _ := json.Marshal(channelArtifactDelivery{Baseline: artifactBaseline{}})
+	row := db.ChannelReplyDelivery{
+		ChannelExternalID: "chnl_1", ChannelType: "feishu", AccountID: "app_1",
+		InputEventID: "input_notify", SessionExternalID: "sesn_1", ScopeKey: "chat:oc_1",
+		State: "sent", ReplyMessageID: "om_process", ArtifactDelivery: string(stateBytes),
+		LeaseOwner: worker.deliveryOwner, LeaseUntil: time.Now().Add(time.Hour),
+	}
+	store.deliveries = map[string]db.ChannelReplyDelivery{"chnl_1:input_notify": row}
+	task := &channelReplyTask{ctx: t.Context(), scopeKey: "chat:oc_1", sessionID: "sesn_1", inputEventID: "input_notify", delivery: &row}
+	runner := newReplyRunner(worker, task, &channelMessage{ChatID: "oc_1", ChatType: "p2p", UserID: "actor"})
+	runner.stream = stream
+	for _, ev := range []omaEvent{
+		{ID: "t1", Type: "agent.tool_use", Name: "Bash", Input: []byte(`{"command":"ls"}`)},
+		{ID: "r1", Type: "agent.tool_result", ToolUseID: "t1", Content: []byte(`"ok"`)},
+		{ID: "m1", Type: "agent.message", Content: []byte(`"最终完整回答内容"`)},
+		{ID: "end", Type: "session.status_idle", StopReason: []byte(`"end_turn"`)},
+	} {
+		if _, err := runner.consumeEvent(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(adapter.sent) != 1 || adapter.sent[0].DeliveryKey == "" {
+		t.Fatalf("应发送 1 条带幂等键的终态新消息: %+v", adapter.sent)
+	}
+	lastProcess := stream.updates[len(stream.updates)-1]
+	for _, block := range lastProcess.Blocks {
+		if block.Tool == nil && strings.Contains(block.Text, "最终完整回答内容") {
+			t.Fatalf("过程卡收敛后不应重复包含最终正文: %+v", lastProcess.Blocks)
+		}
+	}
+	saved := decodeArtifactDelivery(t, store.deliveries["chnl_1:input_notify"])
+	if saved.FinalMessageID != "om_final_1" {
+		t.Fatalf("未持久化 FinalMessageID: %+v", saved)
+	}
+	if err := runner.deliverFinalReply(t.Context(), adapter, adapter.sent[0]); err != nil {
+		t.Fatal(err)
+	}
+	if len(adapter.sent) != 1 {
+		t.Fatalf("已记录 FinalMessageID 时不得重复发送最终消息: count=%d", len(adapter.sent))
+	}
+}
+
 func TestPermanentUpdateErrorDoesNotRetry(t *testing.T) {
 	stream := &countingReplyStream{
 		receipt: "card_perm",

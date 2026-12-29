@@ -213,3 +213,32 @@ func TestPatch230099IsPermanentError(t *testing.T) {
 		t.Fatalf("230099 应识别为不可重试错误: %v", err)
 	}
 }
+
+func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
+	var sentBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal") {
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"token","expire":7200}`))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &sentBody)
+		_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_final_msg"}}`))
+	}))
+	defer server.Close()
+	adapter := &Adapter{Client: lark.NewClient("cli_test", "secret", lark.WithOpenBaseUrl(server.URL))}
+	id, err := adapter.SendFinalReply(t.Context(), &contracts.Message{ChatType: "p2p", ChatID: "oc_1"}, contracts.Reply{
+		Ended:       true,
+		Status:      "已完成",
+		DeliveryKey: "final-abc123",
+		Blocks:      []contracts.ReplyBlock{{Text: "结论：问题已经完全修复。"}},
+	})
+	if err != nil || id != "om_final_msg" {
+		t.Fatalf("发送最终回复失败: id=%q err=%v", id, err)
+	}
+	content, _ := sentBody["content"].(string)
+	if sentBody["uuid"] != "final-abc123" || !strings.Contains(content, `"summary":{"content":"结论：问题已经完全修复。"}`) || strings.Contains(content, `"header"`) {
+		t.Fatalf("最终回复卡片格式不符合预期: uuid=%v content=%s", sentBody["uuid"], content)
+	}
+}

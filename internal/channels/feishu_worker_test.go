@@ -290,6 +290,9 @@ func testWorker(t *testing.T, store *fakeRuntimeStore, baseURL string) (*channel
 				_, _ = w.Write([]byte(`{"code":999,"msg":"send failed"}`))
 				return
 			}
+			if !strings.Contains(body.Content, `"type":"card"`) {
+				_ = (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content)
+			}
 			_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"` + res.MessageID + `"}}`))
 			return
 		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/open-apis/cardkit/v1/cards/") && strings.HasSuffix(r.URL.Path, "/content"):

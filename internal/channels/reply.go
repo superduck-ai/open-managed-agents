@@ -2,9 +2,12 @@ package channels
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -239,13 +242,12 @@ func (r *replyRunner) consumeEventWithReplay(ctx context.Context, event omaEvent
 	if terminalEvent(event) {
 		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
+		r.task.normalEnd = event.Type == "session.status_idle" && stopReason(event) == "end_turn" && !r.reply.interrupted
 	}
 	if err := r.writeEvent(ctx, event, replaying); err != nil {
 		return false, err
 	}
 	if terminalEvent(event) {
-		task := r.task
-		task.normalEnd = event.Type == "session.status_idle" && stopReason(event) == "end_turn" && !r.reply.interrupted
 		return true, nil
 	}
 	return false, nil
@@ -332,11 +334,98 @@ func (r *replyRunner) update(ctx context.Context) error {
 	if err := r.detachOAuthCard(ctx, &view); err != nil {
 		return err
 	}
+	if view.Ended && r.task.normalEnd && hasFinalTextBlock(view) {
+		if notifier, ok := r.worker.adapter.(contracts.FinalReplyNotifier); ok {
+			if err := updateChannelReply(ctx, r.stream, processSummaryView(view)); err != nil {
+				return err
+			}
+			if err := r.deliverFinalReply(ctx, notifier, view); err != nil {
+				if durable, ok := r.stream.(*durableReplyStream); ok {
+					durable.finalAccepted = false
+				}
+				return err
+			}
+			r.markUpdated()
+			return nil
+		}
+	}
 	if err := updateChannelReply(ctx, r.stream, view); err != nil {
 		return err
 	}
 	r.markUpdated()
 	return nil
+}
+
+func (r *replyRunner) deliverFinalReply(ctx context.Context, notifier contracts.FinalReplyNotifier, view contracts.Reply) error {
+	if r.task.delivery != nil && r.task.delivery.ArtifactDelivery != "" {
+		var artifacts channelArtifactDelivery
+		if json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &artifacts) == nil && artifacts.FinalMessageID != "" {
+			return nil
+		}
+	}
+	finalView := view
+	finalView.DeliveryKey = finalReplyDeliveryKey(r.task.inputEventID)
+	finalView.StopValue = nil
+	finalView.Interactions = nil
+	messageID, err := sendFinalReplyWithRetry(ctx, notifier, r.msg, finalView)
+	if err != nil {
+		return err
+	}
+	if r.task.delivery != nil && messageID != "" {
+		var artifacts channelArtifactDelivery
+		if r.task.delivery.ArtifactDelivery == "" || json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &artifacts) == nil {
+			artifacts.FinalMessageID = messageID
+			_ = r.worker.saveArtifactDelivery(ctx, r.task, &artifacts)
+		}
+	}
+	return nil
+}
+
+func sendFinalReplyWithRetry(ctx context.Context, notifier contracts.FinalReplyNotifier, msg *channelMessage, view contracts.Reply) (string, error) {
+	for attempt := range channelAskAttempts {
+		id, err := notifier.SendFinalReply(ctx, msg, view)
+		if err == nil {
+			return id, nil
+		}
+		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || attempt == channelAskAttempts-1 {
+			return "", err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(channelAskRetryBase * time.Duration(1<<attempt)):
+		}
+	}
+	return "", nil
+}
+
+func hasFinalTextBlock(view contracts.Reply) bool {
+	for _, block := range view.Blocks {
+		if block.Tool == nil && strings.TrimSpace(block.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func finalReplyDeliveryKey(inputEventID string) string {
+	if inputEventID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("final:" + inputEventID))
+	return fmt.Sprintf("final-%x", sum[:16])
+}
+
+func processSummaryView(view contracts.Reply) contracts.Reply {
+	summary := view
+	tools := make([]contracts.ReplyBlock, 0, len(view.Blocks))
+	for _, block := range view.Blocks {
+		if block.Tool != nil {
+			tools = append(tools, block)
+		}
+	}
+	summary.Blocks = tools
+	return summary
 }
 
 func (r *replyRunner) markUpdated() {

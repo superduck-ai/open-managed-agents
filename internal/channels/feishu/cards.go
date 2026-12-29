@@ -106,6 +106,72 @@ func RenderFallback(r contracts.Reply) string {
 	return buildCard(r, false).json
 }
 
+func RenderFinalReply(r contracts.Reply) string {
+	if content, custom := RenderWithMeta(r); custom {
+		return content
+	}
+	return buildFinalReplyCard(r)
+}
+
+func buildFinalReplyCard(r contracts.Reply) string {
+	encoded := renderFinalReplyWithLimit(r, 0)
+	if len(encoded) <= maxCardBytes {
+		return encoded
+	}
+	for _, limit := range []int{6000, 3000, 1500, 600} {
+		encoded = renderFinalReplyWithLimit(r, limit)
+		if len(encoded) <= maxCardBytes {
+			return encoded
+		}
+	}
+	return renderFinalReplyWithLimit(r, 200)
+}
+
+func renderFinalReplyWithLimit(r contracts.Reply, maxTextRunes int) string {
+	elements := make([]map[string]any, 0, len(r.Blocks)+1)
+	textBlocks := make([]int, 0, len(r.Blocks))
+	for _, block := range r.Blocks {
+		if block.Tool != nil || strings.TrimSpace(block.Text) == "" {
+			continue
+		}
+		textBlocks = append(textBlocks, len(elements))
+		elements = append(elements, map[string]any{
+			"tag":     "markdown",
+			"content": block.Text,
+		})
+	}
+	if maxTextRunes > 0 && len(textBlocks) > 0 {
+		elements = trimMarkdownElements(elements, textBlocks, maxTextRunes)
+	}
+	if len(elements) == 0 {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": cmp.Or(r.Title, r.Status, "已完成")})
+	}
+	summary := finalReplySummary(r)
+	card := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{
+			"update_multi": true,
+			"summary":      map[string]string{"content": summary},
+		},
+		"body": map[string]any{"elements": elements},
+	}
+	encoded, _ := json.Marshal(card)
+	return string(encoded)
+}
+
+func finalReplySummary(r contracts.Reply) string {
+	for _, block := range r.Blocks {
+		if block.Tool != nil {
+			continue
+		}
+		text := strings.Join(strings.Fields(block.Text), " ")
+		if text != "" {
+			return Snippet(text, 60)
+		}
+	}
+	return cmp.Or(r.Title, r.Status, "已完成")
+}
+
 func buildCard(r contracts.Reply, streaming bool) renderedCard {
 	card := renderCardWithLimits(r, streaming, 0, 0)
 	if len(card.json) <= maxCardBytes {
@@ -189,7 +255,7 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 	if r.Thinking && len(r.Interactions) == 0 {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": "_🧠 正在思考…_", "text_size": "notation"})
 	}
-	if len(elements) == 0 {
+	if len(elements) == 0 && !r.Ended {
 		elements = append(elements, map[string]any{"tag": "markdown", "element_id": "md_0", "content": "_正在处理…_"})
 	}
 	if stop != nil {

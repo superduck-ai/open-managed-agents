@@ -86,6 +86,35 @@ func (w *Adapter) ResumeReplyWithState(receipt string, state contracts.ReplyStre
 }
 
 func (s *ReplyStream) Close(context.Context) error { return nil }
+
+func (w *Adapter) SendFinalReply(ctx context.Context, msg *contracts.Message, reply contracts.Reply) (string, error) {
+	if w.Client == nil {
+		return "", errors.New("飞书客户端未初始化")
+	}
+	content := RenderFinalReply(reply)
+	if target := w.threadReplyTarget(msg); target != "" {
+		return w.replyMessage(ctx, target, "interactive", content, reply.DeliveryKey)
+	}
+	idType, recipient := "chat_id", msg.ChatID
+	if msg.ChatType == "p2p" && msg.ChatID == "" {
+		idType, recipient = "open_id", msg.UserID
+	}
+	body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(recipient).MsgType("interactive").Content(content)
+	if reply.DeliveryKey != "" {
+		body.Uuid(reply.DeliveryKey)
+	}
+	sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType(idType).Body(body.Build()).Build())
+	if err != nil {
+		return "", err
+	}
+	if !sent.Success() {
+		return "", fmt.Errorf("飞书发送最终回复失败: %d %s", sent.Code, sent.Msg)
+	}
+	if sent.Data == nil || sent.Data.MessageId == nil {
+		return "", errors.New("飞书最终回复缺少 message_id")
+	}
+	return *sent.Data.MessageId, nil
+}
 func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial ...contracts.Reply) (contracts.ReplyStream, error) {
 	initialReply := contracts.Reply{Thinking: w.Config.IncludeThinking}
 	var deliveryKey string

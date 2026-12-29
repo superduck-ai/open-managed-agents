@@ -100,6 +100,10 @@ type StatefulReplyStream interface {
 type StatefulReplyResumer interface {
 	ResumeReplyWithState(string, ReplyStreamState) ReplyStream
 }
+
+type FinalReplyNotifier interface {
+	SendFinalReply(context.Context, *Message, Reply) (string, error)
+}
 type Adapter interface {
 	OAuthProvider() vaults.EnvOAuthProviderSnapshot
 	OAuthUserID(context.Context, string) (string, error)

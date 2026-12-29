@@ -61,6 +61,7 @@ import {
   type SetStateAction,
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -104,6 +105,7 @@ import {
 import {
   buildSessionEventEntries,
   hasWallClockMs,
+  sessionEventKey,
   sessionEventTimestamp,
   sessionEventType,
   latestRequiresActionEventIDs,
@@ -284,7 +286,7 @@ function findThreadHistoryDisagreements(
   pending: ReadonlySet<string>,
 ) {
   const knownStatusById = new Map(threads.map((thread) => [thread.id, (thread.status ?? '').toLowerCase()]));
-  const latestStatusByThreadId = new Map<string, string>();
+  const latestStatusByThreadId = new Map<string, { status: string; eventId: string }>();
   const disagreements = new Set<string>();
   for (const event of events) {
     const type = sessionEventType(event);
@@ -294,13 +296,14 @@ function findThreadHistoryDisagreements(
       disagreements.add(`${threadId}:missing`);
     } else if (type.startsWith('session.thread_status_')) {
       const status = sessionStatusFromEventType(type.replace('session.thread_status_', 'session.status_'));
-      if (status) latestStatusByThreadId.set(threadId, status.toLowerCase());
+      if (status)
+        latestStatusByThreadId.set(threadId, { status: status.toLowerCase(), eventId: sessionEventKey(event) });
     }
   }
-  for (const [threadId, status] of latestStatusByThreadId) {
+  for (const [threadId, { status, eventId }] of latestStatusByThreadId) {
     const knownStatus = knownStatusById.get(threadId);
     if (knownStatus === undefined) disagreements.add(`${threadId}:missing`);
-    else if (knownStatus !== status) disagreements.add(`${threadId}:${status}`);
+    else if (knownStatus !== status) disagreements.add(`${threadId}:status:${eventId}`);
   }
   return [...disagreements].filter((key) => !handled.has(key) && !pending.has(key));
 }
@@ -440,19 +443,14 @@ function useSessionThreadSync({
   onError: (message: string | null) => void;
 }) {
   const sessionId = session?.id ?? null;
-  const streamable = sessionShouldStreamEvents(session);
   const live = Boolean(session && !session.archived_at && sessionStatusIsLive(session.status));
-  const streamableRef = useRef(streamable);
+  const shouldStreamEvents = useEffectEvent(() => sessionShouldStreamEvents(session));
   const wasVisibleRef = useRef(pageVisible);
-
-  useEffect(() => {
-    streamableRef.current = streamable;
-  }, [streamable]);
 
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = pageVisible;
-    if (!sessionId || !streamableRef.current || !pageVisible || wasVisible) {
+    if (!sessionId || !shouldStreamEvents() || !pageVisible || wasVisible) {
       return;
     }
     let active = true;
@@ -661,7 +659,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     pageVisible,
     workspaceId: activeWorkspaceId,
     refreshKey,
-    events,
+    events: eventData.primaryEvents,
     threads,
     handledKeysRef: handledThreadKeysRef,
     pendingKeysRef: pendingThreadKeysRef,

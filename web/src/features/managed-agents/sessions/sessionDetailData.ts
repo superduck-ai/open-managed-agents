@@ -31,6 +31,7 @@ export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaF
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
 const SESSION_STREAM_RECONNECT_JITTER_MAX_MS = 500;
+const EMPTY_SESSION_EVENTS: QuickstartSessionEvent[] = [];
 
 function subscribeDocumentVisibility(callback: () => void) {
   if (typeof document === 'undefined') return () => undefined;
@@ -416,6 +417,7 @@ export function useSessionDetailEventData({
 
   return {
     events,
+    primaryEvents: primaryCache?.events ?? EMPTY_SESSION_EVENTS,
     deltaFrames,
     loading,
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),

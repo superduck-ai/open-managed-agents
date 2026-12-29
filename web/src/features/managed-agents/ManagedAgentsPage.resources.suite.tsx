@@ -3691,6 +3691,122 @@ export function registerManagedAgentsResourceTests() {
     await waitFor(() => expect(seenConsolePages.at(-1)).toEqual({ sortBy: 'updated_at', page: 'cursor_after_b' }));
   });
 
+  test('keeps both deleted rows removed when the second delete refill fails and the first refill resolves late', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const baseTime = Date.now() - 60 * 60 * 1000;
+    const sessionA = {
+      id: 'sesn_del_fail_a',
+      agent: { type: 'agent' as const, id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(baseTime + 3 * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'idle' as const,
+      title: 'Delete Fail A',
+      type: 'session' as const,
+      updated_at: new Date(baseTime + 3 * 60_000).toISOString(),
+      vault_ids: [],
+    };
+    const sessionB = {
+      ...sessionA,
+      id: 'sesn_del_fail_b',
+      created_at: new Date(baseTime + 2 * 60_000).toISOString(),
+      title: 'Delete Fail B',
+      updated_at: new Date(baseTime + 2 * 60_000).toISOString(),
+    };
+    const sessionC = {
+      ...sessionA,
+      id: 'sesn_del_fail_c',
+      created_at: new Date(baseTime + 60_000).toISOString(),
+      title: 'Delete Fail C',
+      updated_at: new Date(baseTime + 60_000).toISOString(),
+    };
+    api.resources.sessions = [sessionA, sessionB, sessionC];
+    const baseFetch = globalThis.fetch;
+    let deleteCount = 0;
+    let releaseRefillA: (() => void) | undefined;
+    let rejectRefillB: (() => void) | undefined;
+    globalThis.fetch = (input, init) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      if (url.startsWith('/v1/sessions/') && method === 'DELETE') {
+        deleteCount += 1;
+        return baseFetch(input, init);
+      }
+      if (url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') && method === 'GET') {
+        const params = new URL(url, 'https://oma.duck.ai').searchParams;
+        if (deleteCount === 0 && !params.get('page')) {
+          return Promise.resolve(
+            Response.json({
+              data: [sessionA, sessionB, sessionC],
+              next_page: 'cursor_initial',
+            }),
+          );
+        }
+        if (deleteCount === 1 && !releaseRefillA) {
+          return new Promise<Response>((resolve) => {
+            releaseRefillA = () =>
+              resolve(
+                Response.json({
+                  data: [sessionB, sessionC],
+                  next_page: 'cursor_after_a',
+                }),
+              );
+          });
+        }
+        if (deleteCount === 2 && !rejectRefillB) {
+          return new Promise<Response>((resolve) => {
+            rejectRefillB = () =>
+              resolve(
+                new Response(JSON.stringify({ error: { message: 'Temporary list failure' } }), {
+                  status: 500,
+                  headers: { 'content-type': 'application/json' },
+                }),
+              );
+          });
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    renderManagedAgentsPage('sessions');
+    expect(await screen.findByText('Delete Fail A')).toBeTruthy();
+    expect(screen.getByText('Delete Fail B')).toBeTruthy();
+    expect(screen.getByText('Delete Fail C')).toBeTruthy();
+
+    fireEvent.click(
+      within(screen.getByText('Delete Fail A').closest('tr')!).getByRole('button', { name: 'More actions' }),
+    );
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(releaseRefillA).toBeDefined());
+    expect(screen.queryByText('Delete Fail A')).toBeNull();
+
+    fireEvent.click(
+      within(screen.getByText('Delete Fail B').closest('tr')!).getByRole('button', { name: 'More actions' }),
+    );
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(rejectRefillB).toBeDefined());
+
+    await act(async () => {
+      rejectRefillB?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByText('Delete Fail C')).toBeTruthy();
+    expect(screen.queryByText('Delete Fail A')).toBeNull();
+    expect(screen.queryByText('Delete Fail B')).toBeNull();
+
+    await act(async () => {
+      releaseRefillA?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.getByText('Delete Fail C')).toBeTruthy();
+    expect(screen.queryByText('Delete Fail A')).toBeNull();
+    expect(screen.queryByText('Delete Fail B')).toBeNull();
+  });
+
   test('resets to page 1 when title refresh moves the only page 2 session above the cursor', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();

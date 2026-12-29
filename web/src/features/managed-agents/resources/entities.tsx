@@ -912,6 +912,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
+        setEntities((current) => current.filter((item) => item.id !== entity.id));
         const refillGeneration = ++listRequestGeneration.current;
         try {
           const refilled = await refillAfterDroppedRow({
@@ -939,7 +940,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           if (refillGeneration !== listRequestGeneration.current) {
             return;
           }
-          setEntities((current) => current.filter((item) => item.id !== entity.id));
           setLoadError(errorMessage(error));
         }
       } else if (action === 'archive' && config.section === 'deployments') {

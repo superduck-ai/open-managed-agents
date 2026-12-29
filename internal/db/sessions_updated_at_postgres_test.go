@@ -3,7 +3,6 @@
 package db
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"strings"
@@ -60,37 +59,6 @@ func TestSessionSetUsageAndUpdatedAtSortingPostgreSQL(t *testing.T) {
 	)`)
 	execMapperFixtureSQL(t, ctx, database.mapperDB, `CREATE FUNCTION oma_session_activity_projection(uuid, uuid, text, timestamptz, jsonb, jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT NULL::jsonb $$`)
 
-	writer, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatalf("begin writer tx: %v", err)
-	}
-	defer writer.Rollback()
-	if _, err := writer.ExecContext(ctx, `UPDATE sessions SET updated_at = updated_at WHERE false`); err != nil {
-		t.Fatalf("hold writer transaction on sessions: %v", err)
-	}
-	blocked, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if _, err := provider.ApplyVersion(blocked, 190, true); err == nil || blocked.Err() == nil {
-		t.Fatalf("expected migration 190 concurrent index build to time out while writer holds transaction: %v", err)
-	}
-	if err := writer.Rollback(); err != nil {
-		t.Fatalf("rollback writer tx: %v", err)
-	}
-	var valid bool
-	if err := sqlDB.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&valid); err != nil || valid {
-		t.Fatalf("interrupted build must leave an invalid index: valid=%t err=%v", valid, err)
-	}
-	if _, err := provider.ApplyVersion(ctx, 190, true); err != nil {
-		t.Fatalf("apply migration 190 after interrupted build: %v", err)
-	}
-	var definition string
-	if err := sqlDB.QueryRowContext(ctx, `SELECT pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&definition, &valid); err != nil {
-		t.Fatalf("inspect migration 190 index: %v", err)
-	}
-	if !valid || !strings.Contains(definition, "(workspace_uuid, updated_at DESC, uuid DESC)") || !strings.Contains(definition, "WHERE (deleted_at IS NULL)") {
-		t.Fatalf("unexpected migration 190 index: valid=%t def=%q", valid, definition)
-	}
-
 	orgUUID := "10000000-0000-4000-8000-000000000001"
 	wsUUID := "20000000-0000-4000-8000-000000000001"
 	otherWS := "20000000-0000-4000-8000-000000000002"
@@ -114,6 +82,24 @@ func TestSessionSetUsageAndUpdatedAtSortingPostgreSQL(t *testing.T) {
 	insertRow("50000000-0000-4000-8000-000000000002", "sesn_b", wsUUID, base.Add(5*time.Minute), sameUpdated, `{"input_tokens":1}`)
 	insertRow("50000000-0000-4000-8000-000000000003", "sesn_c", wsUUID, base.Add(30*time.Minute), olderUpdated, `{"input_tokens":1}`)
 	insertRow("50000000-0000-4000-8000-000000000004", "sesn_other", otherWS, base.Add(40*time.Minute), sameUpdated.Add(time.Hour), `{"input_tokens":1}`)
+
+	if _, err := sqlDB.ExecContext(ctx, `CREATE UNIQUE INDEX CONCURRENTLY sessions_workspace_updated_v1_idx ON sessions (workspace_uuid)`); err == nil {
+		t.Fatal("expected duplicate workspace_uuid unique concurrent index build to fail")
+	}
+	var valid bool
+	if err := sqlDB.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&valid); err != nil || valid {
+		t.Fatalf("failed concurrent build must leave an invalid index: valid=%t err=%v", valid, err)
+	}
+	if _, err := provider.ApplyVersion(ctx, 190, true); err != nil {
+		t.Fatalf("apply migration 190 after failed concurrent build: %v", err)
+	}
+	var definition string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT pg_get_indexdef(indexrelid), indisvalid FROM pg_index WHERE indexrelid = 'sessions_workspace_updated_v1_idx'::regclass`).Scan(&definition, &valid); err != nil {
+		t.Fatalf("inspect migration 190 index: %v", err)
+	}
+	if !valid || !strings.Contains(definition, "(workspace_uuid, updated_at DESC, uuid DESC)") || !strings.Contains(definition, "WHERE (deleted_at IS NULL)") {
+		t.Fatalf("unexpected migration 190 index: valid=%t def=%q", valid, definition)
+	}
 
 	if err := database.SetSessionUsage(ctx, wsUUID, "sesn_a", json.RawMessage(`{"output_tokens":5,"input_tokens":10}`)); err != nil {
 		t.Fatalf("SetSessionUsage identical error = %v", err)

@@ -19,11 +19,30 @@ import { type QuickstartSessionEvent, type SessionDetailDeltaFrames, type Sessio
 import { errorMessage } from '../utils';
 import { sessionEventType } from './sessionTraceModel';
 import { type QueryClient, queryOptions, skipToken, useQueries, useQueryClient } from '@tanstack/react-query';
-import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaFrames>({});
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
+const SESSION_STREAM_RECONNECT_JITTER_MAX_MS = 500;
+
+function subscribeDocumentVisibility(callback: () => void) {
+  if (typeof document === 'undefined') return () => undefined;
+  document.addEventListener('visibilitychange', callback);
+  return () => document.removeEventListener('visibilitychange', callback);
+}
+
+function getDocumentVisible() {
+  return typeof document === 'undefined' || document.visibilityState !== 'hidden';
+}
+
+export function useDocumentVisible() {
+  return useSyncExternalStore(subscribeDocumentVisibility, getDocumentVisible, () => true);
+}
+
+function defaultSessionStreamReconnectJitterMs() {
+  return Math.floor(Math.random() * (SESSION_STREAM_RECONNECT_JITTER_MAX_MS + 1));
+}
 
 function createChildHistoryQueue() {
   const waiting: Array<() => void> = [];
@@ -72,16 +91,19 @@ export function useSessionDetailEventData({
   const [childError, setChildError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectedScope, setConnectedScope] = useState<string | null>(null);
+  const pageVisible = useDocumentVisible();
   const previousRefreshKeyRef = useRef(refreshKey);
+  const primaryRefreshKeyRef = useRef(refreshKey);
+  const childRefreshKeyRef = useRef(refreshKey);
   const children = useMemo(
     () => threads.filter((thread) => sessionThreadShouldFetchEvents(thread, includeArchivedThreads)),
     [includeArchivedThreads, threads],
   );
   const selected = children.find((thread) => thread.id === selectedThreadId);
-  const streamThreadId = live && selected && !childHistoryOnly(selected) ? selected.id : undefined;
+  const selectedLiveThreadId = live && selected && !childHistoryOnly(selected) ? selected.id : undefined;
+  const streamThreadId = pageVisible ? selectedLiveThreadId : undefined;
   const scopeThreadIds = useMemo(() => ['', ...children.map((thread) => thread.id)], [children]);
   const scopeKey = scopeThreadIds.join('\0');
-  // Keep manually populated event caches observed while this page is open.
   useQueries({
     queries: sessionId
       ? scopeThreadIds.map((threadId) => ({
@@ -103,7 +125,7 @@ export function useSessionDetailEventData({
   );
 
   const [queueHistory] = useState(createChildHistoryQueue);
-  const background = children.filter((thread) => thread.id !== streamThreadId);
+  const background = children.filter((thread) => thread.id !== selectedLiveThreadId);
   const histories = useQueries({
     queries: sessionId
       ? background.map((thread) => {
@@ -113,6 +135,7 @@ export function useSessionDetailEventData({
           const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
           return queryOptions({
             queryKey: [...cacheKey, 'history', refreshKey, readOnly, thread.status, idle && thread.updated_at],
+            enabled: pageVisible,
             queryFn: ({ signal, queryKey }) =>
               queueHistory(async () => {
                 signal.throwIfAborted();
@@ -175,9 +198,16 @@ export function useSessionDetailEventData({
     if (!sessionId || !live) {
       return;
     }
+    if (!pageVisible) {
+      setLoading(false);
+      return;
+    }
+    const refreshChanged = refreshKey !== primaryRefreshKeyRef.current;
+    primaryRefreshKeyRef.current = refreshKey;
+    const hasCache = queryClient.getQueryData(sessionDetailEventCacheKey(workspaceId, sessionId, '')) !== undefined;
     let active = true;
     const controller = new AbortController();
-    setLoading(true);
+    if (!hasCache || refreshChanged) setLoading(true);
     setError(null);
     void runSessionEventStreamLoop({
       queryClient,
@@ -206,7 +236,7 @@ export function useSessionDetailEventData({
       setConnectedScope(null);
       controller.abort();
     };
-  }, [bump, live, onPrimaryEvent, queryClient, refreshKey, sessionId, workspaceId]);
+  }, [bump, live, onPrimaryEvent, pageVisible, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     setChildError(null);
@@ -214,8 +244,12 @@ export function useSessionDetailEventData({
       setChildLoading(false);
       return;
     }
+    const refreshChanged = refreshKey !== childRefreshKeyRef.current;
+    childRefreshKeyRef.current = refreshKey;
+    const hasCache =
+      queryClient.getQueryData(sessionDetailEventCacheKey(workspaceId, sessionId, streamThreadId)) !== undefined;
     const controller = new AbortController();
-    setChildLoading(true);
+    if (!hasCache || refreshChanged) setChildLoading(true);
     void runSessionEventStreamLoop({
       queryClient,
       sessionId,
@@ -266,6 +300,7 @@ export async function runSessionEventStreamLoop({
   onHistorySynced,
   onPrimaryEvent,
   onConnectionChange,
+  reconnectJitterMs = defaultSessionStreamReconnectJitterMs,
 }: {
   queryClient: QueryClient;
   sessionId: string;
@@ -276,6 +311,7 @@ export async function runSessionEventStreamLoop({
   onHistorySynced?: () => void;
   onPrimaryEvent?: (event: QuickstartSessionEvent) => void;
   onConnectionChange?: (connected: boolean) => void;
+  reconnectJitterMs?: () => number;
 }) {
   let consecutiveFailures = 0;
   let backoff = 0;
@@ -374,7 +410,8 @@ export async function runSessionEventStreamLoop({
       if (sessionStreamShouldStop(streamError)) throw streamError;
       consecutiveFailures += 1;
       backoff = sessionStreamBackoff(streamError, backoff);
-      await sleepWithAbort(Math.max(1000, backoff), signal).catch(() => undefined);
+      const jitter = Math.max(0, reconnectJitterMs());
+      await sleepWithAbort(Math.max(1000, backoff) + jitter, signal).catch(() => undefined);
     } finally {
       onConnectionChange?.(false);
       signal.removeEventListener('abort', abortAttempt);

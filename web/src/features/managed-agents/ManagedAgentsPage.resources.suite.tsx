@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import {
   ManagedAgentsPage,
   act,
@@ -1854,6 +1854,105 @@ export function registerManagedAgentsResourceTests() {
       ),
     );
     expect(await screen.findByText('Agent reply arrived live.')).toBeTruthy();
+  });
+
+  test('does not poll session threads every 5s while idle and performs a single catch-up sync on visible return', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'idle';
+    const originalSetInterval = window.setInterval;
+    const threadIntervals = new Set<number>();
+    const setIntervalSpy = spyOn(window, 'setInterval').mockImplementation((handler, delay, ...args) => {
+      const id = originalSetInterval(handler, delay, ...args);
+      if (delay === 5000) threadIntervals.add(id);
+      return id;
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibility = (value: 'visible' | 'hidden') => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+      document.dispatchEvent(new window.Event('visibilitychange'));
+    };
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      const threadRequests = () =>
+        api.requests.filter((request) => request.url.startsWith('/v1/sessions/sesn_one123456/threads?')).length;
+      await waitFor(() => expect(threadRequests()).toBe(1));
+      expect(threadIntervals.size).toBe(0);
+
+      await act(async () => setVisibility('hidden'));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(threadRequests()).toBe(1);
+
+      await act(async () => setVisibility('visible'));
+      await waitFor(() => expect(threadRequests()).toBe(2));
+      expect(threadIntervals.size).toBe(0);
+    } finally {
+      setIntervalSpy.mockRestore();
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else Reflect.deleteProperty(document, 'visibilityState');
+    }
+  });
+
+  test('polls session threads every 5s while running and visible, pausing when hidden and catching up on return', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'running';
+    api.resources.sessionEvents = [
+      {
+        id: 'evt_running_only',
+        type: 'session.status_running',
+        created_at: new Date().toISOString(),
+        processed_at: new Date().toISOString(),
+      },
+    ];
+    const originalSetInterval = window.setInterval;
+    const originalClearInterval = window.clearInterval;
+    let nextIntervalId = 90_000;
+    const activeThreadIntervals = new Map<number, () => void>();
+    const setIntervalSpy = spyOn(window, 'setInterval').mockImplementation((handler, delay, ...args) => {
+      if (delay === 5000 && typeof handler === 'function') {
+        const id = ++nextIntervalId;
+        activeThreadIntervals.set(id, () => handler(...args));
+        return id;
+      }
+      return originalSetInterval(handler, delay, ...args);
+    });
+    const clearIntervalSpy = spyOn(window, 'clearInterval').mockImplementation((id) => {
+      if (typeof id === 'number' && activeThreadIntervals.delete(id)) return;
+      originalClearInterval(id);
+    });
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibility = (value: 'visible' | 'hidden') => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+      document.dispatchEvent(new window.Event('visibilitychange'));
+    };
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      const threadRequests = () =>
+        api.requests.filter((request) => request.url.startsWith('/v1/sessions/sesn_one123456/threads?')).length;
+      await waitFor(() => expect(threadRequests()).toBe(1));
+      await waitFor(() => expect(activeThreadIntervals.size).toBe(1));
+
+      const [pollCallback] = activeThreadIntervals.values();
+      await act(async () => pollCallback());
+      await waitFor(() => expect(threadRequests()).toBe(2));
+
+      await act(async () => setVisibility('hidden'));
+      await waitFor(() => expect(activeThreadIntervals.size).toBe(0));
+
+      await act(async () => setVisibility('visible'));
+      await waitFor(() => expect(threadRequests()).toBe(3));
+      await waitFor(() => expect(activeThreadIntervals.size).toBe(1));
+    } finally {
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else Reflect.deleteProperty(document, 'visibilityState');
+    }
   });
 
   test('does not subscribe to session streams after a terminated session detail loads', async () => {

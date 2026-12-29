@@ -383,3 +383,78 @@ test('keeps history ahead of a live final while a later page is pending and remo
     ),
   ).toEqual(['event_start', 'event_delta', 'agent.message']);
 });
+
+test('adds non-negative reconnect backoff jitter and clamps negative jitter to zero', async () => {
+  for (const [jitterValue, expectedDelay] of [
+    [275, 1275],
+    [-50, 1000],
+  ] as const) {
+    const queryClient = new QueryClient();
+    const controller = new AbortController();
+    const observedDelays: number[] = [];
+    const originalSetTimeout = window.setTimeout;
+    window.setTimeout = ((callback: TimerHandler, delay?: number) => {
+      if (typeof delay === 'number' && delay >= 1000 && delay < 90_000) {
+        observedDelays.push(delay);
+        return originalSetTimeout(callback, 0);
+      }
+      return originalSetTimeout(callback, delay);
+    }) as typeof window.setTimeout;
+    let streamCount = 0;
+    globalThis.fetch = async (input) => {
+      if (String(input).includes('/stream?')) {
+        streamCount += 1;
+        return new Response(': connected\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (streamCount >= 2) controller.abort();
+      return Response.json({ data: [], next_page: null });
+    };
+
+    try {
+      await runSessionEventStreamLoop({
+        queryClient,
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threadId: '',
+        signal: controller.signal,
+        onCacheChange: () => undefined,
+        reconnectJitterMs: () => jitterValue,
+      });
+    } finally {
+      window.setTimeout = originalSetTimeout;
+      controller.abort();
+    }
+
+    expect(observedDelays).toEqual([expectedDelay]);
+  }
+});
+
+test('aborting during jittered reconnect backoff exits immediately without reopening the stream', async () => {
+  const queryClient = new QueryClient();
+  const controller = new AbortController();
+  let streamCount = 0;
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('/stream?')) {
+      streamCount += 1;
+      return new Response(': connected\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ data: [], next_page: null });
+  };
+
+  const startedAt = Date.now();
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_123',
+    workspaceId: 'workspace_123',
+    threadId: '',
+    signal: controller.signal,
+    onCacheChange: () => undefined,
+    reconnectJitterMs: () => 400,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  controller.abort();
+  await loop;
+
+  expect(streamCount).toBe(1);
+  expect(Date.now() - startedAt).toBeLessThan(500);
+});

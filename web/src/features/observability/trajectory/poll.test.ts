@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
+import '../../../test/setup';
 import { pollTrajectory } from './poll';
 import type { TrajectoryPage } from '../api';
 
@@ -6,10 +7,25 @@ const originalFetch = globalThis.fetch;
 const scope = { orgUuid: 'org', workspaceId: 'ws' };
 let timerSpy: ReturnType<typeof spyOn> | undefined;
 let clearSpy: ReturnType<typeof spyOn> | undefined;
+let visibilityCleanup: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
+
+function setDocumentVisibility(state: 'visible' | 'hidden') {
+  if (!visibilityCleanup) {
+    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    visibilityCleanup = () => {
+      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
+      else Reflect.deleteProperty(document, 'visibilityState');
+    };
+  }
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+}
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  visibilityCleanup?.();
+  visibilityCleanup = null;
   timerSpy?.mockRestore();
   clearSpy?.mockRestore();
   globalThis.fetch = originalFetch;
@@ -174,4 +190,50 @@ test('manual restart gets a new failure budget after automatic polling stopped',
   await Bun.sleep(0);
   expect(received.map((value) => value.next_seq)).toEqual([0]);
   expect([...timer.pending.values()].map((value) => value.delay)).toEqual([1000]);
+});
+
+test('pauses trajectory polling while hidden and resumes immediately when visible again', async () => {
+  const timer = clock();
+  let seq = 0;
+  const fetcher = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(page(seq++)));
+  const received: number[] = [];
+  const dispose = start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(received).toEqual([0]);
+  expect(timer.pending.size).toBe(1);
+
+  setDocumentVisibility('hidden');
+  expect(timer.pending.size).toBe(0);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+
+  setDocumentVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(received).toEqual([0, 1]);
+  expect(timer.pending.size).toBe(1);
+
+  dispose();
+  setDocumentVisibility('hidden');
+  setDocumentVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  fetcher.mockRestore();
+});
+
+test('starting trajectory polling while hidden waits until the tab becomes visible', async () => {
+  const timer = clock();
+  setDocumentVisibility('hidden');
+  const fetcher = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(page(0)));
+  const received: number[] = [];
+  start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(0);
+  expect(timer.pending.size).toBe(0);
+
+  setDocumentVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(received).toEqual([0]);
+  expect(timer.pending.size).toBe(1);
+  fetcher.mockRestore();
 });

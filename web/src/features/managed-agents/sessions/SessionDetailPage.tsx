@@ -55,7 +55,9 @@ import { channelSessionsBackHref } from './sessionReturn';
 import { copyText, errorMessage, managedEntityListHref } from '../utils';
 import { Archive, ArrowDown, ChevronDown, Copy, PanelRightOpen, RotateCcw, X } from 'lucide-react';
 import {
+  type Dispatch,
   type KeyboardEvent as ReactKeyboardEvent,
+  type SetStateAction,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -63,7 +65,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { SessionDetailDeltaFramesContext, useSessionDetailEventData } from './sessionDetailData';
+import { SessionDetailDeltaFramesContext, useDocumentVisible, useSessionDetailEventData } from './sessionDetailData';
 import { useSessionTitleSync } from './useSessionTitleSync';
 import {
   buildSessionDetailLaneState,
@@ -241,6 +243,60 @@ function SessionNotFound({
   return <ResourceNotFound title={copy.title} sentence={copy.sentence} backHref={listHref} backLabel={backLabel} />;
 }
 
+function useSessionThreadSync({
+  session,
+  workspaceId,
+  pageVisible,
+  setThreads,
+}: {
+  session: SessionApiResponse | null;
+  workspaceId: string;
+  pageVisible: boolean;
+  setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>;
+}) {
+  const sessionId = session?.id ?? null;
+  const streamable = sessionShouldStreamEvents(session);
+  const live = Boolean(session && !session.archived_at && sessionStatusIsLive(session.status));
+  const wasVisibleRef = useRef(pageVisible);
+
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = pageVisible;
+    if (!sessionId || !streamable || !pageVisible) {
+      return;
+    }
+    let active = true;
+    const syncThreads = () => {
+      void listAllSessionThreads(sessionId, workspaceId)
+        .then((threadsPage) => {
+          if (!active) {
+            return;
+          }
+          const nextThreads = threadsPage.data ?? [];
+          setThreads((currentThreads) =>
+            sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
+              ? currentThreads
+              : nextThreads,
+          );
+        })
+        .catch(() => undefined);
+    };
+    if (!wasVisible) {
+      syncThreads();
+    }
+    if (!live) {
+      return () => {
+        active = false;
+      };
+    }
+    const interval = window.setInterval(syncThreads, SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [live, pageVisible, sessionId, setThreads, streamable, workspaceId]);
+}
+
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
   const queryClient = useQueryClient();
   const { activeWorkspaceId } = useWorkspace();
@@ -399,32 +455,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     };
   }, [activeWorkspaceId, refreshKey, sessionId]);
 
-  useEffect(() => {
-    if (!session?.id || !sessionShouldStreamEvents(session)) {
-      return;
-    }
-    let active = true;
-    const syncThreads = () => {
-      void listAllSessionThreads(session.id, activeWorkspaceId)
-        .then((threadsPage) => {
-          if (!active) {
-            return;
-          }
-          const nextThreads = threadsPage.data ?? [];
-          setThreads((currentThreads) =>
-            sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
-              ? currentThreads
-              : nextThreads,
-          );
-        })
-        .catch(() => undefined);
-    };
-    const interval = window.setInterval(syncThreads, SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [activeWorkspaceId, session?.archived_at, session?.id, session?.status]);
+  const pageVisible = useDocumentVisible();
+  useSessionThreadSync({ session, workspaceId: activeWorkspaceId, pageVisible, setThreads });
 
   useEffect(() => {
     setSummaryClock(Date.now());

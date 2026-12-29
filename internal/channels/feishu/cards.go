@@ -333,16 +333,17 @@ func compactBannerBody(title, color string) map[string]any {
 				"tag":              "column_set",
 				"background_style": bg,
 				"margin":           "0px",
+				"padding":          "10px 12px",
 				"columns": []map[string]any{
 					{
 						"tag":     "column",
 						"width":   "weighted",
 						"weight":  1,
-						"padding": "10px 14px",
+						"padding": "0px",
 						"elements": []map[string]any{
 							{
 								"tag":       "markdown",
-								"text_size": "heading-3",
+								"text_size": "heading-4",
 								"content":   fmt.Sprintf("<font color='%s'>**%s**</font>", font, title),
 							},
 						},

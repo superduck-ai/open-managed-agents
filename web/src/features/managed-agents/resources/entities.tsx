@@ -869,56 +869,39 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     void listQuery.refetch();
   };
 
-  const handleDeploymentAgentFilterChange = (value: string) => {
-    setDeploymentAgentFilter(value);
+  const applyFilterChange = <T,>(current: T, next: T, setter: (value: T) => void) => {
     setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleDeploymentStatusFilterChange = (value: DeploymentStatusFilter) => {
-    setDeploymentStatusFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleCreatedFilterChange = (value: AgentDetailCreatedFilter) => {
-    setCreatedFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleGenericStatusFilterChange = (value: AgentStatusFilter) => {
-    setGenericStatusFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleSessionAgentFilterChange = (value: string) => {
-    setSessionAgentFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleSessionDeploymentFilterChange = (value: string) => {
-    setSessionDeploymentFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleSessionStatusFilterChange = (value: AgentDetailStatusFilter) => {
-    setSessionStatusFilter(value);
-    setOpenFilterMenu(null);
-    resetEntityPage();
-  };
-
-  const handleSessionSortChange = (value: SessionSortBy) => {
-    setOpenFilterMenu(null);
-    if (value === sessionSort) {
+    if (next === current && !hasNonInitialPage(entityPageCursor, entityPageHistory.length)) {
       return;
     }
-    setSessionSort(value);
+    if (next !== current) {
+      setter(next);
+    }
     resetEntityPage();
   };
+
+  const handleDeploymentAgentFilterChange = (value: string) =>
+    applyFilterChange(deploymentAgentFilter, value, setDeploymentAgentFilter);
+
+  const handleDeploymentStatusFilterChange = (value: DeploymentStatusFilter) =>
+    applyFilterChange(deploymentStatusFilter, value, setDeploymentStatusFilter);
+
+  const handleCreatedFilterChange = (value: AgentDetailCreatedFilter) =>
+    applyFilterChange(createdFilter, value, setCreatedFilter);
+
+  const handleGenericStatusFilterChange = (value: AgentStatusFilter) =>
+    applyFilterChange(genericStatusFilter, value, setGenericStatusFilter);
+
+  const handleSessionAgentFilterChange = (value: string) =>
+    applyFilterChange(sessionAgentFilter, value, setSessionAgentFilter);
+
+  const handleSessionDeploymentFilterChange = (value: string) =>
+    applyFilterChange(sessionDeploymentFilter, value, setSessionDeploymentFilter);
+
+  const handleSessionStatusFilterChange = (value: AgentDetailStatusFilter) =>
+    applyFilterChange(sessionStatusFilter, value, setSessionStatusFilter);
+
+  const handleSessionSortChange = (value: SessionSortBy) => applyFilterChange(sessionSort, value, setSessionSort);
 
   const renderManagedFilter = (filter: string) => {
     switch (filter) {
@@ -1085,17 +1068,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     };
     applyOptimisticUpdate();
     void invalidateScopedSiblingQueries(queryClient, scopePrefix, targetQueryKey, activeListQueryKeyRef.current);
-    const isStaleRefill = () => {
-      const stillShowing = isShowingQueryKey(targetQueryKey);
-      if (stillShowing && refillGeneration === listRequestGeneration.current) {
-        return false;
-      }
-      const sameRequestedPage = JSON.stringify(activeListQueryKeyRef.current) === serializedTargetKey;
-      if (!stillShowing || !sameRequestedPage) {
-        void queryClient.invalidateQueries({ queryKey: targetQueryKey, exact: true, refetchType: 'none' });
-      }
-      return true;
-    };
+    const isStaleRefill = () =>
+      !isShowingQueryKey(targetQueryKey) || refillGeneration !== listRequestGeneration.current;
     try {
       const refilled = await refillAfterDroppedRow({
         section: config.section,
@@ -1133,7 +1107,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       });
       void invalidateScopedSiblingQueries(queryClient, scopePrefix, refilledKey, activeListQueryKeyRef.current);
     } catch (error) {
-      if (!isShowingQueryKey(targetQueryKey) || refillGeneration !== listRequestGeneration.current) {
+      if (isStaleRefill()) {
         return;
       }
       setRefillError(errorMessage(error));

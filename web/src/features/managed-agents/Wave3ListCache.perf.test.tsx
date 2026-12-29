@@ -3955,3 +3955,166 @@ test('switching filters retires a pending refill and marks the partial Active pa
   expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
   expect(activeGets).toBe(3);
 });
+
+test('selecting already-active Status Active during a held pause refill does not retire the refill', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const rows = Array.from({ length: 16 }, (_, index) =>
+    makeDeployment(`depl_sf_${index + 1}`, `SameFilter Dep ${index + 1}`, 'agent_a'),
+  );
+  let activeGets = 0;
+  let resolveRefill: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === `/v1/deployments/${rows[0].id}/pause` && init?.method === 'POST') {
+      return Promise.resolve(Response.json({ ...rows[0], status: 'paused' }));
+    }
+    if (url.pathname === '/v1/deployments') {
+      if (url.searchParams.get('status') === 'active') {
+        activeGets += 1;
+        if (activeGets === 1) {
+          return Promise.resolve(Response.json({ data: rows.slice(0, 15), next_page: 'cursor_2', total_count: 16 }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRefill = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ data: rows.slice(0, 15), next_page: 'cursor_2', total_count: 16 }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('SameFilter Dep 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+  await waitFor(() => expect(activeGets).toBe(1));
+
+  const row1 = screen.getByText('SameFilter Dep 1').closest('tr')!;
+  fireEvent.click(within(row1).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+  await waitFor(() => expect(resolveRefill).not.toBeNull());
+  expect(screen.queryByText('SameFilter Dep 1')).toBeNull();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+
+  await act(async () => {
+    resolveRefill?.(Response.json({ data: rows.slice(1), next_page: null, total_count: 15 }));
+    await Promise.resolve();
+  });
+
+  expect(await screen.findByText('SameFilter Dep 16')).toBeTruthy();
+  expect(screen.queryByText('SameFilter Dep 1')).toBeNull();
+  expect(screen.getByText('SameFilter Dep 2')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+  expect(activeGets).toBe(2);
+});
+
+test('late retired refill from unmounted list never invalidates fresh remounted Active cache', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const rows = Array.from({ length: 16 }, (_, index) =>
+    makeDeployment(`depl_uf_${index + 1}`, `UnmountFresh Dep ${index + 1}`, 'agent_a'),
+  );
+  let activeGets = 0;
+  let resolveOldRefill: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === `/v1/deployments/${rows[0].id}/pause` && init?.method === 'POST') {
+      return Promise.resolve(Response.json({ ...rows[0], status: 'paused' }));
+    }
+    if (url.pathname === '/v1/deployments') {
+      if (url.searchParams.get('status') === 'active') {
+        activeGets += 1;
+        if (activeGets === 1) {
+          return Promise.resolve(Response.json({ data: rows.slice(0, 15), next_page: 'cursor_2', total_count: 16 }));
+        }
+        if (activeGets === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveOldRefill = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: rows.slice(1), next_page: null, total_count: 15 }));
+      }
+      return Promise.resolve(Response.json({ data: rows.slice(0, 15), next_page: 'cursor_2', total_count: 16 }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  const firstView = render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('UnmountFresh Dep 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+  await waitFor(() => expect(activeGets).toBe(1));
+
+  const row1 = screen.getByText('UnmountFresh Dep 1').closest('tr')!;
+  fireEvent.click(within(row1).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+  await waitFor(() => expect(resolveOldRefill).not.toBeNull());
+
+  firstView.unmount();
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('UnmountFresh Dep 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+  expect(await screen.findByText('UnmountFresh Dep 16')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+  expect(activeGets).toBe(3);
+
+  await act(async () => {
+    resolveOldRefill?.(Response.json({ data: rows.slice(1, 15), next_page: 'cursor_2', total_count: 16 }));
+    await Promise.resolve();
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const activePage1Query = client.getQueryCache().find({
+    queryKey: managedEntitiesQueryKey('org_1', 'ws_a', 'deployments', null, {
+      agentId: undefined,
+      status: 'active',
+    }),
+    exact: true,
+  });
+  expect(activePage1Query?.state.isInvalidated).toBe(false);
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'All' }));
+  expect(await screen.findByText('UnmountFresh Dep 1')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+  expect(await screen.findByText('UnmountFresh Dep 16')).toBeTruthy();
+  expect(activeGets).toBe(3);
+});

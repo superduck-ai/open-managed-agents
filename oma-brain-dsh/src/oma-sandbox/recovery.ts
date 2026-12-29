@@ -10,7 +10,7 @@ import { appendPluginRecord, pluginRecordOf, Session, SessionId, SessionSeq, typ
 import { createToolResultMessage } from "@deepseek-ai/dsh-llm";
 import { HttpError } from "../api.ts";
 import { CANCELLATION_UNCONFIRMED, type SandboxCalls } from "./client.ts";
-import { validatedExternalToolResult, type RecoveredQuestionResult, type SandboxRecovery, type ThreadMcpContext } from "../runtime/contracts.ts";
+import { SessionParkedError, validatedExternalToolResult, type RecoveredQuestionResult, type SandboxRecovery, type ThreadMcpContext } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
 import { parseAskUserQuestionArgs, renderQuestionAnswers, resolveQuestionExternalResult } from "../user-questions/index.ts";
 import { object, type Payload } from "../json.ts";
@@ -108,13 +108,14 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
         event,
         response: await recovery!.questionResult!(callId, signal),
       })));
-      if (!queried.some(entry => entry.response.status === "pending")) {
-        for (const { callId, event, response } of queried) {
-          if (response.status === "pending") continue;
-          const recovered = recoveredQuestionResult(event, response);
-          recovery!.onQuestionRecovered?.(callId, { verified: recovered.verified, interrupted: recovered.interrupted });
-          questionSettled.push({ event, result: recovered.result, code: recovered.code });
-        }
+      if (queried.some(entry => entry.response.status === "pending")) {
+        throw new SessionParkedError();
+      }
+      for (const { callId, event, response } of queried) {
+        if (response.status === "pending") continue;
+        const recovered = recoveredQuestionResult(event, response);
+        recovery!.onQuestionRecovered?.(callId, { verified: recovered.verified, interrupted: recovered.interrupted });
+        questionSettled.push({ event, result: recovered.result, code: recovered.code });
       }
     }
     let detached: Session | undefined;

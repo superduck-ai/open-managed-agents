@@ -81,7 +81,7 @@ sequenceDiagram
 | `worker_claim_attempts` | `integer not null default 0` | 连续没有执行进展的领取次数 |
 | `worker_claim_trace_parent` | `text null` | 首次请求执行端时 Runner 的 W3C `traceparent`（migration `00111_code_session_worker_claim_trace.sql`）；仅随带 requested 标记的领取下发，用于把 DSH 回调 link 到派发 span |
 
-部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql`。从主分支的 `00186` 升级时，新增的 `session_events.claim_exhausted` 默认为 false。已执行本 PR 早期版本 `00175` 的数据库会保留已有列和标记值。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
+部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql` 与 `00190_session_events_control_claim_indexes.sql`。从主分支的 `00186` 升级时，新增的 `session_events.claim_exhausted` 默认为 false；`00190` 为 `session_events` 补充控制回复（`session_events_control_reply_lookup_idx`）与中断（`session_events_interrupt_lookup_idx`）的部分索引，供 `LockNextClaimable` 的孤立 `requires_action` 恢复分支按索引匹配主/子线程回答、回复类型、事件顺序与中断作用域，避免空闲轮询触发全表扫描。已执行本 PR 早期版本 `00175` 的数据库会保留已有列和标记值。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
 
 部分索引：
 
@@ -131,9 +131,9 @@ stateDiagram-v2
 1. `cs.status = 'active'`、`cs.deleted_at is null`、`worker_transport = 'claim'`，且关联的公共 Session 存在且未删除（`s.uuid IS NOT NULL`），两个析取分支都适用，公共会话已删除的行不会再消耗一次领取和凭据轮换。
 2. `worker_claim_expires_at is null or worker_claim_expires_at <= now()`。
 3. `worker_lease_expires_at is null or worker_lease_expires_at + 宽限期 < now()`。宽限期内旧进程的心跳仍会被接受（见 `RecordCodeSessionWorkerHeartbeat`），不能在这段时间内抢走会话。
-4. `worker_claim_requested_at is not null`，或关联公共 Session `status IN ('running', 'rescheduling')`。
+4. `worker_claim_requested_at is not null`，或关联公共 Session `status IN ('running', 'rescheduling')`，或处于未归档空闲会话的孤儿待操作恢复状态：`s.status = 'idle' AND s.archived_at IS NULL`、元数据中不存在任何有效待审批请求（按与 `managedagentsevents/tool_requests.go` 一致的规则遍历 `jsonb_each`，忽略 `pending_action`），且 `cs.worker_status = 'requires_action'`（或 `cs.worker_status = 'running'` 且主线程最近一条状态事件为 `session.thread_status_idle(requires_action)`，查询沿 `session_activity_status_idx` 命中）。
 
-第 4 条允许执行端崩溃后的会话在租约失效后恢复。公共 Session 为 idle 且没有显式请求时不可领取。显式请求优先于仅靠公共状态触发的恢复，同一组内按时间、UUID 排序。保护期内的会话不会被抢占，优先级在下一次有空槽时生效。
+第 4 条允许执行端崩溃后的会话在租约失效后恢复，也覆盖用户已提交 `AskUserQuestion`/工具确认回复或中断但原执行端离线、待审批键已清除而 `worker_status` 尚未收敛的孤儿场景。公共 Session 为 idle、存在有效待审批键且没有显式请求时保持休眠不可领取。显式请求优先于仅靠公共状态或孤儿状态触发的恢复，同一组内按时间、UUID 排序。保护期内的会话不会被抢占，优先级在下一次有空槽时生效。
 
 ## 接口
 
@@ -209,8 +209,9 @@ RETURNING current_worker_epoch;
 - `admission_failed` 把领取期限设为 `now() + min(5s × 2^(attempts-1), 5min)`；连续失败的退避依次为 5、10、20、40、80 秒，第 6 次领取进入耗尽分支，因此临时性故障约 155 秒（另加各次准入耗时）后才公开 `session.error`。
 - `permanent` 用于重试也不会成功的失败（任务信封、`session_context` 或 assignment 校验失败）：`FailPermanently` 在同一条 UPDATE 中推进 epoch、清空 `worker_claimed_by`、租约与 requested 标记、把 attempts 提到上限并设置 1 分钟保持期，服务随即走与耗尽相同的发布与重置流程，用户几秒内即可看到 `session.error`。
 - `shutdown` 立即可领取，并把 attempts 减一，不计为失败，同时通过 Core NATS 唤醒其他长轮询。DSH 本地容量竞争导致的放弃也使用 `shutdown`。
-- DSH 关闭空闲会话时释放 `idle`。若本次注册后未开始执行、Worker 状态为 idle、没有新请求且公共会话仍为 running 或 rescheduling，服务端按 5、10、20、40、80 秒退避，之后进入耗尽处理。正常结束的会话清空租约，无新输入时不再领取。
-- 新消息与释放按同一 Code Session 行锁排序。消息先到时，释放看见新请求就跳过空转退避。释放先到时，消息只解除已注册且空闲释放的无进展会话的退避。每次领取清空旧注册时间，避免把尚未注册的领取误判为空闲释放。活动租约、准入失败的退避及耗尽保持期继续生效。
+- DSH 关闭空闲会话或仅在工具确认/`AskUserQuestion` 等待中的会话（`parkedOnApproval`）时释放 `idle`。若本次注册后未开始执行、没有新请求且会话仍满足无请求可领取条件（包括公共会话 `running`/`rescheduling` 以及无待审批键的孤儿 `requires_action`/分裂 `running` 恢复），服务端按 5、10、20、40、80 秒退避，之后进入耗尽处理。存在有效待审批键的停靠会话与正常结束的会话清空租约，无新输入时不再领取。
+- 新消息、用户提交的审批回复/问题回答及中断与释放按同一 Code Session 行锁排序。新请求先到时，释放看见新请求就跳过空转退避。释放先到时，新请求解除已注册、已释放、未开始且无旧请求的无进展退避（不限 `worker_status = 'idle'`，同样覆盖 `requires_action` 与分裂 `running`）。每次领取清空旧注册时间，避免把尚未注册的领取误判为空闲释放。活动租约、准入失败的退避及耗尽保持期继续生效。
+- 有效 `retries_exhausted` 或 `terminated` 且已无任何线程待审批键时，持久化层清除 `worker_requires_action_details` 并把残留 `worker_status = 'requires_action'` 复位为 `'idle'`，避免耗尽或终止后的会话继续命中孤儿领取；普通工具结算不复位 `worker_status`。
 - 不满足条件返回 `409`，DSH 只记录告警。
 
 #### release 后旧事件流上的投递

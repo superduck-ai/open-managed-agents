@@ -121,6 +121,8 @@ type SessionEventMapper interface {
 	FindPrimaryEventByExternalID(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, externalID string) (sessionEventRow, bool, error)
 	FindQuestionAnswer(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, anchorExternalID string) (sessionEventRow, bool, error)
 	HasQuestionWindowInterrupt(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, anchorExternalID string) (bool, error)
+	HasSettledToolControlInput(ctx context.Context, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID string) (bool, error)
+	HasNewerTurnAfterInterrupt(ctx context.Context, workspaceUUID, sessionUUID, interruptEventID, threadID string, excludeExternalIDs []string) (bool, bool, error)
 	FindAssistantEchoKeys(ctx context.Context, workspaceUUID, sessionExternalID, requestID, source string) ([]string, error)
 	ListPage(ctx context.Context, params sessionEventPageMapperParams) ([]sessionEventRow, error)
 	ChildSessionToolUseIDs(ctx context.Context, workspaceUUID, sessionExternalID string, eventTypes, toolUseIDs []string) ([]string, error)

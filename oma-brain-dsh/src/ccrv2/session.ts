@@ -4,7 +4,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { lastAssistantStreamChunk, freezeMessage, MessageId, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
-import { isShutdownCancel, ToolNotForwardedError, validatedExternalToolResult } from "../runtime/contracts.ts";
+import { isShutdownCancel, SessionParkedError, ToolNotForwardedError, validatedExternalToolResult } from "../runtime/contracts.ts";
 import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
 import { Subagents } from "../runtime/subagents.ts";
@@ -38,6 +38,7 @@ declare module "@deepseek-ai/dsh-session/types" {
 }
 
 const PUBLISHED_EVENTS_METADATA = "oma_published_events";
+const INTERRUPTED_SUBAGENT_INPUT_METADATA = "oma_interrupted_subagent_input";
 const INITIAL_INBOUND_GRACE_MS = 15_000;
 
 function publishedEventsOf(value: unknown): Record<string, number> | undefined {
@@ -83,6 +84,8 @@ export class CcrSession {
   private requestModel?: string;
   private hasModelUsage = false;
   private recoveryBlocked?: () => void;
+  private suppressRecoveryBlocked = false;
+  private restoredInterruptedSubagentInput?: string;
   private recoveryContinuationHandler?: (task: Promise<void>) => void;
   private recoveryContinuation?: Promise<void>;
   private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" };
@@ -123,17 +126,23 @@ export class CcrSession {
     const recoverSandboxCalls = config.recoverSandboxCalls;
     this.runtime = new SessionRuntime(ctx, {
       ...config, subagents: runtimeSubagentConfig(config.subagents), setup: async scope => { await config.setup?.(scope); },
-      recoverSandboxCalls: recoverSandboxCalls && ((id, signal, mcp, threadId) => recoverSandboxCalls(id, signal, mcp, threadId, {
-        interrupt: this.recoveryInterrupt(threadId ?? this.id),
-        blocking: () => this.recoveryBlocked?.(),
-        ...(!threadId && this.backend.getQuestionResult ? {
-          questionResult: (callId, reqSignal) => this.backend.getQuestionResult!(this.id, callId, reqSignal),
-          onQuestionRecovered: (callId, outcome) => {
-            this.recoveredQuestionResults.set(callId, outcome);
-            if (outcome.interrupted) this.recoveryRootInterrupted = true;
-          },
-        } : {}),
-      })),
+      recoverSandboxCalls: recoverSandboxCalls && ((id, signal, mcp, threadId) => recoverSandboxCalls(
+        id,
+        signal === this.abort.signal ? signal : AbortSignal.any([this.abort.signal, signal]),
+        mcp,
+        threadId,
+        {
+          interrupt: this.recoveryInterrupt(threadId ?? this.id),
+          blocking: () => { if (!this.suppressRecoveryBlocked) this.recoveryBlocked?.(); },
+          ...(!threadId && this.backend.getQuestionResult ? {
+            questionResult: (callId, reqSignal) => this.backend.getQuestionResult!(this.id, callId, reqSignal),
+            onQuestionRecovered: (callId, outcome) => {
+              this.recoveredQuestionResults.set(callId, outcome);
+              if (outcome.interrupted) this.recoveryRootInterrupted = true;
+            },
+          } : {}),
+        },
+      )),
     }, {
       onDiagnostic: diagnostic => recordRuntimeDiagnostic(this.id, diagnostic),
       onExternalMcpConnectionFailure: (serverName) => this.reportError({
@@ -217,6 +226,16 @@ export class CcrSession {
   get busy() {
     return this.runtime.busy || this.subagents.busy;
   }
+  get parkedOnApproval(): boolean {
+    if (this.opening || this.shuttingDown || this.abort.signal.aborted || this.dispatching() || this.activity.hasActiveApiCall()) return false;
+    const approvals = [...this.approvals.values()];
+    const pending = approvals.filter((approval) => approval.phase === "confirmation");
+    if (!pending.length || approvals.some((approval) => approval.phase === "policy")) return false;
+    const paused = new Set(pending.map((approval) => approval.threadId));
+    const childRunning = this.subagents.threads.some((thread) => thread.status === "running" && !paused.has(thread.id));
+    const primaryRunning = this.agent.status !== "idle" && this.runtime.busy && !this.inputFinished && !paused.has(this.id);
+    return !childRunning && !primaryRunning;
+  }
   get lastIdle() {
     return Math.max(this.subagents.lastIdle, this.openedAt);
   }
@@ -237,6 +256,9 @@ export class CcrSession {
       if (typeof model === "string" && model.trim()) this.applyModel(model);
       this.restoredTraceTurns = traceTurnsOf(metadata?.[TRACE_TURNS_METADATA]);
       this.publishedEvents = publishedEventsOf(metadata?.[PUBLISHED_EVENTS_METADATA]);
+      this.restoredInterruptedSubagentInput = typeof metadata?.[INTERRUPTED_SUBAGENT_INPUT_METADATA] === "string"
+        ? metadata[INTERRUPTED_SUBAGENT_INPUT_METADATA]
+        : undefined;
       await this.openState((next) => { stage = next; });
       this.abort.signal.throwIfAborted();
       this.ready = true;
@@ -250,6 +272,14 @@ export class CcrSession {
         restored_fields: this.modelOverride ? ["model"] : [],
       });
     } catch (error) {
+      if (error instanceof SessionParkedError) {
+        workerDiagnostic("info", "ccrv2_worker_session_parked", {
+          session_id: this.id, duration_ms: Date.now() - startMs, stage,
+        });
+        this.opened.reject(error);
+        this.stop();
+        throw error;
+      }
       workerDiagnostic("error", "ccrv2_worker_lifecycle_init_failed", {
         session_id: this.id, duration_ms: Date.now() - startMs,
         reason: this.abort.signal.aborted ? "cancelled" : "initialization_failed",
@@ -288,7 +318,14 @@ export class CcrSession {
     const rootAcquiredCount = this.ctx.ccrReplication.acquiredEvents(this.id).length;
     const threadAcquiredCounts = this.subagents.threads.map(thread => [thread.id, this.ctx.ccrReplication.acquiredEvents(thread.id).length] as const);
     setStage("runtime_open");
-    await this.runtime.open();
+    try {
+      await this.runtime.open();
+    } catch (error) {
+      if (error instanceof SessionParkedError && this.subagents.threads.some(thread => thread.status === "running")) {
+        await this.repairRunningChildrenWhileParked(rootAcquiredCount, threadAcquiredCounts);
+      }
+      throw error;
+    }
     if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
@@ -302,10 +339,7 @@ export class CcrSession {
       event => event.type === "session.thread_status_idle" && object(event.stop_reason).type === "interrupted",
     );
     const rootEvents = this.agent.session.snapshotEvents();
-    const published = this.publishedEvents ?? Object.fromEntries([
-      [this.id, missingWatermarkPublishedCount(rootEvents, rootAcquiredCount)],
-      ...threadAcquiredCounts,
-    ]);
+    const published = this.selectPublishedCounts(rootEvents, rootAcquiredCount, threadAcquiredCounts);
     this.pendingContinuation = undefined;
     const inputResults = await this.replay(rootEvents, published[this.id] ?? 0, undefined, hasInterruptedSubagent);
     if (this.shuttingDown || this.abort.signal.aborted) return;
@@ -330,18 +364,24 @@ export class CcrSession {
     this.opening = false;
     if (this.shuttingDown || this.abort.signal.aborted) return;
     await this.checkpoint();
+    const clearInterruptedSubagent = this.restoredInterruptedSubagentInput !== undefined;
+    this.restoredInterruptedSubagentInput = undefined;
+    const baseMetadata: Record<string, unknown> = {
+      task_summary: null,
+      pending_action: null,
+      model: this.config.model,
+      ...(clearInterruptedSubagent ? { [INTERRUPTED_SUBAGENT_INPUT_METADATA]: null } : {}),
+    };
     if (this.pendingEvents.length === 0) {
       this.publishedEvents = replayed;
       setStage("report_metadata");
       await this.backend.reportMetadata(this.id, {
-        task_summary: null,
-        pending_action: null,
-        model: this.config.model,
+        ...baseMetadata,
         [PUBLISHED_EVENTS_METADATA]: replayed,
       });
     } else {
       setStage("report_metadata");
-      await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
+      await this.backend.reportMetadata(this.id, baseMetadata);
       setStage("publish");
       await this.publish();
       this.publishedEvents = replayed;
@@ -368,6 +408,71 @@ export class CcrSession {
     }
     setStage("update_status");
     await this.updateStatus();
+  }
+
+  private selectPublishedCounts(
+    rootEvents: readonly SessionEvent[],
+    rootAcquiredCount: number,
+    threadAcquiredCounts: readonly (readonly [string, number])[],
+  ): Record<string, number> {
+    if (this.publishedEvents) return this.publishedEvents;
+    return Object.fromEntries([
+      [this.id, missingWatermarkPublishedCount(rootEvents, rootAcquiredCount)],
+      ...threadAcquiredCounts,
+    ]);
+  }
+
+  private async repairRunningChildrenWhileParked(
+    rootAcquiredCount: number,
+    threadAcquiredCounts: readonly (readonly [string, number])[],
+  ): Promise<void> {
+    const runningIds = new Set(this.subagents.threads.filter(thread => thread.status === "running").map(thread => thread.id));
+    this.suppressRecoveryBlocked = true;
+    try {
+      await this.subagents.restore();
+    } finally {
+      this.suppressRecoveryBlocked = false;
+    }
+    if (this.shuttingDown || this.abort.signal.aborted) return;
+    let rootEvents: readonly SessionEvent[] = this.ctx.ccrReplication.acquiredEvents(this.id);
+    if (await this.ctx.sessionPersistence.stat(SessionId(this.id))) {
+      const handle = await this.ctx.sessionPersistence.open(SessionId(this.id), "read");
+      try { rootEvents = (await handle.read()).events; }
+      finally { await handle.close(); }
+    }
+    const published = this.selectPublishedCounts(rootEvents, rootAcquiredCount, threadAcquiredCounts);
+    const updated: Record<string, number> = { ...published };
+    const childEvents = this.pendingEvents.splice(0);
+    const childInterrupted = childEvents.some(
+      event => event.type === "session.thread_status_idle" && object(event.stop_reason).type === "interrupted",
+    );
+    const interruptedInput = childInterrupted ? latestUnfinishedInputId(rootEvents) : undefined;
+    if (interruptedInput) {
+      this.restoredInterruptedSubagentInput = interruptedInput;
+      await this.backend.reportMetadata(this.id, { [INTERRUPTED_SUBAGENT_INPUT_METADATA]: interruptedInput });
+    }
+    for (const thread of this.subagents.threads) {
+      if (!runningIds.has(thread.id)) continue;
+      await this.ctx.ccrReplication.flush(thread.id);
+      const handle = await this.ctx.sessionPersistence.open(SessionId(thread.id), "read");
+      try {
+        const { events } = await handle.read();
+        await this.replay(events, published[thread.id] ?? 0, thread.id);
+        updated[thread.id] = events.length;
+      } finally { await handle.close(); }
+      const count = this.ctx.ccrReplication.eventCount(thread.id);
+      if (count !== undefined) updated[thread.id] = Math.max(updated[thread.id] ?? 0, count);
+    }
+    this.pendingEvents.push(...childEvents);
+    if (this.pendingEvents.length) {
+      const pending = [...new Map(this.pendingEvents.map((event) => [event.uuid, event])).values()];
+      await this.backend.events(this.id, pending);
+      this.pendingEvents.length = 0;
+    }
+    if (Object.keys(updated).length) {
+      this.publishedEvents = updated;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: updated });
+    }
   }
 
   stream(frame: AssistantStreamFrame, threadId?: string): void {
@@ -502,15 +607,16 @@ export class CcrSession {
     }
     for (const pendingInputId of unfinished) {
       if (this.shuttingDown || this.abort.signal.aborted) return completions;
+      const childInterrupted = hasInterruptedSubagent || this.restoredInterruptedSubagentInput === pendingInputId;
       const latestReason = turnReasons.get(pendingInputId);
-      const alreadySettled = !hasInterruptedSubagent && latestReason !== undefined && latestReason.kind !== "interrupted"
+      const alreadySettled = !childInterrupted && latestReason !== undefined && latestReason.kind !== "interrupted"
         && !(latestReason.kind === "aborted" && isShutdownCancel(latestReason.reason));
       let reason: Parameters<typeof turnOutcome>[0] = this.recoveryRootInterrupted
         ? { kind: "aborted", reason: { kind: "user" } }
         : (alreadySettled ? latestReason : { kind: "interrupted" });
       const last = events.findLast(event => event.type === "assistant/message" || event.type === "tool/result" || event.type === "user/message");
       let outcome = turnOutcome(reason);
-      if (!alreadySettled && !hasInterruptedSubagent && !this.recoveryRootInterrupted && !this.budgetPaused && pendingInputId === this.inputId && last?.type === "tool/result") {
+      if (!alreadySettled && !childInterrupted && !this.recoveryRootInterrupted && !this.budgetPaused && pendingInputId === this.inputId && last?.type === "tool/result") {
         const oauthFollowup = !last.data.message.isError
           && events.some(event => { const record = pluginRecordOf(event); return record?.type === "plugin:oma/tool-oauth" && object(record.data).callId === last.data.message.toolCallId; });
         const questionFollowup = !oauthFollowup && await this.canContinueRecoveredQuestion(events, last);
@@ -1185,4 +1291,23 @@ function missingWatermarkPublishedCount(events: readonly SessionEvent[], limit =
   }
   if (!unfinished.size) return bound;
   return Math.min(...unfinished.values());
+}
+
+function latestUnfinishedInputId(events: readonly SessionEvent[]): string | undefined {
+  const completed = new Set<string>();
+  let latest: string | undefined;
+  let inputSeen = false;
+  for (const event of events) {
+    const completion = inputCompletionOf(event);
+    if (completion) {
+      completed.add(completion.inputId);
+      continue;
+    }
+    if (event.type === "turn/start") inputSeen = false;
+    if (!inputSeen && event.type === "user/message" && event.data.source.kind === "user") {
+      inputSeen = true;
+      latest = event.data.id;
+    }
+  }
+  return latest && !completed.has(latest) ? latest : undefined;
 }

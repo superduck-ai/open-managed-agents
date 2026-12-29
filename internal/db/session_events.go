@@ -84,9 +84,29 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		if err := NewCodeSessionMapper(executor).ResetIdleSinceForSession(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID, newTurn); err != nil {
 			return sessionEventBatchResult{}, err
 		}
+		if err := requestAtomicWorkerClaimTx(ctx, executor, session, worker, workerEvents); err != nil {
+			return sessionEventBatchResult{}, err
+		}
 	}
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
 	return result, nil
+}
+
+func requestAtomicWorkerClaimTx(ctx context.Context, executor yourbatis.Executor, session Session, worker codeSessionInputStateRow, workerEvents []SessionEvent) error {
+	if worker.ExternalID == "" || worker.Status != "active" || !slices.ContainsFunc(workerEvents, needsAtomicClaimRequest) {
+		return nil
+	}
+	_, err := NewCodeSessionClaimMapper(executor).RequestIfClaimTransport(ctx, session.OrganizationUUID, session.WorkspaceUUID, worker.ExternalID)
+	return err
+}
+
+func needsAtomicClaimRequest(event SessionEvent) bool {
+	switch event.EventType {
+	case "user.tool_confirmation", "user.custom_tool_result", "user.tool_result", "user.interrupt":
+		return true
+	default:
+		return false
+	}
 }
 
 // History includes events seeded with a new Session and idempotent Worker reports.
@@ -270,22 +290,8 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 				return "", ErrSessionInputConflict
 			}
 		case "user.tool_confirmation", "user.custom_tool_result":
-			if event.ToolUseID == nil || worker.Status != "active" || primary.Status == "terminated" {
-				return "", ErrSessionInputConflict
-			}
-			threadID := ""
-			if event.ThreadExternalID != nil {
-				threadID = *event.ThreadExternalID
-			}
-			resolvedEventID, err := maevents.ResolvePendingToolEventID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
-			if err != nil {
+			if err := validateToolControlInput(primary, worker, event); err != nil {
 				return "", err
-			}
-			if resolvedEventID == "" {
-				if event.EventType == "user.tool_confirmation" && event.ThreadExternalID == nil {
-					return "", ErrSessionToolConfirmationInvalid
-				}
-				return "", ErrSessionToolUseNotPending
 			}
 		case "user.tool_result":
 			accepted, err := sessionToolResultInputAccepted(primary, worker, event)
@@ -401,17 +407,57 @@ func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, 
 	return applySessionEventState(ctx, executor, session, primary.ExternalID, event, usdPerHour)
 }
 
-func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {
-	if primary.Status == "running" || worker.WorkerStatus == "requires_action" {
-		return true, nil
-	}
-	if primary.Status == "terminated" || worker.Status != "active" || event.ToolUseID == nil {
-		return false, nil
+func validateToolControlInput(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) error {
+	if event.ToolUseID == nil || worker.Status != "active" || primary.Status == "terminated" {
+		return ErrSessionInputConflict
 	}
 	threadID := ""
 	if event.ThreadExternalID != nil {
 		threadID = *event.ThreadExternalID
 	}
-	pending, err := maevents.ResolvePendingToolEventID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
-	return pending != "", err
+	match, found, err := maevents.MatchPendingToolEvent(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if event.EventType == "user.tool_confirmation" && event.ThreadExternalID == nil {
+			return ErrSessionToolConfirmationInvalid
+		}
+		return ErrSessionToolUseNotPending
+	}
+	if match.EventType != "" {
+		if event.EventType == "user.custom_tool_result" && match.EventType != "agent.custom_tool_use" {
+			return ErrSessionInputConflict
+		}
+		if event.EventType == "user.tool_confirmation" && match.EventType == "agent.custom_tool_use" {
+			return ErrSessionInputConflict
+		}
+	}
+	return nil
+}
+
+func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {
+	threadID := ""
+	if event.ThreadExternalID != nil {
+		threadID = *event.ThreadExternalID
+	}
+	if event.ToolUseID != nil && worker.Status == "active" {
+		match, found, err := maevents.MatchPendingToolEvent(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, "", *event.ToolUseID)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			if match.EventType != "" && match.EventType != "agent.tool_use" {
+				return false, nil
+			}
+			if threadID != "" && match.OwnerThreadID != threadID {
+				return false, nil
+			}
+			return primary.Status != "terminated", nil
+		}
+	}
+	if primary.Status == "running" || worker.WorkerStatus == "requires_action" {
+		return true, nil
+	}
+	return false, nil
 }

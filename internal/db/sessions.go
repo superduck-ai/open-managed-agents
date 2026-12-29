@@ -996,6 +996,13 @@ func (d *DB) GetCodeSessionQuestionResultState(
 	return state, nil
 }
 
+func (d *DB) HasSettledToolControlInput(ctx context.Context, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID string) (bool, error) {
+	if inputEventID == "" || toolRef == "" {
+		return false, nil
+	}
+	return NewSessionEventMapper(d.mapperDB).HasSettledToolControlInput(ctx, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID)
+}
+
 func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEventsPageParams) ([]SessionEvent, bool, error) {
 	if params.Limit <= 0 {
 		params.Limit = 20

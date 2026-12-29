@@ -17,21 +17,21 @@ func rejectAcceptedToolControlsTx(ctx context.Context, executor yourbatis.Execut
 		if event.ThreadExternalID != nil {
 			threadID = *event.ThreadExternalID
 		}
-		references, err := maevents.PendingToolEventReferences(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
+		match, found, err := maevents.MatchPendingToolEvent(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
 		if err != nil {
 			return err
 		}
-		if accepted[references[0]] {
+		if !found || accepted[match.PublicEventID] {
 			return ErrSessionInputConflict
 		}
-		found, err := NewSessionEventMapper(executor).HasAcceptedToolControl(ctx, session.WorkspaceUUID, session.ExternalID, references[0], references[1])
+		found, err = NewSessionEventMapper(executor).HasAcceptedToolControl(ctx, session.WorkspaceUUID, session.ExternalID, match.PublicEventID, match.HistoryEventID)
 		if err != nil {
 			return err
 		}
 		if found {
 			return ErrSessionInputConflict
 		}
-		accepted[references[0]] = true
+		accepted[match.PublicEventID] = true
 	}
 	return nil
 }

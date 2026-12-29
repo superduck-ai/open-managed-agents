@@ -58,4 +58,5 @@ type CodeSessionClaimMapper interface {
 	Release(ctx context.Context, params releaseCodeSessionClaimParams) (int64, error)
 	FindWorkerTransport(ctx context.Context, externalID string) (string, error)
 	Request(ctx context.Context, organizationUUID, workspaceUUID, externalID string, traceParent *string) (int64, error)
+	RequestIfClaimTransport(ctx context.Context, organizationUUID, workspaceUUID, externalID string) (int64, error)
 }

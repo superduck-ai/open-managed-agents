@@ -67,7 +67,7 @@ func (h *Handler) ResolveOAuthResult(ctx context.Context, sessionID, requestID s
 	if changes.InputHandoffCompleted {
 		return nil
 	}
-	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
+	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEventsWithBatchMessages); err != nil {
 		return err
 	}
 	return h.db.CompleteSessionInputRequestHandoff(ctx, session, *idempotency)

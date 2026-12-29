@@ -172,6 +172,7 @@ type resumeCodeSessionWorkerLeaseParams struct {
 
 type CodeSessionMapper interface {
 	UpdateWorkerToolMetadata(ctx context.Context, workspaceUUID, externalID string, metadata []byte, clearDetails bool) (int64, error)
+	ResetStoppedWorkerToolMetadata(ctx context.Context, workspaceUUID, externalID string, metadata []byte) (int64, error)
 	ClearToolPermissionRequest(ctx context.Context, workspaceUUID, codeSessionExternalID, publicEventID string) error
 	LockLatestInputState(ctx context.Context, workspaceUUID, sessionUUID string) (codeSessionInputStateRow, bool, error)
 	TerminateBySession(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string) ([]string, error)

@@ -168,6 +168,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"metadata"},
 			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "CASE WHEN $2 THEN NULL", "workspace_uuid = $3", "external_id = $4", "deleted_at IS NULL"},
 		}},
+		{"reset stopped worker tool metadata", mapperBuilderContract{
+			statement: codeSessionMapperResetStoppedWorkerToolMetadataStatement,
+			bound:     buildCodeSessionMapperResetStoppedWorkerToolMetadata(yourbatis.DialectPostgres, "workspace-uuid", "codeses_test", []byte(`{"task_summary":"keep"}`)),
+			wantID:    "CodeSessionMapper.ResetStoppedWorkerToolMetadata", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"metadata", "workspaceUUID", "externalID"},
+			wantSensitiveArgumentNames: []string{"metadata"},
+			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "worker_requires_action_details = NULL", "CASE WHEN worker_status = 'requires_action' THEN 'idle' ELSE worker_status END", "workspace_uuid = $2", "external_id = $3", "deleted_at IS NULL"},
+		}},
 		{"update worker state", mapperBuilderContract{
 			statement: codeSessionMapperUpdateWorkerStateStatement,
 			bound: buildCodeSessionMapperUpdateWorkerState(yourbatis.DialectPostgres, updateCodeSessionWorkerStateParams{

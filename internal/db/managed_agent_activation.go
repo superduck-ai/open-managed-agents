@@ -1,10 +1,30 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"slices"
+	"time"
 
+	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/yourbatis"
 )
+
+type CodeSessionInterruptScope struct {
+	EventID   string
+	ThreadID  string
+	CreatedAt time.Time
+}
+
+type CodeSessionHandoffOptions struct {
+	CompletedToolID       string
+	PrimaryThreadID       string
+	Interrupts            []CodeSessionInterruptScope
+	BatchMessageIDs       []string
+	WorkerTraceParent     *string
+	WakeWithoutInterrupts bool
+}
 
 // ManagedAgentActivationTx exposes the resource-scoped SQL operations used by
 // the code-session service while it publishes and activates startup events.
@@ -37,27 +57,123 @@ func (d *DB) WithManagedAgentActivationTx(
 func (d *DB) WithLockedActiveCodeSession(
 	ctx context.Context,
 	codeSessionExternalID string,
-	completedToolID string,
-	workerTraceParent *string,
-	fn func(CodeSession) error,
-) error {
-	return d.withLockedCodeSession(ctx, codeSessionExternalID, func(executor yourbatis.Executor, row codeSessionRow) error {
+	options CodeSessionHandoffOptions,
+	fn func(CodeSession, map[string]bool) error,
+) (bool, error) {
+	woke := false
+	err := d.withLockedCodeSession(ctx, codeSessionExternalID, func(executor yourbatis.Executor, row codeSessionRow) error {
 		if row.Status != "active" {
 			return ErrInvalidState
 		}
-		if err := fn(row.session()); err != nil {
+		activeInterrupts, superseded, err := filterActiveInterruptsTx(ctx, executor, row, options.Interrupts, options.BatchMessageIDs)
+		if err != nil {
 			return err
 		}
-		if completedToolID != "" {
-			if err := NewCodeSessionMapper(executor).ClearToolPermissionRequest(ctx, row.WorkspaceUUID, row.ExternalID, completedToolID); err != nil {
+		if err := fn(row.session(), superseded); err != nil {
+			return err
+		}
+		mapper := NewCodeSessionMapper(executor)
+		if options.CompletedToolID != "" {
+			if err := mapper.ClearToolPermissionRequest(ctx, row.WorkspaceUUID, row.ExternalID, options.CompletedToolID); err != nil {
 				return err
 			}
 		}
-		if workerTraceParent != nil {
-			return requestCodeSessionWorker(ctx, executor, row.OrganizationUUID, row.WorkspaceUUID, row.ExternalID, *workerTraceParent)
+		if len(activeInterrupts) > 0 {
+			if err := clearInterruptedToolRequestsTx(ctx, mapper, row, options.PrimaryThreadID, activeInterrupts); err != nil {
+				return err
+			}
+		}
+		shouldWake := options.WorkerTraceParent != nil && (options.WakeWithoutInterrupts || len(options.Interrupts) == 0 || len(activeInterrupts) > 0)
+		if shouldWake {
+			if err := requestCodeSessionWorker(ctx, executor, row.OrganizationUUID, row.WorkspaceUUID, row.ExternalID, *options.WorkerTraceParent); err != nil {
+				return err
+			}
+			woke = true
 		}
 		return nil
 	})
+	return woke, err
+}
+
+func filterActiveInterruptsTx(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	row codeSessionRow,
+	interrupts []CodeSessionInterruptScope,
+	batchMessageIDs []string,
+) ([]CodeSessionInterruptScope, map[string]bool, error) {
+	if len(interrupts) == 0 {
+		return nil, nil, nil
+	}
+	eventMapper := NewSessionEventMapper(executor)
+	active := make([]CodeSessionInterruptScope, 0, len(interrupts))
+	var superseded map[string]bool
+	for _, scope := range interrupts {
+		if scope.EventID != "" {
+			_, stale, err := eventMapper.HasNewerTurnAfterInterrupt(ctx, row.WorkspaceUUID, row.SessionUUID, scope.EventID, scope.ThreadID, batchMessageIDs)
+			if err != nil {
+				return nil, nil, err
+			}
+			if stale {
+				if superseded == nil {
+					superseded = make(map[string]bool)
+				}
+				superseded[scope.EventID] = true
+				continue
+			}
+		}
+		active = append(active, scope)
+	}
+	return active, superseded, nil
+}
+
+func clearInterruptedToolRequestsTx(
+	ctx context.Context,
+	mapper CodeSessionMapper,
+	row codeSessionRow,
+	primaryThreadID string,
+	interrupts []CodeSessionInterruptScope,
+) error {
+	metadata := row.WorkerExternalMetadata
+	removedRequestIDs := make([]string, 0)
+	for _, scope := range interrupts {
+		var removed []string
+		var err error
+		metadata, removed, err = maevents.ClearPendingToolRequestsBefore(metadata, primaryThreadID, scope.ThreadID, scope.CreatedAt)
+		if err != nil {
+			return err
+		}
+		removedRequestIDs = append(removedRequestIDs, removed...)
+	}
+	if len(metadata) == 0 {
+		metadata = []byte("{}")
+	}
+	remaining, err := maevents.PendingToolEventIDs(metadata, primaryThreadID, "")
+	if err != nil {
+		return err
+	}
+	clearDetails := len(remaining) == 0 || requiresActionDetailsMatchRemoved(row.WorkerRequiresActionDetails, removedRequestIDs)
+	changed := !bytes.Equal(metadata, row.WorkerExternalMetadata)
+	hasDetails := len(row.WorkerRequiresActionDetails) > 0 && !rawIsJSONNull(row.WorkerRequiresActionDetails)
+	if changed || (clearDetails && hasDetails) {
+		if _, err := mapper.UpdateWorkerToolMetadata(ctx, row.WorkspaceUUID, row.ExternalID, metadata, clearDetails); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requiresActionDetailsMatchRemoved(raw []byte, removedRequestIDs []string) bool {
+	if len(raw) == 0 || rawIsJSONNull(raw) || len(removedRequestIDs) == 0 {
+		return false
+	}
+	var details struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(raw, &details); err != nil {
+		return false
+	}
+	return details.RequestID != "" && slices.Contains(removedRequestIDs, details.RequestID)
 }
 
 // ListSessionEventsForActivation returns complete public history in insertion order.

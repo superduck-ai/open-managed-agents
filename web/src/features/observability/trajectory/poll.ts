@@ -18,6 +18,8 @@ export function pollTrajectory(
   let inFlight = false;
   let stopped = false;
 
+  const isInactive = () => stopped || signal.aborted;
+
   const clearTimer = () => {
     if (timer !== undefined) {
       clearTimeout(timer);
@@ -25,14 +27,25 @@ export function pollTrajectory(
     }
   };
 
+  const scheduleNext = () => {
+    if (isInactive() || failures >= 3 || isDocumentHidden()) return;
+    timer = setTimeout(
+      () => {
+        timer = undefined;
+        void poll();
+      },
+      failures ? 1000 * 2 ** failures : 1000,
+    );
+  };
+
   const poll = async () => {
-    if (stopped || signal.aborted || inFlight || isDocumentHidden()) return;
+    if (isInactive() || inFlight || isDocumentHidden()) return;
     inFlight = true;
     try {
       let more = true;
-      while (more && !stopped && !signal.aborted) {
+      while (more && !isInactive() && !isDocumentHidden()) {
         const page = await trajectoryPage(scope, { ...target, segment }, after, signal);
-        if (stopped || signal.aborted) return;
+        if (isInactive()) return;
         segment ||= page.segment || undefined;
         onPage(page);
         after = page.next_seq;
@@ -40,25 +53,17 @@ export function pollTrajectory(
         failures = 0;
       }
     } catch {
-      if (stopped || signal.aborted) return;
+      if (isInactive()) return;
       failures++;
       onFailure(failures >= 3);
     } finally {
       inFlight = false;
     }
-    if (!stopped && !signal.aborted && failures < 3 && !isDocumentHidden()) {
-      timer = setTimeout(
-        () => {
-          timer = undefined;
-          void poll();
-        },
-        failures ? 1000 * 2 ** failures : 1000,
-      );
-    }
+    scheduleNext();
   };
 
   const onVisibilityChange = () => {
-    if (stopped || signal.aborted) return;
+    if (isInactive()) return;
     if (isDocumentHidden()) {
       clearTimer();
       return;

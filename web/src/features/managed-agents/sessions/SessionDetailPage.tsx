@@ -243,6 +243,27 @@ function SessionNotFound({
   return <ResourceNotFound title={copy.title} sentence={copy.sentence} backHref={listHref} backLabel={backLabel} />;
 }
 
+function syncSessionThreadsList(
+  sessionId: string,
+  workspaceId: string,
+  setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>,
+  isActive: () => boolean,
+) {
+  void listAllSessionThreads(sessionId, workspaceId)
+    .then((threadsPage) => {
+      if (!isActive()) {
+        return;
+      }
+      const nextThreads = threadsPage.data ?? [];
+      setThreads((currentThreads) =>
+        sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
+          ? currentThreads
+          : nextThreads,
+      );
+    })
+    .catch(() => undefined);
+}
+
 function useSessionThreadSync({
   session,
   workspaceId,
@@ -262,39 +283,30 @@ function useSessionThreadSync({
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = pageVisible;
-    if (!sessionId || !streamable || !pageVisible) {
+    if (!sessionId || !streamable || !pageVisible || wasVisible) {
       return;
     }
     let active = true;
-    const syncThreads = () => {
-      void listAllSessionThreads(sessionId, workspaceId)
-        .then((threadsPage) => {
-          if (!active) {
-            return;
-          }
-          const nextThreads = threadsPage.data ?? [];
-          setThreads((currentThreads) =>
-            sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
-              ? currentThreads
-              : nextThreads,
-          );
-        })
-        .catch(() => undefined);
+    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active);
+    return () => {
+      active = false;
     };
-    if (!wasVisible) {
-      syncThreads();
+  }, [pageVisible, sessionId, setThreads, streamable, workspaceId]);
+
+  useEffect(() => {
+    if (!sessionId || !live || !pageVisible) {
+      return;
     }
-    if (!live) {
-      return () => {
-        active = false;
-      };
-    }
-    const interval = window.setInterval(syncThreads, SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS);
+    let active = true;
+    const interval = window.setInterval(
+      () => syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active),
+      SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
+    );
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [live, pageVisible, sessionId, setThreads, streamable, workspaceId]);
+  }, [live, pageVisible, sessionId, setThreads, workspaceId]);
 }
 
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
@@ -334,31 +346,46 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollSeekUntilRef = useRef(0);
   const threadRefreshTimerRef = useRef<number | null>(null);
+  const threadRefreshGenerationRef = useRef(0);
+  const pageVisible = useDocumentVisible();
+  const clearThreadRefreshTimer = useCallback(() => {
+    if (threadRefreshTimerRef.current !== null) {
+      window.clearTimeout(threadRefreshTimerRef.current);
+      threadRefreshTimerRef.current = null;
+    }
+  }, []);
   const setShowArchivedLanes = (value: boolean) => {
     setShowArchivedLanesState(value);
     writeSessionArchivedLanePreference(value);
   };
+  useEffect(() => {
+    if (!pageVisible) {
+      clearThreadRefreshTimer();
+    }
+    return () => {
+      threadRefreshGenerationRef.current += 1;
+      clearThreadRefreshTimer();
+    };
+  }, [activeWorkspaceId, clearThreadRefreshTimer, pageVisible, session?.id]);
   const refreshSessionThreads = useCallback(() => {
-    if (!session?.id) {
+    if (!session?.id || !pageVisible) {
       return;
     }
     const activeSessionId = session.id;
+    const generation = threadRefreshGenerationRef.current;
     if (threadRefreshTimerRef.current !== null) {
       return;
     }
     threadRefreshTimerRef.current = window.setTimeout(() => {
       threadRefreshTimerRef.current = null;
-      void (async () => {
-        const threadsPage = await listAllSessionThreads(activeSessionId, activeWorkspaceId);
-        const nextThreads = threadsPage.data ?? [];
-        setThreads((currentThreads) =>
-          sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
-            ? currentThreads
-            : nextThreads,
-        );
-      })().catch(() => undefined);
+      syncSessionThreadsList(
+        activeSessionId,
+        activeWorkspaceId,
+        setThreads,
+        () => threadRefreshGenerationRef.current === generation,
+      );
     }, 600);
-  }, [activeWorkspaceId, session?.id]);
+  }, [activeWorkspaceId, pageVisible, session?.id]);
   const { refresh: refreshSessionResources, error: resourceRefreshError } = useSessionResourceRefresh(
     session,
     activeWorkspaceId,
@@ -448,14 +475,10 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     })();
     return () => {
       active = false;
-      if (threadRefreshTimerRef.current !== null) {
-        window.clearTimeout(threadRefreshTimerRef.current);
-        threadRefreshTimerRef.current = null;
-      }
+      clearThreadRefreshTimer();
     };
-  }, [activeWorkspaceId, refreshKey, sessionId]);
+  }, [activeWorkspaceId, clearThreadRefreshTimer, refreshKey, sessionId]);
 
-  const pageVisible = useDocumentVisible();
   useSessionThreadSync({ session, workspaceId: activeWorkspaceId, pageVisible, setThreads });
 
   useEffect(() => {

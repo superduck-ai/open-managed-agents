@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
+import { resetTestVisibility, setTestVisibility } from '../../test/setup';
 import {
   ManagedAgentsPage,
   act,
@@ -1867,11 +1868,6 @@ export function registerManagedAgentsResourceTests() {
       if (delay === 5000) threadIntervals.add(id);
       return id;
     });
-    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    const setVisibility = (value: 'visible' | 'hidden') => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value });
-      document.dispatchEvent(new window.Event('visibilitychange'));
-    };
 
     try {
       renderManagedAgentsPage('sessions');
@@ -1881,17 +1877,16 @@ export function registerManagedAgentsResourceTests() {
       await waitFor(() => expect(threadRequests()).toBe(1));
       expect(threadIntervals.size).toBe(0);
 
-      await act(async () => setVisibility('hidden'));
+      await act(async () => setTestVisibility('hidden'));
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(threadRequests()).toBe(1);
 
-      await act(async () => setVisibility('visible'));
+      await act(async () => setTestVisibility('visible'));
       await waitFor(() => expect(threadRequests()).toBe(2));
       expect(threadIntervals.size).toBe(0);
     } finally {
       setIntervalSpy.mockRestore();
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
-      else Reflect.deleteProperty(document, 'visibilityState');
+      resetTestVisibility();
     }
   });
 
@@ -1923,11 +1918,6 @@ export function registerManagedAgentsResourceTests() {
       if (typeof id === 'number' && activeThreadIntervals.delete(id)) return;
       originalClearInterval(id);
     });
-    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    const setVisibility = (value: 'visible' | 'hidden') => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value });
-      document.dispatchEvent(new window.Event('visibilitychange'));
-    };
 
     try {
       renderManagedAgentsPage('sessions');
@@ -1941,17 +1931,163 @@ export function registerManagedAgentsResourceTests() {
       await act(async () => pollCallback());
       await waitFor(() => expect(threadRequests()).toBe(2));
 
-      await act(async () => setVisibility('hidden'));
+      await act(async () => setTestVisibility('hidden'));
       await waitFor(() => expect(activeThreadIntervals.size).toBe(0));
 
-      await act(async () => setVisibility('visible'));
+      await act(async () => setTestVisibility('visible'));
       await waitFor(() => expect(threadRequests()).toBe(3));
       await waitFor(() => expect(activeThreadIntervals.size).toBe(1));
     } finally {
       setIntervalSpy.mockRestore();
       clearIntervalSpy.mockRestore();
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
-      else Reflect.deleteProperty(document, 'visibilityState');
+      resetTestVisibility();
+    }
+  });
+
+  test('preserves visibility-return thread catch-up when history transitions the session from running to idle first', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'running';
+    api.resources.sessionEvents = [
+      {
+        id: 'evt_running_initial',
+        type: 'session.status_running',
+        created_at: new Date().toISOString(),
+        processed_at: new Date().toISOString(),
+      },
+    ];
+    let threadCallCount = 0;
+    let resolveDelayedCatchUp: ((response: Response) => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/v1/sessions/sesn_one123456/threads?') && requestMethod(input, init) === 'GET') {
+        threadCallCount += 1;
+        if (threadCallCount === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveDelayedCatchUp = resolve;
+          });
+        }
+      }
+      return baseFetch(input, init);
+    });
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      await waitFor(() => expect(threadCallCount).toBe(1));
+
+      await act(async () => setTestVisibility('hidden'));
+      api.resources.sessionEvents = [
+        ...api.resources.sessionEvents,
+        {
+          id: 'evt_finished_while_hidden',
+          type: 'session.status_idle',
+          created_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
+        },
+      ];
+      await act(async () => setTestVisibility('visible'));
+
+      await waitFor(() => expect(threadCallCount).toBe(2));
+      await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
+
+      const delayedThread = {
+        id: 'sthr_created_hidden',
+        type: 'session_thread',
+        name: 'delayed-helper',
+        parent_thread_id: 'sthr_primary123456',
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        status: 'idle',
+      };
+      await act(async () => {
+        resolveDelayedCatchUp?.(
+          Response.json({
+            data: [...api.resources.sessionThreads, delayedThread],
+            next_page: null,
+          }),
+        );
+      });
+
+      expect(await screen.findByRole('tab', { name: 'delayed-helper' })).toBeTruthy();
+    } finally {
+      resetTestVisibility();
+    }
+  });
+
+  test('cancels pending 600ms delayed thread refresh timeout when the tab hides right after a thread event', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'running';
+    api.resources.sessionEvents = [
+      {
+        id: 'evt_running_initial',
+        type: 'session.status_running',
+        created_at: new Date().toISOString(),
+        processed_at: new Date().toISOString(),
+      },
+    ];
+    let emitStreamEvent: ((chunk: string) => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/v1/sessions/sesn_one123456/events/stream?') && requestMethod(input, init) === 'GET') {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              const encoder = new TextEncoder();
+              controller.enqueue(encoder.encode(': connected\n\n'));
+              emitStreamEvent = (chunk: string) => controller.enqueue(encoder.encode(chunk));
+              init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+            },
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      return baseFetch(input, init);
+    });
+
+    const originalSetTimeout = window.setTimeout;
+    const originalClearTimeout = window.clearTimeout;
+    const activeDelayedRefreshes = new Set<number>();
+    let nextTimerId = 70_000;
+    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+      if (delay === 600 && typeof handler === 'function') {
+        const id = ++nextTimerId;
+        activeDelayedRefreshes.add(id);
+        return id;
+      }
+      return originalSetTimeout(handler, delay, ...args);
+    });
+    const clearTimeoutSpy = spyOn(window, 'clearTimeout').mockImplementation((id) => {
+      if (typeof id === 'number' && activeDelayedRefreshes.delete(id)) return;
+      originalClearTimeout(id);
+    });
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      await waitFor(() => expect(emitStreamEvent).toBeDefined());
+
+      await act(async () => {
+        emitStreamEvent?.(
+          sseFrame('session.thread_created', {
+            id: 'evt_thread_created',
+            type: 'session.thread_created',
+            created_at: new Date().toISOString(),
+            processed_at: new Date().toISOString(),
+          }),
+        );
+      });
+      await waitFor(() => expect(activeDelayedRefreshes.size).toBe(1));
+
+      await act(async () => setTestVisibility('hidden'));
+      await waitFor(() => expect(activeDelayedRefreshes.size).toBe(0));
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      resetTestVisibility();
     }
   });
 

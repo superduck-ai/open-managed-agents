@@ -1,29 +1,15 @@
 import { afterEach, expect, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { resetTestDom } from '../../../test/setup';
+import { resetTestDom, resetTestVisibility, setTestVisibility } from '../../../test/setup';
 import { mergeSessionStreamFrame, sessionDetailScopeEvents } from '../api';
 import { useSessionDetailEventData } from './sessionDetailData';
 
 const { act, cleanup, renderHook, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
-let visibilityCleanup: (() => void) | null = null;
-
-function setDocumentVisibility(state: 'visible' | 'hidden') {
-  if (!visibilityCleanup) {
-    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    visibilityCleanup = () => {
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
-      else Reflect.deleteProperty(document, 'visibilityState');
-    };
-  }
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
-  document.dispatchEvent(new window.Event('visibilitychange'));
-}
 
 afterEach(() => {
   cleanup();
-  visibilityCleanup?.();
-  visibilityCleanup = null;
+  resetTestVisibility();
   globalThis.fetch = originalFetch;
 });
 
@@ -236,7 +222,7 @@ test('hiding a tab aborts main and selected child SSE without triggering backgro
   await waitFor(() => expect(historyRequests).toContain('sthr_other'));
 
   const beforeHideCount = historyRequests.length;
-  act(() => setDocumentVisibility('hidden'));
+  act(() => setTestVisibility('hidden'));
 
   expect(streams.get('main')?.aborted).toBe(true);
   expect(streams.get('sthr_selected')?.aborted).toBe(true);
@@ -247,7 +233,7 @@ test('hiding a tab aborts main and selected child SSE without triggering backgro
 
 test('mounting in a hidden tab opens zero streams or event reads until the tab becomes visible', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
-  setDocumentVisibility('hidden');
+  setTestVisibility('hidden');
   const threads = [
     {
       id: 'sthr_selected',
@@ -304,7 +290,7 @@ test('mounting in a hidden tab opens zero streams or event reads until the tab b
   expect(result.current.childLoading).toBe(false);
   expect(result.current.connected).toBe(false);
 
-  act(() => setDocumentVisibility('visible'));
+  act(() => setTestVisibility('visible'));
 
   await waitFor(() => expect(result.current.connected).toBe(true));
   await waitFor(() =>
@@ -391,12 +377,12 @@ for (const initialEmpty of [false, true]) {
     await waitFor(() => expect(result.current.loading).toBe(false));
     await waitFor(() => expect(result.current.childLoading).toBe(false));
 
-    act(() => setDocumentVisibility('hidden'));
+    act(() => setTestVisibility('hidden'));
     expect(result.current.connected).toBe(false);
 
     phase = 2;
     recordingResume = true;
-    act(() => setDocumentVisibility('visible'));
+    act(() => setTestVisibility('visible'));
 
     await waitFor(() => expect(result.current.connected).toBe(true));
     await waitFor(() => expect(result.current.events.map((event) => event.id)).toContain('evt_missed_main'));
@@ -406,3 +392,209 @@ for (const initialEmpty of [false, true]) {
     expect(childLoadingDuringResume.every((value) => value === false)).toBe(true);
   });
 }
+
+test('hiding a tab cancels queued background child-history queries so remaining children do not start while hidden', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  const threads = Array.from({ length: 6 }, (_, index) => ({
+    id: `sthr_${index}`,
+    type: 'session_thread',
+    parent_thread_id: 'sthr_primary',
+    created_at: `2026-08-26T13:13:0${index}Z`,
+    status: 'running',
+  }));
+  const startedChildren: string[] = [];
+  const resolvers: Array<() => void> = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/stream?')) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    const threadMatch = url.match(/\/threads\/([^/]+)\/events\?/);
+    if (!threadMatch) {
+      return Response.json({ data: [], next_page: null });
+    }
+    startedChildren.push(threadMatch[1]);
+    return new Promise<Response>((resolve) => {
+      resolvers.push(() =>
+        resolve(
+          Response.json({
+            data: [{ id: `evt_${threadMatch[1]}`, type: 'agent.message', processed_at: '2026-08-26T13:13:00Z' }],
+            next_page: null,
+          }),
+        ),
+      );
+    });
+  };
+
+  const queryClient = new QueryClient();
+  renderHook(
+    () =>
+      useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads,
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      }),
+    { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> },
+  );
+
+  await waitFor(() => expect(startedChildren).toHaveLength(2));
+  act(() => setTestVisibility('hidden'));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  resolvers.splice(0).forEach((release) => release());
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  expect(startedChildren).toHaveLength(2);
+});
+
+test('interrupted first load keeps loading true on return until page 1 finishes', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  let listCalls = 0;
+  let resolveSecondLoad: ((response: Response) => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/stream?')) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    listCalls += 1;
+    if (listCalls === 1) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    return new Promise<Response>((resolve) => {
+      resolveSecondLoad = resolve;
+    });
+  };
+
+  const queryClient = new QueryClient();
+  const { result } = renderHook(
+    () =>
+      useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [],
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      }),
+    { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> },
+  );
+
+  await waitFor(() => expect(listCalls).toBe(1));
+  expect(result.current.loading).toBe(true);
+
+  act(() => setTestVisibility('hidden'));
+  expect(result.current.loading).toBe(false);
+
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(listCalls).toBe(2));
+  expect(result.current.loading).toBe(true);
+
+  await act(async () => {
+    resolveSecondLoad?.(
+      Response.json({
+        data: [{ id: 'evt_loaded', type: 'user.message', processed_at: '2026-08-26T13:13:00Z' }],
+        next_page: null,
+      }),
+    );
+  });
+  await waitFor(() => expect(result.current.loading).toBe(false));
+  expect(result.current.events.map((event) => event.id)).toEqual(['evt_loaded']);
+});
+
+test('quick hide and return after 429 honors the remaining rate-limit delay before reopening SSE', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  let streamAttempts = 0;
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('/stream?')) {
+      streamAttempts += 1;
+      return new Response('Too Many Requests', { status: 429 });
+    }
+    return Response.json({ data: [], next_page: null });
+  };
+
+  const queryClient = new QueryClient();
+  renderHook(
+    () =>
+      useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [],
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      }),
+    { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> },
+  );
+
+  await waitFor(() => expect(streamAttempts).toBe(1));
+  act(() => setTestVisibility('hidden'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  act(() => setTestVisibility('visible'));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  expect(streamAttempts).toBe(1);
+});
+
+test('read-only mode defers hidden mount reads and clears a 503 error after visible recovery', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  setTestVisibility('hidden');
+  let requests = 0;
+  globalThis.fetch = async () => {
+    requests += 1;
+    if (requests === 1) {
+      return new Response('Service Unavailable', { status: 503 });
+    }
+    return Response.json({
+      data: [{ id: 'evt_recovered', type: 'agent.message', processed_at: '2026-08-26T13:13:00Z' }],
+      next_page: null,
+    });
+  };
+
+  const queryClient = new QueryClient();
+  const { result } = renderHook(
+    () =>
+      useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [],
+        includeArchivedThreads: false,
+        live: false,
+        refreshKey: 0,
+      }),
+    { wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider> },
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(requests).toBe(0);
+  expect(result.current.loading).toBe(false);
+
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(result.current.error).toContain('503'));
+  expect(requests).toBe(1);
+
+  act(() => setTestVisibility('hidden'));
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(result.current.events.map((event) => event.id)).toEqual(['evt_recovered']));
+  expect(result.current.error).toBeNull();
+  expect(requests).toBe(2);
+});

@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import '../../../test/setup';
+import { resetTestVisibility, setTestVisibility } from '../../../test/setup';
 import { pollTrajectory } from './poll';
 import type { TrajectoryPage } from '../api';
 
@@ -7,25 +7,11 @@ const originalFetch = globalThis.fetch;
 const scope = { orgUuid: 'org', workspaceId: 'ws' };
 let timerSpy: ReturnType<typeof spyOn> | undefined;
 let clearSpy: ReturnType<typeof spyOn> | undefined;
-let visibilityCleanup: (() => void) | null = null;
 const cleanups: (() => void)[] = [];
-
-function setDocumentVisibility(state: 'visible' | 'hidden') {
-  if (!visibilityCleanup) {
-    const descriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
-    visibilityCleanup = () => {
-      if (descriptor) Object.defineProperty(document, 'visibilityState', descriptor);
-      else Reflect.deleteProperty(document, 'visibilityState');
-    };
-  }
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
-  document.dispatchEvent(new window.Event('visibilitychange'));
-}
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
-  visibilityCleanup?.();
-  visibilityCleanup = null;
+  resetTestVisibility();
   timerSpy?.mockRestore();
   clearSpy?.mockRestore();
   globalThis.fetch = originalFetch;
@@ -202,19 +188,19 @@ test('pauses trajectory polling while hidden and resumes immediately when visibl
   expect(received).toEqual([0]);
   expect(timer.pending.size).toBe(1);
 
-  setDocumentVisibility('hidden');
+  setTestVisibility('hidden');
   expect(timer.pending.size).toBe(0);
   expect(fetcher).toHaveBeenCalledTimes(1);
 
-  setDocumentVisibility('visible');
+  setTestVisibility('visible');
   await Bun.sleep(0);
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(received).toEqual([0, 1]);
   expect(timer.pending.size).toBe(1);
 
   dispose();
-  setDocumentVisibility('hidden');
-  setDocumentVisibility('visible');
+  setTestVisibility('hidden');
+  setTestVisibility('visible');
   await Bun.sleep(0);
   expect(fetcher).toHaveBeenCalledTimes(2);
   fetcher.mockRestore();
@@ -222,7 +208,7 @@ test('pauses trajectory polling while hidden and resumes immediately when visibl
 
 test('starting trajectory polling while hidden waits until the tab becomes visible', async () => {
   const timer = clock();
-  setDocumentVisibility('hidden');
+  setTestVisibility('hidden');
   const fetcher = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(page(0)));
   const received: number[] = [];
   start((value) => received.push(value.next_seq));
@@ -230,10 +216,46 @@ test('starting trajectory polling while hidden waits until the tab becomes visib
   expect(fetcher).toHaveBeenCalledTimes(0);
   expect(timer.pending.size).toBe(0);
 
-  setDocumentVisibility('visible');
+  setTestVisibility('visible');
   await Bun.sleep(0);
   expect(fetcher).toHaveBeenCalledTimes(1);
   expect(received).toEqual([0]);
   expect(timer.pending.size).toBe(1);
   fetcher.mockRestore();
+});
+
+test('hiding mid-page-1 with has_more pauses page 2 until visible and resumes at the accepted cursor with one timer', async () => {
+  const timer = clock();
+  const cursors: string[] = [];
+  let resolvePageOne!: (response: Response) => void;
+  globalThis.fetch = ((input) => {
+    const afterSeq = new URL(String(input), 'http://localhost').searchParams.get('after_seq')!;
+    cursors.push(afterSeq);
+    if (cursors.length === 1) {
+      return new Promise<Response>((resolve) => {
+        resolvePageOne = resolve;
+      });
+    }
+    return Promise.resolve(Response.json(page(1, false)));
+  }) as typeof fetch;
+
+  const received: number[] = [];
+  start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(cursors).toEqual(['-1']);
+
+  setTestVisibility('hidden');
+  resolvePageOne(Response.json(page(0, true)));
+  await Bun.sleep(0);
+
+  expect(received).toEqual([0]);
+  expect(cursors).toEqual(['-1']);
+  expect(timer.pending.size).toBe(0);
+
+  setTestVisibility('visible');
+  await Bun.sleep(0);
+
+  expect(cursors).toEqual(['-1', '0']);
+  expect(received).toEqual([0, 1]);
+  expect(timer.pending.size).toBe(1);
 });

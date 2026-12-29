@@ -458,3 +458,144 @@ test('aborting during jittered reconnect backoff exits immediately without reope
   expect(streamCount).toBe(1);
   expect(Date.now() - startedAt).toBeLessThan(500);
 });
+
+test('marks stream disconnected before sleeping through backoff so awaiters wait for the next stream and history scan', async () => {
+  const queryClient = new QueryClient();
+  const controller = new AbortController();
+  const timeline: string[] = [];
+  let streamCount = 0;
+  let closeFirstStream: (() => void) | undefined;
+  let releaseBackoff: (() => void) | undefined;
+  const originalSetTimeout = window.setTimeout;
+  window.setTimeout = ((callback: TimerHandler, delay?: number) => {
+    if (typeof delay === 'number' && delay >= 1000 && delay < 90_000) {
+      timeline.push(`backoff:${delay}`);
+      releaseBackoff = () => {
+        if (typeof callback === 'function') callback();
+      };
+      return 12345 as unknown as ReturnType<typeof window.setTimeout>;
+    }
+    return originalSetTimeout(callback, delay);
+  }) as typeof window.setTimeout;
+
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('/stream?')) {
+      streamCount += 1;
+      const attempt = streamCount;
+      timeline.push(`stream:${attempt}`);
+      return new Response(
+        new ReadableStream({
+          start(stream) {
+            stream.enqueue(new TextEncoder().encode(': connected\n\n'));
+            if (attempt === 1) {
+              closeFirstStream = () => stream.close();
+            } else {
+              init?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+            }
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    timeline.push(`history:${streamCount}`);
+    return Response.json({ data: [], next_page: null });
+  };
+
+  let connected = false;
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_123',
+    workspaceId: 'workspace_123',
+    threadId: '',
+    signal: controller.signal,
+    onCacheChange: () => undefined,
+    onConnectionChange: (value) => {
+      if (connected !== value) {
+        connected = value;
+        timeline.push(`connected:${value}`);
+      }
+    },
+    reconnectJitterMs: () => 250,
+  });
+
+  try {
+    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    expect(connected).toBe(true);
+
+    closeFirstStream?.();
+    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    expect(connected).toBe(false);
+    expect(timeline.indexOf('connected:false')).toBeLessThan(timeline.indexOf('backoff:1250'));
+
+    releaseBackoff?.();
+    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    expect(connected).toBe(true);
+    expect(timeline.lastIndexOf('history:2')).toBeLessThan(timeline.lastIndexOf('connected:true'));
+  } finally {
+    controller.abort();
+    window.setTimeout = originalSetTimeout;
+    await loop;
+  }
+});
+
+test('preserves remaining 429 rate-limit delay across loop restarts on the same QueryClient', async () => {
+  const queryClient = new QueryClient();
+  let currentNow = 10_000;
+  let streamCount = 0;
+  const recordedDelays: number[] = [];
+  const originalSetTimeout = window.setTimeout;
+  window.setTimeout = ((callback: TimerHandler, delay?: number) => {
+    if (typeof delay === 'number' && delay >= 1000 && delay < 90_000) {
+      recordedDelays.push(delay);
+    }
+    return originalSetTimeout(callback, delay);
+  }) as typeof window.setTimeout;
+
+  globalThis.fetch = async (input) => {
+    if (String(input).includes('/stream?')) {
+      streamCount += 1;
+      if (streamCount === 1) return new Response('Too Many Requests', { status: 429 });
+      return new Response(': connected\n\n', { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ data: [], next_page: null });
+  };
+
+  try {
+    const first = new AbortController();
+    const firstLoop = runSessionEventStreamLoop({
+      queryClient,
+      sessionId: 'sesn_429',
+      workspaceId: 'workspace_123',
+      threadId: '',
+      signal: first.signal,
+      onCacheChange: () => undefined,
+      reconnectJitterMs: () => 200,
+      now: () => currentNow,
+    });
+    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    expect(streamCount).toBe(1);
+    expect(recordedDelays).toEqual([10_200]);
+    first.abort();
+    await firstLoop;
+
+    currentNow += 2_000;
+    const second = new AbortController();
+    const secondLoop = runSessionEventStreamLoop({
+      queryClient,
+      sessionId: 'sesn_429',
+      workspaceId: 'workspace_123',
+      threadId: '',
+      signal: second.signal,
+      onCacheChange: () => undefined,
+      reconnectJitterMs: () => 0,
+      now: () => currentNow,
+    });
+    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    expect(streamCount).toBe(1);
+    expect(recordedDelays).toEqual([10_200, 8_200]);
+    second.abort();
+    await secondLoop;
+  } finally {
+    window.setTimeout = originalSetTimeout;
+  }
+});

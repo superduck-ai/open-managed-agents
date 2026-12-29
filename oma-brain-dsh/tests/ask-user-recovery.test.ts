@@ -5,6 +5,7 @@ import { createAssistantMessage, createToolResultMessage, ToolCallId } from "@de
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
 import { createOmaSession } from "../src/oma-session.ts";
+import { BrainClaimClient } from "../src/claim.ts";
 import { startWorkers } from "../src/worker.ts";
 import { Backend, eventually, textEvents, toolEvents } from "./backend.ts";
 import { completedInputs } from "./session-log.ts";
@@ -493,28 +494,10 @@ test("recovered follow-up asking a second question frees openWorkerSession immed
   const ctx = new Context();
   const api = new OmaApi(b.url);
   const client = await mountOma(ctx, api);
-  let claimCalls = 0;
-  let wakeClaim: (() => void) | undefined;
-  const claims = {
-    claim: async (blockMs: number, signal: AbortSignal) => {
-      claimCalls++;
-      if (blockMs === 0 || b.claimQueue.length) return b.claimQueue.shift();
-      await new Promise<void>((resolve) => {
-        const done = () => { wakeClaim = undefined; resolve(); };
-        wakeClaim = done;
-        signal.addEventListener("abort", done, { once: true });
-      });
-      return b.claimQueue.shift();
-    },
-    release: async (task: { session_id: string; worker_epoch: number }, reason: string) => {
-      b.releases.push({ session_id: task.session_id, worker_epoch: task.worker_epoch, reason });
-    },
-  };
-  await startWorkers(ctx, api, client, claims, { maxSessions: 4, claimConcurrency: 1 });
+  await startWorkers(ctx, api, client, new BrainClaimClient(api, b.claimToken, "worker-chained"), { maxSessions: 4, claimConcurrency: 1 });
   b.queueClaim();
-  wakeClaim?.();
-  await eventually(() => b.requests.length === 2 && b.statuses.filter(s => s === "requires_action").length >= 2 && claimCalls >= 3);
-  expect(claimCalls).toBeGreaterThanOrEqual(3);
+  await eventually(() => b.requests.length === 2 && b.statuses.filter(s => s === "requires_action").length >= 2 && b.claimRequests.length >= 3);
+  expect(b.claimRequests.length).toBeGreaterThanOrEqual(3);
   await ctx.fiber.dispose();
   expect(b.releases).toHaveLength(1);
 });
@@ -538,24 +521,8 @@ test("redelivered input A waits for background recovery continuation before ACK 
   const api = new OmaApi(b.url);
   const client = await mountOma(ctx, api);
   cleanups.push(() => ctx.fiber.dispose());
-  let wakeClaim: (() => void) | undefined;
-  const claims = {
-    claim: async (blockMs: number, signal: AbortSignal) => {
-      if (blockMs === 0 || b.claimQueue.length) return b.claimQueue.shift();
-      await new Promise<void>((resolve) => {
-        const done = () => { wakeClaim = undefined; resolve(); };
-        wakeClaim = done;
-        signal.addEventListener("abort", done, { once: true });
-      });
-      return b.claimQueue.shift();
-    },
-    release: async (task: { session_id: string; worker_epoch: number }, reason: string) => {
-      b.releases.push({ session_id: task.session_id, worker_epoch: task.worker_epoch, reason });
-    },
-  };
-  await startWorkers(ctx, api, client, claims, { maxSessions: 4, claimConcurrency: 1 });
+  await startWorkers(ctx, api, client, new BrainClaimClient(api, b.claimToken, "worker-redeliver"), { maxSessions: 4, claimConcurrency: 1 });
   b.queueClaim();
-  wakeClaim?.();
   await eventually(() => secondRequestId !== "" && b.connections >= 1);
   b.deliver("input_a", { type: "user", message: { role: "user", content: "Ask me" } });
   b.deliver("input_b", { type: "user", message: { role: "user", content: "Follow up B" } });
@@ -608,24 +575,8 @@ test("disposing worker while initial running status write during open is held pe
   const ctx = new Context();
   const api = new OmaApi(b.url);
   const client = await mountOma(ctx, api);
-  let wakeClaim: (() => void) | undefined;
-  const claims = {
-    claim: async (blockMs: number, signal: AbortSignal) => {
-      if (blockMs === 0 || b.claimQueue.length) return b.claimQueue.shift();
-      await new Promise<void>((resolve) => {
-        const done = () => { wakeClaim = undefined; resolve(); };
-        wakeClaim = done;
-        signal.addEventListener("abort", done, { once: true });
-      });
-      return b.claimQueue.shift();
-    },
-    release: async (task: { session_id: string; worker_epoch: number }, reason: string) => {
-      b.releases.push({ session_id: task.session_id, worker_epoch: task.worker_epoch, reason });
-    },
-  };
-  await startWorkers(ctx, api, client, claims, { maxSessions: 4, claimConcurrency: 1 });
+  await startWorkers(ctx, api, client, new BrainClaimClient(api, b.claimToken, "worker-init-race"), { maxSessions: 4, claimConcurrency: 1 });
   b.queueClaim();
-  wakeClaim?.();
   await statusStarted.promise;
   await ctx.fiber.dispose();
   expect(b.releases).toHaveLength(1);

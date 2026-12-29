@@ -47,6 +47,7 @@ import {
   type SessionMessageContentBlock,
   type QuickstartStreamEvent,
   type SessionApiResponse,
+  type SessionDetailDeltaFrame,
   type SessionDetailDeltaFrames,
   type SessionDetailEventCache,
   type SessionEventCachePatch,
@@ -1050,6 +1051,61 @@ export function sessionNullableProcessedAt(event: QuickstartSessionEvent) {
   return typeof event.processed_at === 'string' && event.processed_at ? event.processed_at : null;
 }
 
+function applySessionHistoryPage({
+  queryClient,
+  cacheKey,
+  workspaceId,
+  sessionId,
+  threadId,
+  events,
+  initialPage,
+  page,
+  nextPage,
+  historyIds,
+  historyOrder,
+}: {
+  queryClient: QueryClient;
+  cacheKey: ReturnType<typeof sessionDetailEventCacheKey>;
+  workspaceId: string;
+  sessionId: string;
+  threadId: string;
+  events: QuickstartSessionEvent[];
+  initialPage: PageCursor;
+  page: PageCursor;
+  nextPage: PageCursor;
+  historyIds: Set<string>;
+  historyOrder: string[];
+}) {
+  if (initialPage === null) {
+    for (const event of events) {
+      const id = sessionStableEventId(event);
+      if (id && !historyIds.has(id)) {
+        historyIds.add(id);
+        historyOrder.push(id);
+      }
+    }
+  }
+  queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) => {
+    const merged = mergeSessionEventCache(cache, events, {
+      historyComplete: !nextPage,
+      syncedThrough: nextPage ?? page,
+    });
+    if (initialPage !== null) return merged;
+    const byId = new Map(merged.events.map((event) => [sessionStableEventId(event), event]));
+    return {
+      ...merged,
+      events: [
+        ...historyOrder.map((id) => byId.get(id)).filter((event): event is QuickstartSessionEvent => Boolean(event)),
+        ...merged.events.filter((event) => !historyIds.has(sessionStableEventId(event) ?? '')),
+      ],
+    };
+  });
+  events.forEach((event) => {
+    const finalId = sessionFinalAgentEventId(event);
+    if (finalId) reconcileSessionDeltaFrame(queryClient, workspaceId, sessionId, threadId, finalId);
+  });
+}
+
 export async function syncSessionEventHistory({
   queryClient,
   sessionId,
@@ -1057,6 +1113,7 @@ export async function syncSessionEventHistory({
   threadId = '',
   signal,
   mode,
+  onBeforePageMerge,
 }: {
   queryClient: QueryClient;
   sessionId: string;
@@ -1064,6 +1121,7 @@ export async function syncSessionEventHistory({
   threadId?: string;
   signal?: AbortSignal;
   mode: 'resume' | 'reset' | 'refresh' | 'poll';
+  onBeforePageMerge?: () => void;
 }) {
   const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
   const requestKey = `events:${workspaceId}:${sessionId}:${threadId}`;
@@ -1102,36 +1160,20 @@ export async function syncSessionEventHistory({
           signal,
         });
         signal?.throwIfAborted();
+        onBeforePageMerge?.();
         const nextPage = response.next_page ?? null;
-        if (initialPage === null) {
-          for (const event of response.data) {
-            const id = sessionStableEventId(event);
-            if (id && !historyIds.has(id)) {
-              historyIds.add(id);
-              historyOrder.push(id);
-            }
-          }
-        }
-        queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) => {
-          const merged = mergeSessionEventCache(cache, response.data, {
-            historyComplete: !nextPage,
-            syncedThrough: nextPage ?? page,
-          });
-          if (initialPage !== null) return merged;
-          const byId = new Map(merged.events.map((event) => [sessionStableEventId(event), event]));
-          return {
-            ...merged,
-            events: [
-              ...historyOrder
-                .map((id) => byId.get(id))
-                .filter((event): event is QuickstartSessionEvent => Boolean(event)),
-              ...merged.events.filter((event) => !historyIds.has(sessionStableEventId(event) ?? '')),
-            ],
-          };
-        });
-        response.data.forEach((event) => {
-          const finalId = sessionFinalAgentEventId(event);
-          if (finalId) reconcileSessionDeltaFrame(queryClient, workspaceId, sessionId, threadId, finalId);
+        applySessionHistoryPage({
+          queryClient,
+          cacheKey,
+          workspaceId,
+          sessionId,
+          threadId,
+          events: response.data,
+          initialPage,
+          page,
+          nextPage,
+          historyIds,
+          historyOrder,
         });
         page = nextPage;
       } while (page);
@@ -1218,6 +1260,48 @@ function sessionDeltaFrameIsCompleted(frames: QuickstartSessionEvent[]) {
   return last !== undefined && sessionFinalAgentEventId(last) !== null;
 }
 
+const MAX_RETAINED_DELTA_FRAMES_PER_EVENT = 2_000;
+const MAX_RETAINED_COMPLETED_DELTA_EVENTS = 20;
+
+function appendBoundedDeltaFrames(
+  existing: QuickstartSessionEvent[],
+  incoming: QuickstartSessionEvent[],
+): QuickstartSessionEvent[] {
+  const next: QuickstartSessionEvent[] = [];
+  for (let index = 0; index < existing.length; index += 1) {
+    next.push(existing[index]);
+  }
+  for (let index = 0; index < incoming.length; index += 1) {
+    next.push(incoming[index]);
+  }
+  if (next.length <= MAX_RETAINED_DELTA_FRAMES_PER_EVENT) {
+    return next;
+  }
+  const kept = next.slice(next.length - (MAX_RETAINED_DELTA_FRAMES_PER_EVENT - 1));
+  return [next[0], ...kept];
+}
+
+function pruneCompletedDeltaFrames(cache: SessionDetailDeltaFrames): SessionDetailDeltaFrames {
+  const completedIds: string[] = [];
+  for (const [eventId, frame] of Object.entries(cache)) {
+    if (sessionDeltaFrameIsCompleted(frame.frames)) {
+      completedIds.push(eventId);
+    }
+  }
+  if (completedIds.length <= MAX_RETAINED_COMPLETED_DELTA_EVENTS) {
+    return cache;
+  }
+  const evictCount = completedIds.length - MAX_RETAINED_COMPLETED_DELTA_EVENTS;
+  const evicted = new Set(completedIds.slice(0, evictCount));
+  const next: SessionDetailDeltaFrames = {};
+  for (const [eventId, frame] of Object.entries(cache)) {
+    if (!evicted.has(eventId)) {
+      next[eventId] = frame;
+    }
+  }
+  return next;
+}
+
 function reconcileSessionDeltaFrame(
   queryClient: QueryClient,
   workspaceId: string,
@@ -1236,18 +1320,17 @@ function reconcileSessionDeltaFrame(
       .getQueryData<SessionDetailEventCache>(sessionDetailEventCacheKey(workspaceId, sessionId, threadId))
       ?.events.find((event) => sessionStableEventId(event) === eventId && sessionFinalAgentEventId(event) !== null);
     if (completed) {
-      return {
+      const nextFrames = cache[eventId].frames.filter((frame) =>
+        ['event_start', 'event_delta'].includes(sessionEventType(frame)),
+      );
+      nextFrames.push(completed);
+      return pruneCompletedDeltaFrames({
         ...cache,
         [eventId]: {
           message: completed,
-          frames: [
-            ...cache[eventId].frames.filter((frame) =>
-              ['event_start', 'event_delta'].includes(sessionEventType(frame)),
-            ),
-            completed,
-          ],
+          frames: nextFrames,
         },
-      };
+      });
     }
     const next = { ...cache };
     delete next[eventId];
@@ -1283,10 +1366,12 @@ export function mergeSessionDeltaFrame(
     if (completed) {
       return null;
     }
-    queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => ({
-      ...(cache ?? {}),
-      [id]: { message: started, frames: [event] },
-    }));
+    queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) =>
+      pruneCompletedDeltaFrames({
+        ...(cache ?? {}),
+        [id]: { message: started, frames: [event] },
+      }),
+    );
     queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) =>
       mergeSessionEventCache(cache, [{ ...started, processed_at: null, is_streaming: true }]),
     );
@@ -1303,6 +1388,7 @@ export function mergeSessionDeltaFramesBatch(
   sessionId: string,
   threadId: string,
   events: QuickstartSessionEvent[],
+  fallbackInFlight?: ReadonlyMap<string, SessionDetailDeltaFrame>,
 ): Set<string> {
   const touched = new Set<string>();
   if (!events.length) {
@@ -1321,25 +1407,23 @@ export function mergeSessionDeltaFramesBatch(
   }
   const deltaKey = sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId);
   queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => {
-    if (!cache) {
-      return cache ?? {};
-    }
+    const baseCache = cache ?? {};
     let nextCache: SessionDetailDeltaFrames | null = null;
     for (const [eventId, deltaEvents] of grouped) {
-      const current = (nextCache ?? cache)[eventId];
+      const current = (nextCache ?? baseCache)[eventId] ?? fallbackInFlight?.get(eventId);
       if (!current || sessionDeltaFrameIsCompleted(current.frames)) {
         continue;
       }
       const nextMessage = sessionStreamingMessageFromDeltas(current.message, deltaEvents);
-      current.frames.push(...deltaEvents);
-      nextCache = nextCache ?? { ...cache };
+      const nextFrames = appendBoundedDeltaFrames(current.frames, deltaEvents);
+      nextCache = nextCache ?? { ...baseCache };
       nextCache[eventId] = {
         message: nextMessage,
-        frames: current.frames,
+        frames: nextFrames,
       };
       touched.add(eventId);
     }
-    return nextCache ?? cache;
+    return nextCache ?? cache ?? {};
   });
   return touched;
 }
@@ -1348,9 +1432,6 @@ function sessionStreamingMessageFromDeltas(
   message: QuickstartSessionEvent,
   events: QuickstartSessionEvent[],
 ): QuickstartSessionEvent {
-  if (events.length === 1) {
-    return sessionStreamingMessageFromDelta(message, events[0]);
-  }
   let content: unknown[] | null = null;
   for (const event of events) {
     const delta = toRecord(event.delta);
@@ -1400,28 +1481,7 @@ export function sessionStreamingMessageFromDelta(
   message: QuickstartSessionEvent,
   event: QuickstartSessionEvent,
 ): QuickstartSessionEvent {
-  const delta = toRecord(event.delta);
-  const contentDelta = toRecord(delta?.content);
-  if (!contentDelta) {
-    return message;
-  }
-  const index = typeof delta?.index === 'number' ? delta.index : 0;
-  const content = Array.isArray(message.content) ? [...message.content] : [];
-  const currentBlock = toRecord(content[index]);
-  if (!currentBlock) {
-    content[index] = { ...contentDelta };
-    return { ...message, content };
-  }
-  if (contentDelta.type === 'text' && currentBlock.type === 'text') {
-    content[index] = { ...currentBlock, text: `${currentBlock.text ?? ''}${contentDelta.text ?? ''}` };
-    return { ...message, content };
-  }
-  if (contentDelta.type === 'thinking' && currentBlock.type === 'thinking') {
-    const nextThinking = `${currentBlock.thinking ?? currentBlock.text ?? ''}${contentDelta.thinking ?? contentDelta.text ?? ''}`;
-    content[index] = { ...currentBlock, thinking: nextThinking };
-    return { ...message, content };
-  }
-  return message;
+  return sessionStreamingMessageFromDeltas(message, [event]);
 }
 
 export function cleanupIncompleteSessionStreamEvents(

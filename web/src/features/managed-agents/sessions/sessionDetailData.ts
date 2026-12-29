@@ -47,6 +47,7 @@ export const SessionDetailDeltaStoreContext = createContext<SessionDeltaStore | 
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
 const DELTA_FALLBACK_FLUSH_MS = 16;
+const MAX_DELTA_FLUSH_CHUNK = 256;
 
 function createSessionDeltaStore(readFrame: (eventId: string) => SessionDetailDeltaFrame | undefined) {
   const listenersByEventId = new Map<string, Set<() => void>>();
@@ -116,6 +117,40 @@ function isDocumentHidden() {
   return typeof document !== 'undefined' && document.hidden;
 }
 
+function isFrameCompleted(frame: SessionDetailDeltaFrame) {
+  const last = frame.frames[frame.frames.length - 1];
+  if (!last) return false;
+  const type = sessionEventType(last);
+  return (
+    (type === 'agent.message' || type === 'agent.thinking') &&
+    typeof last.processed_at === 'string' &&
+    last.processed_at.length > 0
+  );
+}
+
+function syncInFlightFramesFromCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  threadId: string,
+  inFlightFrames: Map<string, SessionDetailDeltaFrame>,
+  eventIds?: Iterable<string>,
+) {
+  const deltaCache = queryClient.getQueryData<SessionDetailDeltaFrames>(
+    sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId),
+  );
+  if (!deltaCache) return;
+  const keys = eventIds ?? Object.keys(deltaCache);
+  for (const eventId of keys) {
+    const frame = deltaCache[eventId];
+    if (!frame || isFrameCompleted(frame)) {
+      inFlightFrames.delete(eventId);
+    } else {
+      inFlightFrames.set(eventId, frame);
+    }
+  }
+}
+
 export function useSessionDetailEventData({
   sessionId,
   workspaceId,
@@ -142,7 +177,9 @@ export function useSessionDetailEventData({
   const [childError, setChildError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectedScope, setConnectedScope] = useState<string | null>(null);
+  const [settledScope, setSettledScope] = useState<string | null>(null);
   const previousRefreshKeyRef = useRef(refreshKey);
+  const currentScope = sessionId ? `${workspaceId}:${sessionId}` : null;
   const children = useMemo(
     () => threads.filter((thread) => sessionThreadShouldFetchEvents(thread, includeArchivedThreads)),
     [includeArchivedThreads, threads],
@@ -153,16 +190,19 @@ export function useSessionDetailEventData({
   const scopeKey = scopeThreadIds.join('\0');
   const scopeRef = useRef({ queryClient, workspaceId, sessionId, scopeThreadIds });
   scopeRef.current = { queryClient, workspaceId, sessionId, scopeThreadIds };
+  const inFlightByThreadRef = useRef(new Map<string, Map<string, SessionDetailDeltaFrame>>());
 
   const [deltaChannel] = useState(() =>
     createSessionDeltaStore((eventId) => {
       const current = scopeRef.current;
       if (!current.sessionId) return undefined;
       for (const threadId of current.scopeThreadIds) {
-        const frame = current.queryClient.getQueryData<SessionDetailDeltaFrames>(
+        const cached = current.queryClient.getQueryData<SessionDetailDeltaFrames>(
           sessionDetailDeltaFramesKey(current.workspaceId, current.sessionId, threadId),
         )?.[eventId];
-        if (frame) return frame;
+        if (cached) return cached;
+        const retained = inFlightByThreadRef.current.get(threadId)?.get(eventId);
+        if (retained) return retained;
       }
       return undefined;
     }),
@@ -170,10 +210,16 @@ export function useSessionDetailEventData({
 
   useQueries({
     queries: sessionId
-      ? scopeThreadIds.map((threadId) => ({
-          queryKey: sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
-          queryFn: skipToken,
-        }))
+      ? scopeThreadIds.flatMap((threadId) => [
+          {
+            queryKey: sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
+            queryFn: skipToken,
+          },
+          {
+            queryKey: sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId),
+            queryFn: skipToken,
+          },
+        ])
       : [],
   });
   const bumpEvents = useCallback(() => setEventsVersion((value) => value + 1), []);
@@ -185,6 +231,7 @@ export function useSessionDetailEventData({
   );
 
   useEffect(() => {
+    inFlightByThreadRef.current.clear();
     notifyDeltas();
   }, [notifyDeltas, scopeKey, sessionId, workspaceId]);
 
@@ -263,8 +310,12 @@ export function useSessionDetailEventData({
         });
     setLoading(true);
     setError(null);
+    setSettledScope(null);
     void sync(refreshKey !== previousRefreshKeyRef.current ? 'reset' : 'resume').finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setSettledScope(currentScope);
+      }
     });
     previousRefreshKeyRef.current = refreshKey;
     const handleRefetch = () => {
@@ -285,20 +336,25 @@ export function useSessionDetailEventData({
     }
     let active = true;
     const controller = new AbortController();
+    const inFlightFrames = new Map<string, SessionDetailDeltaFrame>();
+    inFlightByThreadRef.current.set('', inFlightFrames);
     setLoading(true);
     setError(null);
+    setSettledScope(null);
     void runSessionEventStreamLoop({
       queryClient,
       sessionId,
       workspaceId,
       threadId: '',
       signal: controller.signal,
+      inFlightFrames,
       onCacheChange: bumpEvents,
       onDeltaChange: notifyDeltas,
       onHistorySynced: () => {
         bumpEvents();
         notifyDeltas();
         setLoading(false);
+        setSettledScope(currentScope);
       },
       onPrimaryEvent,
       onConnectionChange: (connected) => {
@@ -309,10 +365,15 @@ export function useSessionDetailEventData({
         if (!controller.signal.aborted) setError(errorMessage(streamError));
       })
       .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setSettledScope(currentScope);
+        }
       });
     return () => {
       active = false;
+      inFlightFrames.clear();
+      inFlightByThreadRef.current.delete('');
       setConnectedScope(null);
       controller.abort();
     };
@@ -325,6 +386,8 @@ export function useSessionDetailEventData({
       return;
     }
     const controller = new AbortController();
+    const inFlightFrames = new Map<string, SessionDetailDeltaFrame>();
+    inFlightByThreadRef.current.set(streamThreadId, inFlightFrames);
     setChildLoading(true);
     void runSessionEventStreamLoop({
       queryClient,
@@ -332,6 +395,7 @@ export function useSessionDetailEventData({
       workspaceId,
       threadId: streamThreadId,
       signal: controller.signal,
+      inFlightFrames,
       onCacheChange: bumpEvents,
       onDeltaChange: notifyDeltas,
       onHistorySynced: () => setChildLoading(false),
@@ -343,6 +407,8 @@ export function useSessionDetailEventData({
         if (!controller.signal.aborted) setChildLoading(false);
       });
     return () => {
+      inFlightFrames.clear();
+      inFlightByThreadRef.current.delete(streamThreadId);
       controller.abort();
     };
   }, [bumpEvents, notifyDeltas, streamThreadId, queryClient, refreshKey, sessionId, workspaceId]);
@@ -361,6 +427,7 @@ export function useSessionDetailEventData({
     deltaFrames,
     deltaStore: deltaChannel.store,
     loading,
+    eventsSettled: Boolean(currentScope && settledScope === currentScope),
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),
     error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
     appendPrimaryEvents,
@@ -368,7 +435,7 @@ export function useSessionDetailEventData({
   };
 }
 
-function createDeltaBatchScheduler(flush: () => void) {
+function createDeltaBatchScheduler(flush: () => void, signal: AbortSignal) {
   let handle: { kind: 'raf' | 'timeout'; id: number } | null = null;
   const cancel = () => {
     if (!handle) return;
@@ -379,8 +446,17 @@ function createDeltaBatchScheduler(flush: () => void) {
     }
     handle = null;
   };
+  const scheduleTimeout = () => {
+    handle = {
+      kind: 'timeout',
+      id: window.setTimeout(() => {
+        handle = null;
+        flush();
+      }, DELTA_FALLBACK_FLUSH_MS),
+    };
+  };
   const schedule = () => {
-    if (handle) return;
+    if (handle || signal.aborted) return;
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function' && !isDocumentHidden()) {
       handle = {
         kind: 'raf',
@@ -391,15 +467,50 @@ function createDeltaBatchScheduler(flush: () => void) {
       };
       return;
     }
-    handle = {
-      kind: 'timeout',
-      id: window.setTimeout(() => {
-        handle = null;
-        flush();
-      }, DELTA_FALLBACK_FLUSH_MS),
-    };
+    scheduleTimeout();
   };
-  return { schedule, cancel };
+  const handleVisibilityChange = () => {
+    if (isDocumentHidden() && handle?.kind === 'raf') {
+      cancel();
+      scheduleTimeout();
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+  const dispose = () => {
+    cancel();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+  };
+  signal.addEventListener('abort', dispose, { once: true });
+  return { schedule, cancel, dispose };
+}
+
+function flushDeltaChunks({
+  pendingDeltas,
+  queryClient,
+  workspaceId,
+  sessionId,
+  threadId,
+  inFlightFrames,
+}: {
+  pendingDeltas: QuickstartSessionEvent[];
+  queryClient: QueryClient;
+  workspaceId: string;
+  sessionId: string;
+  threadId: string;
+  inFlightFrames: Map<string, SessionDetailDeltaFrame>;
+}) {
+  const allTouched = new Set<string>();
+  for (let offset = 0; offset < pendingDeltas.length; offset += MAX_DELTA_FLUSH_CHUNK) {
+    const chunk = pendingDeltas.slice(offset, offset + MAX_DELTA_FLUSH_CHUNK);
+    const touched = mergeSessionDeltaFramesBatch(queryClient, workspaceId, sessionId, threadId, chunk, inFlightFrames);
+    touched.forEach((eventId) => allTouched.add(eventId));
+    syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames, touched);
+  }
+  return allTouched;
 }
 
 export async function runSessionEventStreamLoop({
@@ -408,6 +519,7 @@ export async function runSessionEventStreamLoop({
   workspaceId,
   threadId,
   signal,
+  inFlightFrames = new Map<string, SessionDetailDeltaFrame>(),
   onCacheChange,
   onDeltaChange,
   onHistorySynced,
@@ -419,6 +531,7 @@ export async function runSessionEventStreamLoop({
   workspaceId: string;
   threadId: string;
   signal: AbortSignal;
+  inFlightFrames?: Map<string, SessionDetailDeltaFrame>;
   onCacheChange: () => void;
   onDeltaChange?: (eventIds?: Iterable<string>) => void;
   onHistorySynced?: () => void;
@@ -438,12 +551,19 @@ export async function runSessionEventStreamLoop({
     if (!pendingDeltas.length) return;
     const batch = pendingDeltas;
     pendingDeltas = [];
-    const touched = mergeSessionDeltaFramesBatch(queryClient, workspaceId, sessionId, threadId, batch);
+    const touched = flushDeltaChunks({
+      pendingDeltas: batch,
+      queryClient,
+      workspaceId,
+      sessionId,
+      threadId,
+      inFlightFrames,
+    });
     if (touched.size && !signal.aborted) {
       emitDeltaChange(touched);
     }
   };
-  const deltaScheduler = createDeltaBatchScheduler(flushPendingDeltas);
+  const deltaScheduler = createDeltaBatchScheduler(flushPendingDeltas, signal);
   const cancelIdleReconciliation = () => {
     if (idleReconciliationTimer !== null) {
       window.clearTimeout(idleReconciliationTimer);
@@ -457,9 +577,11 @@ export async function runSessionEventStreamLoop({
     idleReconciliationTimer = window.setTimeout(() => {
       idleReconciliationTimer = null;
       signal.removeEventListener('abort', cancelIdleReconciliation);
+      flushPendingDeltas();
       void reconcileIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId, signal, eventIds)
         .catch(() => undefined)
         .finally(() => {
+          syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames);
           if (!signal.aborted) {
             onCacheChange();
             onDeltaChange?.();
@@ -467,108 +589,121 @@ export async function runSessionEventStreamLoop({
         });
     }, SESSION_IDLE_RECONCILIATION_GRACE_MS);
   };
-  while (!signal.aborted) {
-    const attempt = new AbortController();
-    const abortAttempt = () => {
-      deltaScheduler.cancel();
-      pendingDeltas = [];
-      attempt.abort(signal.reason);
-      cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
-      onCacheChange();
-      onDeltaChange?.();
-    };
-    signal.addEventListener('abort', abortAttempt, { once: true });
-    let historyScan: Promise<void> | undefined;
-    let historyError: unknown;
-    try {
-      if (consecutiveFailures >= 3) {
-        await syncSessionEventHistory({ queryClient, sessionId, workspaceId, threadId, signal, mode: 'refresh' });
-        if (signal.aborted) return;
+  const handleStreamEvent = (event: QuickstartSessionEvent) => {
+    if (sessionEventType(event) === 'event_delta') {
+      pendingDeltas.push(event);
+      deltaScheduler.schedule();
+      if (!threadId) onPrimaryEvent?.(event);
+      return;
+    }
+    flushPendingDeltas();
+    const mergeKind = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
+    syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames);
+    const incompletePreviewIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
+    if (sessionEventType(event).endsWith('status_idle') && incompletePreviewIds.size) {
+      scheduleIdleReconciliation(incompletePreviewIds);
+    } else if (!incompletePreviewIds.size) {
+      cancelIdleReconciliation();
+    }
+    if (!threadId) onPrimaryEvent?.(event);
+    if (mergeKind === 'events' || mergeKind === 'both') onCacheChange();
+    if (mergeKind === 'delta' || mergeKind === 'both') {
+      if (onDeltaChange) onDeltaChange();
+      else if (mergeKind === 'delta') onCacheChange();
+    }
+  };
+  try {
+    while (!signal.aborted) {
+      const attempt = new AbortController();
+      const abortAttempt = () => {
+        deltaScheduler.cancel();
+        pendingDeltas = [];
+        inFlightFrames.clear();
+        attempt.abort(signal.reason);
+        cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
         onCacheChange();
         onDeltaChange?.();
-        onHistorySynced?.();
-        consecutiveFailures = 0;
-      }
-      await streamSessionEvents({
-        sessionId,
-        threadId: threadId || undefined,
-        workspaceId,
-        signal: attempt.signal,
-        onOpen: () => {
-          consecutiveFailures = 0;
-          backoff = 0;
-          historyScan = syncSessionEventHistory({
+      };
+      signal.addEventListener('abort', abortAttempt, { once: true });
+      let historyScan: Promise<void> | undefined;
+      let historyError: unknown;
+      try {
+        if (consecutiveFailures >= 3) {
+          await syncSessionEventHistory({
             queryClient,
             sessionId,
             workspaceId,
             threadId,
-            signal: attempt.signal,
+            signal,
             mode: 'refresh',
-          })
-            .then(() => {
-              if (!attempt.signal.aborted) {
-                onCacheChange();
-                onDeltaChange?.();
-                onHistorySynced?.();
-                onConnectionChange?.(true);
-              }
+            onBeforePageMerge: flushPendingDeltas,
+          });
+          if (signal.aborted) return;
+          syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames);
+          onCacheChange();
+          onDeltaChange?.();
+          onHistorySynced?.();
+          consecutiveFailures = 0;
+        }
+        await streamSessionEvents({
+          sessionId,
+          threadId: threadId || undefined,
+          workspaceId,
+          signal: attempt.signal,
+          onOpen: () => {
+            consecutiveFailures = 0;
+            backoff = 0;
+            historyScan = syncSessionEventHistory({
+              queryClient,
+              sessionId,
+              workspaceId,
+              threadId,
+              signal: attempt.signal,
+              mode: 'refresh',
+              onBeforePageMerge: flushPendingDeltas,
             })
-            .catch((error: unknown) => {
-              historyError = error;
-              attempt.abort(error);
-            });
-        },
-        onEvent: (event) => {
-          if (sessionEventType(event) === 'event_delta') {
-            pendingDeltas.push(event);
-            deltaScheduler.schedule();
-            if (!threadId) {
-              onPrimaryEvent?.(event);
-            }
-            return;
-          }
-          flushPendingDeltas();
-          const mergeKind = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
-          const incompletePreviewIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
-          if (sessionEventType(event).endsWith('status_idle') && incompletePreviewIds.size) {
-            scheduleIdleReconciliation(incompletePreviewIds);
-          } else if (!incompletePreviewIds.size) {
-            cancelIdleReconciliation();
-          }
-          if (!threadId) {
-            onPrimaryEvent?.(event);
-          }
-          if (mergeKind === 'events' || mergeKind === 'both') {
-            onCacheChange();
-          }
-          if (mergeKind === 'delta' || mergeKind === 'both') {
-            if (onDeltaChange) onDeltaChange();
-            else if (mergeKind === 'delta') onCacheChange();
-          }
-        },
-      });
-      flushPendingDeltas();
-      await Promise.race([historyScan, new Promise<void>((resolve) => window.setTimeout(resolve, 0))]);
-      if (historyError) throw historyError;
-      throw new Error('Session event stream ended');
-    } catch (streamError) {
-      deltaScheduler.cancel();
-      pendingDeltas = [];
-      attempt.abort(streamError);
-      await historyScan;
-      cancelIdleReconciliation();
-      if (signal.aborted) return;
-      cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
-      onCacheChange();
-      onDeltaChange?.();
-      if (sessionStreamShouldStop(streamError)) throw streamError;
-      consecutiveFailures += 1;
-      backoff = sessionStreamBackoff(streamError, backoff);
-      await sleepWithAbort(Math.max(1000, backoff), signal).catch(() => undefined);
-    } finally {
-      deltaScheduler.cancel();
-      onConnectionChange?.(false);
-      signal.removeEventListener('abort', abortAttempt);
+              .then(() => {
+                syncInFlightFramesFromCache(queryClient, workspaceId, sessionId, threadId, inFlightFrames);
+                if (!attempt.signal.aborted) {
+                  onCacheChange();
+                  onDeltaChange?.();
+                  onHistorySynced?.();
+                  onConnectionChange?.(true);
+                }
+              })
+              .catch((error: unknown) => {
+                historyError = error;
+                attempt.abort(error);
+              });
+          },
+          onEvent: handleStreamEvent,
+        });
+        flushPendingDeltas();
+        await Promise.race([historyScan, new Promise<void>((resolve) => window.setTimeout(resolve, 0))]);
+        if (historyError) throw historyError;
+        throw new Error('Session event stream ended');
+      } catch (streamError) {
+        deltaScheduler.cancel();
+        pendingDeltas = [];
+        inFlightFrames.clear();
+        attempt.abort(streamError);
+        await historyScan;
+        cancelIdleReconciliation();
+        if (signal.aborted) return;
+        cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
+        onCacheChange();
+        onDeltaChange?.();
+        if (sessionStreamShouldStop(streamError)) throw streamError;
+        consecutiveFailures += 1;
+        backoff = sessionStreamBackoff(streamError, backoff);
+        await sleepWithAbort(Math.max(1000, backoff), signal).catch(() => undefined);
+      } finally {
+        deltaScheduler.cancel();
+        onConnectionChange?.(false);
+        signal.removeEventListener('abort', abortAttempt);
+      }
     }
+  } finally {
+    deltaScheduler.dispose();
   }
 }

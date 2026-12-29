@@ -25,7 +25,12 @@ export function useSessionContext(
         { signal },
       ),
     enabled,
-    refetchInterval: session && sessionStatusIsLive(session.status) ? 5000 : false,
+    refetchInterval: () => {
+      if (typeof document !== 'undefined' && document.hidden) return false;
+      return session && sessionStatusIsLive(session.status) ? 5000 : false;
+    },
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
     gcTime: 0,
     retry: false,
   });

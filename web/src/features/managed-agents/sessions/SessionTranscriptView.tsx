@@ -35,19 +35,103 @@ import {
   observeVirtualScrollRect,
   scrollVirtualizerToIndex,
   type SessionTranscriptController,
+  virtualScrollToFn,
 } from './sessionVirtualizer';
 
 export const VIRTUALIZE_TRANSCRIPT_THRESHOLD = 40;
+const MAX_INLINE_AGENT_TURN_ENTRIES = 8;
 const TRANSCRIPT_VIRTUAL_OVERSCAN = 6;
 const TRANSCRIPT_FALLBACK_WIDTH = 720;
 const TRANSCRIPT_FALLBACK_HEIGHT = 800;
 
-function estimateTranscriptBlockHeight(block: SessionTranscriptBlock | undefined) {
-  if (!block) return 88;
+type AgentBlock = Extract<SessionTranscriptBlock, { kind: 'agent' }>;
+type IterationMeta = ReturnType<typeof sessionTranscriptIterationMetaEntry>;
+
+type TranscriptVirtualItem =
+  | {
+      kind: 'block';
+      id: string;
+      block: SessionTranscriptBlock;
+      isFirst: boolean;
+      entries: SessionEventListEntry[];
+    }
+  | {
+      kind: 'agent_header';
+      id: string;
+      block: AgentBlock;
+      isFirst: boolean;
+      entries: SessionEventListEntry[];
+    }
+  | {
+      kind: 'agent_entry';
+      id: string;
+      block: AgentBlock;
+      iteration: SessionTranscriptIteration;
+      entry: SessionEventListEntry;
+      meta: IterationMeta;
+      thinkingOnly: boolean;
+      open: boolean;
+      isFirstInIteration: boolean;
+      isLastInIteration: boolean;
+      isLastInBlock: boolean;
+      entries: SessionEventListEntry[];
+    };
+
+function buildTranscriptVirtualItems(blocks: SessionTranscriptBlock[]): TranscriptVirtualItem[] {
+  const items: TranscriptVirtualItem[] = [];
+  blocks.forEach((block, blockIndex) => {
+    const isFirst = blockIndex === 0;
+    if (block.kind !== 'agent') {
+      items.push({ kind: 'block', id: block.id, block, isFirst, entries: [block.entry] });
+      return;
+    }
+    const entries = collectBlockEntries(block);
+    if (entries.length <= MAX_INLINE_AGENT_TURN_ENTRIES) {
+      items.push({ kind: 'block', id: block.id, block, isFirst, entries });
+      return;
+    }
+    items.push({
+      kind: 'agent_header',
+      id: `${block.id}:header`,
+      block,
+      isFirst,
+      entries: [],
+    });
+    block.iterations.forEach((iteration, iterationIndex) => {
+      const meta = sessionTranscriptIterationMetaEntry(iteration);
+      const thinkingOnly = sessionTranscriptIterationIsThinkingOnly(iteration);
+      const open = iteration.entries.some(sessionTranscriptEntryIsOpen);
+      const isLastIteration = iterationIndex === block.iterations.length - 1;
+      iteration.entries.forEach((entry, entryIndex) => {
+        items.push({
+          kind: 'agent_entry',
+          id: `${block.id}:${iteration.id}:${entry.id}`,
+          block,
+          iteration,
+          entry,
+          meta,
+          thinkingOnly,
+          open,
+          isFirstInIteration: entryIndex === 0,
+          isLastInIteration: entryIndex === iteration.entries.length - 1,
+          isLastInBlock: isLastIteration && entryIndex === iteration.entries.length - 1,
+          entries: [entry],
+        });
+      });
+    });
+  });
+  return items;
+}
+
+function estimateTranscriptVirtualItemHeight(item: TranscriptVirtualItem | undefined) {
+  if (!item) return 88;
+  if (item.kind === 'agent_header') return 28;
+  if (item.kind === 'agent_entry') return 56;
+  const { block } = item;
   if (block.kind === 'user') return 72;
   if (block.kind === 'standalone') return 56;
   const entryCount = block.iterations.reduce((total, iteration) => total + Math.max(1, iteration.entries.length), 0);
-  return Math.min(600, 56 + entryCount * 52);
+  return Math.min(480, 56 + entryCount * 52);
 }
 
 function collectBlockEntries(block: SessionTranscriptBlock): SessionEventListEntry[] {
@@ -57,7 +141,7 @@ function collectBlockEntries(block: SessionTranscriptBlock): SessionEventListEnt
   return [block.entry];
 }
 
-function registerEntryLookupIds(entry: SessionEventListEntry, blockIndex: number, map: Map<string, number>) {
+function registerEntryLookupIds(entry: SessionEventListEntry, itemIndex: number, map: Map<string, number>) {
   const keys = [entry.id, sessionEventEntryRowId(entry), sessionEventEntrySelectionId(entry)];
   if ('event' in entry && typeof entry.event.id === 'string' && entry.event.id) {
     keys.push(entry.event.id);
@@ -67,11 +151,11 @@ function registerEntryLookupIds(entry: SessionEventListEntry, blockIndex: number
     if (typeof entry.confirmationEvent?.id === 'string') keys.push(entry.confirmationEvent.id);
   }
   if (entry.kind === 'tool_batch') {
-    entry.calls.forEach((call) => registerEntryLookupIds(call, blockIndex, map));
+    entry.calls.forEach((call) => registerEntryLookupIds(call, itemIndex, map));
   }
   keys.forEach((key) => {
     if (key && !map.has(key)) {
-      map.set(key, blockIndex);
+      map.set(key, itemIndex);
     }
   });
 }
@@ -353,6 +437,97 @@ const MemoTranscriptBlock = memo(
     areBlockOutputFilesEqual(prev.outputFilesByEntryId, next.outputFilesByEntryId),
 );
 
+const MemoAgentEntrySlice = memo(
+  function AgentEntrySlice({
+    item,
+    selected,
+    fallbackHoveredEventId,
+    onHoverEvent,
+    onSelectEntry,
+    threadNameById,
+    onThreadClick,
+    generatingLabel,
+    workspaceId,
+    outputFiles,
+  }: {
+    item: Extract<TranscriptVirtualItem, { kind: 'agent_entry' }>;
+    selected: boolean;
+    fallbackHoveredEventId: string | null;
+    onHoverEvent?: (entryId: string | null) => void;
+    onSelectEntry: (entryId: string | null) => void;
+    threadNameById: Map<string, string>;
+    onThreadClick: (threadId: string, processedAtMs: number, eventType: string) => void;
+    generatingLabel: string;
+    workspaceId: string | null;
+    outputFiles: SessionOutputFile[] | undefined;
+  }) {
+    return (
+      <MessageScrollerItem messageId={item.id}>
+        <div
+          data-transcript-block="agent-slice"
+          data-transcript-iteration={item.iteration.bracketId}
+          data-thinking-only={item.thinkingOnly || undefined}
+          className={clsx(
+            'group/iteration relative flex min-w-0 flex-col border-x-[0.5px] border-session-border bg-session-surface px-[10px]',
+            item.isFirstInIteration && 'rounded-t-[10px] border-t-[0.5px] pt-1',
+            item.isLastInIteration && 'rounded-b-[10px] border-b-[0.5px] pb-1',
+            item.isLastInIteration && !item.isLastInBlock && 'mb-[5px]',
+          )}
+        >
+          {item.isFirstInIteration && (item.meta || item.open) ? (
+            <div
+              className={clsx(
+                'pointer-events-none absolute -top-2 right-2.5 z-10 flex items-center gap-2 rounded-full border-[0.5px] border-session-border bg-popover px-2 py-0.5 opacity-0 shadow-xs transition-opacity group-hover/iteration:pointer-events-auto group-hover/iteration:opacity-100 group-focus-within/iteration:pointer-events-auto group-focus-within/iteration:opacity-100',
+                item.open && 'pointer-events-auto opacity-100',
+              )}
+            >
+              {item.open && item.meta?.lifecycle !== 'running' ? <InProgressChip label={generatingLabel} /> : null}
+              {item.meta ? (
+                <MetaStrip
+                  usage={item.meta.usage}
+                  durationMs={item.meta.durationMs}
+                  lifecycle={item.meta.lifecycle}
+                  isError={item.meta.isError}
+                  relativeTime={item.meta.relativeTime}
+                  processedAtMs={item.meta.processedAtMs}
+                />
+              ) : null}
+            </div>
+          ) : null}
+          <TranscriptEntrySlot
+            entry={item.entry}
+            presentation="iteration"
+            selected={selected}
+            fallbackHoveredEventId={fallbackHoveredEventId}
+            onHoverEvent={onHoverEvent}
+            onSelectEntry={onSelectEntry}
+            threadNameById={threadNameById}
+            onThreadClick={onThreadClick}
+          />
+        </div>
+        {workspaceId && outputFiles?.length ? (
+          <SessionOutputFileList files={outputFiles} workspaceId={workspaceId} />
+        ) : null}
+      </MessageScrollerItem>
+    );
+  },
+  (prev, next) =>
+    prev.selected === next.selected &&
+    prev.fallbackHoveredEventId === next.fallbackHoveredEventId &&
+    prev.generatingLabel === next.generatingLabel &&
+    prev.workspaceId === next.workspaceId &&
+    prev.onHoverEvent === next.onHoverEvent &&
+    prev.onSelectEntry === next.onSelectEntry &&
+    prev.threadNameById === next.threadNameById &&
+    prev.onThreadClick === next.onThreadClick &&
+    prev.item.isFirstInIteration === next.item.isFirstInIteration &&
+    prev.item.isLastInIteration === next.item.isLastInIteration &&
+    prev.item.isLastInBlock === next.item.isLastInBlock &&
+    prev.item.open === next.item.open &&
+    areSessionEntriesEqual(prev.item.entry, next.item.entry) &&
+    areOutputFileListsEqual(prev.outputFiles, next.outputFiles),
+);
+
 function blockMatchesId(block: SessionTranscriptBlock, targetId: string | null) {
   if (!targetId) return false;
   return collectBlockEntries(block).some((entry) => sessionEventEntryMatchesSelectedId(entry, targetId));
@@ -422,43 +597,34 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
       !transcriptBlocks.some((block) => block.kind === 'agent' && sessionTranscriptBlockIsOpen(block)),
     [openModelRequest, transcriptBlocks],
   );
-  const blockIndexByEventId = useMemo(() => {
+  const virtualItemsList = useMemo(() => buildTranscriptVirtualItems(blocks), [blocks]);
+  const itemIndexByEventId = useMemo(() => {
     const map = new Map<string, number>();
-    blocks.forEach((block, index) => {
-      collectBlockEntries(block).forEach((entry) => registerEntryLookupIds(entry, index, map));
+    virtualItemsList.forEach((item, index) => {
+      item.entries.forEach((entry) => registerEntryLookupIds(entry, index, map));
     });
     return map;
-  }, [blocks]);
-  const blockRowIds = useMemo(
-    () => blocks.map((block) => collectBlockEntries(block).map((entry) => sessionEventEntryRowId(entry))),
-    [blocks],
+  }, [virtualItemsList]);
+  const itemRowIds = useMemo(
+    () => virtualItemsList.map((item) => item.entries.map((entry) => sessionEventEntryRowId(entry))),
+    [virtualItemsList],
   );
-  const totalItems = blocks.length + (showEmptyOpenTurn ? 1 : 0);
-  const virtualized = Boolean(scrollerRef) && blocks.length > VIRTUALIZE_TRANSCRIPT_THRESHOLD;
+  const totalItems = virtualItemsList.length + (showEmptyOpenTurn ? 1 : 0);
+  const virtualized = Boolean(scrollerRef) && virtualItemsList.length > VIRTUALIZE_TRANSCRIPT_THRESHOLD;
   const virtualizer = useVirtualizer({
     count: virtualized ? totalItems : 0,
     enabled: virtualized,
     useFlushSync: false,
     getScrollElement: () => scrollerRef?.current ?? null,
-    estimateSize: (index) => estimateTranscriptBlockHeight(blocks[index]),
+    estimateSize: (index) => estimateTranscriptVirtualItemHeight(virtualItemsList[index]),
     getItemKey: (index) =>
-      blocks[index]?.id ?? (openModelRequest ? `pending-${sessionEventKey(openModelRequest)}` : index),
+      virtualItemsList[index]?.id ?? (openModelRequest ? `pending-${sessionEventKey(openModelRequest)}` : index),
     overscan: TRANSCRIPT_VIRTUAL_OVERSCAN,
     initialRect: { width: TRANSCRIPT_FALLBACK_WIDTH, height: TRANSCRIPT_FALLBACK_HEIGHT },
     observeElementRect: (instance, callback) =>
       observeVirtualScrollRect(instance, callback, TRANSCRIPT_FALLBACK_WIDTH, TRANSCRIPT_FALLBACK_HEIGHT),
     measureElement: measureVirtualItemHeight,
-    scrollToFn: (offset, options, instance) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const targetTop = Math.max(0, offset + (options.adjustments ?? 0));
-      if (typeof element.scrollTo === 'function') {
-        element.scrollTo({ top: targetTop, behavior: options.behavior ?? 'auto' });
-      }
-      if (Math.abs(element.scrollTop - targetTop) > 1 && options.behavior !== 'smooth') {
-        element.scrollTop = targetTop;
-      }
-    },
+    scrollToFn: virtualScrollToFn,
   });
 
   useEffect(() => {
@@ -466,9 +632,13 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
     controllerRef.current = {
       scrollToEntryId: (entryId, align = 'center') => {
         if (!virtualized) return false;
-        const index = blockIndexByEventId.get(entryId);
+        const index = itemIndexByEventId.get(entryId);
         if (index === undefined) return false;
-        scrollVirtualizerToIndex(virtualizer, index, align);
+        const targetItem = virtualItemsList[index];
+        const exactRow = targetItem?.entries.find(
+          (entry) => sessionEventEntryRowId(entry) === entryId || sessionEventEntryMatchesSelectedId(entry, entryId),
+        );
+        scrollVirtualizerToIndex(virtualizer, index, align, exactRow ? sessionEventEntryRowId(exactRow) : entryId);
         return true;
       },
       getVisibleRowIds: () => {
@@ -480,7 +650,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
         const ids = new Set<string>();
         for (const item of virtualizer.getVirtualItems()) {
           if (item.end >= top && item.start <= bottom) {
-            blockRowIds[item.index]?.forEach((rowId) => ids.add(rowId));
+            itemRowIds[item.index]?.forEach((rowId) => ids.add(rowId));
           }
         }
         return ids;
@@ -489,14 +659,14 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
     return () => {
       controllerRef.current = null;
     };
-  }, [blockIndexByEventId, blockRowIds, controllerRef, scrollerRef, virtualized, virtualizer]);
+  }, [controllerRef, itemIndexByEventId, itemRowIds, scrollerRef, virtualItemsList, virtualized, virtualizer]);
 
   const workspaceId = sessionFiles?.workspaceId ?? null;
-  const renderBlock = (block: SessionTranscriptBlock, index: number) => (
+  const renderBlock = (block: SessionTranscriptBlock, isFirst: boolean) => (
     <MemoTranscriptBlock
       key={block.id}
       block={block}
-      isFirst={index === 0}
+      isFirst={isFirst}
       selectedEntryId={blockMatchesId(block, selectedEntryId) ? selectedEntryId : null}
       fallbackHoveredEventId={blockMatchesId(block, hoveredEventId) ? hoveredEventId : null}
       onHoverEvent={onHoverEvent}
@@ -509,6 +679,44 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
     />
   );
 
+  const renderVirtualItem = (item: TranscriptVirtualItem) => {
+    if (item.kind === 'block') {
+      return renderBlock(item.block, item.isFirst);
+    }
+    if (item.kind === 'agent_header') {
+      const selected = blockMatchesId(item.block, selectedEntryId);
+      return (
+        <MessageScrollerItem messageId={item.id} className={item.isFirst ? undefined : 'mt-[6px]'}>
+          <div className="-mx-[10px] w-[calc(100%+20px)] px-[10px] pt-[2px] pb-[3px]">
+            <TranscriptSpeakerHeader
+              label={item.block.speakerLabel}
+              speaker="agent"
+              processedAtMs={item.block.headerEntry.processedAtMs}
+              relativeTime={item.block.headerEntry.relativeTime}
+              selected={selected}
+              onSelect={() => onSelectEntry(sessionEventEntrySelectionId(item.block.headerEntry))}
+            />
+          </div>
+        </MessageScrollerItem>
+      );
+    }
+    return (
+      <MemoAgentEntrySlice
+        key={item.id}
+        item={item}
+        selected={sessionEventEntryMatchesSelectedId(item.entry, selectedEntryId)}
+        fallbackHoveredEventId={sessionEventEntryMatchesSelectedId(item.entry, hoveredEventId) ? hoveredEventId : null}
+        onHoverEvent={onHoverEvent}
+        onSelectEntry={onSelectEntry}
+        threadNameById={threadNameById}
+        onThreadClick={onThreadClick}
+        generatingLabel={generatingLabel}
+        workspaceId={workspaceId}
+        outputFiles={filesByMessage.get(item.entry.id)}
+      />
+    );
+  };
+
   if (virtualized) {
     const virtualItems = virtualizer.getVirtualItems();
     return (
@@ -517,7 +725,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
         style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
       >
         {virtualItems.map((virtualItem) => {
-          const block = blocks[virtualItem.index];
+          const item = virtualItemsList[virtualItem.index];
           return (
             <div
               key={virtualItem.key}
@@ -531,8 +739,8 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
                 transform: `translateY(${virtualItem.start}px)`,
               }}
             >
-              {block ? (
-                renderBlock(block, virtualItem.index)
+              {item ? (
+                renderVirtualItem(item)
               ) : openModelRequest ? (
                 <MessageScrollerItem
                   messageId={`pending-${sessionEventKey(openModelRequest)}`}
@@ -555,7 +763,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
 
   return (
     <>
-      {blocks.map((block, index) => renderBlock(block, index))}
+      {blocks.map((block, index) => renderBlock(block, index === 0))}
       {showEmptyOpenTurn && openModelRequest ? (
         <MessageScrollerItem
           messageId={`pending-${sessionEventKey(openModelRequest)}`}
@@ -706,6 +914,14 @@ function sessionTranscriptIterationIsThinkingOnly(iteration: SessionTranscriptIt
   );
 }
 
+function maxNumber(values: number[]): number | undefined {
+  let max = -Infinity;
+  for (const value of values) {
+    if (value > max) max = value;
+  }
+  return max === -Infinity ? undefined : max;
+}
+
 function sessionTranscriptIterationMetaEntry(iteration: SessionTranscriptIteration) {
   const entries = iteration.entries.filter((entry) => 'traceEntry' in entry);
   const latest = entries.at(-1);
@@ -717,7 +933,7 @@ function sessionTranscriptIterationMetaEntry(iteration: SessionTranscriptIterati
   const lifecycleEntry = [...entries].reverse().find((entry) => 'lifecycle' in entry);
   return {
     usage: usageEntry && 'usage' in usageEntry ? usageEntry.usage : undefined,
-    durationMs: durations.length ? Math.max(...durations) : undefined,
+    durationMs: maxNumber(durations),
     lifecycle: lifecycleEntry && 'lifecycle' in lifecycleEntry ? lifecycleEntry.lifecycle : undefined,
     isError: entries.some((entry) => entry.isError),
     relativeTime: latest.relativeTime,

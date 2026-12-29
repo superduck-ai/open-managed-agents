@@ -184,6 +184,11 @@ export function SessionSummaryChip({
   );
 }
 
+function timelineTickMatchesHoverId(tick: SessionTimelineTick, hoverId: string | null) {
+  if (!hoverId) return false;
+  return tick.id === hoverId || tick.rowId === hoverId || tick.selectionId === hoverId;
+}
+
 export const EventsMinimap = memo(function EventsMinimap({
   lanes,
   activeLane,
@@ -558,7 +563,7 @@ export const EventsMinimap = memo(function EventsMinimap({
     }
     const hoverTick = pickTickAtPoint(event.clientX, laneId, true, 1.5);
     setHoveredTickId(hoverTick?.id ?? null);
-    resolvedOnHoverEvent(hoverTick?.id ?? null);
+    resolvedOnHoverEvent(hoverTick ? (hoverTick.selectionId ?? hoverTick.id) : null);
     if (!dragState || dragState.pointerId !== event.pointerId) {
       return;
     }
@@ -658,7 +663,7 @@ export const EventsMinimap = memo(function EventsMinimap({
     setHoveredPointerClientX(event.clientX);
     const hoverTick = pickTickAtPoint(event.clientX, laneId, true, 1.5);
     setHoveredTickId(hoverTick?.id ?? null);
-    resolvedOnHoverEvent(hoverTick?.id ?? null);
+    resolvedOnHoverEvent(hoverTick ? (hoverTick.selectionId ?? hoverTick.id) : null);
   };
   const handleMouseLeave = () => {
     if (!dragRef.current) {
@@ -853,7 +858,7 @@ export const EventsMinimap = memo(function EventsMinimap({
                   key={tick.id}
                   tick={tick}
                   selected={tick.id === selectedEntryId}
-                  hovered={tick.id === pointedTickId}
+                  hovered={timelineTickMatchesHoverId(tick, pointedTickId)}
                   hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
                 />
               ))}
@@ -1137,6 +1142,7 @@ export function SessionTimelineTickMark({
     <span
       data-timeline-tick-id={tick.id}
       data-timeline-tick-type={tick.type}
+      data-hovered={hovered ? 'true' : undefined}
       className={clsx(
         'pointer-events-none absolute bottom-0.5 top-0.5 rounded-sm transition-[left,width,opacity] duration-150 ease-out motion-reduce:transition-none',
         sessionTimelineTickClass(tick.type),

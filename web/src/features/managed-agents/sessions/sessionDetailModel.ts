@@ -195,11 +195,14 @@ export function buildSessionTimeline(
   return lanes.map((lane) => ({
     ...lane,
     items: (entriesByLaneId.get(lane.id) ?? [])
-      .map((entry) => {
+      .map((entry): SessionTimelineItem | null => {
         const item = sessionTimelineItemFromEntry(entry);
-        if (!item?.threadMessage) return item;
+        if (!item) return null;
+        const selectionId = sessionEventEntrySelectionId(entry) ?? item.id;
+        if (!item.threadMessage) return { ...item, selectionId };
         return {
           ...item,
+          selectionId,
           threadMessage: {
             ...item.threadMessage,
             laneId: laneIdByThreadId.get(item.threadMessage.laneId) ?? item.threadMessage.laneId,
@@ -641,7 +644,13 @@ export function sessionElapsedMs(session: SessionApiResponse, events: Quickstart
   if (!Number.isFinite(start)) {
     return 0;
   }
-  const eventEnd = Math.max(...events.map(sessionEventTimestamp).filter(Boolean), 0);
+  let eventEnd = 0;
+  for (const event of events) {
+    const timestamp = sessionEventTimestamp(event);
+    if (timestamp > eventEnd) {
+      eventEnd = timestamp;
+    }
+  }
   const end =
     sessionStatusIsLive(session.status) && !session.archived_at ? nowMs : eventEnd || Date.parse(session.updated_at);
   return Number.isFinite(end) ? Math.max(0, end - start) : 0;

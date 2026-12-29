@@ -57,14 +57,50 @@ export function measureVirtualItemHeight<TScrollElement extends Element, TItemEl
   return Number.isFinite(index) ? instance.options.estimateSize(index) : 80;
 }
 
+export function virtualScrollToFn<TScrollElement extends HTMLElement, TItemElement extends Element>(
+  offset: number,
+  options: { adjustments?: number; behavior?: ScrollBehavior },
+  instance: Virtualizer<TScrollElement, TItemElement>,
+) {
+  const element = instance.scrollElement;
+  if (!element) return;
+  const targetTop = Math.max(0, offset + (options.adjustments ?? 0));
+  if (typeof element.scrollTo === 'function') {
+    element.scrollTo({ top: targetTop, behavior: options.behavior ?? 'auto' });
+  }
+  if (Math.abs(element.scrollTop - targetTop) > 1 && options.behavior !== 'smooth') {
+    element.scrollTop = targetTop;
+  }
+}
+
 export function scrollVirtualizerToIndex<TScrollElement extends HTMLElement, TItemElement extends Element>(
   virtualizer: Virtualizer<TScrollElement, TItemElement>,
   index: number,
   align: 'center' | 'start' | 'auto' = 'center',
+  exactRowId?: string,
 ) {
   const element = virtualizer.scrollElement;
   if (element && element.scrollHeight > 0) {
     virtualizer.scrollToIndex(index, { align });
+    if (exactRowId && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => {
+        const mounted = Array.from(element.querySelectorAll<HTMLElement>('[data-event-id]')).find(
+          (node) => node.getAttribute('data-event-id') === exactRowId,
+        );
+        if (!mounted) return;
+        const containerRect = element.getBoundingClientRect();
+        const nodeRect = mounted.getBoundingClientRect();
+        if (containerRect.height <= 0 || nodeRect.height <= 0) return;
+        const alreadyVisible = nodeRect.top >= containerRect.top && nodeRect.bottom <= containerRect.bottom;
+        if (alreadyVisible && align === 'auto') return;
+        const relativeTop = nodeRect.top - containerRect.top + element.scrollTop;
+        const nextTop =
+          align === 'start'
+            ? Math.max(0, relativeTop - 16)
+            : Math.max(0, relativeTop - (containerRect.height - nodeRect.height) / 2);
+        element.scrollTop = nextTop;
+      });
+    }
     return;
   }
   const item = virtualizer.measurementsCache[index];

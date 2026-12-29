@@ -90,13 +90,58 @@ import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './session
 import { latestSessionUsage, tokenReading, type SessionUsage } from './sessionUsage';
 import { SessionTrajectory } from '../../observability/SessionTrajectory';
 import { useSessionHoveredEventId, useSessionHoverSetter } from './sessionHoverStore';
-import { measureVirtualItemHeight, observeVirtualScrollRect, scrollVirtualizerToIndex } from './sessionVirtualizer';
+import {
+  measureVirtualItemHeight,
+  observeVirtualScrollRect,
+  scrollVirtualizerToIndex,
+  virtualScrollToFn,
+} from './sessionVirtualizer';
 
 const SESSION_INSPECTOR_DETAIL_DEFAULT_HEIGHT = 360;
 const SESSION_INSPECTOR_DETAIL_MIN_HEIGHT = 120;
 const VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD = 60;
+const MAX_INLINE_INSPECTOR_TURN_ROWS = 8;
 const INSPECTOR_VIRTUAL_OVERSCAN = 10;
 const INSPECTOR_EVENT_ROW_HEIGHT = 24;
+
+type InspectorVirtualEventItem =
+  | { type: 'turn'; id: string; rows: ReturnType<typeof buildInspectorEventRows> }
+  | {
+      type: 'turn_slice';
+      id: string;
+      turnId: string;
+      row: ReturnType<typeof buildInspectorEventRows>[number];
+      isFirst: boolean;
+      isLast: boolean;
+    }
+  | { type: 'event'; id: string; row: ReturnType<typeof buildInspectorEventRows>[number] };
+
+function buildInspectorVirtualItems(
+  items: ReturnType<typeof buildInspectorEventListItems>,
+): InspectorVirtualEventItem[] {
+  const flattened: InspectorVirtualEventItem[] = [];
+  for (const item of items) {
+    if (item.type !== 'turn') {
+      flattened.push({ type: 'event', id: item.row.id, row: item.row });
+      continue;
+    }
+    if (item.rows.length <= MAX_INLINE_INSPECTOR_TURN_ROWS) {
+      flattened.push({ type: 'turn', id: item.id, rows: item.rows });
+      continue;
+    }
+    item.rows.forEach((row, index) => {
+      flattened.push({
+        type: 'turn_slice',
+        id: `${item.id}:${row.id}`,
+        turnId: item.id,
+        row,
+        isFirst: index === 0,
+        isLast: index === item.rows.length - 1,
+      });
+    });
+  }
+  return flattened;
+}
 
 function SessionResourceDownload({
   file,
@@ -901,9 +946,10 @@ function InspectorEventsPanel({
     visibleRows.find((row) => selectedEntry && sessionEventEntryMatchesSelectedId(selectedEntry, row.id))?.id ??
     visibleRows[0]?.id;
   const rowIndexById = useMemo(() => new Map(visibleRows.map((row, index) => [row.id, index])), [visibleRows]);
+  const virtualInspectorItems = useMemo(() => buildInspectorVirtualItems(visibleItems), [visibleItems]);
   const itemIndexByRowId = useMemo(() => {
     const map = new Map<string, number>();
-    visibleItems.forEach((item, index) => {
+    virtualInspectorItems.forEach((item, index) => {
       if (item.type === 'turn') {
         item.rows.forEach((row) => map.set(row.id, index));
       } else {
@@ -911,7 +957,7 @@ function InspectorEventsPanel({
       }
     });
     return map;
-  }, [visibleItems]);
+  }, [virtualInspectorItems]);
   const formatters = useFormatters();
   const { msg } = useI18n();
   const eventRowsRef = useRef<HTMLDivElement | null>(null);
@@ -922,35 +968,25 @@ function InspectorEventsPanel({
   }, []);
   const virtualized = visibleRows.length > VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD && scrollViewport !== null;
   const virtualizer = useVirtualizer({
-    count: virtualized ? visibleItems.length : 0,
+    count: virtualized ? virtualInspectorItems.length : 0,
     enabled: virtualized,
     useFlushSync: false,
     getScrollElement: () => scrollViewport,
     estimateSize: (index) => {
-      const item = visibleItems[index];
+      const item = virtualInspectorItems[index];
       if (!item) return INSPECTOR_EVENT_ROW_HEIGHT;
-      return item.type === 'turn' ? item.rows.length * INSPECTOR_EVENT_ROW_HEIGHT + 20 : INSPECTOR_EVENT_ROW_HEIGHT;
+      if (item.type === 'turn') return item.rows.length * INSPECTOR_EVENT_ROW_HEIGHT + 20;
+      if (item.type === 'turn_slice') {
+        return INSPECTOR_EVENT_ROW_HEIGHT + (item.isFirst ? 10 : 0) + (item.isLast ? 10 : 0);
+      }
+      return INSPECTOR_EVENT_ROW_HEIGHT;
     },
-    getItemKey: (index) => {
-      const item = visibleItems[index];
-      if (!item) return index;
-      return item.type === 'turn' ? item.id : item.row.id;
-    },
+    getItemKey: (index) => virtualInspectorItems[index]?.id ?? index,
     overscan: INSPECTOR_VIRTUAL_OVERSCAN,
     initialRect: { width: 440, height: 480 },
     observeElementRect: (instance, callback) => observeVirtualScrollRect(instance, callback, 440, 480),
     measureElement: measureVirtualItemHeight,
-    scrollToFn: (offset, options, instance) => {
-      const element = instance.scrollElement;
-      if (!element) return;
-      const targetTop = Math.max(0, offset + (options.adjustments ?? 0));
-      if (typeof element.scrollTo === 'function') {
-        element.scrollTo({ top: targetTop, behavior: options.behavior ?? 'auto' });
-      }
-      if (Math.abs(element.scrollTop - targetTop) > 1 && options.behavior !== 'smooth') {
-        element.scrollTop = targetTop;
-      }
-    },
+    scrollToFn: virtualScrollToFn,
   });
   useEffect(() => {
     if (!selectedEntry) return;
@@ -958,7 +994,7 @@ function InspectorEventsPanel({
       const matchingRow = visibleRows.find((row) => sessionEventEntryMatchesSelectedId(selectedEntry, row.id));
       const itemIndex = matchingRow ? itemIndexByRowId.get(matchingRow.id) : undefined;
       if (itemIndex !== undefined) {
-        scrollVirtualizerToIndex(virtualizer, itemIndex, 'auto');
+        scrollVirtualizerToIndex(virtualizer, itemIndex, 'auto', matchingRow?.id);
       }
       return;
     }
@@ -1035,18 +1071,35 @@ function InspectorEventsPanel({
       </button>
     );
   };
-  const renderItem = (item: (typeof visibleItems)[number]) =>
-    item.type === 'turn' ? (
-      <div
-        key={item.id}
-        data-inspector-turn-group={item.id}
-        className="-mx-1 my-1.5 rounded-md border-[0.5px] border-foreground/20 p-[3.5px]"
-      >
-        {item.rows.map(renderRow)}
-      </div>
-    ) : (
-      renderRow(item.row)
-    );
+  const renderVirtualItem = (item: InspectorVirtualEventItem) => {
+    if (item.type === 'turn') {
+      return (
+        <div
+          key={item.id}
+          data-inspector-turn-group={item.id}
+          className="-mx-1 my-1.5 rounded-md border-[0.5px] border-foreground/20 p-[3.5px]"
+        >
+          {item.rows.map(renderRow)}
+        </div>
+      );
+    }
+    if (item.type === 'turn_slice') {
+      return (
+        <div
+          key={item.id}
+          data-inspector-turn-group={item.turnId}
+          className={cn(
+            '-mx-1 border-x-[0.5px] border-foreground/20 px-[3.5px]',
+            item.isFirst && 'mt-1.5 rounded-t-md border-t-[0.5px] pt-[3.5px]',
+            item.isLast && 'mb-1.5 rounded-b-md border-b-[0.5px] pb-[3.5px]',
+          )}
+        >
+          {renderRow(item.row)}
+        </div>
+      );
+    }
+    return renderRow(item.row);
+  };
   const eventList = (
     <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
       <div className="flex flex-none items-center gap-1.5 px-3 py-2">
@@ -1086,7 +1139,7 @@ function InspectorEventsPanel({
                   style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
                 >
                   {virtualizer.getVirtualItems().map((virtualItem) => {
-                    const item = visibleItems[virtualItem.index];
+                    const item = virtualInspectorItems[virtualItem.index];
                     if (!item) return null;
                     return (
                       <div
@@ -1101,13 +1154,13 @@ function InspectorEventsPanel({
                           transform: `translateY(${virtualItem.start}px)`,
                         }}
                       >
-                        {renderItem(item)}
+                        {renderVirtualItem(item)}
                       </div>
                     );
                   })}
                 </div>
               ) : (
-                visibleItems.map(renderItem)
+                virtualInspectorItems.map(renderVirtualItem)
               )}
               {!visibleRows.length ? (
                 <p className="px-3 py-9 text-center font-sans text-xs text-muted-foreground">

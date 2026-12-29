@@ -781,6 +781,7 @@ export type EventsTabProps = {
   onCopyAll: () => void;
   onCloseInspector: () => void;
   onHoverEvent?: (entryId: string | null) => void;
+  onJumpToLatest?: () => void;
   onOpenInspector: () => void;
   onQueryChange: (value: string) => void;
   onSelectEntry: (entryId: string | null) => void;
@@ -837,6 +838,7 @@ export type SessionTimelineLane = SessionDetailLane & {
 export type SessionTimelineItem = {
   id: string;
   rowId: string;
+  selectionId?: string;
   type: DisplayEventType;
   label: string;
   preview: string;

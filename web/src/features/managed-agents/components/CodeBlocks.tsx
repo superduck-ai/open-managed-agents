@@ -89,8 +89,23 @@ export function normalizeHighlightLanguage(language: string | undefined, value: 
 }
 
 const MAX_HIGHLIGHT_CACHE_ENTRIES = 500;
-const MAX_CACHED_CODE_LENGTH = 100_000;
+const MAX_CACHED_CODE_LENGTH = 50_000;
+const MAX_CACHED_RENDERED_HTML_CHARS = 100_000;
+export const MAX_HIGHLIGHT_CACHE_TOTAL_CHARS = 2_000_000;
 const highlightHtmlCache = new Map<string, string>();
+let highlightHtmlCacheChars = 0;
+
+export function clearHighlightCache() {
+  highlightHtmlCache.clear();
+  highlightHtmlCacheChars = 0;
+}
+
+export function highlightCacheMetrics() {
+  return {
+    entries: highlightHtmlCache.size,
+    totalChars: highlightHtmlCacheChars,
+  };
+}
 
 function readHighlightCache(key: string): string | undefined {
   const cached = highlightHtmlCache.get(key);
@@ -103,13 +118,29 @@ function readHighlightCache(key: string): string | undefined {
 }
 
 function writeHighlightCache(key: string, value: string) {
-  if (highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES) {
-    const oldestKey = highlightHtmlCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      highlightHtmlCache.delete(oldestKey);
-    }
+  if (value.length > MAX_CACHED_RENDERED_HTML_CHARS) {
+    return;
+  }
+  const entryChars = key.length + value.length;
+  if (entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS) {
+    return;
+  }
+  const existing = highlightHtmlCache.get(key);
+  if (existing !== undefined) {
+    highlightHtmlCacheChars -= key.length + existing.length;
+    highlightHtmlCache.delete(key);
+  }
+  while (
+    highlightHtmlCache.size >= MAX_HIGHLIGHT_CACHE_ENTRIES ||
+    (highlightHtmlCache.size > 0 && highlightHtmlCacheChars + entryChars > MAX_HIGHLIGHT_CACHE_TOTAL_CHARS)
+  ) {
+    const oldest = highlightHtmlCache.entries().next().value;
+    if (!oldest) break;
+    highlightHtmlCache.delete(oldest[0]);
+    highlightHtmlCacheChars -= oldest[0].length + oldest[1].length;
   }
   highlightHtmlCache.set(key, value);
+  highlightHtmlCacheChars += entryChars;
 }
 
 export const HighlightedCode = memo(function HighlightedCode({

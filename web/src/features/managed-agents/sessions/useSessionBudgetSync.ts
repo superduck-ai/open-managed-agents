@@ -2,7 +2,15 @@ import { useEffect, type Dispatch, type SetStateAction } from 'react';
 import { retrieveSessionDetailSession } from '../api';
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
+import { toRecord } from '../utils';
 import { sessionEventProcessedTimestamp } from './sessionTraceModel';
+
+function isBudgetReachedIdleEvent(event: QuickstartSessionEvent | undefined) {
+  if (!event || String(event.type) !== 'session.status_idle') {
+    return false;
+  }
+  return toRecord(event.stop_reason)?.type === 'budget_reached';
+}
 
 export function useSessionBudgetSync(
   session: SessionApiResponse | null,
@@ -10,6 +18,8 @@ export function useSessionBudgetSync(
   workspaceId: string,
   mutationError: string | null,
   setSession: Dispatch<SetStateAction<SessionApiResponse | null>>,
+  serverSnapshotUpdatedAtMs?: number | null,
+  onServerSnapshot?: (updatedAtMs: number) => void,
 ) {
   const sessionId = session?.id;
   const budgetKey = JSON.stringify(session?.budget);
@@ -23,9 +33,21 @@ export function useSessionBudgetSync(
     );
   const eventKey = latest ? JSON.stringify(latest) : '';
   const latestProcessedAtMs = latest ? sessionEventProcessedTimestamp(latest) : 0;
-  const sessionUpdatedAtMs = session?.updated_at ? Date.parse(session.updated_at) : NaN;
+  const budget = session ? sessionBudgetState(session) : null;
+  const budgetReached = Boolean(budget?.reached);
+  const needsBudgetReachedRefresh = isBudgetReachedIdleEvent(latest) && !budgetReached;
+  const snapshotAtMs =
+    serverSnapshotUpdatedAtMs !== undefined
+      ? serverSnapshotUpdatedAtMs
+      : session?.updated_at
+        ? Date.parse(session.updated_at)
+        : NaN;
   const alreadyCoveredBySnapshot =
-    latestProcessedAtMs > 0 && Number.isFinite(sessionUpdatedAtMs) && latestProcessedAtMs <= sessionUpdatedAtMs;
+    !needsBudgetReachedRefresh &&
+    latestProcessedAtMs > 0 &&
+    typeof snapshotAtMs === 'number' &&
+    Number.isFinite(snapshotAtMs) &&
+    latestProcessedAtMs <= snapshotAtMs;
   const rejected = isBudgetReachedError(mutationError);
   useEffect(() => {
     if (!sessionId || !budgetKey || budgetKey === 'null' || (!rejected && (!eventKey || alreadyCoveredBySnapshot))) {
@@ -35,6 +57,10 @@ export function useSessionBudgetSync(
     void retrieveSessionDetailSession(sessionId, workspaceId)
       .then((updated) => {
         if (!active) return;
+        const updatedMs = updated.updated_at ? Date.parse(updated.updated_at) : NaN;
+        if (Number.isFinite(updatedMs)) {
+          onServerSnapshot?.(updatedMs);
+        }
         setSession((current) =>
           current?.id === sessionId ? { ...current, usage: updated.usage, budget: updated.budget } : current,
         );
@@ -43,7 +69,6 @@ export function useSessionBudgetSync(
     return () => {
       active = false;
     };
-  }, [alreadyCoveredBySnapshot, sessionId, workspaceId, budgetKey, eventKey, rejected, setSession]);
-  const budget = session ? sessionBudgetState(session) : null;
-  return { budget, budgetReached: Boolean(budget?.reached) };
+  }, [alreadyCoveredBySnapshot, sessionId, workspaceId, budgetKey, eventKey, onServerSnapshot, rejected, setSession]);
+  return { budget, budgetReached };
 }

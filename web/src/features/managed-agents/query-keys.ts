@@ -14,6 +14,15 @@ export function managedEntitiesScopePrefix(orgUuid: string, workspaceId: string,
   return ['managed-agents', 'entities', orgUuid, workspaceId, section] as const;
 }
 
+export function managedEntitiesFilterScopePrefix(
+  orgUuid: string,
+  workspaceId: string,
+  section: ManagedEntitySection,
+  filters?: ManagedEntityListFilters,
+) {
+  return [...managedEntitiesScopePrefix(orgUuid, workspaceId, section), JSON.stringify(filters ?? null)] as const;
+}
+
 export function managedEntitiesQueryKey(
   orgUuid: string,
   workspaceId: string,
@@ -21,7 +30,7 @@ export function managedEntitiesQueryKey(
   cursor: PageCursor,
   filters?: ManagedEntityListFilters,
 ) {
-  return [...managedEntitiesScopePrefix(orgUuid, workspaceId, section), cursor, filters ?? null] as const;
+  return [...managedEntitiesFilterScopePrefix(orgUuid, workspaceId, section, filters), cursor] as const;
 }
 
 export function managedAgentsLookupQueryKey(orgUuid: string, workspaceId: string) {
@@ -206,20 +215,6 @@ export async function syncArchivedAgentDetailDeploymentCache(
 ) {
   const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
   await queryClient.cancelQueries({ queryKey });
-  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
-}
-
-export async function syncDeletedAgentDetailDeploymentCache(
-  queryClient: QueryClient,
-  workspaceId: string,
-  deploymentId: string,
-  agentId?: string,
-) {
-  const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
-  await queryClient.cancelQueries({ queryKey });
-  queryClient.setQueriesData<PageResponse<ManagedEntityApiResponse>>({ queryKey }, (current) =>
-    current ? { ...current, data: (current.data ?? []).filter((item) => item.id !== deploymentId) } : current,
-  );
   void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
 }
 

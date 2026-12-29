@@ -58,7 +58,12 @@ import {
 import { ManagedDetailBreadcrumb } from '../components/breadcrumbs';
 import { ResourceNotFound, useResourceMissingCopy } from '../components/resource-not-found';
 import { CopyButton } from '../components/CodeBlocks';
-import { ConfirmAgentsArchiveDialog, StatusPill, useScopedLastSuccessfulPage } from '../components/common';
+import {
+  ConfirmAgentsArchiveDialog,
+  ManagedRetryErrorAlert,
+  StatusPill,
+  useScopedLastSuccessfulPage,
+} from '../components/common';
 import { managedColumnLabel } from '../labels';
 import { DeploymentRunsPanel } from '../resources/detail';
 import { ManagedEntityDialog } from '../resources/dialogs';
@@ -946,10 +951,14 @@ export function AgentSessionsTab({
     JSON.stringify(sessionsScopeKey),
     sessionsQuery.data,
     sessionsQuery.isPlaceholderData,
-    pageState.history.length + 1,
+    { pageNumber: pageState.history.length + 1, cursor: pageState.cursor, history: pageState.history },
   );
   const effectiveSessionsData = sessionsQuery.data ?? lastSessionsPage?.data;
   const usingFallbackSessionsPage = !sessionsQuery.data && Boolean(lastSessionsPage);
+  const showingPreviousSessionsPage =
+    (!sessionsQuery.data || sessionsQuery.isPlaceholderData) && Boolean(lastSessionsPage);
+  const displayedSessionsHistory =
+    showingPreviousSessionsPage && lastSessionsPage ? lastSessionsPage.history : pageState.history;
   const sessions = effectiveSessionsData?.data ?? emptyAgentDetailSessions;
   const nextPage = effectiveSessionsData?.next_page ?? null;
   const loading = sessionsQuery.isPending && !lastSessionsPage;
@@ -967,13 +976,13 @@ export function AgentSessionsTab({
     }));
   };
   const goPrevious = () => {
-    if (pagingBusy || !pageState.history.length) {
+    if (pagingBusy || !displayedSessionsHistory.length) {
       return;
     }
-    setPageState((current) => ({
-      cursor: current.history[current.history.length - 1],
-      history: current.history.slice(0, -1),
-    }));
+    setPageState({
+      cursor: displayedSessionsHistory[displayedSessionsHistory.length - 1],
+      history: displayedSessionsHistory.slice(0, -1),
+    });
   };
 
   return (
@@ -1036,16 +1045,12 @@ export function AgentSessionsTab({
         />
       </div>
 
-      {loadError ? (
-        <AgentDetailErrorAlert className="mb-4 max-w-xl">
-          <span className="flex flex-wrap items-center gap-2">
-            {loadError}
-            <Button type="button" size="sm" variant="outline" onClick={() => void sessionsQuery.refetch()}>
-              {msg('common.retry', 'Retry')}
-            </Button>
-          </span>
-        </AgentDetailErrorAlert>
-      ) : null}
+      <ManagedRetryErrorAlert
+        error={loadError}
+        retryLabel={msg('common.retry', 'Retry')}
+        onRetry={() => void sessionsQuery.refetch()}
+        className="mb-4 max-w-xl"
+      />
 
       <Card className="gap-0 overflow-x-auto py-0">
         <table className="w-full min-w-[900px] table-fixed text-left text-sm">
@@ -1123,7 +1128,7 @@ export function AgentSessionsTab({
       <div className="mt-7 flex items-center gap-2">
         <Button
           type="button"
-          disabled={!pageState.history.length || pagingBusy}
+          disabled={!displayedSessionsHistory.length || pagingBusy}
           variant="outline"
           size="icon-lg"
           aria-label={msg('pagination.previousPage', 'Previous page')}
@@ -1211,10 +1216,14 @@ export function AgentDeploymentsTab({
     JSON.stringify(deploymentsScopeKey),
     deploymentsQuery.data,
     deploymentsQuery.isPlaceholderData,
-    pageState.history.length + 1,
+    { pageNumber: pageState.history.length + 1, cursor: pageState.cursor, history: pageState.history },
   );
   const effectiveDeploymentsData = deploymentsQuery.data ?? lastDeploymentsPage?.data;
   const usingFallbackDeploymentsPage = !deploymentsQuery.data && Boolean(lastDeploymentsPage);
+  const showingPreviousDeploymentsPage =
+    (!deploymentsQuery.data || deploymentsQuery.isPlaceholderData) && Boolean(lastDeploymentsPage);
+  const displayedDeploymentsHistory =
+    showingPreviousDeploymentsPage && lastDeploymentsPage ? lastDeploymentsPage.history : pageState.history;
   const deployments = effectiveDeploymentsData?.data ?? emptyAgentDetailDeployments;
   const nextPage = effectiveDeploymentsData?.next_page ?? null;
   const loading = deploymentsQuery.isPending && !lastDeploymentsPage;
@@ -1233,13 +1242,13 @@ export function AgentDeploymentsTab({
     }));
   };
   const goPrevious = () => {
-    if (pagingBusy || !pageState.history.length) {
+    if (pagingBusy || !displayedDeploymentsHistory.length) {
       return;
     }
-    setPageState((current) => ({
-      cursor: current.history[current.history.length - 1],
-      history: current.history.slice(0, -1),
-    }));
+    setPageState({
+      cursor: displayedDeploymentsHistory[displayedDeploymentsHistory.length - 1],
+      history: displayedDeploymentsHistory.slice(0, -1),
+    });
   };
 
   const selectDeployment = (deploymentId: string | null) => {
@@ -1278,16 +1287,12 @@ export function AgentDeploymentsTab({
         </div>
       ) : null}
 
-      {loadError ? (
-        <AgentDetailErrorAlert className="mb-4 max-w-xl">
-          <span className="flex flex-wrap items-center gap-2">
-            {loadError}
-            <Button type="button" size="sm" variant="outline" onClick={() => void deploymentsQuery.refetch()}>
-              {msg('common.retry', 'Retry')}
-            </Button>
-          </span>
-        </AgentDetailErrorAlert>
-      ) : null}
+      <ManagedRetryErrorAlert
+        error={loadError}
+        retryLabel={msg('common.retry', 'Retry')}
+        onRetry={() => void deploymentsQuery.refetch()}
+        className="mb-4 max-w-xl"
+      />
 
       <Card className="gap-0 py-0">
         {loading ? (
@@ -1370,7 +1375,7 @@ export function AgentDeploymentsTab({
         <div className="mt-7 flex items-center gap-2">
           <Button
             type="button"
-            disabled={!pageState.history.length || pagingBusy}
+            disabled={!displayedDeploymentsHistory.length || pagingBusy}
             variant="outline"
             size="icon-lg"
             aria-label={msg('pagination.previousPage', 'Previous page')}

@@ -143,15 +143,21 @@ export function ManagedRetryErrorAlert({
   );
 }
 
-export function useScopedLastSuccessfulPage<TData>(
+export function useScopedLastSuccessfulPage<TData, TCursor = string | null>(
   scopeKey: string,
   data: TData | undefined,
   isPlaceholderData: boolean,
-  pageNumber: number,
+  page: { pageNumber: number; cursor: TCursor; history: TCursor[] },
 ) {
-  const lastRef = useRef<{ scopeKey: string; data: TData; pageNumber: number } | null>(null);
+  const lastRef = useRef<{
+    scopeKey: string;
+    data: TData;
+    pageNumber: number;
+    cursor: TCursor;
+    history: TCursor[];
+  } | null>(null);
   if (data !== undefined && !isPlaceholderData) {
-    lastRef.current = { scopeKey, data, pageNumber };
+    lastRef.current = { scopeKey, data, ...page };
   } else if (lastRef.current && lastRef.current.scopeKey !== scopeKey) {
     lastRef.current = null;
   }

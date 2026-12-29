@@ -1,6 +1,6 @@
 import { ChevronDown, Database, FileText, Plus, Trash2 } from 'lucide-react';
 import { type InfiniteData, useInfiniteQuery, useQueries, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { cn } from '@/shared/lib/utils';
 import { Button, ButtonLink } from '@/shared/ui/button';
@@ -81,9 +81,18 @@ export function SessionFileResourcesField({
   const { msg } = useI18n();
   const queryClient = useQueryClient();
   const refreshingFirstPageRef = useRef(false);
+  const refreshAbortRef = useRef<AbortController | null>(null);
   const [refreshingFirstPage, setRefreshingFirstPage] = useState(false);
   const includeFiles = Boolean(onChange);
   const filesQueryKey = useMemo(() => sessionFileOptionsQueryKey(workspaceId), [workspaceId]);
+
+  useEffect(() => {
+    return () => {
+      refreshAbortRef.current?.abort();
+      refreshAbortRef.current = null;
+      refreshingFirstPageRef.current = false;
+    };
+  }, [workspaceId]);
   const filesQuery = useInfiniteQuery({
     queryKey: filesQueryKey,
     queryFn: ({ pageParam, signal }) =>
@@ -102,19 +111,33 @@ export function SessionFileResourcesField({
       void filesQuery.refetch();
       return;
     }
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
     refreshingFirstPageRef.current = true;
     setRefreshingFirstPage(true);
     try {
       await queryClient.cancelQueries({ queryKey: filesQueryKey });
-      const freshFirstPage = await listSessionFileOptions(workspaceId, { afterId: undefined });
+      if (controller.signal.aborted) {
+        return;
+      }
+      const freshFirstPage = await listSessionFileOptions(workspaceId, {
+        afterId: undefined,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
       queryClient.setQueryData<InfiniteData<SessionFileOptionsPage, string | null>>(filesQueryKey, (current) =>
         mergeRefreshedFirstFilePage(current, freshFirstPage),
       );
     } catch {
       return;
     } finally {
-      refreshingFirstPageRef.current = false;
-      setRefreshingFirstPage(false);
+      if (refreshAbortRef.current === controller) {
+        refreshAbortRef.current = null;
+        refreshingFirstPageRef.current = false;
+        setRefreshingFirstPage(false);
+      }
     }
   };
   const loadedFiles = useMemo(() => {

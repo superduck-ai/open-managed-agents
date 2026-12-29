@@ -133,7 +133,6 @@ import {
   invalidateManagedEntitiesCache,
   pruneManagedEntityFromCache,
   syncArchivedAgentDetailDeploymentCache,
-  syncDeletedAgentDetailDeploymentCache,
 } from '../query-keys';
 
 export function ManagedEntityDetailPage({
@@ -229,9 +228,6 @@ export function ManagedEntityDetailPage({
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
-      if (config.section === 'deployments') {
-        await syncDeletedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, entity.id);
-      }
       setConfirmAction(null);
       setBusyAction(null);
       navigateToInternalHref(listHref);

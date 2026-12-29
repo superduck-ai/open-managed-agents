@@ -202,11 +202,10 @@ export function ManagedEntityDetailPage({
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
-        await syncArchivedAgentDetailDeploymentCache(
-          queryClient,
-          activeWorkspaceId,
-          entityAgentId(updated) || entityAgentId(entity) || undefined,
-        );
+        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
+          entityAgentId(entity),
+          entityAgentId(updated),
+        ]);
       }
       setEditing(false);
       setConfirmAction(null);
@@ -253,13 +252,10 @@ export function ManagedEntityDetailPage({
     setEntity(updated);
     void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
     if (config.section === 'deployments') {
-      const beforeAgentId = entityAgentId(entity);
-      const afterAgentId = entityAgentId(updated);
-      const targetAgentId =
-        beforeAgentId && afterAgentId && beforeAgentId !== afterAgentId
-          ? undefined
-          : afterAgentId || beforeAgentId || undefined;
-      await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, targetAgentId);
+      await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
+        entityAgentId(entity),
+        entityAgentId(updated),
+      ]);
     }
     if (config.section !== 'deployments') {
       setEditing(false);

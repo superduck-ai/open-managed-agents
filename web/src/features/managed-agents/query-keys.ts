@@ -229,11 +229,16 @@ export async function syncDeletedAgentDetailSessionCache(
 export async function syncArchivedAgentDetailDeploymentCache(
   queryClient: QueryClient,
   workspaceId: string,
-  agentId?: string,
+  agentIds?: ReadonlyArray<string | null | undefined>,
 ) {
-  const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
-  await queryClient.cancelQueries({ queryKey });
-  void invalidateScopedSiblingQueries(queryClient, queryKey);
+  const uniqueIds = [...new Set((agentIds ?? []).filter((id): id is string => Boolean(id)))];
+  const prefixes = uniqueIds.length
+    ? uniqueIds.map((agentId) => agentDetailDeploymentsPrefix(workspaceId, agentId))
+    : [agentDetailDeploymentsPrefix(workspaceId)];
+  await Promise.all(prefixes.map((queryKey) => queryClient.cancelQueries({ queryKey })));
+  prefixes.forEach((queryKey) => {
+    void invalidateScopedSiblingQueries(queryClient, queryKey);
+  });
 }
 
 export function invalidateSessionFileOptionsCache(queryClient: QueryClient, workspaceId: string) {

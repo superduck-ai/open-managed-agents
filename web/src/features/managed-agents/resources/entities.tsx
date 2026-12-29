@@ -303,22 +303,13 @@ function selectManagedEntityListState({
   };
 }
 
-function deploymentSyncAgentId(before?: ManagedEntityApiResponse, after?: ManagedEntityApiResponse) {
-  const beforeId = before ? entityAgentId(before) : '';
-  const afterId = after ? entityAgentId(after) : '';
-  if (beforeId && afterId && beforeId !== afterId) {
-    return undefined;
-  }
-  return afterId || beforeId || undefined;
-}
-
 async function syncRelatedAgentDetailCaches(
   queryClient: ReturnType<typeof useQueryClient>,
   section: ManagedEntitySection,
   action: 'archive' | 'delete',
   workspaceId: string,
   entityId: string,
-  agentId?: string,
+  agentIds?: ReadonlyArray<string | null | undefined>,
 ) {
   if (section === 'sessions') {
     if (action === 'delete') {
@@ -327,7 +318,7 @@ async function syncRelatedAgentDetailCaches(
       await syncArchivedAgentDetailSessionCache(queryClient, workspaceId);
     }
   } else if (section === 'deployments') {
-    await syncArchivedAgentDetailDeploymentCache(queryClient, workspaceId, agentId);
+    await syncArchivedAgentDetailDeploymentCache(queryClient, workspaceId, agentIds);
   }
 }
 
@@ -1052,11 +1043,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         () => setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item))),
       );
       if (config.section === 'deployments') {
-        await syncArchivedAgentDetailDeploymentCache(
-          queryClient,
-          activeWorkspaceId,
-          deploymentSyncAgentId(entity, updated),
-        );
+        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
+          entityAgentId(entity),
+          entityAgentId(updated),
+        ]);
       }
       toast.success(managedToastMessage(config.section, 'updated', msg));
       return false;
@@ -1071,7 +1061,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       () => setEntities((current) => [created, ...current.filter((item) => item.id !== created.id)]),
     );
     if (config.section === 'deployments') {
-      await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, deploymentSyncAgentId(created));
+      await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [entityAgentId(created)]);
     }
     toast.success(managedToastMessage(config.section, 'created', msg));
     if (config.section === 'credential-vaults') {
@@ -1111,16 +1101,16 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       void invalidateScopedSiblingQueries(queryClient, scopePrefix, stillShowing ? targetQueryKey : undefined);
       return true;
     };
+    let archivedEntity: ManagedEntityApiResponse | null = null;
     try {
       try {
-        let updated: ManagedEntityApiResponse | null = null;
         if (action === 'archive') {
-          updated = await archiveManagedEntity(config.section, entity.id, activeWorkspaceId);
+          archivedEntity = await archiveManagedEntity(config.section, entity.id, activeWorkspaceId);
         } else {
           await deleteManagedEntity(config.section, entity.id, activeWorkspaceId);
         }
         if (config.section === 'sessions') {
-          await sessionIdSearch.syncSession(entity.id, updated as SessionApiResponse | null);
+          await sessionIdSearch.syncSession(entity.id, archivedEntity as SessionApiResponse | null);
         }
       } catch (error) {
         setMutationError(managedEntityErrorMessage(config.section, error, action, msg));
@@ -1129,14 +1119,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       await queryClient.cancelQueries({ queryKey: scopePrefix });
-      await syncRelatedAgentDetailCaches(
-        queryClient,
-        config.section,
-        action,
-        activeWorkspaceId,
-        entity.id,
-        deploymentSyncAgentId(entity),
-      );
+      await syncRelatedAgentDetailCaches(queryClient, config.section, action, activeWorkspaceId, entity.id, [
+        entityAgentId(entity),
+        archivedEntity ? entityAgentId(archivedEntity) : '',
+      ]);
       if (action === 'delete') {
         pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
       }
@@ -1193,12 +1179,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           refillInFlightRef.current = false;
         }
       } else if (action === 'archive' && config.section === 'deployments') {
-        const archivedAt = new Date().toISOString();
-        setEntities((current) =>
-          current.map((item) =>
-            item.id === entity.id ? { ...item, archived_at: archivedAt, updated_at: archivedAt } : item,
-          ),
-        );
+        const archivedAt = archivedEntity?.archived_at ?? new Date().toISOString();
+        const patched = archivedEntity
+          ? { ...archivedEntity, archived_at: archivedAt }
+          : { ...entity, archived_at: archivedAt, updated_at: archivedAt };
+        setEntities((current) => current.map((item) => (item.id === entity.id ? patched : item)));
         void invalidateScopedSiblingQueries(queryClient, scopePrefix, targetQueryKey, activeListQueryKeyRef.current);
       } else {
         setEntities((current) => current.filter((item) => item.id !== entity.id));
@@ -1230,11 +1215,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           () => activeListQueryKeyRef.current,
           () => setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item))),
         );
-        await syncArchivedAgentDetailDeploymentCache(
-          queryClient,
-          activeWorkspaceId,
-          deploymentSyncAgentId(entity, updated),
-        );
+        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
+          entityAgentId(entity),
+          entityAgentId(updated),
+        ]);
         toast.success(
           action === 'pause'
             ? msg('managedAgents.deployments.toastPaused', 'Deployment paused')

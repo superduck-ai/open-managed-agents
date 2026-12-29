@@ -2888,3 +2888,304 @@ test('pausing a deployment while navigating to agent Deployments tab refreshes l
     expect(tabGets).toBe(2);
   }
 });
+
+test('archiving deployment moved from agent A to B patches returned deployment and refreshes B open tab and cached pages in both orders', async () => {
+  for (const order of ['archive-first', 'tab-get-first'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const agentA = makeAgent('agent_a', 'Agent Alpha');
+    const agentB = makeAgent('agent_b', 'Agent Beta');
+    const depUnderA = makeDeployment('depl_moved', `Moved Dep ${order}`, 'agent_a');
+    const archivedUnderB = {
+      ...makeDeployment('depl_moved', `Moved Dep ${order}`, 'agent_b'),
+      archived_at: '2026-08-04T00:00:00Z',
+      status: 'archived',
+    };
+    let archived = false;
+    let bTabGets = 0;
+    let inactiveBPageFetches = 0;
+    let resolveArchive: ((response: Response) => void) | null = null;
+    let resolveFirstBTabGet: ((response: Response) => void) | null = null;
+
+    await client.fetchQuery({
+      queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_b', 'cursor_b2'],
+      queryFn: async () => {
+        inactiveBPageFetches += 1;
+        return { data: [], next_page: null };
+      },
+      staleTime: 15_000,
+    });
+    inactiveBPageFetches = 0;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === '/v1/deployments/depl_moved/archive' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveArchive = (response) => {
+            archived = true;
+            resolve(response);
+          };
+        });
+      }
+      if (url.pathname === '/v1/agents') {
+        return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+      }
+      if (url.pathname === '/v1/agents/agent_b/versions') {
+        return Promise.resolve(Response.json({ data: [agentB], next_page: null }));
+      }
+      if (url.pathname === '/v1/agents/agent_b') {
+        return Promise.resolve(Response.json(agentB));
+      }
+      if (url.pathname === '/v1/deployments' && url.searchParams.get('agent_id') === 'agent_b') {
+        bTabGets += 1;
+        if (bTabGets === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstBTabGet = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: [archived ? archivedUnderB : depUnderA], next_page: null }));
+      }
+      if (url.pathname === '/v1/deployments') {
+        return Promise.resolve(Response.json({ data: [archived ? archivedUnderB : depUnderA], next_page: null }));
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    const view = render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Moved Dep ${order}`)).toBeTruthy();
+    const row = screen.getByText(`Moved Dep ${order}`).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Archive deployment' }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
+    await waitFor(() => expect(resolveArchive).not.toBeNull());
+
+    window.history.replaceState(null, '', '/workspaces/ws_a/agents/agent_b?tab=deployments');
+    view.rerender(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <AgentDetailPage agentId="agent_b" routeWorkspaceId="ws_a" />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(resolveFirstBTabGet).not.toBeNull());
+
+    if (order === 'archive-first') {
+      await act(async () => {
+        resolveArchive?.(Response.json(archivedUnderB));
+        await Promise.resolve();
+      });
+      await act(async () => {
+        resolveFirstBTabGet?.(Response.json({ data: [depUnderA], next_page: null }));
+        await Promise.resolve();
+      });
+    } else {
+      await act(async () => {
+        resolveFirstBTabGet?.(Response.json({ data: [depUnderA], next_page: null }));
+        await Promise.resolve();
+      });
+      expect(await screen.findByText(`Moved Dep ${order}`)).toBeTruthy();
+      await act(async () => {
+        resolveArchive?.(Response.json(archivedUnderB));
+        await Promise.resolve();
+      });
+    }
+
+    expect(await screen.findByText(`Moved Dep ${order}`)).toBeTruthy();
+    expect(await screen.findByText('Archived')).toBeTruthy();
+    expect(screen.queryByText('Loading deployments...')).toBeNull();
+    expect(bTabGets).toBe(2);
+    expect(inactiveBPageFetches).toBe(0);
+    const cachedBPage2 = client.getQueryCache().find({
+      queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_b', 'cursor_b2'],
+      exact: true,
+    });
+    expect(cachedBPage2?.state.isInvalidated).toBe(true);
+  }
+
+  cleanup();
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const patchClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(patchClient);
+  const agentA = makeAgent('agent_a', 'Agent Alpha');
+  const agentB = makeAgent('agent_b', 'Agent Beta');
+  const depUnderA = makeDeployment('depl_patch_move', 'Patch Move Dep', 'agent_a');
+  const archivedUnderB = {
+    ...makeDeployment('depl_patch_move', 'Patch Move Dep', 'agent_b'),
+    archived_at: '2026-08-04T00:00:00Z',
+    status: 'archived',
+  };
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/deployments/depl_patch_move/archive' && init?.method === 'POST') {
+      return Promise.resolve(Response.json(archivedUnderB));
+    }
+    if (url.pathname === '/v1/agents') {
+      return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+    }
+    if (url.pathname === '/v1/deployments') {
+      return Promise.resolve(Response.json({ data: [depUnderA], next_page: null }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={patchClient}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Patch Move Dep')).toBeTruthy();
+  expect(await screen.findByText('Agent Alpha')).toBeTruthy();
+  const row = screen.getByText('Patch Move Dep').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Archive deployment' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
+  await waitFor(() =>
+    expect(within(screen.getByText('Patch Move Dep').closest('tr')!).getByText('Agent Beta')).toBeTruthy(),
+  );
+  expect(within(screen.getByText('Patch Move Dep').closest('tr')!).getByText('Archived')).toBeTruthy();
+});
+
+test('editing deployment from agent A to B refreshes A and B without touching unrelated agent C open tab or 20 cached pages', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/agents/agent_c?tab=deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const agentA = makeAgent('agent_a', 'Agent Alpha');
+  const agentB = makeAgent('agent_b', 'Agent Beta');
+  const agentC = makeAgent('agent_c', 'Agent Gamma');
+  const initialEvents = [{ type: 'user.message', content: [{ type: 'text', text: 'Run scheduled task' }] }];
+  const depUnderA = {
+    ...makeDeployment('depl_move_ab', 'Move AB Deployment', 'agent_a'),
+    initial_events: initialEvents,
+    schedule: null,
+  };
+  const depUnderB = {
+    ...makeDeployment('depl_move_ab', 'Move AB Deployment Renamed', 'agent_b'),
+    initial_events: initialEvents,
+    schedule: null,
+  };
+  const depUnderC = makeDeployment('depl_c_only', 'Unrelated C Deployment', 'agent_c');
+  let cOpenTabGets = 0;
+  let cInactiveGets = 0;
+  let updated = false;
+
+  await client.fetchQuery({
+    queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_a', null],
+    queryFn: async () => ({ data: [depUnderA], next_page: null }),
+    staleTime: 15_000,
+  });
+  await client.fetchQuery({
+    queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_b', null],
+    queryFn: async () => ({ data: [], next_page: null }),
+    staleTime: 15_000,
+  });
+  for (let index = 1; index <= 20; index += 1) {
+    await client.fetchQuery({
+      queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_c', `cursor_c_${index}`],
+      queryFn: async () => {
+        cInactiveGets += 1;
+        return { data: [depUnderC], next_page: null };
+      },
+      staleTime: 15_000,
+    });
+  }
+  cInactiveGets = 0;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/deployments/depl_move_ab' && (init?.method === 'POST' || init?.method === 'PATCH')) {
+      updated = true;
+      return Promise.resolve(Response.json(depUnderB));
+    }
+    if (url.pathname === '/v1/agents') {
+      return Promise.resolve(Response.json({ data: [agentA, agentB, agentC], next_page: null }));
+    }
+    if (url.pathname === '/v1/agents/agent_c/versions') {
+      return Promise.resolve(Response.json({ data: [agentC], next_page: null }));
+    }
+    if (url.pathname === '/v1/agents/agent_c') {
+      return Promise.resolve(Response.json(agentC));
+    }
+    if (url.pathname === '/v1/environments') {
+      return Promise.resolve(
+        Response.json({
+          data: [{ id: 'env_1', type: 'environment', name: 'Default Env', archived_at: null }],
+          next_page: null,
+        }),
+      );
+    }
+    if (url.pathname === '/v1/deployments' && url.searchParams.get('agent_id') === 'agent_c') {
+      cOpenTabGets += 1;
+      return Promise.resolve(Response.json({ data: [depUnderC], next_page: null }));
+    }
+    if (url.pathname === '/v1/deployments') {
+      return Promise.resolve(Response.json({ data: [updated ? depUnderB : depUnderA], next_page: null }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+            <AgentDetailPage agentId="agent_c" routeWorkspaceId="ws_a" />
+          </>
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Move AB Deployment')).toBeTruthy();
+  expect(await screen.findByText('Unrelated C Deployment')).toBeTruthy();
+  expect(cOpenTabGets).toBe(1);
+
+  const row = screen.getByText('Move AB Deployment').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit deployment' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.change(within(dialog).getByLabelText(/name/i), { target: { value: 'Move AB Deployment Renamed' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+
+  expect(await screen.findByText('Move AB Deployment Renamed')).toBeTruthy();
+  const cachedA = client.getQueryCache().find({
+    queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_a', null],
+    exact: true,
+  });
+  const cachedB = client.getQueryCache().find({
+    queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_b', null],
+    exact: true,
+  });
+  expect(cachedA?.state.isInvalidated).toBe(true);
+  expect(cachedB?.state.isInvalidated).toBe(true);
+
+  expect(cOpenTabGets).toBe(1);
+  expect(cInactiveGets).toBe(0);
+  for (let index = 1; index <= 20; index += 1) {
+    const cachedC = client.getQueryCache().find({
+      queryKey: ['managed-agents', 'agent-detail-deployments', 'ws_a', 'agent_c', `cursor_c_${index}`],
+      exact: true,
+    });
+    expect(cachedC?.state.isInvalidated).toBe(false);
+    expect(cachedC?.isStaleByTime(15_000)).toBe(false);
+  }
+});

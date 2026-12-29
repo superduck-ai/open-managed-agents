@@ -112,7 +112,7 @@ export const resourceConfigs: Record<
     searchPrefix: 'ID',
     searchPlaceholder: 'Search by session ID',
     filters: ['Created  All time', 'Agent  All', 'Deployment  All', 'Status  Active'],
-    columns: ['ID', 'Name', 'Status', 'Agent', 'Cost', 'Tokens in / out', 'Created'],
+    columns: ['ID', 'Name', 'Status', 'Agent', 'Cost', 'Tokens in / out', 'Created', 'Updated'],
     emptyTitle: 'No sessions yet',
     emptyBody: 'Create a session to trace and debug it here.',
     emptyIcon: productIcons.sessions,

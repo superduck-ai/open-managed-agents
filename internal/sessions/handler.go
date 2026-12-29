@@ -49,6 +49,8 @@ type Handler struct {
 	modelCapabilities *modelcaps.Store
 	loadAgent         func(context.Context, string, string, int) (db.Agent, error)
 	lookupModel       func(context.Context, string, string) (llmproviders.CatalogModel, error)
+	budgetStore       sessionBudgetStore
+	appendCodeEvents  func(context.Context, db.Session, []db.SessionEvent, *db.CodeSessionClaim) (db.SessionEventChanges, error)
 }
 
 type SessionEventObserver interface {

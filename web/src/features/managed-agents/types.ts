@@ -153,11 +153,14 @@ export type AgentListFilters = {
   status: AgentStatusFilter;
 };
 
+export type SessionSortBy = 'updated_at' | 'created_at';
+
 export type ManagedEntityListFilters = {
   agentId?: string;
   created?: AgentDetailCreatedFilter;
   deploymentId?: string;
   includeArchived?: boolean;
+  sortBy?: SessionSortBy;
   status?: 'active' | 'paused' | 'all';
   statuses?: string[];
 };

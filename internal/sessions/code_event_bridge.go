@@ -40,7 +40,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	if h == nil || len(payloads) == 0 {
 		return nil
 	}
-	session, found, err := h.db.GetSessionCore(ctx, route.WorkspaceUUID, route.SessionExternalID)
+	session, found, err := h.budgetStoreOrDefault().GetSessionCore(ctx, route.WorkspaceUUID, route.SessionExternalID)
 	if err != nil {
 		return err
 	}
@@ -81,12 +81,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	if len(events) == 0 {
 		return nil
 	}
-	var changes db.SessionEventChanges
-	if claim != nil {
-		changes, err = h.eventPayloads.AppendBrainClaimFailure(ctx, *claim, events)
-	} else {
-		changes, err = h.eventPayloads.AppendSessionEventsIfAbsent(ctx, session.WorkspaceUUID, session.ExternalID, events)
-	}
+	changes, err := h.appendCodeSessionEvents(ctx, session, events, claim)
 	if err != nil {
 		if errors.Is(err, db.ErrInvalidState) && !hasModelRequest {
 			return nil
@@ -97,4 +92,14 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	h.publishSessionEvents(ctx, changes.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
 	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+}
+
+func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent, claim *db.CodeSessionClaim) (db.SessionEventChanges, error) {
+	if h.appendCodeEvents != nil {
+		return h.appendCodeEvents(ctx, session, events, claim)
+	}
+	if claim != nil {
+		return h.eventPayloads.AppendBrainClaimFailure(ctx, *claim, events)
+	}
+	return h.eventPayloads.AppendSessionEventsIfAbsent(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }

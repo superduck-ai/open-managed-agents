@@ -126,6 +126,8 @@ test('localizes event labels and uses the same failure outcome as the conversati
   expect(await screen.findByText('Gateway unavailable')).toBeTruthy();
   const preview = screen.getByRole('dialog');
   expect(preview.querySelector('dl')?.textContent).toContain('失败');
+  expect(preview.querySelector('dl')?.textContent).toContain('创建时间');
+  expect(preview.querySelector('dl')?.textContent).toContain('更新时间');
   expect(preview.textContent).toContain('用户');
   expect(preview.textContent).toContain('错误');
   expect(preview.textContent).toContain('失败');

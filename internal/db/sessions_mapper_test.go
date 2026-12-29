@@ -219,6 +219,36 @@ func TestSessionTableMappersBuildDynamicPages(t *testing.T) {
 	assertMapperSQLContains(t, sessionBound, "(s.created_at, s.uuid) < ($10, $11)")
 	assertMapperSQLContains(t, sessionBound, "ORDER BY s.created_at DESC, s.uuid DESC")
 
+	updatedDescBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
+		WorkspaceUUID: "workspace-uuid",
+		Limit:         20,
+		Cursor:        &SessionPageCursor{UpdatedAt: now, UUID: "session-uuid"},
+		Order:         "desc",
+		SortBy:        SessionSortByUpdatedAt,
+	}))
+	assertMapperSQLContains(t, updatedDescBound, "(s.updated_at, s.uuid) < ($2, $3)")
+	assertMapperSQLContains(t, updatedDescBound, "ORDER BY s.updated_at DESC, s.uuid DESC")
+
+	updatedAscBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
+		WorkspaceUUID: "workspace-uuid",
+		Limit:         20,
+		Cursor:        &SessionPageCursor{UpdatedAt: now, UUID: "session-uuid"},
+		Order:         "asc",
+		SortBy:        SessionSortByUpdatedAt,
+	}))
+	assertMapperSQLContains(t, updatedAscBound, "(s.updated_at, s.uuid) > ($2, $3)")
+	assertMapperSQLContains(t, updatedAscBound, "ORDER BY s.updated_at ASC, s.uuid ASC")
+
+	createdAscBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
+		WorkspaceUUID: "workspace-uuid",
+		Limit:         20,
+		Cursor:        &SessionPageCursor{CreatedAt: now, UUID: "session-uuid"},
+		Order:         "asc",
+		SortBy:        SessionSortByCreatedAt,
+	}))
+	assertMapperSQLContains(t, createdAscBound, "(s.created_at, s.uuid) > ($2, $3)")
+	assertMapperSQLContains(t, createdAscBound, "ORDER BY s.created_at ASC, s.uuid ASC")
+
 	eventBound := buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
 		WorkspaceUUID: "workspace-uuid", SessionExternalID: "ses_test", PrimaryOnly: true,
 		FetchLimit: 21, Cursor: &SessionEventPageCursor{ExternalID: "event-id"},
@@ -298,6 +328,14 @@ func TestSessionRunningIntervalSQL(t *testing.T) {
 		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID"},
 		wantSensitiveArgumentNames: []string{"usage"},
 		wantSQLFragments:           []string{"RETURNING usage"},
+	})
+	setUsage := buildSessionMapperSetUsage(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", []byte(`{"input_tokens":10}`))
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionMapperSetUsageStatement, bound: setUsage,
+		wantID: "SessionMapper.SetUsage", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID", "usage"},
+		wantSensitiveArgumentNames: []string{"usage", "usage"},
+		wantSQLFragments:           []string{"SET usage = CAST($1 AS jsonb), updated_at = NOW()", "usage IS DISTINCT FROM CAST($4 AS jsonb)"},
 	})
 	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "ses_test")
 	assertMapperBuilderContract(t, mapperBuilderContract{

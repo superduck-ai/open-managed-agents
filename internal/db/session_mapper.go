@@ -133,6 +133,7 @@ type sessionPageMapperParams struct {
 	FetchLimit      int
 	Cursor          *SessionPageCursor
 	Descending      bool
+	SortByUpdatedAt bool
 	IncludeArchived bool
 	AgentExternalID string
 	AgentVersion    *int

@@ -203,6 +203,10 @@ function SessionQuickViewFacts({
         <dt className="text-muted-foreground">{msg('common.created', 'Created')}</dt>
         <dd>{formatters.date(session.created_at, { dateStyle: 'medium', timeStyle: 'short' })}</dd>
       </div>
+      <div className="flex flex-wrap justify-between gap-2">
+        <dt className="text-muted-foreground">{msg('common.updated', 'Updated')}</dt>
+        <dd>{formatters.date(session.updated_at, { dateStyle: 'medium', timeStyle: 'short' })}</dd>
+      </div>
     </dl>
   );
 }

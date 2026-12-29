@@ -162,8 +162,14 @@ type SessionUsageIncrement struct {
 	CacheReadInputTokens       *int64
 }
 
+const (
+	SessionSortByCreatedAt = "created_at"
+	SessionSortByUpdatedAt = "updated_at"
+)
+
 type SessionPageCursor struct {
 	CreatedAt time.Time
+	UpdatedAt time.Time
 	UUID      string
 }
 
@@ -181,6 +187,7 @@ type ListSessionsPageParams struct {
 	Limit           int
 	Cursor          *SessionPageCursor
 	Order           string
+	SortBy          string
 	IncludeArchived bool
 	AgentExternalID string
 	AgentVersion    *int

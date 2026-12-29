@@ -1,7 +1,13 @@
 import { afterEach, expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import '../../../test/setup';
-import { sessionDetailDeltaFrames, sessionDetailScopeEvents, sessionLinkedAbortSignal } from '../api';
+import {
+  sessionDetailDeltaFrames,
+  sessionDetailEventCacheKey,
+  sessionDetailScopeEvents,
+  sessionLinkedAbortSignal,
+} from '../api';
+import type { SessionDetailEventCache } from '../types';
 import { runSessionEventStreamLoop } from './sessionDetailData';
 
 const originalFetch = globalThis.fetch;
@@ -538,8 +544,9 @@ test('marks stream disconnected before sleeping through backoff so awaiters wait
   }
 });
 
-test('preserves remaining 429 rate-limit delay across loop restarts on the same QueryClient', async () => {
-  const queryClient = new QueryClient();
+test('preserves remaining 429 rate-limit delay across loop restarts on the same QueryClient and expires unused entries via gcTime', async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 25 } } });
+  const rateLimitKey = ['managed-agents', 'session-stream-rate-limit', 'workspace_123', 'sesn_429', ''] as const;
   let currentNow = 10_000;
   let streamCount = 0;
   const recordedDelays: number[] = [];
@@ -572,7 +579,7 @@ test('preserves remaining 429 rate-limit delay across loop restarts on the same 
       reconnectJitterMs: () => 200,
       now: () => currentNow,
     });
-    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    await new Promise((resolve) => originalSetTimeout(resolve, 10));
     expect(streamCount).toBe(1);
     expect(recordedDelays).toEqual([10_200]);
     first.abort();
@@ -590,14 +597,15 @@ test('preserves remaining 429 rate-limit delay across loop restarts on the same 
       reconnectJitterMs: () => 0,
       now: () => currentNow,
     });
-    await new Promise((resolve) => originalSetTimeout(resolve, 25));
+    await new Promise((resolve) => originalSetTimeout(resolve, 10));
     expect(streamCount).toBe(1);
     expect(recordedDelays).toEqual([10_200, 8_200]);
-    expect(
-      queryClient.getQueryData(['managed-agents', 'session-stream-rate-limit', 'workspace_123', 'sesn_429', '']),
-    ).toBe(20_200);
+    expect(queryClient.getQueryData(rateLimitKey)).toBe(20_200);
     second.abort();
     await secondLoop;
+
+    await new Promise((resolve) => originalSetTimeout(resolve, 45));
+    expect(queryClient.getQueryData(rateLimitKey)).toBeUndefined();
   } finally {
     window.setTimeout = originalSetTimeout;
   }
@@ -647,4 +655,102 @@ test('suppresses late connected callback when history resolves during the stream
 
   expect(streamCount).toBe(1);
   expect(connectionChanges).toEqual([]);
+});
+
+test('recovers via reconnect and history scan when the 1.5s post-idle reconciliation returns 503', async () => {
+  const queryClient = new QueryClient();
+  const controller = new AbortController();
+  const originalSetTimeout = window.setTimeout;
+  window.setTimeout = ((callback: TimerHandler, delay?: number) => {
+    if (typeof delay === 'number' && delay >= 1000 && delay < 90_000) {
+      return originalSetTimeout(callback, 0);
+    }
+    return originalSetTimeout(callback, delay);
+  }) as typeof window.setTimeout;
+
+  let streamCount = 0;
+  let historyCalls = 0;
+  const encoder = new TextEncoder();
+  const frame = (event: object) => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
+  let emitFirstStream: ((chunk: Uint8Array) => void) | undefined;
+
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes('/stream?')) {
+      streamCount += 1;
+      const attempt = streamCount;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(stream) {
+            stream.enqueue(encoder.encode(': connected\n\n'));
+            if (attempt === 1) emitFirstStream = (chunk) => stream.enqueue(chunk);
+            init?.signal?.addEventListener('abort', () => stream.close(), { once: true });
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    historyCalls += 1;
+    if (historyCalls === 1) {
+      return Response.json({ data: [], next_page: null });
+    }
+    if (historyCalls === 2) {
+      emitFirstStream?.(
+        frame({
+          id: 'sevt_answer',
+          type: 'agent.message',
+          processed_at: '2026-08-26T13:13:02Z',
+          content: [{ type: 'text', text: 'Final answer' }],
+        }),
+      );
+      return new Response('Service Unavailable', { status: 503 });
+    }
+    return Response.json({
+      data: [
+        {
+          id: 'sevt_answer',
+          type: 'agent.message',
+          processed_at: '2026-08-26T13:13:02Z',
+          content: [{ type: 'text', text: 'Final answer' }],
+        },
+        { id: 'sevt_idle', type: 'session.status_idle', processed_at: '2026-08-26T13:13:03Z' },
+      ],
+      next_page: null,
+    });
+  };
+
+  let syncCount = 0;
+  try {
+    await runSessionEventStreamLoop({
+      queryClient,
+      sessionId: 'sesn_reconcile_503',
+      workspaceId: 'workspace_123',
+      threadId: '',
+      signal: controller.signal,
+      onCacheChange: () => undefined,
+      onHistorySynced: () => {
+        syncCount += 1;
+        if (syncCount === 1) {
+          emitFirstStream?.(frame({ type: 'event_start', event: { id: 'sevt_answer', type: 'agent.message' } }));
+          emitFirstStream?.(frame({ id: 'sevt_idle', type: 'session.status_idle' }));
+        } else if (syncCount === 2) {
+          controller.abort();
+        }
+      },
+      reconnectJitterMs: () => 0,
+    });
+  } finally {
+    window.setTimeout = originalSetTimeout;
+    controller.abort();
+  }
+
+  expect(streamCount).toBe(2);
+  expect(historyCalls).toBe(3);
+  const cache = queryClient.getQueryData<SessionDetailEventCache>(
+    sessionDetailEventCacheKey('workspace_123', 'sesn_reconcile_503', ''),
+  );
+  expect(cache?.historyComplete).toBe(true);
+  expect(sessionDetailScopeEvents(queryClient, 'workspace_123', 'sesn_reconcile_503', ['']).map((e) => e.id)).toEqual([
+    'sevt_answer',
+    'sevt_idle',
+  ]);
 });

@@ -58,38 +58,68 @@ function sessionStreamRateLimitKey(workspaceId: string, sessionId: string, threa
   return ['managed-agents', 'session-stream-rate-limit', workspaceId, sessionId, threadId] as const;
 }
 
-function getStreamRetryNotBefore(queryClient: QueryClient, workspaceId: string, sessionId: string, threadId: string) {
-  return queryClient.getQueryData<number>(sessionStreamRateLimitKey(workspaceId, sessionId, threadId)) ?? 0;
-}
-
-function setStreamRetryNotBefore(
-  queryClient: QueryClient,
-  workspaceId: string,
-  sessionId: string,
-  threadId: string,
-  timestamp: number,
-) {
-  const key = sessionStreamRateLimitKey(workspaceId, sessionId, threadId);
-  if (timestamp > 0) queryClient.setQueryData(key, timestamp);
-  else queryClient.removeQueries({ queryKey: key, exact: true });
-}
-
 function hasDisplayableEventCache(
   queryClient: QueryClient,
   workspaceId: string,
   sessionId: string,
   threadId: string,
-  loadedScopes: ReadonlySet<string>,
+  loadedScopes: Set<string>,
 ) {
   const cache = queryClient.getQueryData<SessionDetailEventCache>(
     sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
   );
   if (!cache) return false;
-  return (
-    cache.historyComplete ||
-    cache.events.length > 0 ||
-    loadedScopes.has(streamScopeKey(workspaceId, sessionId, threadId))
-  );
+  const scope = streamScopeKey(workspaceId, sessionId, threadId);
+  if (cache.historyComplete || cache.events.length > 0) {
+    loadedScopes.add(scope);
+    return true;
+  }
+  return loadedScopes.has(scope);
+}
+
+function createIdleReconciliationScheduler(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  threadId: string,
+  onCacheChange: () => void,
+) {
+  let timer: number | null = null;
+  let activeSignal: AbortSignal | null = null;
+  const cancel = () => {
+    if (timer !== null) {
+      window.clearTimeout(timer);
+      timer = null;
+    }
+    if (activeSignal) {
+      activeSignal.removeEventListener('abort', cancel);
+      activeSignal = null;
+    }
+  };
+  const schedule = (attemptSignal: AbortSignal, eventIds: ReadonlySet<string>, onError: (error: unknown) => void) => {
+    cancel();
+    if (attemptSignal.aborted) return;
+    activeSignal = attemptSignal;
+    attemptSignal.addEventListener('abort', cancel, { once: true });
+    timer = window.setTimeout(() => {
+      cancel();
+      void reconcileIncompleteSessionStreamEvents(
+        queryClient,
+        workspaceId,
+        sessionId,
+        threadId,
+        attemptSignal,
+        eventIds,
+      )
+        .then(() => {
+          if (!attemptSignal.aborted) onCacheChange();
+        })
+        .catch((error: unknown) => {
+          if (!attemptSignal.aborted) onError(error);
+        });
+    }, SESSION_IDLE_RECONCILIATION_GRACE_MS);
+  };
+  return { cancel, schedule };
 }
 
 function createChildHistoryQueue() {
@@ -256,7 +286,8 @@ export function useSessionDetailEventData({
     const refreshChanged = refreshKey !== previousRefreshKeyRef.current;
     previousRefreshKeyRef.current = refreshKey;
     if (refreshChanged) loadedScopesRef.current.delete(scope);
-    const hasCache = hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
+    const hasCache =
+      !refreshChanged && hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
     const controller = new AbortController();
     const sync = (mode: 'reset' | 'resume' | 'refresh') =>
       syncSessionEventHistory({ queryClient, sessionId, workspaceId, signal: controller.signal, mode })
@@ -270,7 +301,7 @@ export function useSessionDetailEventData({
         .catch((syncError) => {
           if (!controller.signal.aborted) setError(errorMessage(syncError));
         });
-    setLoading(!hasCache || refreshChanged);
+    setLoading(!hasCache);
     setError(null);
     const mode = refreshChanged ? 'reset' : wasVisible ? 'resume' : 'refresh';
     void sync(mode).finally(() => {
@@ -298,10 +329,11 @@ export function useSessionDetailEventData({
     const refreshChanged = refreshKey !== primaryRefreshKeyRef.current;
     primaryRefreshKeyRef.current = refreshKey;
     if (refreshChanged) loadedScopesRef.current.delete(scope);
-    const hasCache = hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
+    const hasCache =
+      !refreshChanged && hasDisplayableEventCache(queryClient, workspaceId, sessionId, '', loadedScopesRef.current);
     let active = true;
     const controller = new AbortController();
-    setLoading(!hasCache || refreshChanged);
+    setLoading(!hasCache);
     setError(null);
     void runSessionEventStreamLoop({
       queryClient,
@@ -343,15 +375,11 @@ export function useSessionDetailEventData({
     const refreshChanged = refreshKey !== childRefreshKeyRef.current;
     childRefreshKeyRef.current = refreshKey;
     if (refreshChanged) loadedScopesRef.current.delete(scope);
-    const hasCache = hasDisplayableEventCache(
-      queryClient,
-      workspaceId,
-      sessionId,
-      streamThreadId,
-      loadedScopesRef.current,
-    );
+    const hasCache =
+      !refreshChanged &&
+      hasDisplayableEventCache(queryClient, workspaceId, sessionId, streamThreadId, loadedScopesRef.current);
     const controller = new AbortController();
-    setChildLoading(!hasCache || refreshChanged);
+    setChildLoading(!hasCache);
     void runSessionEventStreamLoop({
       queryClient,
       sessionId,
@@ -424,30 +452,17 @@ export async function runSessionEventStreamLoop({
   reconnectJitterMs?: () => number;
   now?: () => number;
 }) {
+  const rateLimitKey = sessionStreamRateLimitKey(workspaceId, sessionId, threadId);
   let consecutiveFailures = 0;
   let backoff = 0;
   let connected = false;
-  let idleReconciliationTimer: number | null = null;
-  const cancelIdleReconciliation = () => {
-    if (idleReconciliationTimer !== null) {
-      window.clearTimeout(idleReconciliationTimer);
-      idleReconciliationTimer = null;
-    }
-    signal.removeEventListener('abort', cancelIdleReconciliation);
-  };
-  const scheduleIdleReconciliation = (eventIds: ReadonlySet<string>) => {
-    cancelIdleReconciliation();
-    signal.addEventListener('abort', cancelIdleReconciliation, { once: true });
-    idleReconciliationTimer = window.setTimeout(() => {
-      idleReconciliationTimer = null;
-      signal.removeEventListener('abort', cancelIdleReconciliation);
-      void reconcileIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId, signal, eventIds)
-        .catch(() => undefined)
-        .finally(() => {
-          if (!signal.aborted) onCacheChange();
-        });
-    }, SESSION_IDLE_RECONCILIATION_GRACE_MS);
-  };
+  const idleReconciliation = createIdleReconciliationScheduler(
+    queryClient,
+    workspaceId,
+    sessionId,
+    threadId,
+    onCacheChange,
+  );
   while (!signal.aborted) {
     const attempt = new AbortController();
     let attemptClosed = false;
@@ -468,7 +483,7 @@ export async function runSessionEventStreamLoop({
     let historyScan: Promise<void> | undefined;
     let historyError: unknown;
     try {
-      const remainingRateLimitMs = getStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId) - now();
+      const remainingRateLimitMs = (queryClient.getQueryData<number>(rateLimitKey) ?? 0) - now();
       if (remainingRateLimitMs > 0) {
         await sleepWithAbort(remainingRateLimitMs, signal).catch(() => undefined);
         if (signal.aborted) return;
@@ -488,7 +503,7 @@ export async function runSessionEventStreamLoop({
         onOpen: () => {
           consecutiveFailures = 0;
           backoff = 0;
-          setStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId, 0);
+          queryClient.removeQueries({ queryKey: rateLimitKey, exact: true });
           historyScan = syncSessionEventHistory({
             queryClient,
             sessionId,
@@ -513,9 +528,12 @@ export async function runSessionEventStreamLoop({
           mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
           const incompletePreviewIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
           if (sessionEventType(event).endsWith('status_idle') && incompletePreviewIds.size) {
-            scheduleIdleReconciliation(incompletePreviewIds);
+            idleReconciliation.schedule(attempt.signal, incompletePreviewIds, (error) => {
+              historyError = error;
+              attempt.abort(error);
+            });
           } else if (!incompletePreviewIds.size) {
-            cancelIdleReconciliation();
+            idleReconciliation.cancel();
           }
           if (!threadId) {
             onPrimaryEvent?.(event);
@@ -533,21 +551,23 @@ export async function runSessionEventStreamLoop({
       setConnected(false);
       attempt.abort(streamError);
       await historyScan;
-      cancelIdleReconciliation();
+      idleReconciliation.cancel();
       if (signal.aborted) return;
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
-      if (sessionStreamShouldStop(streamError)) throw streamError;
+      const failure = historyError ?? streamError;
+      if (sessionStreamShouldStop(failure)) throw failure;
       consecutiveFailures += 1;
-      backoff = sessionStreamBackoff(streamError, backoff);
+      backoff = sessionStreamBackoff(failure, backoff);
       const delay = Math.max(1000, backoff) + Math.max(0, reconnectJitterMs());
-      if (streamError instanceof SessionStreamError && streamError.status === 429) {
-        setStreamRetryNotBefore(queryClient, workspaceId, sessionId, threadId, now() + delay);
+      if (failure instanceof SessionStreamError && failure.status === 429) {
+        queryClient.setQueryData(rateLimitKey, now() + delay);
       }
       await sleepWithAbort(delay, signal).catch(() => undefined);
     } finally {
       attemptClosed = true;
       setConnected(false);
+      idleReconciliation.cancel();
       signal.removeEventListener('abort', abortAttempt);
     }
   }

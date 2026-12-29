@@ -670,3 +670,124 @@ test('keeps empty-session ready state across a second quick tab switch after an 
   await waitFor(() => expect(result.current.connected).toBe(true));
   expect(result.current.historyComplete).toBe(true);
 });
+
+test('remembers already-complete empty caches after reopening with the same QueryClient when hidden mid-refresh', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_123');
+  const childThread = {
+    id: 'sthr_empty_child',
+    type: 'session_thread' as const,
+    name: 'worker',
+    parent_thread_id: 'sthr_root',
+    status: 'running',
+    created_at: '2026-08-26T13:13:00Z',
+    updated_at: '2026-08-26T13:13:00Z',
+  };
+  let primaryHistoryCalls = 0;
+  let childHistoryCalls = 0;
+  let resolvePrimaryReturn: ((response: Response) => void) | undefined;
+  let resolveChildReturn: ((response: Response) => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/stream?')) {
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+            init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+          },
+        }),
+        { headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    }
+    if (url.includes('/threads/sthr_empty_child/events?')) {
+      childHistoryCalls += 1;
+      if (childHistoryCalls === 1) return Response.json({ data: [], next_page: null });
+      if (childHistoryCalls === 2) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveChildReturn = resolve;
+      });
+    }
+    primaryHistoryCalls += 1;
+    if (primaryHistoryCalls === 1) return Response.json({ data: [], next_page: null });
+    if (primaryHistoryCalls === 2) {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    return new Promise<Response>((resolve) => {
+      resolvePrimaryReturn = resolve;
+    });
+  };
+
+  const queryClient = new QueryClient();
+  const wrapper = ({ children }: { children: React.ReactNode }) => (
+    <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+  );
+  const firstMount = renderHook(
+    () =>
+      useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [childThread],
+        selectedThreadId: childThread.id,
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      }),
+    { wrapper },
+  );
+
+  await waitFor(() => expect(firstMount.result.current.connected).toBe(true));
+  await waitFor(() => expect(childHistoryCalls).toBe(1));
+  expect(firstMount.result.current.historyComplete).toBe(true);
+  expect(firstMount.result.current.loading).toBe(false);
+  expect(firstMount.result.current.childLoading).toBe(false);
+  firstMount.unmount();
+
+  const returnLoading: boolean[] = [];
+  const returnChildLoading: boolean[] = [];
+  let recordReturn = false;
+  const secondMount = renderHook(
+    () => {
+      const state = useSessionDetailEventData({
+        sessionId: 'sesn_123',
+        workspaceId: 'workspace_123',
+        threads: [childThread],
+        selectedThreadId: childThread.id,
+        includeArchivedThreads: false,
+        live: true,
+        refreshKey: 0,
+      });
+      if (recordReturn) {
+        returnLoading.push(state.loading);
+        returnChildLoading.push(state.childLoading);
+      }
+      return state;
+    },
+    { wrapper },
+  );
+
+  await waitFor(() => expect(primaryHistoryCalls).toBe(2));
+  await waitFor(() => expect(childHistoryCalls).toBe(2));
+  expect(secondMount.result.current.loading).toBe(false);
+  expect(secondMount.result.current.childLoading).toBe(false);
+
+  act(() => setTestVisibility('hidden'));
+  recordReturn = true;
+  act(() => setTestVisibility('visible'));
+  await waitFor(() => expect(primaryHistoryCalls).toBe(3));
+  await waitFor(() => expect(childHistoryCalls).toBe(3));
+  expect(returnLoading.every((value) => value === false)).toBe(true);
+  expect(returnChildLoading.every((value) => value === false)).toBe(true);
+
+  await act(async () => {
+    resolvePrimaryReturn?.(Response.json({ data: [], next_page: null }));
+    resolveChildReturn?.(Response.json({ data: [], next_page: null }));
+  });
+  await waitFor(() => expect(secondMount.result.current.connected).toBe(true));
+  expect(secondMount.result.current.historyComplete).toBe(true);
+});

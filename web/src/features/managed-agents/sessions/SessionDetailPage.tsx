@@ -250,6 +250,7 @@ function syncSessionThreadsList(
   setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>,
   isActive: () => boolean,
   fresh = false,
+  onError?: (message: string | null) => void,
 ) {
   const load = fresh
     ? refreshAllSessionThreads(sessionId, workspaceId, isActive)
@@ -259,6 +260,7 @@ function syncSessionThreadsList(
       if (!threadsPage || !isActive()) {
         return;
       }
+      onError?.(null);
       const nextThreads = threadsPage.data ?? [];
       setThreads((currentThreads) =>
         sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
@@ -266,7 +268,11 @@ function syncSessionThreadsList(
           : nextThreads,
       );
     })
-    .catch(() => undefined);
+    .catch((error: unknown) => {
+      if (onError && isActive()) {
+        onError(errorMessage(error));
+      }
+    });
 }
 
 function useSessionThreadSync({
@@ -274,11 +280,13 @@ function useSessionThreadSync({
   workspaceId,
   pageVisible,
   setThreads,
+  onCatchUpError,
 }: {
   session: SessionApiResponse | null;
   workspaceId: string;
   pageVisible: boolean;
   setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>;
+  onCatchUpError: (message: string | null) => void;
 }) {
   const sessionId = session?.id ?? null;
   const streamable = sessionShouldStreamEvents(session);
@@ -297,11 +305,11 @@ function useSessionThreadSync({
       return;
     }
     let active = true;
-    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, true);
+    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, true, onCatchUpError);
     return () => {
       active = false;
     };
-  }, [pageVisible, sessionId, setThreads, workspaceId]);
+  }, [onCatchUpError, pageVisible, sessionId, setThreads, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live || !pageVisible) {
@@ -390,6 +398,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         activeWorkspaceId,
         setThreads,
         () => threadRefreshGenerationRef.current === generation,
+        true,
       );
     }, 600);
   }, [activeWorkspaceId, pageVisible, session?.id]);
@@ -486,7 +495,13 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     };
   }, [activeWorkspaceId, clearThreadRefreshTimer, refreshKey, sessionId]);
 
-  useSessionThreadSync({ session, workspaceId: activeWorkspaceId, pageVisible, setThreads });
+  useSessionThreadSync({
+    session,
+    workspaceId: activeWorkspaceId,
+    pageVisible,
+    setThreads,
+    onCatchUpError: setMetadataError,
+  });
 
   useEffect(() => {
     setSummaryClock(Date.now());

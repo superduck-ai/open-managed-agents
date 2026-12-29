@@ -256,7 +256,7 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	if err != nil {
 		return invalidRequest(err)
 	}
-	records, hasMore, err := h.db.ListSessionsPage(r.Context(), params)
+	records, hasMore, err := h.loadSessionsPage(r.Context(), params)
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list sessions: %w", err))
 	}

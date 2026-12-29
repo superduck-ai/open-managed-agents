@@ -327,25 +327,23 @@ func encodeSessionCursor(session db.Session) string {
 }
 
 type consoleSessionCursor struct {
-	SortBy    string `json:"sort_by"`
-	Order     string `json:"order"`
-	CreatedAt string `json:"created_at,omitempty"`
-	UpdatedAt string `json:"updated_at,omitempty"`
-	UUID      string `json:"uuid"`
+	SortBy   string `json:"sort_by"`
+	Order    string `json:"order"`
+	CursorAt string `json:"cursor_at"`
+	UUID     string `json:"uuid"`
 }
 
 func encodeConsoleSessionCursor(session db.Session, sortBy, order string) string {
-	payload := consoleSessionCursor{
-		SortBy: sortBy,
-		Order:  order,
-		UUID:   session.UUID,
-	}
+	cursorAt := session.CreatedAt
 	if sortBy == db.SessionSortByUpdatedAt {
-		payload.UpdatedAt = session.UpdatedAt.UTC().Format(time.RFC3339Nano)
-	} else {
-		payload.CreatedAt = session.CreatedAt.UTC().Format(time.RFC3339Nano)
+		cursorAt = session.UpdatedAt
 	}
-	data, _ := json.Marshal(payload)
+	data, _ := json.Marshal(consoleSessionCursor{
+		SortBy:   sortBy,
+		Order:    order,
+		CursorAt: cursorAt.UTC().Format(time.RFC3339Nano),
+		UUID:     session.UUID,
+	})
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
@@ -371,24 +369,18 @@ func decodeConsoleSessionCursor(raw, sortBy, order string) (*db.SessionPageCurso
 	if payload.SortBy != sortBy || payload.Order != order {
 		return nil, errors.New("page cursor does not match request sort or order")
 	}
-	if sortBy == db.SessionSortByUpdatedAt {
-		if payload.UpdatedAt == "" {
-			return nil, errors.New("page cursor is invalid")
-		}
-		updatedAt, err := time.Parse(time.RFC3339Nano, payload.UpdatedAt)
-		if err != nil {
-			return nil, errors.New("page cursor is invalid")
-		}
-		return &db.SessionPageCursor{UpdatedAt: updatedAt.UTC(), UUID: payload.UUID}, nil
-	}
-	if payload.CreatedAt == "" {
+	if payload.CursorAt == "" {
 		return nil, errors.New("page cursor is invalid")
 	}
-	createdAt, err := time.Parse(time.RFC3339Nano, payload.CreatedAt)
+	cursorAt, err := time.Parse(time.RFC3339Nano, payload.CursorAt)
 	if err != nil {
 		return nil, errors.New("page cursor is invalid")
 	}
-	return &db.SessionPageCursor{CreatedAt: createdAt.UTC(), UUID: payload.UUID}, nil
+	cursorAt = cursorAt.UTC()
+	if sortBy == db.SessionSortByUpdatedAt {
+		return &db.SessionPageCursor{UpdatedAt: cursorAt, UUID: payload.UUID}, nil
+	}
+	return &db.SessionPageCursor{CreatedAt: cursorAt, UUID: payload.UUID}, nil
 }
 
 // The server resolves the event's processing position from its ID.

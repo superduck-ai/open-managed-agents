@@ -170,6 +170,7 @@
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
+        AND usage IS DISTINCT FROM CAST(#{usage,sensitive=true} AS jsonb)
     </update>
 
     <update id="SetBudgetReached" result="rows">

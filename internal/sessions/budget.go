@@ -172,11 +172,40 @@ func sessionCostReached(totals db.SessionUsageTotals, budgetCents int64) bool {
 	return spent.Cmp(new(big.Rat).SetFrac64(budgetCents, 100)) >= 0
 }
 
-// enforceBudgetAfterEvents is called after a worker batch is persisted. It
-// refreshes the session usage projection and, when a budgeted session first
-// reaches its cap, marks the cap reached and emits the CMA budget_reached
-// event sequence: session.usage immediately followed by session.status_idle
-// with stop_reason budget_reached.
+type sessionBudgetStore interface {
+	GetSessionCore(ctx context.Context, workspaceUUID, sessionID string) (db.Session, bool, error)
+	SumSessionCostTotals(ctx context.Context, workspaceUUID, sessionID string) (db.SessionUsageTotals, error)
+	SetSessionUsage(ctx context.Context, workspaceUUID, sessionID string, usage json.RawMessage) error
+	AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error)
+}
+
+type handlerBudgetStore struct {
+	handler *Handler
+}
+
+func (s handlerBudgetStore) GetSessionCore(ctx context.Context, workspaceUUID, sessionID string) (db.Session, bool, error) {
+	return s.handler.db.GetSessionCore(ctx, workspaceUUID, sessionID)
+}
+
+func (s handlerBudgetStore) SumSessionCostTotals(ctx context.Context, workspaceUUID, sessionID string) (db.SessionUsageTotals, error) {
+	return s.handler.db.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
+}
+
+func (s handlerBudgetStore) SetSessionUsage(ctx context.Context, workspaceUUID, sessionID string, usage json.RawMessage) error {
+	return s.handler.db.SetSessionUsage(ctx, workspaceUUID, sessionID, usage)
+}
+
+func (s handlerBudgetStore) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error) {
+	return s.handler.eventPayloads.AppendSessionBudgetReachedEvents(ctx, workspaceUUID, sessionID, events, transition)
+}
+
+func (h *Handler) budgetStoreOrDefault() sessionBudgetStore {
+	if h.budgetStore != nil {
+		return h.budgetStore
+	}
+	return handlerBudgetStore{handler: h}
+}
+
 func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent) error {
 	if h == nil || len(events) == 0 {
 		return nil
@@ -191,16 +220,17 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	if !interesting {
 		return nil
 	}
-	session, found, err := h.db.GetSessionCore(ctx, workspaceUUID, sessionID)
+	store := h.budgetStoreOrDefault()
+	session, found, err := store.GetSessionCore(ctx, workspaceUUID, sessionID)
 	if err != nil || !found {
 		return err
 	}
-	totals, err := h.db.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
+	totals, err := store.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
 	if err != nil {
 		return fmt.Errorf("sum session usage: %w", err)
 	}
 	usage := sessionUsageJSON(totals, session.Budget)
-	if err := h.db.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
+	if err := store.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
 		return fmt.Errorf("set session usage: %w", err)
 	}
 	budgetAmount, budgeted := sessionBudgetAmount(session)
@@ -215,7 +245,7 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	idleAt := now.Add(time.Microsecond)
 	usageEvent := h.sessionUsageEvent(session, usage, usageAt)
 	idleEvent := h.budgetReachedIdleEvent(session, idleAt)
-	created, err := h.eventPayloads.AppendSessionBudgetReachedEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{usageEvent, idleEvent}, db.SessionBudgetTransition{Budget: session.Budget, ReachedAt: now})
+	created, err := store.AppendSessionBudgetReachedEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{usageEvent, idleEvent}, db.SessionBudgetTransition{Budget: session.Budget, ReachedAt: now})
 	if err != nil {
 		return fmt.Errorf("append budget reached events: %w", err)
 	}

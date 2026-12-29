@@ -3482,6 +3482,154 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.getByText('刚刚')).toBeTruthy();
   });
 
+  test('ignores a delayed delete refill response after switching session sort', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const baseTime = Date.now() - 2 * 60 * 60 * 1000;
+    api.resources.sessions = Array.from({ length: 16 }, (_, index) => ({
+      id: `sesn_race_${String(index + 1).padStart(2, '0')}`,
+      agent: { type: 'agent', id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(baseTime + index * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'idle',
+      title: `Race session ${index + 1}`,
+      type: 'session',
+      updated_at: new Date(baseTime + (index === 0 ? 100 * 60_000 : index * 60_000)).toISOString(),
+      vault_ids: [],
+    }));
+    const baseFetch = globalThis.fetch;
+    let deleted = false;
+    let releaseStaleRefill: (() => void) | undefined;
+    const seenConsolePages: Array<{ sortBy: string | null; page: string | null }> = [];
+    globalThis.fetch = (input, init) => {
+      const url = requestUrl(input);
+      const method = requestMethod(input, init);
+      if (url.startsWith('/v1/sessions/') && method === 'DELETE') {
+        deleted = true;
+        return baseFetch(input, init);
+      }
+      if (url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') && method === 'GET') {
+        const params = new URL(url, 'https://oma.duck.ai').searchParams;
+        const sortBy = params.get('sort_by');
+        seenConsolePages.push({ sortBy, page: params.get('page') });
+        if (deleted && sortBy === 'updated_at' && !releaseStaleRefill) {
+          return new Promise<Response>((resolve) => {
+            releaseStaleRefill = () =>
+              resolve(
+                Response.json({
+                  data: [
+                    {
+                      ...api.resources.sessions[0],
+                      id: 'sesn_stale_refill',
+                      title: 'Stale updated refill',
+                    },
+                  ],
+                  next_page: 'updated_cursor_stale',
+                }),
+              );
+          });
+        }
+        if (sortBy === 'created_at' && !params.get('page')) {
+          return Promise.resolve(
+            Response.json({
+              data: [
+                {
+                  ...api.resources.sessions[api.resources.sessions.length - 1],
+                  id: 'sesn_created_fresh',
+                  title: 'Fresh created first',
+                },
+              ],
+              next_page: 'created_cursor_fresh',
+            }),
+          );
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    renderManagedAgentsPage('sessions');
+    expect(await screen.findByText('Race session 1')).toBeTruthy();
+
+    fireEvent.click(
+      within(screen.getByText('Race session 1').closest('tr')!).getByRole('button', { name: 'More actions' }),
+    );
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    await waitFor(() => expect(releaseStaleRefill).toBeDefined());
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort Last updated' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Created' }));
+    expect(await screen.findByText('Fresh created first')).toBeTruthy();
+
+    await act(async () => {
+      releaseStaleRefill?.();
+      await Promise.resolve();
+    });
+    expect(screen.getByText('Fresh created first')).toBeTruthy();
+    expect(screen.queryByText('Stale updated refill')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() =>
+      expect(seenConsolePages.at(-1)).toEqual({ sortBy: 'created_at', page: 'created_cursor_fresh' }),
+    );
+  });
+
+  test('resets to page 1 when title refresh moves the only page 2 session above the cursor', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const now = Date.now();
+    api.resources.sessions = Array.from({ length: 16 }, (_, index) => ({
+      id: `sesn_title_move_${String(index + 1).padStart(2, '0')}`,
+      agent: { type: 'agent', id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'running',
+      title: index === 15 ? null : `Titled session ${index + 1}`,
+      type: 'session',
+      updated_at: new Date(now - (index + 1) * 60_000).toISOString(),
+      vault_ids: [],
+    }));
+    const baseFetch = globalThis.fetch;
+    let movedToPageOne = false;
+    globalThis.fetch = (input, init) => {
+      const url = requestUrl(input);
+      if (
+        url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') &&
+        requestMethod(input, init) === 'GET'
+      ) {
+        const params = new URL(url, 'https://oma.duck.ai').searchParams;
+        if (movedToPageOne && params.get('page')) {
+          return Promise.resolve(Response.json({ data: [], next_page: null }));
+        }
+      }
+      return baseFetch(input, init);
+    };
+
+    renderManagedAgentsPage('sessions');
+    expect(await screen.findByText('Titled session 1')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText('sesn_title_move_16')).toBeTruthy();
+
+    movedToPageOne = true;
+    api.resources.sessions[15] = {
+      ...api.resources.sessions[15],
+      title: 'Auto titled session',
+      updated_at: new Date(now + 60_000).toISOString(),
+    };
+    await act(async () => {
+      document.dispatchEvent(new window.Event('visibilitychange'));
+    });
+
+    expect(await screen.findByText('Auto titled session')).toBeTruthy();
+    expect(screen.queryByText('No sessions yet')).toBeNull();
+    expect(screen.queryByText('No matching sessions')).toBeNull();
+  });
+
   test('archives and deletes resources from row action menus', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/environments');
     const api = mockManagedResourceApi();

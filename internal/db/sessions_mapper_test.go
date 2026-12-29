@@ -329,6 +329,14 @@ func TestSessionRunningIntervalSQL(t *testing.T) {
 		wantSensitiveArgumentNames: []string{"usage"},
 		wantSQLFragments:           []string{"RETURNING usage"},
 	})
+	setUsage := buildSessionMapperSetUsage(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", []byte(`{"input_tokens":10}`))
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionMapperSetUsageStatement, bound: setUsage,
+		wantID: "SessionMapper.SetUsage", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID", "usage"},
+		wantSensitiveArgumentNames: []string{"usage", "usage"},
+		wantSQLFragments:           []string{"SET usage = CAST($1 AS jsonb), updated_at = NOW()", "usage IS DISTINCT FROM CAST($4 AS jsonb)"},
+	})
 	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "ses_test")
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperFindLatestSessionRunningStatement, bound: found,

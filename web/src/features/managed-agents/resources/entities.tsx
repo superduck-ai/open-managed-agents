@@ -111,6 +111,36 @@ function workspaceOrgUuid(orgUuid?: string) {
   return orgUuid || '';
 }
 
+function hasNonInitialPage(cursor: PageCursor, historyLength: number) {
+  return cursor !== null || historyLength > 0;
+}
+
+async function refillAfterDroppedRow({
+  section,
+  orgUuid,
+  workspaceId,
+  cursor,
+  history,
+  filters,
+}: {
+  section: ManagedEntitySection;
+  orgUuid: string;
+  workspaceId: string;
+  cursor: PageCursor;
+  history: PageCursor[];
+  filters?: ManagedEntityListFilters;
+}) {
+  let nextCursor = cursor;
+  let nextHistory = history;
+  let page = await fetchManagedEntityListPage(section, orgUuid, workspaceId, nextCursor, filters);
+  if ((page.data ?? []).length === 0 && nextHistory.length > 0) {
+    nextCursor = nextHistory[nextHistory.length - 1];
+    nextHistory = nextHistory.slice(0, -1);
+    page = await fetchManagedEntityListPage(section, orgUuid, workspaceId, nextCursor, filters);
+  }
+  return { page, cursor: nextCursor, history: nextHistory };
+}
+
 function fetchManagedEntityListPage(
   section: ManagedEntitySection,
   orgUuid: string,
@@ -203,6 +233,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   );
   const [entities, setEntityRows] = useState<ManagedEntityApiResponse[]>([]);
   const pageRevision = useRef(0);
+  const listRequestGeneration = useRef(0);
   const setEntities = useCallback((next: SetStateAction<ManagedEntityApiResponse[]>) => {
     pageRevision.current += 1;
     setEntityRows(next);
@@ -415,9 +446,32 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     };
   }, [activeWorkspaceId, config.section]);
 
+  const selectEntityPage = useCallback((page: ManagedEntityPageState) => {
+    pageRevision.current += 1;
+    listRequestGeneration.current += 1;
+    setEntityPageState(page);
+  }, []);
+
+  const resetEntityPage = useCallback(() => {
+    selectEntityPage({
+      orgUuid,
+      workspaceId: activeWorkspaceId,
+      section: config.section,
+      cursor: null,
+      history: [],
+      nextPage: null,
+      totalCount: null,
+    });
+  }, [orgUuid, activeWorkspaceId, config.section, selectEntityPage]);
+
   const applyEntityPage = useCallback(
     (page: PageResponse<ManagedEntityApiResponse>) => {
-      setEntities(page.data ?? []);
+      const rows = page.data ?? [];
+      if (rows.length === 0 && hasNonInitialPage(entityPageCursor, entityPageHistory.length)) {
+        resetEntityPage();
+        return false;
+      }
+      setEntities(rows);
       setEntityPageState((current) =>
         withEntityPageResult(
           current,
@@ -429,12 +483,22 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           resourceListTotalCount(page.total_count),
         ),
       );
+      return true;
     },
-    [orgUuid, activeWorkspaceId, config.section, entityPageCursor, setEntities],
+    [
+      orgUuid,
+      activeWorkspaceId,
+      config.section,
+      entityPageCursor,
+      entityPageHistory.length,
+      resetEntityPage,
+      setEntities,
+    ],
   );
 
   useEffect(() => {
     let active = true;
+    listRequestGeneration.current += 1;
     const pageCursor = entityPageCursor;
 
     void (async () => {
@@ -453,8 +517,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           pageCursor,
           managedEntityListFilters,
         );
-        if (active) {
-          applyEntityPage(page);
+        if (active && applyEntityPage(page)) {
           setLoading(false);
         }
       } catch (error) {
@@ -471,6 +534,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
     return () => {
       active = false;
+      listRequestGeneration.current += 1;
     };
   }, [
     orgUuid,
@@ -586,24 +650,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     });
   };
 
-  const selectEntityPage = (page: ManagedEntityPageState) => {
-    pageRevision.current += 1;
-    setEntityPageState(page);
-  };
-
-  const resetEntityPage = () => {
-    selectEntityPage({
-      orgUuid,
-      workspaceId: activeWorkspaceId,
-      section: config.section,
-      cursor: null,
-      history: [],
-      nextPage: null,
-      totalCount: null,
-    });
-  };
-
   const reload = (resetPage = false) => {
+    listRequestGeneration.current += 1;
     if (resetPage) {
       resetEntityPage();
     }
@@ -859,38 +907,33 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
+        const refillGeneration = listRequestGeneration.current;
         try {
-          let cursor = entityPageCursor;
-          let history = entityPageHistory;
-          let page = await fetchManagedEntityListPage(
-            config.section,
+          const refilled = await refillAfterDroppedRow({
+            section: config.section,
             orgUuid,
-            activeWorkspaceId,
-            cursor,
-            managedEntityListFilters,
-          );
-          if ((page.data ?? []).length === 0 && history.length > 0) {
-            cursor = history[history.length - 1];
-            history = history.slice(0, -1);
-            page = await fetchManagedEntityListPage(
-              config.section,
-              orgUuid,
-              activeWorkspaceId,
-              cursor,
-              managedEntityListFilters,
-            );
+            workspaceId: activeWorkspaceId,
+            cursor: entityPageCursor,
+            history: entityPageHistory,
+            filters: managedEntityListFilters,
+          });
+          if (refillGeneration !== listRequestGeneration.current) {
+            return;
           }
-          setEntities(page.data ?? []);
+          setEntities(refilled.page.data ?? []);
           setEntityPageState({
             orgUuid,
             workspaceId: activeWorkspaceId,
             section: config.section,
-            cursor,
-            history,
-            nextPage: page.next_page ?? null,
-            totalCount: resourceListTotalCount(page.total_count),
+            cursor: refilled.cursor,
+            history: refilled.history,
+            nextPage: refilled.page.next_page ?? null,
+            totalCount: resourceListTotalCount(refilled.page.total_count),
           });
         } catch (error) {
+          if (refillGeneration !== listRequestGeneration.current) {
+            return;
+          }
           setEntities((current) => current.filter((item) => item.id !== entity.id));
           setLoadError(errorMessage(error));
         }

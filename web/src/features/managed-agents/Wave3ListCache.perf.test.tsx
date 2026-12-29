@@ -4022,6 +4022,93 @@ test('selecting already-active Status Active during a held pause refill does not
   expect(activeGets).toBe(2);
 });
 
+test('re-selecting current session sort on page 2 during a held delete refill stays on page 2 and refills rows 17 to 31', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const rows = Array.from({ length: 31 }, (_, index) =>
+    makeSession(`sesn_sp2_${index + 1}`, `SortP2 Session ${index + 1}`, 'agent_a'),
+  );
+  let deletedRow16 = false;
+  let page1Gets = 0;
+  let page2Gets = 0;
+  let resolvePage2Refill: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes(`/sessions/${rows[15].id}`) && init?.method === 'DELETE') {
+      deletedRow16 = true;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (url.pathname.includes('/sessions')) {
+      const page = url.searchParams.get('page');
+      if (page === 'cursor_2') {
+        page2Gets += 1;
+        if (deletedRow16) {
+          return new Promise<Response>((resolve) => {
+            resolvePage2Refill = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: rows.slice(15, 30), next_page: 'cursor_3', total_count: 31 }));
+      }
+      page1Gets += 1;
+      return Promise.resolve(
+        Response.json({
+          data: rows.slice(0, 15),
+          next_page: 'cursor_2',
+          total_count: deletedRow16 ? 30 : 31,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('SortP2 Session 1')).toBeTruthy();
+  expect(page1Gets).toBe(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('SortP2 Session 16')).toBeTruthy();
+  expect(page2Gets).toBe(1);
+
+  const row16 = screen.getByText('SortP2 Session 16').closest('tr')!;
+  fireEvent.click(within(row16).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+  await waitFor(() => expect(resolvePage2Refill).not.toBeNull());
+  expect(screen.queryByText('SortP2 Session 16')).toBeNull();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Sort Last updated' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Last updated' }));
+
+  expect(screen.getByText('SortP2 Session 17')).toBeTruthy();
+  expect(screen.queryByText('SortP2 Session 1')).toBeNull();
+  expect(page1Gets).toBe(1);
+
+  await act(async () => {
+    resolvePage2Refill?.(Response.json({ data: rows.slice(16), next_page: null, total_count: 30 }));
+    await Promise.resolve();
+  });
+
+  expect(await screen.findByText('SortP2 Session 31')).toBeTruthy();
+  expect(screen.getByText('SortP2 Session 17')).toBeTruthy();
+  expect(screen.queryByText('SortP2 Session 16')).toBeNull();
+  expect(screen.queryByText('SortP2 Session 1')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Previous page' }).hasAttribute('disabled')).toBe(false);
+  expect(page1Gets).toBe(1);
+  expect(page2Gets).toBe(2);
+});
+
 test('late retired refill from unmounted list never invalidates fresh remounted Active cache', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

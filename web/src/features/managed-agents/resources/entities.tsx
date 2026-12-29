@@ -871,12 +871,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const applyFilterChange = <T,>(current: T, next: T, setter: (value: T) => void) => {
     setOpenFilterMenu(null);
-    if (next === current && !hasNonInitialPage(entityPageCursor, entityPageHistory.length)) {
+    if (next === current) {
       return;
     }
-    if (next !== current) {
-      setter(next);
-    }
+    setter(next);
     resetEntityPage();
   };
 

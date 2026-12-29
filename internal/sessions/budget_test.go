@@ -136,3 +136,11 @@ func TestSessionCostReachedUsesSixDecimalDollars(t *testing.T) {
 		t.Fatal("empty spend reached a budget")
 	}
 }
+
+func TestApplyPublishedCodeSessionChangesSkipsBudgetUpdateOnEmptyReplay(t *testing.T) {
+	h := &Handler{streams: newStreamHub()}
+	session := db.Session{WorkspaceUUID: "ws_1", ExternalID: "sesn_1"}
+	if err := h.applyPublishedCodeSessionChanges(t.Context(), session, db.SessionEventChanges{}); err != nil {
+		t.Fatalf("applyPublishedCodeSessionChanges() error = %v, want nil", err)
+	}
+}

@@ -469,7 +469,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 				s.identities.RegisterConsole(r)
 			}
 			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/skills", s.skills.ConsoleRoutes())
-			r.With(s.consoleWorkspaceScope).Get("/workspaces/{workspaceId}/sessions/{session_id}/context", s.sessions.ConsoleContext())
+			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/sessions", s.sessions.ConsoleRoutes())
 			if s.consoleTunnels != nil {
 				r.Mount("/workspaces/{workspaceId}/mcp_tunnels", s.consoleTunnels)
 			}

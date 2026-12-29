@@ -93,8 +93,14 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 		}
 		return err
 	}
-	h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+	return h.applyPublishedCodeSessionChanges(ctx, session, changes)
+}
+
+func (h *Handler) applyPublishedCodeSessionChanges(ctx context.Context, session db.Session, changes db.SessionEventChanges) error {
+	if h.codeSessions != nil {
+		h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+	}
 	h.publishSessionEvents(ctx, changes.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
-	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
 }

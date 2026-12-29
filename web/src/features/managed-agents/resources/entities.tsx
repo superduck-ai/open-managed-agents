@@ -38,6 +38,7 @@ import {
   createManagedEntity,
   deleteManagedEntity,
   listAgents,
+  listConsoleSessions,
   listManagedEntities,
   managedEntityListLimit,
   pauseDeployment,
@@ -72,6 +73,7 @@ import {
   type PageResponse,
   type ResourceConfig,
   type SessionApiResponse,
+  type SessionSortBy,
 } from '../types';
 import {
   agentDetailHref,
@@ -96,6 +98,7 @@ import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entity
 type ManagedFilterMenu = 'agent' | 'created' | 'deployment' | 'status';
 type DeploymentStatusFilter = NonNullable<ManagedEntityListFilters['status']>;
 type ManagedEntityPageState = {
+  orgUuid: string;
   workspaceId: string;
   section: ManagedEntitySection;
   cursor: PageCursor;
@@ -103,6 +106,23 @@ type ManagedEntityPageState = {
   nextPage: PageCursor;
   totalCount: number | null;
 };
+
+function workspaceOrgUuid(orgUuid?: string) {
+  return orgUuid || '';
+}
+
+function fetchManagedEntityListPage(
+  section: ManagedEntitySection,
+  orgUuid: string,
+  workspaceId: string,
+  pageCursor: PageCursor,
+  filters?: ManagedEntityListFilters,
+): Promise<PageResponse<ManagedEntityApiResponse>> {
+  if (section === 'sessions') {
+    return listConsoleSessions(orgUuid, workspaceId, pageCursor, filters);
+  }
+  return listManagedEntities(section, workspaceId, pageCursor, filters);
+}
 
 function defaultGenericStatusFilter(section: ManagedEntitySection): AgentStatusFilter {
   switch (section) {
@@ -118,10 +138,11 @@ function defaultGenericStatusFilter(section: ManagedEntitySection): AgentStatusF
 
 function currentManagedEntityPageState(
   state: ManagedEntityPageState,
+  orgUuid: string,
   workspaceId: string,
   section: ManagedEntitySection,
 ) {
-  if (state.workspaceId === workspaceId && state.section === section) {
+  if (state.orgUuid === orgUuid && state.workspaceId === workspaceId && state.section === section) {
     return state;
   }
   return { cursor: null, history: [], nextPage: null, totalCount: null };
@@ -129,14 +150,16 @@ function currentManagedEntityPageState(
 
 function withEntityPageResult(
   current: ManagedEntityPageState,
+  orgUuid: string,
   workspaceId: string,
   section: ManagedEntitySection,
   pageCursor: PageCursor,
   nextPage: PageCursor,
   totalCount: number | null,
 ): ManagedEntityPageState {
-  const sameScope = current.workspaceId === workspaceId && current.section === section;
+  const sameScope = current.orgUuid === orgUuid && current.workspaceId === workspaceId && current.section === section;
   return {
+    orgUuid,
     workspaceId,
     section,
     cursor: pageCursor,
@@ -171,7 +194,9 @@ function managedFilterValueLabel(
 
 export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { section: ManagedEntitySection } }) {
   const { msg } = useI18n();
-  const { activeWorkspaceId } = useWorkspace();
+  const workspace = useWorkspace();
+  const orgUuid = workspaceOrgUuid(workspace.orgUuid);
+  const activeWorkspaceId = workspace.activeWorkspaceId;
   const [search, setSearch] = useState('');
   const [previewSession, setPreviewSession] = useState<{ workspaceId: string; session: SessionApiResponse } | null>(
     null,
@@ -206,7 +231,9 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const [sessionAgentFilter, setSessionAgentFilter] = useState('');
   const [sessionDeploymentFilter, setSessionDeploymentFilter] = useState('');
   const [sessionStatusFilter, setSessionStatusFilter] = useState<AgentDetailStatusFilter>('active');
+  const [sessionSort, setSessionSort] = useState<SessionSortBy>('updated_at');
   const [entityPageState, setEntityPageState] = useState<ManagedEntityPageState>({
+    orgUuid: '',
     workspaceId: '',
     section: config.section,
     cursor: null,
@@ -214,7 +241,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     nextPage: null,
     totalCount: null,
   });
-  const currentPage = currentManagedEntityPageState(entityPageState, activeWorkspaceId, config.section);
+  const currentPage = currentManagedEntityPageState(entityPageState, orgUuid, activeWorkspaceId, config.section);
   const entityPageCursor = currentPage.cursor;
   const entityPageHistory = currentPage.history;
   const entityNextPage = currentPage.nextPage;
@@ -236,6 +263,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           created: createdFilter,
           deploymentId: sessionDeploymentFilter || undefined,
           includeArchived: sessionStatusFilter === 'all' || sessionStatusFilter === 'terminated',
+          sortBy: sessionSort,
           statuses: agentDetailStatusValues(sessionStatusFilter),
         };
       case 'environments':
@@ -257,6 +285,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     genericStatusFilter,
     sessionAgentFilter,
     sessionDeploymentFilter,
+    sessionSort,
     sessionStatusFilter,
   ]);
   const createdFilterOptions = useMemo(
@@ -352,7 +381,8 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setSessionAgentFilter('');
     setSessionDeploymentFilter('');
     setSessionStatusFilter('active');
-  }, [activeWorkspaceId, config.section]);
+    setSessionSort('updated_at');
+  }, [orgUuid, activeWorkspaceId, config.section]);
 
   useEffect(() => {
     if (config.section !== 'deployments' && config.section !== 'sessions') {
@@ -391,6 +421,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       setEntityPageState((current) =>
         withEntityPageResult(
           current,
+          orgUuid,
           activeWorkspaceId,
           config.section,
           entityPageCursor,
@@ -399,7 +430,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         ),
       );
     },
-    [activeWorkspaceId, config.section, entityPageCursor, setEntities],
+    [orgUuid, activeWorkspaceId, config.section, entityPageCursor, setEntities],
   );
 
   useEffect(() => {
@@ -415,7 +446,13 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       setLoading(true);
       setLoadError(null);
       try {
-        const page = await listManagedEntities(config.section, activeWorkspaceId, pageCursor, managedEntityListFilters);
+        const page = await fetchManagedEntityListPage(
+          config.section,
+          orgUuid,
+          activeWorkspaceId,
+          pageCursor,
+          managedEntityListFilters,
+        );
         if (active) {
           applyEntityPage(page);
           setLoading(false);
@@ -425,7 +462,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           setEntities([]);
           setLoadError(managedEntityErrorMessage(config.section, error, 'list', msg));
           setEntityPageState((current) =>
-            withEntityPageResult(current, activeWorkspaceId, config.section, pageCursor, null, null),
+            withEntityPageResult(current, orgUuid, activeWorkspaceId, config.section, pageCursor, null, null),
           );
           setLoading(false);
         }
@@ -436,6 +473,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       active = false;
     };
   }, [
+    orgUuid,
     activeWorkspaceId,
     applyEntityPage,
     config.section,
@@ -498,6 +536,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     loading,
     searching: sessionIdSearch.handled,
     entities,
+    orgUuid,
     workspaceId: activeWorkspaceId,
     cursor: entityPageCursor,
     filters: managedEntityListFilters,
@@ -554,6 +593,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const resetEntityPage = () => {
     selectEntityPage({
+      orgUuid,
       workspaceId: activeWorkspaceId,
       section: config.section,
       cursor: null,
@@ -608,6 +648,12 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const handleSessionStatusFilterChange = (value: AgentDetailStatusFilter) => {
     setSessionStatusFilter(value);
+    setOpenFilterMenu(null);
+    resetEntityPage();
+  };
+
+  const handleSessionSortChange = (value: SessionSortBy) => {
+    setSessionSort(value);
     setOpenFilterMenu(null);
     resetEntityPage();
   };
@@ -734,6 +780,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       return;
     }
     selectEntityPage({
+      orgUuid,
       workspaceId: activeWorkspaceId,
       section: config.section,
       cursor: entityNextPage,
@@ -748,6 +795,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       return;
     }
     selectEntityPage({
+      orgUuid,
       workspaceId: activeWorkspaceId,
       section: config.section,
       cursor: entityPageHistory[entityPageHistory.length - 1],
@@ -814,14 +862,27 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         try {
           let cursor = entityPageCursor;
           let history = entityPageHistory;
-          let page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+          let page = await fetchManagedEntityListPage(
+            config.section,
+            orgUuid,
+            activeWorkspaceId,
+            cursor,
+            managedEntityListFilters,
+          );
           if ((page.data ?? []).length === 0 && history.length > 0) {
             cursor = history[history.length - 1];
             history = history.slice(0, -1);
-            page = await listManagedEntities(config.section, activeWorkspaceId, cursor, managedEntityListFilters);
+            page = await fetchManagedEntityListPage(
+              config.section,
+              orgUuid,
+              activeWorkspaceId,
+              cursor,
+              managedEntityListFilters,
+            );
           }
           setEntities(page.data ?? []);
           setEntityPageState({
+            orgUuid,
             workspaceId: activeWorkspaceId,
             section: config.section,
             cursor,
@@ -915,8 +976,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       {config.section === 'sessions' ? (
         <SessionListHeader
           title={title}
+          sort={sessionSort}
           loading={loading || sessionIdSearch.loading}
           filters={listFilters}
+          onSortChange={handleSessionSortChange}
           onCreate={() => setDialogState({ mode: 'create' })}
           onRefresh={() => (sessionIdSearch.handled ? sessionIdSearch.refresh() : reload())}
         />

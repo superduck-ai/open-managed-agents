@@ -81,9 +81,13 @@ export function registerManagedAgentsResourceTests() {
       expect(screen.getByRole('button', { name: 'Next page' }).className.includes('bg-secondary')).toBe(false);
     }
 
-    expect(api.requests.some((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')).toBe(
-      true,
-    );
+    expect(
+      api.requests.some(
+        (request) =>
+          request.url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') &&
+          request.method === 'GET',
+      ),
+    ).toBe(true);
     expect(api.requests.some((request) => request.url.startsWith('/v1/deployments?') && request.method === 'GET')).toBe(
       true,
     );
@@ -2368,13 +2372,23 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('sessions');
     await screen.findByText('Session one');
     const headers = screen.getAllByRole('columnheader').map((header) => header.textContent);
-    expect(headers.slice(0, 7)).toEqual(['ID', 'Name', 'Status', 'Agent', 'Cost', 'Tokens in / out', 'Created']);
+    expect(headers.slice(0, 8)).toEqual([
+      'ID',
+      'Name',
+      'Status',
+      'Agent',
+      'Cost',
+      'Tokens in / out',
+      'Created',
+      'Updated',
+    ]);
     const table = screen.getByTestId('session-list-table');
     expect(table.className).toContain('table-auto');
     const columnHeaders = screen.getAllByRole('columnheader');
     expect(columnHeaders[4].className).toContain('pl-4');
     expect(columnHeaders[5].className).toContain('pl-4');
-    expect(columnHeaders[6].className).toContain('pl-6');
+    expect(columnHeaders[6].className).toContain('pl-4');
+    expect(columnHeaders[7].className).toContain('pl-4');
     expect(screen.queryByText(remote.title)).toBeNull();
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: remote.id } });
     await screen.findByText(remote.title);
@@ -3327,17 +3341,23 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: 'Updated' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Created All time' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Agent All' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: /deployment All/i })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Status Active' })).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: 'Sort Last updated' })).toBeTruthy();
+    const isConsoleSessionList = (url: string) =>
+      url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?');
     await waitFor(() => {
       const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')
+        .filter((request) => isConsoleSessionList(request.url) && request.method === 'GET')
         .at(-1);
       expect(latestRequest).toBeTruthy();
       expect(sessionStatusValuesFromUrl(latestRequest!.url)).toEqual(['idle', 'rescheduling', 'running']);
-      expect(new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams.get('include_archived')).toBe('false');
+      const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
+      expect(params.get('include_archived')).toBe('false');
+      expect(params.get('sort_by')).toBe('updated_at');
     });
 
     fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
@@ -3345,7 +3365,7 @@ export function registerManagedAgentsResourceTests() {
 
     await waitFor(() => {
       const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')
+        .filter((request) => isConsoleSessionList(request.url) && request.method === 'GET')
         .at(-1);
       expect(latestRequest).toBeTruthy();
       expect(sessionStatusValuesFromUrl(latestRequest!.url)).toEqual(['terminated']);
@@ -3359,7 +3379,7 @@ export function registerManagedAgentsResourceTests() {
 
     await waitFor(() => {
       const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')
+        .filter((request) => isConsoleSessionList(request.url) && request.method === 'GET')
         .at(-1);
       expect(latestRequest).toBeTruthy();
       const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
@@ -3372,7 +3392,7 @@ export function registerManagedAgentsResourceTests() {
 
     await waitFor(() => {
       const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')
+        .filter((request) => isConsoleSessionList(request.url) && request.method === 'GET')
         .at(-1);
       expect(latestRequest).toBeTruthy();
       const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
@@ -3384,7 +3404,7 @@ export function registerManagedAgentsResourceTests() {
 
     await waitFor(() => {
       const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/sessions?') && request.method === 'GET')
+        .filter((request) => isConsoleSessionList(request.url) && request.method === 'GET')
         .at(-1);
       expect(latestRequest).toBeTruthy();
       const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
@@ -3392,6 +3412,74 @@ export function registerManagedAgentsResourceTests() {
       expect(params.get('created_at[lte]')).toBeTruthy();
     });
     await waitFor(() => expect(screen.queryByText('Server session')).toBeNull());
+  });
+
+  test('defaults console sessions sort to updated_at and resets pagination when switching to created_at', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    const baseTime = Date.now() - 2 * 60 * 60 * 1000;
+    api.resources.sessions = Array.from({ length: 16 }, (_, index) => ({
+      id: `sesn_sort_${String(index + 1).padStart(2, '0')}`,
+      agent: { type: 'agent', id: 'agent_option123456', version: 1 },
+      archived_at: null,
+      created_at: new Date(baseTime + index * 60_000).toISOString(),
+      environment_id: 'env_option123456',
+      resources: [],
+      status: 'idle',
+      title: `Sorted session ${index + 1}`,
+      type: 'session',
+      updated_at: new Date(baseTime + (index === 0 ? 100 * 60_000 : index * 60_000)).toISOString(),
+      vault_ids: [],
+    }));
+
+    renderManagedAgentsPage('sessions');
+
+    expect(await screen.findByText('Sorted session 1')).toBeTruthy();
+    const rowsBefore = screen.getAllByRole('row').slice(1);
+    expect(rowsBefore[0]?.textContent).toContain('Sorted session 1');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => {
+      const latest = api.requests
+        .filter(
+          (request) =>
+            request.url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') &&
+            request.method === 'GET',
+        )
+        .at(-1);
+      expect(new URL(latest!.url, 'https://oma.duck.ai').searchParams.get('page')).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort Last updated' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Created' }));
+
+    await waitFor(() => {
+      const latest = api.requests
+        .filter(
+          (request) =>
+            request.url.startsWith('/api/console/organizations/org_test/workspaces/default/sessions?') &&
+            request.method === 'GET',
+        )
+        .at(-1);
+      const params = new URL(latest!.url, 'https://oma.duck.ai').searchParams;
+      expect(params.get('sort_by')).toBe('created_at');
+      expect(params.get('page')).toBeNull();
+    });
+    const rowsAfter = screen.getAllByRole('row').slice(1);
+    expect(rowsAfter[0]?.textContent).toContain('Sorted session 16');
+  });
+
+  test('localizes session updated column and sort control in Chinese', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    mockManagedResourceApi();
+    renderManagedAgentsPage('sessions', 'zh-CN');
+
+    expect(await screen.findByText('Session one')).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: '创建时间' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: '更新时间' })).toBeTruthy();
+    expect(screen.getByRole('combobox', { name: '排序 更新时间' })).toBeTruthy();
+    expect(screen.getByText(/分钟前$/)).toBeTruthy();
+    expect(screen.getByText('刚刚')).toBeTruthy();
   });
 
   test('archives and deletes resources from row action menus', async () => {

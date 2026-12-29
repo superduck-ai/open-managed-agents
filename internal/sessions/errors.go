@@ -66,6 +66,10 @@ func sessionAuthenticationRequired() error {
 	return apperr.New(apperr.Unauthenticated, "Missing API key", nil)
 }
 
+func consoleSessionAccessDenied() error {
+	return apperr.New(apperr.PermissionDenied, "Console session access denied", nil)
+}
+
 func environmentKeyCannotAccessSession() error {
 	return apperr.New(apperr.PermissionDenied, "Environment key cannot access this session", nil)
 }

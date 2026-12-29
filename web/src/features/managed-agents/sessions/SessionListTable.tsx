@@ -297,6 +297,11 @@ export function SessionListTable({
         cell: ({ row }) => <RelativeTimeText value={row.original.created_at} />,
       },
       {
+        id: 'updated',
+        header: msg('common.updated', 'Updated'),
+        cell: ({ row }) => <RelativeTimeText value={row.original.updated_at} />,
+      },
+      {
         id: 'actions',
         header: '',
         size: 80,
@@ -383,7 +388,8 @@ const sessionColumnWidthClasses: Record<string, string> = {
   agent: cn(dataTableMetaColumnClassName, 'max-w-[220px]'),
   cost: cn(dataTableNumericColumnClassName, 'pl-4'),
   tokens: cn(dataTableNumericColumnClassName, 'pl-4'),
-  created: cn(dataTableTimeColumnClassName, 'pl-6'),
+  created: cn(dataTableTimeColumnClassName, 'pl-4'),
+  updated: cn(dataTableTimeColumnClassName, 'pl-4'),
   actions: dataTableActionsColumnClassName,
 };
 

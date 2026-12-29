@@ -132,7 +132,7 @@ test('revisiting sessions, agents and deployments renders cached rows instantane
 
   expect(await screen.findByText('Alpha Session')).toBeTruthy();
   expect(sessionListCalls).toBe(1);
-  expect(agentLookupCalls).toBe(1);
+  await waitFor(() => expect(agentLookupCalls).toBe(1));
 
   view.rerender(
     <I18nProvider initialLocale="en">
@@ -1405,6 +1405,394 @@ test('failing refresh on cached rows and failing next-page pagination both surfa
 
   fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
   expect(await screen.findByText('Page 2 failed')).toBeTruthy();
+  expect(screen.getByText('Cached Page One')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   expect(await screen.findByText('Recovered Page Two')).toBeTruthy();
+});
+
+test('held agent Sessions tab refresh resolving after session detail delete cannot resurrect deleted session', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/agents/agent_tab?tab=sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const agent = makeAgent('agent_tab', 'Tab Agent');
+  const targetSession = makeSession('sesn_tab_del', 'Agent Tab Target', 'agent_tab');
+  let deleted = false;
+  let tabSessionCalls = 0;
+  let resolveHeldTabRefresh: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions/sesn_tab_del') && init?.method === 'DELETE') {
+      deleted = true;
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    if (url.pathname === '/v1/sessions/sesn_tab_del') {
+      return Promise.resolve(Response.json(targetSession));
+    }
+    if (
+      url.pathname.includes('/sessions/sesn_tab_del/events') ||
+      url.pathname.includes('/sessions/sesn_tab_del/threads')
+    ) {
+      return Promise.resolve(Response.json({ data: [], next_page: null }));
+    }
+    if (url.pathname === '/v1/agents/agent_tab/versions') {
+      return Promise.resolve(Response.json({ data: [agent], next_page: null }));
+    }
+    if (url.pathname === '/v1/agents/agent_tab') {
+      return Promise.resolve(Response.json(agent));
+    }
+    if (url.pathname === '/v1/sessions' && url.searchParams.get('agent_id') === 'agent_tab') {
+      tabSessionCalls += 1;
+      if (tabSessionCalls === 1) {
+        return Promise.resolve(Response.json({ data: [targetSession], next_page: null }));
+      }
+      if (tabSessionCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveHeldTabRefresh = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ data: deleted ? [] : [targetSession], next_page: null }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  const view = render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentDetailPage agentId="agent_tab" routeWorkspaceId="ws_a" />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Agent Tab Target')).toBeTruthy();
+  void client.refetchQueries({ queryKey: ['managed-agents', 'agent-detail-sessions', 'ws_a', 'agent_tab'] });
+  await waitFor(() => expect(resolveHeldTabRefresh).not.toBeNull());
+
+  const history = createBrowserHistory({ window });
+  const rootRoute = createRootRoute({
+    component: () => <SessionDetailPage config={resourceConfigs.sessions} sessionId="sesn_tab_del" />,
+  });
+  const router = createRouter({ history, routeTree: rootRoute });
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <RouterProvider router={router} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+  await waitFor(() => expect(deleted).toBe(true));
+
+  await act(async () => {
+    resolveHeldTabRefresh?.(Response.json({ data: [targetSession], next_page: null }));
+    await Promise.resolve();
+  });
+
+  view.rerender(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <AgentDetailPage agentId="agent_tab" routeWorkspaceId="ws_a" />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => expect(screen.queryByText('Agent Tab Target')).toBeNull());
+});
+
+test('deleting one of two sessions with HTTP 500 refill shows Retry banner beside surviving row and clears cached All filter', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const keepRow = makeSession('sesn_survive', 'Surviving Session', 'agent_1');
+  const delRow = makeSession('sesn_del_fail', 'Delete Fail Refill Target', 'agent_1');
+  let deleted = false;
+  let failNextRefill = true;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions/sesn_del_fail') && init?.method === 'DELETE') {
+      deleted = true;
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname.includes('/sessions')) {
+      if (deleted && failNextRefill) {
+        failNextRefill = false;
+        return Response.json({ error: { message: 'Post-delete refill failed' } }, { status: 500 });
+      }
+      return Response.json({
+        data: deleted ? [keepRow] : [keepRow, delRow],
+        next_page: null,
+      });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Delete Fail Refill Target')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'All' }));
+  expect(await screen.findByText('Delete Fail Refill Target')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Active' }));
+  expect(await screen.findByText('Delete Fail Refill Target')).toBeTruthy();
+
+  const row = screen.getByText('Delete Fail Refill Target').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete session' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+
+  expect(await screen.findByText('Post-delete refill failed')).toBeTruthy();
+  expect(screen.getByText('Surviving Session')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'All' }));
+  expect(await screen.findByText('Surviving Session')).toBeTruthy();
+  expect(screen.queryByText('Delete Fail Refill Target')).toBeNull();
+});
+
+test('held empty Paused GET resolving after pausing deployment on All view cannot overwrite stale flag', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let paused = false;
+  let pausedGets = 0;
+  let resolveHeldPaused: ((response: Response) => void) | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/deployments/dep_hold/pause' && init?.method === 'POST') {
+      paused = true;
+      return Promise.resolve(
+        Response.json({ ...makeDeployment('dep_hold', 'Held Pause Target', 'agent_1'), status: 'paused' }),
+      );
+    }
+    if (url.pathname === '/v1/deployments') {
+      const status = url.searchParams.get('status');
+      const current = {
+        ...makeDeployment('dep_hold', 'Held Pause Target', 'agent_1'),
+        status: paused ? 'paused' : 'active',
+      };
+      if (status === 'paused') {
+        pausedGets += 1;
+        if (pausedGets === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveHeldPaused = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: paused ? [current] : [], next_page: null }));
+      }
+      return Promise.resolve(Response.json({ data: [current], next_page: null }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Held Pause Target')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Paused' }));
+  await waitFor(() => expect(resolveHeldPaused).not.toBeNull());
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status Paused' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'All' }));
+  expect(await screen.findByText('Held Pause Target')).toBeTruthy();
+
+  const row = screen.getByText('Held Pause Target').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+  await waitFor(() => expect(paused).toBe(true));
+
+  await act(async () => {
+    resolveHeldPaused?.(Response.json({ data: [], next_page: null }));
+    await Promise.resolve();
+  });
+
+  fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Paused' }));
+  expect(await screen.findByText('Held Pause Target')).toBeTruthy();
+  expect(pausedGets).toBe(2);
+});
+
+test('file picker disables and guards Load more while page-1 reopen refresh is in flight across both response orders', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let page1Calls = 0;
+  let resolveReopenRefresh: ((response: Response) => void) | null = null;
+  let resolveHeldNextPage: ((response: Response) => void) | null = null;
+  const afterIdsRequested: Array<string | null> = [];
+  const makeFile = (id: string, filename: string) => ({
+    id,
+    type: 'file',
+    filename,
+    mime_type: 'text/plain',
+    size_bytes: 128,
+    created_at: '2026-08-01T10:00:00Z',
+    downloadable: true,
+  });
+
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/files') {
+      const afterId = url.searchParams.get('after_id');
+      afterIdsRequested.push(afterId);
+      if (!afterId) {
+        page1Calls += 1;
+        if (page1Calls === 1) {
+          return Promise.resolve(
+            Response.json({ data: [makeFile('file_old', 'old.txt')], has_more: true, last_id: 'cursor_old' }),
+          );
+        }
+        if (page1Calls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveReopenRefresh = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({ data: [makeFile('file_latest', 'latest.txt')], has_more: true, last_id: 'cursor_latest' }),
+        );
+      }
+      if (afterId === 'cursor_new') {
+        return new Promise<Response>((resolve) => {
+          resolveHeldNextPage = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({ data: [makeFile('file_p2', 'page2.txt')], has_more: false }));
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <SessionFileResourcesField workspaceId="ws_a" resources={[{ fileId: '', mountPath: '' }]} onChange={() => {}} />
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  await waitFor(() => expect(page1Calls).toBe(1));
+  const trigger = document.querySelector<HTMLButtonElement>('[data-slot="combobox-trigger"]')!;
+  const input = screen.getByRole('combobox', { name: 'File ID' });
+
+  fireEvent.click(trigger);
+  await waitFor(() => expect(resolveReopenRefresh).not.toBeNull());
+  const loadMoreButton = screen.getByRole('button', { name: 'Load more' });
+  expect(loadMoreButton.hasAttribute('disabled')).toBe(true);
+  fireEvent.click(loadMoreButton);
+  expect(afterIdsRequested).toEqual([null, null]);
+
+  await act(async () => {
+    resolveReopenRefresh?.(
+      Response.json({ data: [makeFile('file_fresh', 'fresh.txt')], has_more: true, last_id: 'cursor_new' }),
+    );
+    await Promise.resolve();
+  });
+  expect(await screen.findByText(/fresh\.txt/)).toBeTruthy();
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Load more' }).hasAttribute('disabled')).toBe(false));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+  await waitFor(() => expect(resolveHeldNextPage).not.toBeNull());
+  expect(afterIdsRequested[afterIdsRequested.length - 1]).toBe('cursor_new');
+
+  fireEvent.keyDown(input, { key: 'Escape' });
+  fireEvent.click(trigger);
+  expect(await screen.findByText(/latest\.txt/)).toBeTruthy();
+
+  await act(async () => {
+    resolveHeldNextPage?.(Response.json({ data: [makeFile('file_stale_p2', 'stale-p2.txt')], has_more: false }));
+    await Promise.resolve();
+  });
+  expect(screen.getByText(/latest\.txt/)).toBeTruthy();
+  expect(screen.queryByText(/stale-p2\.txt/)).toBeNull();
+});
+
+test('clicking Retry on Sessions page 2 retries page 2 without resetting to page 1', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/sessions');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let page2Calls = 0;
+  const retryCursors: Array<string | null> = [];
+  let recordCursors = false;
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.includes('/sessions')) {
+      const page = url.searchParams.get('page');
+      if (recordCursors) {
+        retryCursors.push(page);
+      }
+      if (!page) {
+        return Response.json({
+          data: [makeSession('sesn_p1', 'Page One Session', 'agent_1')],
+          next_page: 'cursor_p2',
+          total_count: 30,
+        });
+      }
+      page2Calls += 1;
+      if (page2Calls === 2) {
+        return Response.json({ error: { message: 'Page 2 refresh failed' } }, { status: 500 });
+      }
+      return Response.json({
+        data: [makeSession('sesn_p2', page2Calls >= 3 ? 'Page Two Recovered' : 'Page Two Session', 'agent_1')],
+        next_page: null,
+        total_count: 30,
+      });
+    }
+    return Response.json({ data: [] });
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.sessions} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Page One Session')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Page Two Session')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+  expect(await screen.findByText('Page 2 refresh failed')).toBeTruthy();
+  expect(screen.getByText('Page Two Session')).toBeTruthy();
+
+  recordCursors = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('Page Two Recovered')).toBeTruthy();
+  expect(retryCursors).toEqual(['cursor_p2']);
 });

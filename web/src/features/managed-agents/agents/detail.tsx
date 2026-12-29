@@ -58,7 +58,7 @@ import {
 import { ManagedDetailBreadcrumb } from '../components/breadcrumbs';
 import { ResourceNotFound, useResourceMissingCopy } from '../components/resource-not-found';
 import { CopyButton } from '../components/CodeBlocks';
-import { ConfirmAgentsArchiveDialog, StatusPill } from '../components/common';
+import { ConfirmAgentsArchiveDialog, StatusPill, useScopedLastSuccessfulPage } from '../components/common';
 import { managedColumnLabel } from '../labels';
 import { DeploymentRunsPanel } from '../resources/detail';
 import { ManagedEntityDialog } from '../resources/dialogs';
@@ -942,15 +942,23 @@ export function AgentSessionsTab({
   });
   const deployments = deploymentsQuery.data?.data ?? emptyAgentDetailDeployments;
   const deploymentsLoading = deploymentsQuery.isPending;
-  const sessions = sessionsQuery.data?.data ?? emptyAgentDetailSessions;
-  const nextPage = sessionsQuery.data?.next_page ?? null;
-  const loading = sessionsQuery.isPending;
+  const lastSessionsPage = useScopedLastSuccessfulPage(
+    JSON.stringify(sessionsScopeKey),
+    sessionsQuery.data,
+    sessionsQuery.isPlaceholderData,
+    pageState.history.length + 1,
+  );
+  const effectiveSessionsData = sessionsQuery.data ?? lastSessionsPage?.data;
+  const usingFallbackSessionsPage = !sessionsQuery.data && Boolean(lastSessionsPage);
+  const sessions = effectiveSessionsData?.data ?? emptyAgentDetailSessions;
+  const nextPage = effectiveSessionsData?.next_page ?? null;
+  const loading = sessionsQuery.isPending && !lastSessionsPage;
   const pagingBusy = loading || sessionsQuery.isPlaceholderData;
   const loadError = sessionsQuery.isError ? errorMessage(sessionsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const goNext = () => {
-    if (pagingBusy || !nextPage) {
+    if (pagingBusy || usingFallbackSessionsPage || !nextPage) {
       return;
     }
     setPageState((current) => ({
@@ -1125,7 +1133,7 @@ export function AgentSessionsTab({
         </Button>
         <Button
           type="button"
-          disabled={!nextPage || pagingBusy}
+          disabled={!nextPage || pagingBusy || usingFallbackSessionsPage}
           variant="outline"
           size="icon-lg"
           aria-label={msg('pagination.nextPage', 'Next page')}
@@ -1199,16 +1207,24 @@ export function AgentDeploymentsTab({
     retry: false,
     placeholderData: keepScopedPreviousData(deploymentsScopeKey),
   });
-  const deployments = deploymentsQuery.data?.data ?? emptyAgentDetailDeployments;
-  const nextPage = deploymentsQuery.data?.next_page ?? null;
-  const loading = deploymentsQuery.isPending;
+  const lastDeploymentsPage = useScopedLastSuccessfulPage(
+    JSON.stringify(deploymentsScopeKey),
+    deploymentsQuery.data,
+    deploymentsQuery.isPlaceholderData,
+    pageState.history.length + 1,
+  );
+  const effectiveDeploymentsData = deploymentsQuery.data ?? lastDeploymentsPage?.data;
+  const usingFallbackDeploymentsPage = !deploymentsQuery.data && Boolean(lastDeploymentsPage);
+  const deployments = effectiveDeploymentsData?.data ?? emptyAgentDetailDeployments;
+  const nextPage = effectiveDeploymentsData?.next_page ?? null;
+  const loading = deploymentsQuery.isPending && !lastDeploymentsPage;
   const pagingBusy = loading || deploymentsQuery.isPlaceholderData;
   const loadError = deploymentsQuery.isError ? errorMessage(deploymentsQuery.error) : null;
 
   const resetPage = () => setPageState({ cursor: null, history: [] });
   const openDialog = () => setDialogOpen(true);
   const goNext = () => {
-    if (pagingBusy || !nextPage) {
+    if (pagingBusy || usingFallbackDeploymentsPage || !nextPage) {
       return;
     }
     setPageState((current) => ({
@@ -1364,7 +1380,7 @@ export function AgentDeploymentsTab({
           </Button>
           <Button
             type="button"
-            disabled={!nextPage || pagingBusy}
+            disabled={!nextPage || pagingBusy || usingFallbackDeploymentsPage}
             variant="outline"
             size="icon-lg"
             aria-label={msg('pagination.nextPage', 'Next page')}

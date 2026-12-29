@@ -1,7 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ApiError } from '../../../shared/api/client';
 import { useI18n } from '../../../shared/i18n';
-import { Button } from '../../../shared/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
 import { ResourceFilterDropdown, ResourceSearchField } from '../../../shared/ui/resource-list-controls';
 import {
@@ -28,7 +27,9 @@ import {
   CreateResourceDialog,
   EmptyState,
   ManagedErrorAlert,
+  ManagedRetryErrorAlert,
   ManagedWarningAlert,
+  useScopedLastSuccessfulPage,
 } from '../components/common';
 import {
   createdFilterLabel,
@@ -195,14 +196,20 @@ function selectAgentsQueryView(
     error: unknown;
   },
   mode: AgentLoadMode,
+  lastSuccessfulPage: { data: AgentsQueryResult; pageNumber: number } | null,
+  currentPageNumber: number,
 ) {
-  const remoteAgents = agentsQuery.data ? agentsQuery.data.data : null;
+  const effectiveData = agentsQuery.data ?? lastSuccessfulPage?.data;
+  const usingFallbackPage = !agentsQuery.data && Boolean(lastSuccessfulPage);
+  const remoteAgents = effectiveData ? effectiveData.data : null;
   const hasRows = Boolean(remoteAgents?.length);
   return {
     remoteAgents,
-    remoteAgentsTruncated: Boolean(agentsQuery.data?.truncated),
-    agentNextPage: agentsQuery.data?.next_page ?? null,
-    agentListTotalCount: resourceListTotalCount(agentsQuery.data?.total_count),
+    remoteAgentsTruncated: Boolean(effectiveData?.truncated),
+    agentNextPage: effectiveData?.next_page ?? null,
+    agentListTotalCount: resourceListTotalCount(effectiveData?.total_count),
+    displayedPageNumber: agentsQuery.data ? currentPageNumber : (lastSuccessfulPage?.pageNumber ?? currentPageNumber),
+    usingFallbackPage,
     pagingBusy: mode === 'list' && (agentsQuery.isPending || agentsQuery.isPlaceholderData),
     loadError:
       agentsQuery.isError && !hasRows
@@ -212,28 +219,47 @@ function selectAgentsQueryView(
   };
 }
 
-function AgentsRefreshErrorAlert({
-  error,
-  retryLabel,
-  onRetry,
-}: {
-  error: string | null;
-  retryLabel: string;
-  onRetry: () => void;
-}) {
-  if (!error) {
-    return null;
+function patchCachedAgentsInScope(
+  queryClient: ReturnType<typeof useQueryClient>,
+  scopePrefix: readonly unknown[],
+  archivedIds: string[],
+  archivedAgents: AgentApiResponse[],
+) {
+  const archivedSet = new Set(archivedIds);
+  const archivedById = new Map(archivedAgents.map((agent) => [agent.id, agent]));
+  const fallbackArchivedAt = new Date().toISOString();
+  queryClient.setQueriesData<AgentsQueryResult>({ queryKey: scopePrefix }, (current) => {
+    if (!current) {
+      return current;
+    }
+    return {
+      ...current,
+      data: current.data.map((agent) => {
+        if (!archivedSet.has(agent.id)) {
+          return agent;
+        }
+        const updated = archivedById.get(agent.id);
+        return {
+          ...agent,
+          archived_at: updated?.archived_at ?? agent.archived_at ?? fallbackArchivedAt,
+          updated_at: updated?.updated_at ?? fallbackArchivedAt,
+        };
+      }),
+    };
+  });
+}
+
+function resolveAgentsBannerErrors(
+  isAgentsPage: boolean,
+  archiveError: string | null,
+  refillError: string | null,
+  refreshError: string | null,
+) {
+  const retryableError = isAgentsPage ? (refillError ?? refreshError) : null;
+  if (retryableError) {
+    return { retryError: archiveError ?? retryableError, plainArchiveError: null };
   }
-  return (
-    <ManagedErrorAlert className="mb-3">
-      <span className="flex flex-wrap items-center gap-2">
-        {error}
-        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
-          {retryLabel}
-        </Button>
-      </span>
-    </ManagedErrorAlert>
-  );
+  return { retryError: null, plainArchiveError: archiveError };
 }
 
 function resolveAgentPageState(
@@ -273,6 +299,7 @@ export function AgentsResourcePage({
       new URLSearchParams(window.location.search).get('create_agent') === '1',
   );
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [refillError, setRefillError] = useState<string | null>(null);
   const [archivingIds, setArchivingIds] = useState<Set<string>>(() => new Set());
   const [confirmArchiveAgentIds, setConfirmArchiveAgentIds] = useState<string[] | null>(null);
   const previousWorkspaceIdRef = useRef(workspaceId);
@@ -326,15 +353,25 @@ export function AgentsResourcePage({
     retry: false,
     placeholderData: keepScopedPreviousData(agentsScopeKey),
   });
+  const agentsFilterScopeKey = JSON.stringify(agentsScopeKey);
+  const currentAgentPageNumber = agentLoadMode === 'search' ? agentLocalPage + 1 : agentPageHistory.length + 1;
+  const lastSuccessfulPage = useScopedLastSuccessfulPage(
+    agentsFilterScopeKey,
+    agentsQuery.data,
+    agentsQuery.isPlaceholderData,
+    currentAgentPageNumber,
+  );
   const {
     remoteAgents,
     remoteAgentsTruncated,
     agentNextPage,
     agentListTotalCount,
+    displayedPageNumber,
+    usingFallbackPage,
     pagingBusy,
     loadError,
     refreshError,
-  } = selectAgentsQueryView(agentsQuery, agentLoadMode);
+  } = selectAgentsQueryView(agentsQuery, agentLoadMode, lastSuccessfulPage, currentAgentPageNumber);
   const agentsFromApi = remoteAgents ?? emptyAgents;
   const agentRowsFromApi = useMemo(() => agentsFromApi.map(rowFromAgent), [agentsFromApi]);
   const rows = isAgentsPage ? agentRowsFromApi : (config.rows ?? []);
@@ -378,6 +415,7 @@ export function AgentsResourcePage({
     setQuickViewAgentId(null);
     setSessionAgent(null);
     setArchiveError(null);
+    setRefillError(null);
     setArchivingIds(new Set());
   }, [workspaceId]);
 
@@ -411,6 +449,7 @@ export function AgentsResourcePage({
   };
 
   const retryAgentsLoad = () => {
+    setRefillError(null);
     void agentsQuery.refetch();
   };
 
@@ -482,7 +521,7 @@ export function AgentsResourcePage({
       setArchiveError(null);
       return;
     }
-    if (pagingBusy || !agentNextPage) {
+    if (pagingBusy || usingFallbackPage || !agentNextPage) {
       return;
     }
     listRequestGeneration.current += 1;
@@ -552,6 +591,7 @@ export function AgentsResourcePage({
     }
 
     setArchiveError(null);
+    setRefillError(null);
     setArchivingIds((current) => new Set([...current, ...ids]));
     const scopePrefix = managedAgentsListScopePrefix(orgKey, workspaceId);
     const mutationGeneration = ++listRequestGeneration.current;
@@ -563,11 +603,14 @@ export function AgentsResourcePage({
       }
       await syncArchivedAgentsDetailCaches(queryClient, orgKey, workspaceId, archivedIds, archivedAgents);
       await queryClient.cancelQueries({ queryKey: scopePrefix });
+      patchCachedAgentsInScope(queryClient, scopePrefix, archivedIds, archivedAgents);
       if (mutationGeneration !== listRequestGeneration.current) {
         invalidateOtherAgentQueries(queryClient, orgKey, workspaceId, scopePrefix);
         return;
       }
       if (agentLoadMode === 'list' && statusFilter !== 'all') {
+        removeArchivedAgents(archivedIds);
+        invalidateOtherAgentQueries(queryClient, orgKey, workspaceId, scopePrefix, agentsQueryKey);
         try {
           const { cursor, history, page } = await fetchRefilledAgentsPage(
             workspaceId,
@@ -595,8 +638,7 @@ export function AgentsResourcePage({
           });
           invalidateOtherAgentQueries(queryClient, orgKey, workspaceId, scopePrefix, refilledKey);
         } catch (error) {
-          removeArchivedAgents(archivedIds);
-          setArchiveError(archiveFailure ?? errorMessage(error));
+          setRefillError(errorMessage(error));
         }
       } else {
         removeArchivedAgents(archivedIds);
@@ -639,6 +681,12 @@ export function AgentsResourcePage({
     );
   }
 
+  const { retryError, plainArchiveError } = resolveAgentsBannerErrors(
+    isAgentsPage,
+    archiveError,
+    refillError,
+    refreshError,
+  );
   return (
     <section className="min-h-[calc(100vh-48px)] text-foreground">
       <AgentListHeader
@@ -683,12 +731,12 @@ export function AgentsResourcePage({
       </div>
 
       <div className="overflow-visible">
-        {archiveError ? <ManagedErrorAlert className="mb-3">{archiveError}</ManagedErrorAlert> : null}
-        <AgentsRefreshErrorAlert
-          error={isAgentsPage ? refreshError : null}
+        <ManagedRetryErrorAlert
+          error={retryError}
           retryLabel={msg('common.retry', 'Retry')}
           onRetry={retryAgentsLoad}
         />
+        {plainArchiveError ? <ManagedErrorAlert className="mb-3">{plainArchiveError}</ManagedErrorAlert> : null}
         {searchResultsTruncated && visibleAgents.length ? (
           <ManagedWarningAlert className="mb-3">
             {msg(
@@ -745,8 +793,9 @@ export function AgentsResourcePage({
             agentListTotalCount,
             visibleAgents.length,
           )}
+          currentPage={displayedPageNumber}
           canPrevious={hasPreviousAgentsPage && !pagingBusy}
-          canNext={hasNextAgentsPage && !pagingBusy}
+          canNext={hasNextAgentsPage && !pagingBusy && !usingFallbackPage}
           onPrevious={goToPreviousAgentsPage}
           onNext={goToNextAgentsPage}
         />

@@ -132,6 +132,8 @@ import {
   invalidateAgentDetailDeploymentsCache,
   invalidateManagedEntitiesCache,
   pruneManagedEntityFromCache,
+  syncArchivedAgentDetailDeploymentCache,
+  syncDeletedAgentDetailDeploymentCache,
 } from '../query-keys';
 
 export function ManagedEntityDetailPage({
@@ -201,7 +203,7 @@ export function ManagedEntityDetailPage({
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
-        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId);
       }
       setEditing(false);
       setConfirmAction(null);
@@ -228,7 +230,7 @@ export function ManagedEntityDetailPage({
       pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
-        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+        await syncDeletedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, entity.id);
       }
       setConfirmAction(null);
       setBusyAction(null);

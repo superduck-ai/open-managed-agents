@@ -67,10 +67,11 @@ import {
 import { SessionDetailDeltaStoreContext, useSessionDetailEventData } from './sessionDetailData';
 import {
   cancelManagedEntitiesQueries,
-  invalidateAgentDetailSessionsCache,
   invalidateManagedEntitiesCache,
   invalidateSessionFileOptionsCache,
   pruneManagedEntityFromCache,
+  syncArchivedAgentDetailSessionCache,
+  syncDeletedAgentDetailSessionCache,
 } from '../query-keys';
 import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
 import { type SessionTranscriptController } from './sessionVirtualizer';
@@ -984,7 +985,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       setSession((await archiveManagedEntity('sessions', session.id, activeWorkspaceId)) as SessionApiResponse);
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, 'sessions');
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
-      void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
+      await syncArchivedAgentDetailSessionCache(queryClient, activeWorkspaceId);
       toast.success(msg('managedAgents.sessions.detail.archivedToast', 'Session archived'));
     } catch (error) {
       setMutationError(errorMessage(error));
@@ -1002,7 +1003,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, 'sessions');
       pruneManagedEntityFromCache(queryClient, activeWorkspaceId, 'sessions', session.id);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, 'sessions');
-      void invalidateAgentDetailSessionsCache(queryClient, activeWorkspaceId);
+      await syncDeletedAgentDetailSessionCache(queryClient, activeWorkspaceId, session.id);
       navigateToInternalHref(listHref);
     } catch (error) {
       setMutationError(errorMessage(error));

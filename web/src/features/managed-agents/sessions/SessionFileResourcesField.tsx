@@ -1,6 +1,6 @@
 import { ChevronDown, Database, FileText, Plus, Trash2 } from 'lucide-react';
 import { type InfiniteData, useInfiniteQuery, useQueries, useQueryClient } from '@tanstack/react-query';
-import { useMemo, useRef } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { cn } from '@/shared/lib/utils';
 import { Button, ButtonLink } from '@/shared/ui/button';
@@ -81,6 +81,7 @@ export function SessionFileResourcesField({
   const { msg } = useI18n();
   const queryClient = useQueryClient();
   const refreshingFirstPageRef = useRef(false);
+  const [refreshingFirstPage, setRefreshingFirstPage] = useState(false);
   const includeFiles = Boolean(onChange);
   const filesQueryKey = useMemo(() => sessionFileOptionsQueryKey(workspaceId), [workspaceId]);
   const filesQuery = useInfiniteQuery({
@@ -94,7 +95,7 @@ export function SessionFileResourcesField({
     retry: false,
   });
   const refreshFirstFilePage = async () => {
-    if (!workspaceId || filesQuery.isFetching || refreshingFirstPageRef.current) {
+    if (!workspaceId || filesQuery.isPending || refreshingFirstPageRef.current) {
       return;
     }
     if (filesQuery.isError && !filesQuery.data?.pages.length) {
@@ -102,7 +103,9 @@ export function SessionFileResourcesField({
       return;
     }
     refreshingFirstPageRef.current = true;
+    setRefreshingFirstPage(true);
     try {
+      await queryClient.cancelQueries({ queryKey: filesQueryKey });
       const freshFirstPage = await listSessionFileOptions(workspaceId, { afterId: undefined });
       queryClient.setQueryData<InfiniteData<SessionFileOptionsPage, string | null>>(filesQueryKey, (current) =>
         mergeRefreshedFirstFilePage(current, freshFirstPage),
@@ -111,6 +114,7 @@ export function SessionFileResourcesField({
       return;
     } finally {
       refreshingFirstPageRef.current = false;
+      setRefreshingFirstPage(false);
     }
   };
   const loadedFiles = useMemo(() => {
@@ -236,11 +240,16 @@ export function SessionFileResourcesField({
                       loading={filesQuery.isPending}
                       failed={filesQuery.isError}
                       hasMore={Boolean(filesQuery.hasNextPage)}
-                      loadingMore={filesQuery.isFetchingNextPage}
+                      loadingMore={filesQuery.isFetchingNextPage || refreshingFirstPage}
                       onOpen={() => {
                         void refreshFirstFilePage();
                       }}
-                      onLoadMore={() => void filesQuery.fetchNextPage()}
+                      onLoadMore={() => {
+                        if (refreshingFirstPageRef.current || filesQuery.isFetchingNextPage) {
+                          return;
+                        }
+                        void filesQuery.fetchNextPage();
+                      }}
                       value={resource.fileId}
                       onChange={(fileId) => updateResource(index, { fileId })}
                     />

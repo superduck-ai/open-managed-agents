@@ -149,22 +149,78 @@ export async function syncArchivedAgentDetailCache(
   void queryClient.invalidateQueries({ queryKey: scopeKey, refetchType: 'none' });
 }
 
+function agentDetailSessionsPrefix(workspaceId: string, agentId?: string) {
+  return agentId
+    ? (['managed-agents', 'agent-detail-sessions', workspaceId, agentId] as const)
+    : (['managed-agents', 'agent-detail-sessions', workspaceId] as const);
+}
+
+function agentDetailDeploymentsPrefix(workspaceId: string, agentId?: string) {
+  return agentId
+    ? (['managed-agents', 'agent-detail-deployments', workspaceId, agentId] as const)
+    : (['managed-agents', 'agent-detail-deployments', workspaceId] as const);
+}
+
 export function invalidateAgentDetailSessionsCache(queryClient: QueryClient, workspaceId: string, agentId?: string) {
   return queryClient.invalidateQueries({
-    queryKey: agentId
-      ? ['managed-agents', 'agent-detail-sessions', workspaceId, agentId]
-      : ['managed-agents', 'agent-detail-sessions', workspaceId],
+    queryKey: agentDetailSessionsPrefix(workspaceId, agentId),
     refetchType: 'none',
   });
 }
 
+export async function syncArchivedAgentDetailSessionCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  agentId?: string,
+) {
+  const queryKey = agentDetailSessionsPrefix(workspaceId, agentId);
+  await queryClient.cancelQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+}
+
+export async function syncDeletedAgentDetailSessionCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  agentId?: string,
+) {
+  const queryKey = agentDetailSessionsPrefix(workspaceId, agentId);
+  await queryClient.cancelQueries({ queryKey });
+  queryClient.setQueriesData<PageResponse<ManagedEntityApiResponse>>({ queryKey }, (current) =>
+    current ? { ...current, data: (current.data ?? []).filter((item) => item.id !== sessionId) } : current,
+  );
+  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+}
+
 export function invalidateAgentDetailDeploymentsCache(queryClient: QueryClient, workspaceId: string, agentId?: string) {
   return queryClient.invalidateQueries({
-    queryKey: agentId
-      ? ['managed-agents', 'agent-detail-deployments', workspaceId, agentId]
-      : ['managed-agents', 'agent-detail-deployments', workspaceId],
+    queryKey: agentDetailDeploymentsPrefix(workspaceId, agentId),
     refetchType: 'none',
   });
+}
+
+export async function syncArchivedAgentDetailDeploymentCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  agentId?: string,
+) {
+  const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
+  await queryClient.cancelQueries({ queryKey });
+  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+}
+
+export async function syncDeletedAgentDetailDeploymentCache(
+  queryClient: QueryClient,
+  workspaceId: string,
+  deploymentId: string,
+  agentId?: string,
+) {
+  const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
+  await queryClient.cancelQueries({ queryKey });
+  queryClient.setQueriesData<PageResponse<ManagedEntityApiResponse>>({ queryKey }, (current) =>
+    current ? { ...current, data: (current.data ?? []).filter((item) => item.id !== deploymentId) } : current,
+  );
+  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
 }
 
 export function invalidateSessionFileOptionsCache(queryClient: QueryClient, workspaceId: string) {

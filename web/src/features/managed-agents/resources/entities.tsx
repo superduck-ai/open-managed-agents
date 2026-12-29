@@ -47,7 +47,14 @@ import {
   unpauseDeployment,
   updateManagedEntity,
 } from '../api';
-import { AgentSelectionCheckbox, ConfirmEntityDialog, EmptyState, ManagedErrorAlert } from '../components/common';
+import {
+  AgentSelectionCheckbox,
+  ConfirmEntityDialog,
+  EmptyState,
+  ManagedErrorAlert,
+  ManagedRetryErrorAlert,
+  useScopedLastSuccessfulPage,
+} from '../components/common';
 import { AgentFilterSelect } from './async-pickers';
 import {
   entityActionLabel,
@@ -101,6 +108,11 @@ import {
   managedAgentsLookupQueryKey,
   managedEntitiesQueryKey,
   managedEntitiesScopePrefix,
+  pruneManagedEntityFromCache,
+  syncArchivedAgentDetailDeploymentCache,
+  syncArchivedAgentDetailSessionCache,
+  syncDeletedAgentDetailDeploymentCache,
+  syncDeletedAgentDetailSessionCache,
 } from '../query-keys';
 
 const emptyManagedEntities: ManagedEntityApiResponse[] = [];
@@ -226,33 +238,28 @@ function invalidateSiblingManagedEntityQueries(
   });
 }
 
-function ManagedRefreshErrorBanner({
-  error,
-  retryLabel,
-  onRetry,
-}: {
-  error: string | null;
-  retryLabel: string;
-  onRetry: () => void;
-}) {
-  if (!error) {
-    return null;
-  }
-  return (
-    <ManagedErrorAlert className="mb-3">
-      <span className="flex flex-wrap items-center gap-2">
-        {error}
-        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
-          {retryLabel}
-        </Button>
-      </span>
-    </ManagedErrorAlert>
-  );
+function resolveEntityFilterScopeKey(
+  orgUuid: string,
+  workspaceId: string,
+  section: ManagedEntitySection,
+  filters: ManagedEntityListFilters | undefined,
+) {
+  return JSON.stringify([orgUuid, workspaceId, section, filters ?? null]);
+}
+
+function resolveEntityBannerError(
+  section: ManagedEntitySection,
+  loadError: string | null,
+  refreshError: string | null,
+) {
+  return section !== 'sessions' ? (loadError ?? refreshError) : refreshError;
 }
 
 function selectManagedEntityListState({
   section,
   listQuery,
+  lastSuccessfulPage,
+  currentPageNumber,
   refillError,
   msg,
 }: {
@@ -264,20 +271,49 @@ function selectManagedEntityListState({
     isError: boolean;
     error: unknown;
   };
+  lastSuccessfulPage: { data: PageResponse<ManagedEntityApiResponse>; pageNumber: number } | null;
+  currentPageNumber: number;
   refillError: string | null;
   msg: ReturnType<typeof useI18n>['msg'];
 }) {
-  const rows = listQuery.data?.data ?? emptyManagedEntities;
+  const effectivePage = listQuery.data ?? lastSuccessfulPage?.data;
+  const usingFallbackPage = !listQuery.data && Boolean(lastSuccessfulPage);
+  const rows = effectivePage?.data ?? emptyManagedEntities;
   const queryError = listQuery.isError ? managedEntityErrorMessage(section, listQuery.error, 'list', msg) : null;
+  const activeError = refillError ?? queryError;
   return {
     entities: rows,
-    entityNextPage: listQuery.data?.next_page ?? null,
-    entityTotalCount: resourceListTotalCount(listQuery.data?.total_count),
-    loading: listQuery.isPending,
+    entityNextPage: effectivePage?.next_page ?? null,
+    entityTotalCount: resourceListTotalCount(effectivePage?.total_count),
+    displayedPageNumber: listQuery.data ? currentPageNumber : (lastSuccessfulPage?.pageNumber ?? currentPageNumber),
+    usingFallbackPage,
+    loading: listQuery.isPending && !lastSuccessfulPage,
     pagingBusy: listQuery.isPending || listQuery.isPlaceholderData,
-    loadError: rows.length === 0 ? (refillError ?? queryError) : refillError,
-    refreshError: rows.length > 0 && !refillError ? queryError : null,
+    loadError: rows.length === 0 ? activeError : null,
+    refreshError: rows.length > 0 ? activeError : null,
   };
+}
+
+async function syncRelatedAgentDetailCaches(
+  queryClient: ReturnType<typeof useQueryClient>,
+  section: ManagedEntitySection,
+  action: 'archive' | 'delete',
+  workspaceId: string,
+  entityId: string,
+) {
+  if (section === 'sessions') {
+    if (action === 'delete') {
+      await syncDeletedAgentDetailSessionCache(queryClient, workspaceId, entityId);
+    } else {
+      await syncArchivedAgentDetailSessionCache(queryClient, workspaceId);
+    }
+  } else if (section === 'deployments') {
+    if (action === 'delete') {
+      await syncDeletedAgentDetailDeploymentCache(queryClient, workspaceId, entityId);
+    } else {
+      await syncArchivedAgentDetailDeploymentCache(queryClient, workspaceId);
+    }
+  }
 }
 
 function shouldResetEmptyNonInitialPage(
@@ -456,13 +492,37 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
   });
-  const { entities, entityNextPage, entityTotalCount, loading, pagingBusy, loadError, refreshError } =
-    selectManagedEntityListState({
-      section: config.section,
-      listQuery,
-      refillError,
-      msg,
-    });
+  const entityFilterScopeKey = resolveEntityFilterScopeKey(
+    orgUuid,
+    activeWorkspaceId,
+    config.section,
+    managedEntityListFilters,
+  );
+  const currentEntityPageNumber = entityPageHistory.length + 1;
+  const lastSuccessfulPage = useScopedLastSuccessfulPage(
+    entityFilterScopeKey,
+    listQuery.data,
+    listQuery.isPlaceholderData,
+    currentEntityPageNumber,
+  );
+  const {
+    entities,
+    entityNextPage,
+    entityTotalCount,
+    displayedPageNumber,
+    usingFallbackPage,
+    loading,
+    pagingBusy,
+    loadError,
+    refreshError,
+  } = selectManagedEntityListState({
+    section: config.section,
+    listQuery,
+    lastSuccessfulPage,
+    currentPageNumber: currentEntityPageNumber,
+    refillError,
+    msg,
+  });
   const setEntities = useCallback(
     (updater: (current: ManagedEntityApiResponse[]) => ManagedEntityApiResponse[]) => {
       pageRevision.current += 1;
@@ -885,7 +945,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   };
 
   const goToNextEntityPage = () => {
-    if (pagingBusy || !entityNextPage) {
+    if (pagingBusy || usingFallbackPage || !entityNextPage) {
       return;
     }
     selectEntityPage({
@@ -918,6 +978,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       if (config.section === 'sessions') {
         await sessionIdSearch.syncSession(entity.id, updated as SessionApiResponse);
       }
+      await queryClient.cancelQueries({ queryKey: scopePrefix });
       setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
       invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
       if (config.section === 'deployments') {
@@ -927,6 +988,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       return false;
     }
     const created = await createManagedEntity(config.section, values, activeWorkspaceId);
+    await queryClient.cancelQueries({ queryKey: scopePrefix });
     setEntities((current) => [created, ...current.filter((item) => item.id !== created.id)]);
     invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
     if (config.section === 'deployments') {
@@ -979,6 +1041,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       await queryClient.cancelQueries({ queryKey: scopePrefix });
+      await syncRelatedAgentDetailCaches(queryClient, config.section, action, activeWorkspaceId, entity.id);
+      if (action === 'delete') {
+        pruneManagedEntityFromCache(queryClient, activeWorkspaceId, config.section, entity.id);
+      }
       if (mutationGeneration !== listRequestGeneration.current) {
         void queryClient.invalidateQueries({ queryKey: scopePrefix, refetchType: 'none' });
         return;
@@ -986,6 +1052,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       if (entityMutationDropsListRow(action, config.section, scopeFilters, deploymentStatusFilter)) {
         refillInFlightRef.current = true;
         setEntities((current) => current.filter((item) => item.id !== entity.id));
+        invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
         const refillGeneration = ++listRequestGeneration.current;
         try {
           const refilled = await refillAfterDroppedRow({
@@ -1062,13 +1129,11 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           action === 'pause'
             ? await pauseDeployment(entity.id, activeWorkspaceId)
             : await unpauseDeployment(entity.id, activeWorkspaceId);
+        const scopePrefix = managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section);
+        await queryClient.cancelQueries({ queryKey: scopePrefix });
         setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
-        invalidateSiblingManagedEntityQueries(
-          queryClient,
-          managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
-          listQueryKey,
-        );
-        void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+        invalidateSiblingManagedEntityQueries(queryClient, scopePrefix, listQueryKey);
+        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId);
         toast.success(
           action === 'pause'
             ? msg('managedAgents.deployments.toastPaused', 'Deployment paused')
@@ -1155,10 +1220,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         </>
       )}
 
-      <ManagedRefreshErrorBanner
-        error={config.section !== 'sessions' ? (loadError ?? refreshError) : refreshError}
+      <ManagedRetryErrorAlert
+        error={resolveEntityBannerError(config.section, loadError, refreshError)}
         retryLabel={msg('common.retry', 'Retry')}
-        onRetry={reload}
+        onRetry={() => reload()}
       />
       {mutationError ? <ManagedErrorAlert className="mb-3">{mutationError}</ManagedErrorAlert> : null}
 
@@ -1257,10 +1322,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         )}
       >
         <ResourceListPagination
-          currentPage={entityPageHistory.length + 1}
+          currentPage={displayedPageNumber}
           totalPages={resourceListPageCount(entityTotalCount, managedEntityListLimit)}
           canPrevious={entityPageHistory.length > 0 && !pagingBusy}
-          canNext={Boolean(entityNextPage) && !pagingBusy}
+          canNext={Boolean(entityNextPage) && !pagingBusy && !usingFallbackPage}
           onPrevious={goToPreviousEntityPage}
           onNext={goToNextEntityPage}
         />

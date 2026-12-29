@@ -33,7 +33,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { Textarea } from '../../../shared/ui/textarea';
 import clsx from 'clsx';
 import { AlertCircle, Archive, ArrowUpRight, Search, Trash2, TriangleAlert } from 'lucide-react';
-import { type FormEvent, type ReactNode, useId, useState } from 'react';
+import { type FormEvent, type ReactNode, useId, useRef, useState } from 'react';
 import { compactAgentId } from '../agents/model';
 import { entityKindLabel, resourceEmptyBody, resourceEmptyTitle } from '../labels';
 import { entityDisplayName } from '../resources/model';
@@ -115,6 +115,47 @@ export function ManagedErrorAlert({ children, className }: { children: ReactNode
       <AlertDescription>{children}</AlertDescription>
     </Alert>
   );
+}
+
+export function ManagedRetryErrorAlert({
+  error,
+  retryLabel,
+  onRetry,
+  className = 'mb-3',
+}: {
+  error: string | null;
+  retryLabel: string;
+  onRetry: () => void;
+  className?: string;
+}) {
+  if (!error) {
+    return null;
+  }
+  return (
+    <ManagedErrorAlert className={className}>
+      <span className="flex flex-wrap items-center gap-2">
+        {error}
+        <Button type="button" size="sm" variant="outline" onClick={() => onRetry()}>
+          {retryLabel}
+        </Button>
+      </span>
+    </ManagedErrorAlert>
+  );
+}
+
+export function useScopedLastSuccessfulPage<TData>(
+  scopeKey: string,
+  data: TData | undefined,
+  isPlaceholderData: boolean,
+  pageNumber: number,
+) {
+  const lastRef = useRef<{ scopeKey: string; data: TData; pageNumber: number } | null>(null);
+  if (data !== undefined && !isPlaceholderData) {
+    lastRef.current = { scopeKey, data, pageNumber };
+  } else if (lastRef.current && lastRef.current.scopeKey !== scopeKey) {
+    lastRef.current = null;
+  }
+  return lastRef.current?.scopeKey === scopeKey ? lastRef.current : null;
 }
 
 export function ManagedWarningAlert({ children, className }: { children: ReactNode; className?: string }) {

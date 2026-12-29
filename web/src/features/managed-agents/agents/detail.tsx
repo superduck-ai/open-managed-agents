@@ -60,13 +60,9 @@ import { ResourceNotFound, useResourceMissingCopy } from '../components/resource
 import { CopyButton } from '../components/CodeBlocks';
 import { ConfirmAgentsArchiveDialog, StatusPill } from '../components/common';
 import { managedColumnLabel } from '../labels';
-import {
-  deploymentAgentVersion,
-  DeploymentRunsPanel,
-  localizedDeploymentTrigger,
-  localizedEntityStatusLabel,
-  ManagedEntityDialog,
-} from '../resources/ManagedResources';
+import { DeploymentRunsPanel } from '../resources/detail';
+import { ManagedEntityDialog } from '../resources/dialogs';
+import { deploymentAgentVersion, localizedDeploymentTrigger, localizedEntityStatusLabel } from '../resources/model';
 import {
   type AgentApiResponse,
   type AgentDetailCreatedFilter,

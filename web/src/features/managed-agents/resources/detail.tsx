@@ -33,7 +33,7 @@ import {
 import { toast } from '../../../shared/ui/sonner';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { Textarea } from '../../../shared/ui/textarea';
-import { relativeTime } from '../agents/AgentsResourcePage';
+import { relativeTime } from '../agents/model';
 import {
   archiveManagedEntity,
   createMemory,

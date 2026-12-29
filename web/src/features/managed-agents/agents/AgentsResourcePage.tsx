@@ -48,8 +48,8 @@ import {
   type PageCursor,
   type ResourceConfig,
 } from '../types';
+import { lazyRoute } from '../../../app/lazy-route';
 import { errorMessage, navigateToInternalHref } from '../utils';
-import { AgentCreatePage } from './AgentCreatePage';
 import { agentCreateHref } from './creation-route';
 import { AgentListTable } from './AgentListTable';
 import { AgentListHeader } from './AgentListHeader';
@@ -57,7 +57,11 @@ import { AgentListOverlays } from './AgentListOverlays';
 import { agentMatchesClientFilters, emptyAgents, rowFromAgent } from './model';
 import { archiveAgentBatch } from './archive';
 
-export { AgentDetailPage } from './detail';
+const LazyAgentCreatePage = lazyRoute(
+  () => import('./AgentCreatePage'),
+  (m) => m.AgentCreatePage,
+);
+
 export {
   agentDetailCreatedRange,
   agentDetailStatusValues,
@@ -581,7 +585,11 @@ export function AgentsResourcePage({
 
   if (isAgentsPage && createOpen) {
     return (
-      <AgentCreatePage workspaceId={workspaceId} onCreate={handleCreateAgent} onClose={() => setCreateOpen(false)} />
+      <LazyAgentCreatePage
+        workspaceId={workspaceId}
+        onCreate={handleCreateAgent}
+        onClose={() => setCreateOpen(false)}
+      />
     );
   }
 

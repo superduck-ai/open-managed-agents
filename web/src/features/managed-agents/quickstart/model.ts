@@ -1,6 +1,6 @@
 import type { Locale } from '../../../shared/i18n';
 import type { AgentApiResponse, CreateAgentInput } from '../types';
-import { agentModelName } from '../agents/AgentsResourcePage';
+import { agentModelName } from '../agents/model';
 
 export type QuickstartScenarioID =
   'hello' | 'research' | 'analysis' | 'tracking' | 'review' | 'extract' | 'support' | 'custom';

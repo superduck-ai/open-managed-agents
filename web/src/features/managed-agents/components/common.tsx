@@ -34,7 +34,7 @@ import { Textarea } from '../../../shared/ui/textarea';
 import clsx from 'clsx';
 import { AlertCircle, Archive, ArrowUpRight, Search, Trash2, TriangleAlert } from 'lucide-react';
 import { type FormEvent, type ReactNode, useId, useState } from 'react';
-import { compactAgentId } from '../agents/AgentsResourcePage';
+import { compactAgentId } from '../agents/model';
 import { entityKindLabel, resourceEmptyBody, resourceEmptyTitle } from '../labels';
 import { entityDisplayName } from '../resources/model';
 import {

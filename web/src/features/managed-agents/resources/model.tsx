@@ -8,7 +8,7 @@ import {
 } from '../../../shared/ui/data-table-interactions';
 import { Bot } from 'lucide-react';
 import { type ReactNode } from 'react';
-import { relativeTime } from '../agents/AgentsResourcePage';
+import { relativeTime } from '../agents/model';
 import { localTimezone } from '../api';
 import { CompactChip, StatusPill } from '../components/common';
 import {

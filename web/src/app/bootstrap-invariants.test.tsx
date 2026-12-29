@@ -9,7 +9,16 @@ import {
   RouterProvider,
 } from '@tanstack/react-router';
 import { resetTestDom } from '../test/setup';
-import { I18nProvider } from '../shared/i18n';
+import {
+  I18nProvider,
+  clearLocaleCatalogCacheForTest,
+  resolveInitialLocale,
+  seedLocaleCatalog,
+  setLocaleLoaderForTest,
+} from '../shared/i18n';
+import enMessages from '../shared/i18n/messages/en.json';
+import zhCnMessages from '../shared/i18n/messages/zh-CN.json';
+import { prefetchInitialBootstrap } from './App';
 import { AuthProvider } from '../shared/auth/AuthProvider';
 import { useAuth } from '../shared/auth/context';
 import { useOrganizations } from '../shared/organizations/context';
@@ -555,4 +564,88 @@ describe('cold-load bootstrap and non-blocking invitation invariants', () => {
       expect((router.state.location.search as { returnTo?: string }).returnTo).toBe('/dashboard');
     },
   );
+
+  test('starts /api/bootstrap prefetch in parallel with locale download and reuses single response on mount', async () => {
+    resetTestDom('https://oma.duck.ai/');
+    clearLocaleCatalogCacheForTest();
+    let resolveLocaleChunk!: (module: { default: Record<string, string> }) => void;
+    const events: string[] = [];
+    let bootstrapCount = 0;
+
+    setLocaleLoaderForTest({
+      en: () =>
+        new Promise((resolve) => {
+          events.push('locale:start');
+          resolveLocaleChunk = resolve;
+        }),
+    });
+
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/bootstrap') {
+        bootstrapCount += 1;
+        events.push('bootstrap:start');
+        return Promise.resolve(
+          Response.json({
+            account: {
+              uuid: 'acct-parallel',
+              email_address: 'parallel@example.com',
+              default_organization_uuid: 'org-a',
+              memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+            },
+            csrf_token: 'csrf-parallel',
+            organization_access: {
+              source: 'organization_member',
+              organization: { uuid: 'org-a', name: 'Org A' },
+              organization_role: 'admin',
+              workspace_role: 'workspace_admin',
+            },
+          }),
+        );
+      }
+      if (url === '/api/console/organizations/org-a/workspaces') {
+        return Promise.resolve(
+          Response.json([
+            { id: 'ws-a', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
+          ]),
+        );
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 15_000 } },
+    });
+
+    try {
+      const bootstrapPromise = prefetchInitialBootstrap(queryClient);
+      const localePromise = resolveInitialLocale('en');
+      await bootstrapPromise;
+      expect(bootstrapCount).toBe(1);
+      expect(events).toEqual(['bootstrap:start', 'locale:start']);
+
+      resolveLocaleChunk({ default: enMessages });
+      const resolvedLocale = await localePromise;
+
+      render(
+        <I18nProvider initialLocale={resolvedLocale}>
+          <QueryClientProvider client={queryClient}>
+            <AuthProvider>
+              <WorkspaceProvider>
+                <ConsoleProbe />
+              </WorkspaceProvider>
+            </AuthProvider>
+          </QueryClientProvider>
+        </I18nProvider>,
+      );
+
+      await screen.findByText('Console Ready');
+      await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('org-a:ws-a:csrf-parallel:true'));
+      expect(bootstrapCount).toBe(1);
+    } finally {
+      setLocaleLoaderForTest(null);
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
+  });
 });

@@ -17,23 +17,28 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: {
-          includeDependenciesRecursively: false,
           groups: [
             {
-              name: 'vendor-codemirror',
-              test: /[\\/]node_modules[\\/](@codemirror|@lezer|@uiw\/react-codemirror|yaml)[\\/]/,
+              name: 'vendor-core',
+              priority: 30,
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler|use-sync-external-store|clsx|tailwind-merge|class-variance-authority|@tanstack[\\/](react-query|query-core|react-router|router-core|history|react-store|store)|react-intl|@formatjs[\\/][^\\/]+|intl-messageformat)[\\/]/,
             },
             {
-              name: 'vendor-tiptap',
-              test: /[\\/]node_modules[\\/](@tiptap|prosemirror-|orderedmap|rope-sequence|w3c-keyname)[\\/]/,
+              name: 'icons-shared',
+              priority: 26,
+              minShareCount: 4,
+              test: /[\\/]node_modules[\\/]lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]/,
             },
             {
-              name: 'vendor-charts',
-              test: /[\\/]node_modules[\\/](recharts|d3-|victory-vendor|@reduxjs\/toolkit|redux|react-redux|reselect)[\\/]/,
+              name: 'entry-ui',
+              priority: 25,
+              test: /[\\/](node_modules[\\/](@floating-ui|@base-ui[\\/]react[\\/]esm[\\/](utils|internals|floating-ui-react|merge-props|use-render|direction-provider|csp-provider|menu|tooltip|collapsible|separator)|@base-ui[\\/]utils|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]search\.m?js)[\\/]?|src[\\/]shared[\\/](api[\\/]client\.ts|i18n[\\/](index|context|formatters|I18nProvider)\.tsx?$|lib[\\/]|navigation[\\/]|icons[\\/]product-icons\.tsx$|ui[\\/](button|skeleton|tooltip|dropdown-menu|collapsible|empty|optional-lazy-boundary|separator|sidebar)\.tsx$))/,
             },
             {
-              name: 'vendor-markdown',
-              test: /[\\/]node_modules[\\/](highlight\.js|react-markdown|remark-|rehype-|unified|mdast-|micromark|hast-|unist-|vfile)[\\/]/,
+              name: 'ui-shared',
+              priority: 20,
+              minShareCount: 2,
+              test: /[\\/]src[\\/]shared[\\/]ui[\\/](alert|badge|card|dialog|field|input|label|metric-strip|popover|resource-list-pagination|resource-page-header|resource-table|select|table|textarea)\.tsx$/,
             },
           ],
         },

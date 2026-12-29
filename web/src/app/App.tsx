@@ -4,6 +4,7 @@ import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
 import { preloadRouteForHref } from './route-preload';
 import { AuthProvider } from '../shared/auth/AuthProvider';
+import { fetchBootstrap } from '../shared/auth/api';
 import { I18nProvider, useI18n, type Locale } from '../shared/i18n';
 import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
 import { ThemeProvider } from '../shared/theme/ThemeProvider';
@@ -30,6 +31,14 @@ const queryClient = new QueryClient({
     },
   },
 });
+
+export function prefetchInitialBootstrap(client: QueryClient = queryClient) {
+  return client.prefetchQuery({
+    queryKey: ['auth', 'bootstrap'],
+    queryFn: () => fetchBootstrap(),
+    retry: false,
+  });
+}
 
 function currentWorkspaceTarget() {
   const location = router.state.location;

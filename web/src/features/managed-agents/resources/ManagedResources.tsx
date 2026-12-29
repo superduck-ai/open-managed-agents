@@ -30,11 +30,6 @@ const LazyManagedEntitiesPage = lazyRoute(
   (m) => m.ManagedEntitiesPage,
 );
 
-export * from './detail';
-export * from './dialogs';
-export * from './entities';
-export * from './model';
-
 export const deploymentRows: Array<Record<string, ReactNode>> = [
   {
     ID: 'dep_7be...RBZ1oL',

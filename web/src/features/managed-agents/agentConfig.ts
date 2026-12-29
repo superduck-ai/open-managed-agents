@@ -4,7 +4,8 @@ import { zhTemplateText } from './agentConfigTemplateText';
 import { buildPlatformQuickstartRequest } from './quickstart/platformQuickstartRequest';
 import YAML from 'yaml';
 import { z } from 'zod';
-import { agentModelName, BUILT_IN_AGENT_TOOLSETS } from './agents/AgentsResourcePage';
+import { agentModelName } from './agents/model';
+import { BUILT_IN_AGENT_TOOLSETS } from './agents/tools/model';
 import { postQuickstartProxyStream } from './api';
 import {
   type AgentApiResponse,

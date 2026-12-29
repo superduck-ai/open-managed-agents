@@ -4,6 +4,7 @@ import { AuthContext } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
 import { useWorkspace } from '../../shared/workspaces/context';
 import { Button } from '../../shared/ui/button';
+import { OptionalLazyBoundary } from '../../shared/ui/optional-lazy-boundary';
 import { PlatformAdminContext } from '../platform-admin/context';
 import type { SearchRecord } from './search-data';
 
@@ -67,22 +68,24 @@ export function ConsoleSearch({
         <kbd className="ml-auto hidden text-xs sm:inline">{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} K</kbd>
       </Button>
       {hasOpened && (
-        <Suspense fallback={null}>
-          <LazyConsoleSearchContent
-            open={open}
-            onOpenChange={setDialogOpen}
-            triggerRef={trigger}
-            platform={Boolean(platform)}
-            searchTitle={searchTitle}
-            recent={history.records}
-            onRecent={(records) => setHistory({ scope, records })}
-            currentPath={currentPath}
-            query={query}
-            onQuery={setQuery}
-            onNavigate={onNavigate}
-            onClose={() => setOpen(false)}
-          />
-        </Suspense>
+        <OptionalLazyBoundary>
+          <Suspense fallback={null}>
+            <LazyConsoleSearchContent
+              open={open}
+              onOpenChange={setDialogOpen}
+              triggerRef={trigger}
+              platform={Boolean(platform)}
+              searchTitle={searchTitle}
+              recent={history.records}
+              onRecent={(records) => setHistory({ scope, records })}
+              currentPath={currentPath}
+              query={query}
+              onQuery={setQuery}
+              onNavigate={onNavigate}
+              onClose={() => setOpen(false)}
+            />
+          </Suspense>
+        </OptionalLazyBoundary>
       )}
     </>
   );

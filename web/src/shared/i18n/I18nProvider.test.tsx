@@ -8,6 +8,7 @@ import {
   preloadLocale,
   readLocale,
   seedLocaleCatalog,
+  setLocaleLoaderForTest,
   useI18n,
   useLocale,
 } from './index';
@@ -15,7 +16,7 @@ import enMessages from './messages/en.json';
 import zhCnMessages from './messages/zh-CN.json';
 
 const testingLibrary = await import('@testing-library/react');
-const { cleanup, fireEvent, render, screen } = testingLibrary;
+const { cleanup, fireEvent, render, screen, waitFor } = testingLibrary;
 
 const catalogIntl = createIntl({ locale: 'en', messages: {} }, createIntlCache());
 type IcuMessageAst = ReturnType<ReturnType<typeof catalogIntl.formatters.getMessageFormat>['getAst']>;
@@ -84,6 +85,67 @@ describe('i18n locale handling', () => {
       );
       expect(screen.getByText('仪表盘')).toBeTruthy();
     } finally {
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
+  });
+
+  test('waits for target locale catalog before committing language switch and ignores stale races', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    clearLocaleCatalogCacheForTest();
+    seedLocaleCatalog('en', enMessages);
+    let resolveZh!: (module: { default: Record<string, string> }) => void;
+    setLocaleLoaderForTest({
+      'zh-CN': () =>
+        new Promise((resolve) => {
+          resolveZh = resolve;
+        }),
+    });
+    try {
+      render(
+        <I18nProvider initialLocale="en">
+          <LocaleProbe />
+        </I18nProvider>,
+      );
+      expect(document.documentElement.lang).toBe('en');
+      expect(screen.getByText('Dashboard')).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Switch to zh-CN' }));
+      expect(document.documentElement.lang).toBe('en');
+      expect(window.localStorage.getItem('oma.locale')).toBe('en');
+      expect(screen.getByText('Dashboard')).toBeTruthy();
+
+      resolveZh({ default: zhCnMessages });
+      await waitFor(() => expect(screen.getByText('仪表盘')).toBeTruthy());
+      expect(document.documentElement.lang).toBe('zh-CN');
+      expect(window.localStorage.getItem('oma.locale')).toBe('zh-CN');
+    } finally {
+      setLocaleLoaderForTest(null);
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
+  });
+
+  test('retains active language cleanly when target locale catalog import fails', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    clearLocaleCatalogCacheForTest();
+    seedLocaleCatalog('en', enMessages);
+    setLocaleLoaderForTest({
+      'zh-CN': () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')),
+    });
+    try {
+      render(
+        <I18nProvider initialLocale="en">
+          <LocaleProbe />
+        </I18nProvider>,
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Switch to zh-CN' }));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(document.documentElement.lang).toBe('en');
+      expect(window.localStorage.getItem('oma.locale')).toBe('en');
+      expect(screen.getByText('Dashboard')).toBeTruthy();
+    } finally {
+      setLocaleLoaderForTest(null);
       seedLocaleCatalog('en', enMessages);
       seedLocaleCatalog('zh-CN', zhCnMessages);
     }

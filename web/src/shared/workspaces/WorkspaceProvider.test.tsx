@@ -294,7 +294,7 @@ test('取消未保存确认前不触碰 context、不刷新 bootstrap、不取�
   await waitFor(() => expect(screen.getByTestId('state').textContent).toBe('ready'));
   queryClient.setQueryData(['files', 'ws-a'], ['existing']);
   fireEvent.click(screen.getByRole('button', { name: '切换 B' }));
-  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  expect(await screen.findByRole('alertdialog')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
   expect(refresh).not.toHaveBeenCalled();
   expect(getConsoleRequestContext().organizationUuid).toBe('a');

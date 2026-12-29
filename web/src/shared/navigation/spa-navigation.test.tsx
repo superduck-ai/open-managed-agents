@@ -58,6 +58,9 @@ describe('spa-navigation invariants', () => {
         <ButtonLink href="/api/files/f1/download" download>
           Download
         </ButtonLink>
+        <ButtonLink href="/workspaces/ws_1/agents" download="">
+          Export Empty Download
+        </ButtonLink>
       </div>,
     );
 
@@ -90,6 +93,13 @@ describe('spa-navigation invariants', () => {
     const downloadClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
     screen.getByRole('link', { name: 'Download' }).dispatchEvent(downloadClick);
     expect(downloadClick.defaultPrevented).toBe(false);
+
+    const emptyDownloadLink = screen.getByRole('link', { name: 'Export Empty Download' });
+    fireEvent.mouseEnter(emptyDownloadLink);
+    const emptyDownloadClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    emptyDownloadLink.dispatchEvent(emptyDownloadClick);
+    expect(emptyDownloadClick.defaultPrevented).toBe(false);
+    expect(preloader).toHaveBeenCalledTimes(1);
 
     expect(navigator).toHaveBeenCalledTimes(3);
   });

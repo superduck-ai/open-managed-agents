@@ -2,6 +2,7 @@ import {
   Component,
   Suspense,
   lazy,
+  useEffect,
   type ComponentType,
   type ErrorInfo,
   type ReactElement,
@@ -11,7 +12,6 @@ import { Button } from '../shared/ui/button';
 import { Skeleton } from '../shared/ui/skeleton';
 
 const CHUNK_RELOAD_STORAGE_KEY = 'oma.chunkReloadAttempt';
-const CHUNK_RELOAD_COOLDOWN_MS = 15_000;
 
 const CHUNK_ERROR_PATTERNS = [
   /Failed to fetch dynamically imported module/i,
@@ -34,29 +34,61 @@ export function isChunkLoadError(error: unknown): boolean {
   return CHUNK_ERROR_PATTERNS.some((pattern) => pattern.test(name) || pattern.test(message));
 }
 
+export function currentBuildIdentifier(): string {
+  if (typeof document === 'undefined') return 'ssr';
+  const entryScript = document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/"]');
+  return entryScript?.getAttribute('src') || 'dev';
+}
+
+function chunkReloadMarkerKey(locationHref: string, buildId: string): string {
+  return `${buildId}|${locationHref}`;
+}
+
 export function attemptChunkErrorReload(
   storage: Pick<Storage, 'getItem' | 'setItem'> | undefined = typeof window !== 'undefined'
     ? window.sessionStorage
     : undefined,
   locationHref: string = typeof window !== 'undefined' ? window.location.href : '',
   reload: () => void = () => window.location.reload(),
-  now: number = Date.now(),
+  buildId: string = currentBuildIdentifier(),
 ): boolean {
   if (!storage || !locationHref) return false;
+  const markerKey = chunkReloadMarkerKey(locationHref, buildId);
   try {
     const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as { href?: string; at?: number };
-      if (parsed.href === locationHref && typeof parsed.at === 'number' && now - parsed.at < CHUNK_RELOAD_COOLDOWN_MS) {
+      const parsed = JSON.parse(raw) as { key?: string };
+      if (parsed.key === markerKey) {
         return false;
       }
     }
-    storage.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ href: locationHref, at: now }));
+    storage.setItem(CHUNK_RELOAD_STORAGE_KEY, JSON.stringify({ key: markerKey }));
   } catch {
     return false;
   }
   reload();
   return true;
+}
+
+export function clearChunkErrorReloadAttempt(
+  storage: Pick<Storage, 'getItem' | 'removeItem'> | undefined = typeof window !== 'undefined'
+    ? window.sessionStorage
+    : undefined,
+  locationHref: string = typeof window !== 'undefined' ? window.location.href : '',
+  buildId: string = currentBuildIdentifier(),
+) {
+  if (!storage || !locationHref) return;
+  const markerKey = chunkReloadMarkerKey(locationHref, buildId);
+  try {
+    const raw = storage.getItem(CHUNK_RELOAD_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as { key?: string };
+    if (parsed.key === markerKey) {
+      storage.removeItem(CHUNK_RELOAD_STORAGE_KEY);
+    }
+  } catch {
+    return;
+  }
 }
 
 export function RouteSuspenseFallback() {
@@ -73,6 +105,7 @@ export function RouteSuspenseFallback() {
 type BoundaryProps = {
   children: ReactNode;
   onRetry?: () => void;
+  onChunkReload?: () => void;
 };
 
 type BoundaryState = {
@@ -88,7 +121,11 @@ export class RouteChunkErrorBoundary extends Component<BoundaryProps, BoundarySt
 
   componentDidCatch(error: unknown, _info: ErrorInfo) {
     if (isChunkLoadError(error)) {
-      attemptChunkErrorReload();
+      if (this.props.onChunkReload) {
+        this.props.onChunkReload();
+      } else {
+        attemptChunkErrorReload();
+      }
     }
   }
 
@@ -134,26 +171,27 @@ export class RouteChunkErrorBoundary extends Component<BoundaryProps, BoundarySt
   }
 }
 
+function RouteChunkLoadedMarker() {
+  useEffect(() => {
+    clearChunkErrorReloadAttempt();
+  }, []);
+  return null;
+}
+
 export function lazyRoute<TProps extends object, TModule>(
   loader: () => Promise<TModule>,
   pick: (module: TModule) => ComponentType<TProps>,
 ): (props: TProps) => ReactElement {
   const LazyComponent = lazy(async () => {
-    try {
-      const module = await loader();
-      return { default: pick(module) };
-    } catch (error) {
-      if (isChunkLoadError(error)) {
-        attemptChunkErrorReload();
-      }
-      throw error;
-    }
+    const module = await loader();
+    return { default: pick(module) };
   });
 
   return function LazyRouteView(props: TProps): ReactElement {
     return (
       <RouteChunkErrorBoundary>
         <Suspense fallback={<RouteSuspenseFallback />}>
+          <RouteChunkLoadedMarker />
           <LazyComponent {...props} />
         </Suspense>
       </RouteChunkErrorBoundary>

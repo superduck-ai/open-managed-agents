@@ -3,7 +3,7 @@ import { Button as ButtonPrimitive } from '@base-ui/react/button';
 import { cva, type VariantProps } from 'class-variance-authority';
 
 import { cn } from '@/shared/lib/utils';
-import { handleSpaLinkClick, preloadSpaHref } from '@/shared/navigation/spa-navigation';
+import { spaAnchorProps } from '@/shared/navigation/spa-navigation';
 
 const buttonVariants = cva(
   "group/button inline-flex shrink-0 items-center justify-center rounded-lg border-[0.5px] border-transparent bg-clip-padding text-sm font-medium whitespace-nowrap transition-colors duration-150 ease-out motion-reduce:transition-none outline-none select-none focus-visible:border-foreground focus-visible:ring-[0.5px] focus-visible:ring-inset focus-visible:ring-foreground disabled:pointer-events-none disabled:opacity-50 aria-invalid:border-destructive aria-invalid:ring-[0.5px] aria-invalid:ring-destructive/20 dark:aria-invalid:border-destructive/50 dark:aria-invalid:ring-destructive/40 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4",
@@ -51,39 +51,9 @@ function Button({
 
 type ButtonLinkProps = ComponentPropsWithoutRef<'a'> & VariantProps<typeof buttonVariants>;
 
-function ButtonLink({
-  className,
-  variant = 'default',
-  size = 'default',
-  href,
-  target,
-  download,
-  onClick,
-  onMouseEnter,
-  onFocus,
-  ...props
-}: ButtonLinkProps) {
+function ButtonLink({ className, variant = 'default', size = 'default', ...props }: ButtonLinkProps) {
   return (
-    <a
-      data-slot="button"
-      className={cn(buttonVariants({ variant, size, className }))}
-      href={href}
-      target={target}
-      download={download}
-      onClick={(event) => {
-        onClick?.(event);
-        handleSpaLinkClick(event, href, { target, download });
-      }}
-      onMouseEnter={(event) => {
-        onMouseEnter?.(event);
-        if (!target && !download) preloadSpaHref(href);
-      }}
-      onFocus={(event) => {
-        onFocus?.(event);
-        if (!target && !download) preloadSpaHref(href);
-      }}
-      {...props}
-    />
+    <a data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...spaAnchorProps(props)} />
   );
 }
 

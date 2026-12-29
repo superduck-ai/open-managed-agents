@@ -1,8 +1,13 @@
 import { z } from 'zod';
+import {
+  agentEffortLevel,
+  agentEffortLevels,
+  parseModelEffort,
+  type AgentEffortLevel,
+  type AgentModelEffort,
+} from './model-effort-parse';
 
-export const agentEffortLevels = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-
-export type AgentEffortLevel = (typeof agentEffortLevels)[number];
+export { agentEffortLevel, agentEffortLevels, parseModelEffort, type AgentEffortLevel, type AgentModelEffort };
 
 export const agentEffortSchema = z.union([
   z.enum(agentEffortLevels),
@@ -16,19 +21,6 @@ export type AgentModelDraft =
       speed?: string;
       effort?: AgentEffortLevel | { type: AgentEffortLevel } | null;
     };
-
-export function agentEffortLevel(value: unknown): AgentEffortLevel | undefined {
-  if (typeof value === 'string' && isAgentEffortLevel(value)) {
-    return value;
-  }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined;
-  }
-  if (!('type' in value) || typeof value.type !== 'string' || !isAgentEffortLevel(value.type)) {
-    return undefined;
-  }
-  return value.type;
-}
 
 export function agentModelEffort(model: unknown): AgentEffortLevel | undefined {
   if (!model || typeof model !== 'object' || Array.isArray(model) || !('effort' in model)) {
@@ -47,29 +39,6 @@ export function normalizeAgentModel(model: AgentModelDraft): AgentModelDraft {
     ...(model.speed ? { speed: model.speed } : {}),
     ...(effort ? { effort: { type: effort } } : {}),
   };
-}
-
-export type AgentModelEffort = { status: 'supported'; levels: AgentEffortLevel[] } | { status: 'unknown' };
-
-export function parseModelEffort(value: unknown): AgentModelEffort | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return undefined;
-  }
-  const status = 'status' in value ? value.status : undefined;
-  if (status === 'unknown') {
-    return { status: 'unknown' };
-  }
-  if (status !== 'supported' || !('levels' in value) || !Array.isArray(value.levels)) {
-    return undefined;
-  }
-  const levels: AgentEffortLevel[] = [];
-  for (const item of value.levels) {
-    const parsed = agentEffortLevel(item);
-    if (parsed && !levels.includes(parsed)) {
-      levels.push(parsed);
-    }
-  }
-  return levels.length ? { status: 'supported', levels } : undefined;
 }
 
 export function effortChoices(
@@ -129,8 +98,4 @@ const effortLabels = {
 
 export function modelEffortLabel(msg: (id: string, defaultMessage: string) => string, level: AgentEffortLevel) {
   return msg(`managedAgents.agents.modelEffort.${level}`, effortLabels[level]);
-}
-
-function isAgentEffortLevel(value: string): value is AgentEffortLevel {
-  return agentEffortLevels.some((level) => level === value);
 }

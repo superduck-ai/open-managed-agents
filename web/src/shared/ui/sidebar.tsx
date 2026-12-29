@@ -10,6 +10,7 @@ import { useI18n } from '@/shared/i18n';
 import { useIsMobile } from '@/shared/hooks/use-mobile';
 import { cn } from '@/shared/lib/utils';
 import { Button } from '@/shared/ui/button';
+import { OptionalLazyBoundary } from '@/shared/ui/optional-lazy-boundary';
 import { Separator } from '@/shared/ui/separator';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/shared/ui/tooltip';
 
@@ -173,11 +174,13 @@ function Sidebar({
   if (isMobile) {
     if (!openMobile) return null;
     return (
-      <React.Suspense fallback={null}>
-        <LazyMobileSidebarSheet open={openMobile} onOpenChange={setOpenMobile} dir={dir} side={side}>
-          {children}
-        </LazyMobileSidebarSheet>
-      </React.Suspense>
+      <OptionalLazyBoundary>
+        <React.Suspense fallback={null}>
+          <LazyMobileSidebarSheet open={openMobile} onOpenChange={setOpenMobile} dir={dir} side={side}>
+            {children}
+          </LazyMobileSidebarSheet>
+        </React.Suspense>
+      </OptionalLazyBoundary>
     );
   }
 

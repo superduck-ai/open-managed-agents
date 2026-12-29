@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   IntlProvider,
   ReactIntlErrorCode,
@@ -20,10 +20,14 @@ const storageKey = 'oma.locale';
 const intlCache = createIntlCache();
 const emptyMessages: Record<string, string> = {};
 
-const localeLoaders: Record<Locale, () => Promise<{ default: Record<string, string> }>> = {
+type LocaleLoader = () => Promise<{ default: Record<string, string> }>;
+
+const defaultLocaleLoaders: Record<Locale, LocaleLoader> = {
   en: () => import('./messages/en.json'),
   'zh-CN': () => import('./messages/zh-CN.json'),
 };
+
+let localeLoaders: Record<Locale, LocaleLoader> = { ...defaultLocaleLoaders };
 
 const loadedCatalogs = new Map<Locale, Record<string, string>>();
 const pendingCatalogs = new Map<Locale, Promise<Record<string, string>>>();
@@ -59,6 +63,10 @@ export function clearLocaleCatalogCacheForTest() {
   pendingCatalogs.clear();
 }
 
+export function setLocaleLoaderForTest(overrides: Partial<Record<Locale, LocaleLoader>> | null) {
+  localeLoaders = overrides ? { ...defaultLocaleLoaders, ...overrides } : { ...defaultLocaleLoaders };
+}
+
 export function initializeLocale() {
   if (typeof window === 'undefined') {
     return;
@@ -69,8 +77,17 @@ export function initializeLocale() {
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
   const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
   const [catalogRevision, setCatalogRevision] = useState(0);
+  const activeRef = useRef(true);
+  const switchVersionRef = useRef(0);
   const cachedMessages = loadedCatalogs.get(locale);
   const messages = cachedMessages ?? emptyMessages;
+
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (loadedCatalogs.has(locale)) {
@@ -113,7 +130,18 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
   }, [locale]);
 
   const setLocale = useCallback((nextLocale: Locale) => {
-    setLocaleState(nextLocale);
+    const requestVersion = ++switchVersionRef.current;
+    if (loadedCatalogs.has(nextLocale)) {
+      setLocaleState(nextLocale);
+      return;
+    }
+    void preloadLocale(nextLocale)
+      .then(() => {
+        if (activeRef.current && switchVersionRef.current === requestVersion) {
+          setLocaleState(nextLocale);
+        }
+      })
+      .catch(() => undefined);
   }, []);
 
   const msg = useCallback(

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect } from 'react';
+import { Suspense, lazy, useEffect, type ComponentType } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
@@ -7,6 +7,7 @@ import { AuthProvider } from '../shared/auth/AuthProvider';
 import { I18nProvider, useI18n } from '../shared/i18n';
 import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
 import { ThemeProvider } from '../shared/theme/ThemeProvider';
+import { OptionalLazyBoundary } from '../shared/ui/optional-lazy-boundary';
 import { WorkspaceProvider } from '../shared/workspaces/WorkspaceProvider';
 import { startupWorkspaceId } from '../shared/workspaces/workspace-link';
 import { workspaceIdFromPath, workspaceSwitchPath } from '../shared/workspaces/presentation';
@@ -61,17 +62,28 @@ export function App() {
   );
 }
 
-function AppToaster() {
+export function AppToaster({
+  ToasterComponent = LazyToaster,
+}: {
+  ToasterComponent?: ComponentType<{
+    duration?: number;
+    closeButton?: boolean;
+    containerAriaLabel?: string;
+    toastOptions?: { closeButtonAriaLabel?: string };
+  }>;
+} = {}) {
   const { msg } = useI18n();
 
   return (
-    <Suspense fallback={null}>
-      <LazyToaster
-        duration={4000}
-        closeButton
-        containerAriaLabel={msg('common.notifications', 'Notifications')}
-        toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
-      />
-    </Suspense>
+    <OptionalLazyBoundary>
+      <Suspense fallback={null}>
+        <ToasterComponent
+          duration={4000}
+          closeButton
+          containerAriaLabel={msg('common.notifications', 'Notifications')}
+          toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
+        />
+      </Suspense>
+    </OptionalLazyBoundary>
   );
 }

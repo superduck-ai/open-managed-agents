@@ -4,6 +4,7 @@ import { Bell } from 'lucide-react';
 import { useAuth } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
+import { OptionalLazyBoundary } from '../../shared/ui/optional-lazy-boundary';
 import { listInvitations } from './api';
 
 const loadInteractiveNotifications = () => import('./InvitationNotificationsInteractive');
@@ -65,18 +66,20 @@ export function InvitationNotifications() {
         )}
       </Button>
       {activated && (
-        <Suspense fallback={null}>
-          <LazyInvitationNotificationsInteractive
-            open={open}
-            onOpenChange={handleOpenChange}
-            triggerRef={trigger}
-            invitations={query.data?.data}
-            count={count}
-            isLoading={query.isLoading}
-            isError={query.isError}
-            refetch={refetch}
-          />
-        </Suspense>
+        <OptionalLazyBoundary>
+          <Suspense fallback={null}>
+            <LazyInvitationNotificationsInteractive
+              open={open}
+              onOpenChange={handleOpenChange}
+              triggerRef={trigger}
+              invitations={query.data?.data}
+              count={count}
+              isLoading={query.isLoading}
+              isError={query.isError}
+              refetch={refetch}
+            />
+          </Suspense>
+        </OptionalLazyBoundary>
       )}
     </>
   );

@@ -1,6 +1,5 @@
 import { getScopeSignal } from '../../shared/api/client';
 import type { ComponentType } from 'react';
-import { useLocation } from '@tanstack/react-router';
 import { copyText } from '@/shared/lib/clipboard';
 import { skillSourceLabel } from '@/shared/lib/skill-source';
 import { downloadApiFile } from '../../shared/api/file-download';
@@ -8,8 +7,9 @@ import { anthropicBetaApi } from '../../shared/api/anthropic';
 import { messageBatchesRequestHeaders } from '../../shared/api/client';
 import { consoleResourceListLimit } from '../../shared/console-list';
 import type { useI18n } from '../../shared/i18n';
-import { useWorkspace } from '../../shared/workspaces/context';
-import { workspaceIdFromPath } from '../../shared/workspaces/presentation';
+import { currentSkillId, formatRole, titleize, useDashboardWorkspaceScope } from './workspace-scope';
+
+export { currentSkillId, formatRole, titleize, useDashboardWorkspaceScope };
 
 export type IconComponent = ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
 
@@ -89,19 +89,6 @@ function workspaceRequestHeaders(workspaceId: string) {
   return headers;
 }
 
-export function useDashboardWorkspaceScope() {
-  const { activeWorkspace, activeWorkspaceId, workspaces } = useWorkspace();
-  const pathname = useLocation({ select: (location) => location.pathname });
-  const routeWorkspaceId = workspaceIdFromPath(pathname);
-  const workspaceId = routeWorkspaceId || activeWorkspaceId;
-  const routeWorkspace = workspaces.find((workspace) => workspace.id === workspaceId);
-  return {
-    workspaceId,
-    workspaceName:
-      routeWorkspace?.name || (workspaceId === activeWorkspaceId ? activeWorkspace.name : workspaceId || 'current'),
-  };
-}
-
 export function listFiles(cursor: FilesPageCursor, workspaceId: string) {
   const params: Record<string, string | number> = {
     limit: consoleResourceListLimit,
@@ -153,9 +140,7 @@ async function responseErrorMessage(response: Response) {
     if (typeof payload.message === 'string') {
       return payload.message;
     }
-  } catch {
-    // Fall through to status text.
-  }
+  } catch {}
   return response.statusText || 'Request failed.';
 }
 
@@ -329,18 +314,6 @@ export async function downloadMessageBatchResults(batch: ConsoleMessageBatch, wo
   URL.revokeObjectURL(url);
 }
 
-export function currentSkillId() {
-  const querySkill = new URLSearchParams(window.location.search).get('skill');
-  if (querySkill) {
-    return querySkill;
-  }
-  const match = window.location.pathname.match(/\/skills\/([^/?#]+)/);
-  if (!match || match[1] === 'new') {
-    return '';
-  }
-  return decodeURIComponent(match[1]);
-}
-
 export function currentBatchId() {
   return new URLSearchParams(window.location.search).get('batch') ?? '';
 }
@@ -356,22 +329,4 @@ export function clearBatchDetailHref() {
   params.delete('batch');
   const search = params.toString();
   return search ? `${window.location.pathname}?${search}` : window.location.pathname;
-}
-export function formatRole(role?: string, msg?: ReturnType<typeof useI18n>['msg']) {
-  if (!role) {
-    return msg ? msg('members.role.member', 'Member') : 'Member';
-  }
-  return role
-    .split(/[_\s-]+/)
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
-    .join(' ');
-}
-
-export function titleize(section: string) {
-  return section
-    .split('-')
-    .filter(Boolean)
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join(' ');
 }

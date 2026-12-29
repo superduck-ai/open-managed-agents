@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useWorkspace, getPrimaryOrganizationUuid } from '@/shared/workspaces/context';
 import { useAuth } from '@/shared/auth/context';
 import { isModelConfigurationUnavailable } from '@/shared/api/client';
-import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-api';
+import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-models';
 import { LLMProviderRequired } from '../llm-providers/LLMProviderRequired';
 import { loadWorkspaceOverview, overviewChartPoints, type WorkspaceOverview } from './overview-api';
 import { Activity, ArrowUpRight, ChevronDown, CircleAlert, Info, Plus } from 'lucide-react';
@@ -21,7 +21,7 @@ import { documentationHref } from '@/shared/documentation';
 import { localizedWorkspaceName } from '@/shared/workspaces/display-name';
 import { quickstartModelSetupHref } from '@/shared/workspaces/model-setup-navigation';
 import { OverviewOperations } from './overview-operations';
-import { useDashboardWorkspaceScope } from './model';
+import { useDashboardWorkspaceScope } from './workspace-scope';
 
 function overviewMetrics(data: WorkspaceOverview | undefined, period: string, zh: boolean) {
   const sessions = data?.session_count ?? 0;

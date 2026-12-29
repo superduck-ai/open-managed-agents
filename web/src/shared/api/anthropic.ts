@@ -1,6 +1,5 @@
+import Anthropic, { APIError, type Uploadable } from '@anthropic-ai/sdk';
 import { getConsoleRequestContext, getScopeSignal, reportApiAuthFailure, type ApiError } from './client';
-
-export type Uploadable = File | Blob;
 
 type AnthropicHeaderValue = string | null;
 type AnthropicHeaders = Record<string, AnthropicHeaderValue>;
@@ -33,26 +32,8 @@ export type AnthropicPageResponse<T> = {
   total_count?: number;
 };
 
-type BetaHeader =
-  'files-api-2025-04-14' | 'message-batches-2024-09-24' | 'skills-2025-10-02' | 'managed-agents-2026-04-01';
-
-type FetchRequestOptions = {
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
-  path: string;
-  beta?: BetaHeader;
-  query?: Record<string, unknown>;
-  body?: unknown;
-  formData?: FormData;
-  workspaceId?: string;
-  signal?: AbortSignal;
-  rawResponse?: boolean;
-  includeBetaQuery?: boolean;
-};
-
-const FILES_BETA: BetaHeader = 'files-api-2025-04-14';
-const BATCHES_BETA: BetaHeader = 'message-batches-2024-09-24';
-const SKILLS_BETA: BetaHeader = 'skills-2025-10-02';
-const MANAGED_AGENTS_BETA: BetaHeader = 'managed-agents-2026-04-01';
+let cachedClient: Anthropic | null = null;
+let cachedBaseURL = '';
 
 export function anthropicBaseURL() {
   if (typeof window !== 'undefined' && window.location.origin) {
@@ -61,7 +42,57 @@ export function anthropicBaseURL() {
   return 'http://127.0.0.1';
 }
 
-export function setAnthropicClientForTest(_client: unknown) {}
+function anthropicFetch(input: RequestInfo | URL, init?: RequestInit) {
+  if (typeof input === 'string' || input instanceof URL) {
+    const value = String(input);
+    if (value.startsWith('http://') || value.startsWith('https://')) {
+      const url = new URL(value);
+      if (url.origin === anthropicBaseURL()) {
+        return fetch(`${url.pathname}${url.search}${url.hash}`, init);
+      }
+    }
+  }
+  if (typeof Request !== 'undefined' && input instanceof Request) {
+    const url = new URL(input.url);
+    if (url.origin === anthropicBaseURL()) {
+      return fetch(new Request(`${url.pathname}${url.search}${url.hash}`, input), init);
+    }
+  }
+  return fetch(input, init);
+}
+
+export function getAnthropicClient() {
+  const baseURL = anthropicBaseURL();
+  if (cachedClient && cachedBaseURL === baseURL) {
+    return cachedClient;
+  }
+
+  cachedBaseURL = baseURL;
+  cachedClient = new Anthropic({
+    baseURL,
+    apiKey: null,
+    authToken: null,
+    credentials: null,
+    config: null,
+    profile: null,
+    maxRetries: 0,
+    dangerouslyAllowBrowser: true,
+    defaultHeaders: {
+      'x-api-key': null,
+      authorization: null,
+    },
+    fetch: anthropicFetch,
+    fetchOptions: {
+      credentials: 'include',
+    },
+  });
+  return cachedClient;
+}
+
+export function setAnthropicClientForTest(client: Anthropic | null) {
+  cachedClient = client;
+  cachedBaseURL = client ? cachedBaseURL : '';
+}
 
 export function anthropicRequestHeaders(context: AnthropicRequestContext = {}): AnthropicHeaders {
   const activeContext = { ...getConsoleRequestContext() };
@@ -85,6 +116,12 @@ export function anthropicRequestHeaders(context: AnthropicRequestContext = {}): 
     headers['x-csrf-token'] = activeContext.csrfToken;
   }
   return headers;
+}
+
+function requestOptions(workspaceId?: string) {
+  return {
+    headers: anthropicRequestHeaders({ workspaceId }),
+  };
 }
 
 export function toPlainPage<T>(page: PageLike<T>): AnthropicPageResponse<T> {
@@ -115,6 +152,43 @@ function finiteCount(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
+async function sdkCall<T>(operation: () => Promise<T>): Promise<T> {
+  const signal = getScopeSignal();
+  const context = getConsoleRequestContext();
+  try {
+    const result = await operation();
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof APIError) reportApiAuthFailure(error.status, context);
+    throw normalizeSdkError(error);
+  }
+}
+
+function normalizeSdkError(error: unknown) {
+  if (!(error instanceof APIError)) {
+    return error;
+  }
+
+  const payload = objectRecord(error.error);
+  const nestedError = objectRecord(payload.error);
+  const code =
+    stringValue(nestedError.code) ??
+    stringValue(payload.code) ??
+    error.type ??
+    stringValue(nestedError.type) ??
+    stringValue(payload.type) ??
+    'request_failed';
+  const message = stringValue(nestedError.message) ?? stringValue(payload.message) ?? error.message ?? 'Request failed';
+
+  return {
+    status: error.status ?? 0,
+    code,
+    message,
+  } satisfies ApiError;
+}
+
 function objectRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
@@ -123,228 +197,18 @@ function stringValue(value: unknown) {
   return typeof value === 'string' && value ? value : null;
 }
 
-function splitBetaHeader(params: Record<string, unknown> | undefined, defaultBeta?: BetaHeader) {
-  const extraBetas: string[] = [];
-  const query: Record<string, unknown> = {};
-  if (params) {
-    for (const [key, value] of Object.entries(params)) {
-      if (key === 'betas') {
-        if (Array.isArray(value)) {
-          for (const entry of value) {
-            if (typeof entry === 'string' && entry) extraBetas.push(entry);
-          }
-        }
-        continue;
-      }
-      if (value !== undefined) {
-        query[key] = value;
-      }
-    }
-  }
-  const betas = [...extraBetas, ...(defaultBeta ? [defaultBeta] : [])];
-  const uniqueBetas = [...new Set(betas)];
-  return {
-    betaHeader: uniqueBetas.length ? uniqueBetas.join(',') : undefined,
-    query,
-  };
+function sdkParams(params: Record<string, unknown>) {
+  return params as never;
 }
 
-function appendQueryEntry(searchParams: URLSearchParams, key: string, value: unknown) {
-  if (value === undefined || value === null) return;
-  if (Array.isArray(value)) {
-    const arrayKey = key.endsWith('[]') ? key : `${key}[]`;
-    for (const entry of value) {
-      if (entry !== undefined && entry !== null) {
-        searchParams.append(arrayKey, String(entry));
-      }
-    }
-    return;
-  }
-  searchParams.append(key, String(value));
-}
-
-function buildRequestUrl(path: string, query: Record<string, unknown>, includeBetaQuery: boolean) {
-  const searchParams = new URLSearchParams();
-  if (includeBetaQuery) {
-    searchParams.set('beta', 'true');
-  }
-  for (const [key, value] of Object.entries(query)) {
-    appendQueryEntry(searchParams, key, value);
-  }
-  const suffix = searchParams.toString();
-  if (!suffix) return path;
-  return path.includes('?') ? `${path}&${suffix}` : `${path}?${suffix}`;
-}
-
-function buildRequestHeaders(
-  workspaceId: string | undefined,
-  betaHeader: string | undefined,
-  hasJsonBody: boolean,
-  rawResponse: boolean,
-) {
-  const headers = new Headers();
-  headers.set('anthropic-version', '2023-06-01');
-  if (!rawResponse) {
-    headers.set('accept', 'application/json');
-  }
-  if (hasJsonBody) {
-    headers.set('content-type', 'application/json');
-  }
-  if (betaHeader) {
-    headers.set('anthropic-beta', betaHeader);
-  }
-  const scopedHeaders = anthropicRequestHeaders({ workspaceId });
-  for (const [key, value] of Object.entries(scopedHeaders)) {
-    if (value !== null) {
-      headers.set(key, value);
-    }
-  }
-  return headers;
-}
-
-async function parseErrorResponse(response: Response): Promise<ApiError> {
-  let payload: Record<string, unknown> = {};
-  let fallbackMessage = response.statusText || 'Request failed';
-  try {
-    const text = await response.text();
-    if (text) {
-      try {
-        payload = objectRecord(JSON.parse(text));
-      } catch {
-        fallbackMessage = text;
-      }
-    }
-  } catch {
-    payload = {};
-  }
-  const nestedError = objectRecord(payload.error);
-  const code =
-    stringValue(nestedError.code) ??
-    stringValue(payload.code) ??
-    stringValue(nestedError.type) ??
-    stringValue(payload.type) ??
-    'request_failed';
-  const message = stringValue(nestedError.message) ?? stringValue(payload.message) ?? fallbackMessage;
-  return {
-    status: response.status,
-    code,
-    message,
-  };
-}
-
-function splitBodyBetas(body: Record<string, unknown>, defaultBeta?: BetaHeader) {
-  const { betaHeader, query } = splitBetaHeader(body, defaultBeta);
-  return { betaHeader, payload: query };
-}
-
-function prepareApiRequest(options: FetchRequestOptions) {
-  const isBodyObject = options.body !== undefined && options.body !== null && typeof options.body === 'object';
-  const { betaHeader: queryBeta, query } = splitBetaHeader(options.query, options.beta);
-  const bodySplit = isBodyObject && !options.formData ? splitBodyBetas(options.body as Record<string, unknown>) : null;
-  const mergedBeta = [bodySplit?.betaHeader, queryBeta].filter(Boolean).join(',') || undefined;
-  const includeBetaQuery = options.includeBetaQuery ?? Boolean(options.beta);
-  const url = buildRequestUrl(options.path, query, includeBetaQuery);
-  const hasJsonBody = !options.formData && options.body !== undefined;
-  const headers = buildRequestHeaders(options.workspaceId, mergedBeta, hasJsonBody, Boolean(options.rawResponse));
-  const body = options.formData
-    ? options.formData
-    : hasJsonBody
-      ? JSON.stringify(bodySplit?.payload ?? options.body)
-      : undefined;
-  return { url, headers, body };
-}
-
-function isEmptyAcceptedResponse(response: Response) {
-  if (response.status !== 204 && response.status !== 202) {
-    return false;
-  }
-  const contentLength = response.headers.get('content-length');
-  const contentType = response.headers.get('content-type') ?? '';
-  return contentLength === '0' || !contentType.includes('json');
-}
-
-async function apiRequest<T>(options: FetchRequestOptions): Promise<T> {
-  const scopeSignal = getScopeSignal();
-  const context = getConsoleRequestContext();
-  const combinedSignal = options.signal ? AbortSignal.any([options.signal, scopeSignal]) : scopeSignal;
-  const { url, headers, body } = prepareApiRequest(options);
-
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: options.method,
-      headers,
-      credentials: 'include',
-      signal: combinedSignal,
-      ...(body !== undefined ? { body } : {}),
-    });
-  } catch (error) {
-    scopeSignal.throwIfAborted();
-    combinedSignal.throwIfAborted();
-    throw {
-      status: 0,
-      code: 'connection_error',
-      message: 'Connection error.',
-      cause: error,
-    } satisfies ApiError & { cause: unknown };
-  }
-  scopeSignal.throwIfAborted();
-  combinedSignal.throwIfAborted();
-
-  if (!response.ok) {
-    const apiError = await parseErrorResponse(response);
-    scopeSignal.throwIfAborted();
-    combinedSignal.throwIfAborted();
-    reportApiAuthFailure(response.status, context);
-    throw apiError;
-  }
-
-  if (options.rawResponse) {
-    return response as unknown as T;
-  }
-  if (isEmptyAcceptedResponse(response)) {
-    return undefined as T;
-  }
-  const text = await response.text();
-  scopeSignal.throwIfAborted();
-  combinedSignal.throwIfAborted();
-  return text ? (JSON.parse(text) as T) : (undefined as T);
-}
-
-async function apiPage<T>(options: FetchRequestOptions) {
-  const result = await apiRequest<PageLike<T>>(options);
-  return toPlainPage<T>(result);
-}
-
-function encodeSegment(segment: string) {
-  return encodeURIComponent(segment);
-}
-
-function appendUploadFile(formData: FormData, field: string, file: Uploadable) {
-  if (typeof File !== 'undefined' && file instanceof File) {
-    formData.append(field, file, file.name);
-    return;
-  }
-  formData.append(field, file);
-}
-
-function buildSkillFormData(params: { display_title?: string | null; files?: Uploadable[] | null }) {
-  const formData = new FormData();
-  if (params.display_title !== undefined && params.display_title !== null) {
-    formData.append('display_title', params.display_title);
-  }
-  if (params.files) {
-    for (const file of params.files) {
-      appendUploadFile(formData, 'files[]', file);
-    }
-  }
-  return formData;
+async function sdkPage<T>(operation: () => Promise<unknown>) {
+  return toPlainPage<T>((await sdkCall(operation)) as PageLike<T>);
 }
 
 export const anthropicApi = {
   models: {
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({ method: 'GET', path: '/v1/models', query: params, workspaceId, includeBetaQuery: false });
+      return sdkPage<T>(() => getAnthropicClient().models.list(params, requestOptions(workspaceId)));
     },
   },
 };
@@ -352,185 +216,154 @@ export const anthropicApi = {
 export const anthropicBetaApi = {
   files: {
     download(fileId: string, workspaceId?: string, signal?: AbortSignal) {
-      return apiRequest<Response>({
-        method: 'GET',
-        path: `/v1/files/${encodeSegment(fileId)}/content`,
-        beta: FILES_BETA,
-        workspaceId,
-        signal,
-        rawResponse: true,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.files.download(
+          fileId,
+          {},
+          {
+            ...requestOptions(workspaceId),
+            signal: signal ? AbortSignal.any([signal, getScopeSignal()]) : getScopeSignal(),
+          },
+        ),
+      );
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return apiPage<T>({ method: 'GET', path: '/v1/files', beta: FILES_BETA, query: params, workspaceId, signal });
+      return sdkPage<T>(() =>
+        getAnthropicClient().beta.files.list(params, {
+          ...requestOptions(workspaceId),
+          ...(signal ? { signal: AbortSignal.any([signal, getScopeSignal()]) } : {}),
+        }),
+      );
     },
     retrieveMetadata<T>(fileId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/files/${encodeSegment(fileId)}`,
-        beta: FILES_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.files.retrieveMetadata(fileId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     upload<T>(file: Uploadable, workspaceId?: string) {
-      const formData = new FormData();
-      appendUploadFile(formData, 'file', file);
-      return apiRequest<T>({ method: 'POST', path: '/v1/files', beta: FILES_BETA, formData, workspaceId });
+      return sdkCall(() => getAnthropicClient().beta.files.upload({ file }, requestOptions(workspaceId))) as Promise<T>;
     },
     delete<T>(fileId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/files/${encodeSegment(fileId)}`,
-        beta: FILES_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.files.delete(fileId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
   },
   messageBatches: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/messages/batches',
-        beta: BATCHES_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.messages.batches.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({
-        method: 'GET',
-        path: '/v1/messages/batches',
-        beta: BATCHES_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkPage<T>(() => getAnthropicClient().beta.messages.batches.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(batchId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/messages/batches/${encodeSegment(batchId)}`,
-        beta: BATCHES_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.messages.batches.retrieve(batchId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     cancel<T>(batchId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/messages/batches/${encodeSegment(batchId)}/cancel`,
-        beta: BATCHES_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.messages.batches.cancel(batchId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(batchId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/messages/batches/${encodeSegment(batchId)}`,
-        beta: BATCHES_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.messages.batches.delete(batchId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
   },
   skills: {
     create<T>(params: { display_title?: string | null; files?: Uploadable[] | null }, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/skills',
-        beta: SKILLS_BETA,
-        formData: buildSkillFormData(params),
-        workspaceId,
-      });
+      return sdkCall(() => getAnthropicClient().beta.skills.create(params, requestOptions(workspaceId))) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({ method: 'GET', path: '/v1/skills', beta: SKILLS_BETA, query: params, workspaceId });
+      return sdkPage<T>(() => getAnthropicClient().beta.skills.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(skillId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/skills/${encodeSegment(skillId)}`,
-        beta: SKILLS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.skills.retrieve(skillId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(skillId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/skills/${encodeSegment(skillId)}`,
-        beta: SKILLS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.skills.delete(skillId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     versions: {
       create<T>(skillId: string, params: { files?: Uploadable[] | null }, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/skills/${encodeSegment(skillId)}/versions`,
-          beta: SKILLS_BETA,
-          formData: buildSkillFormData(params),
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.skills.versions.create(skillId, params, requestOptions(workspaceId)),
+        ) as Promise<T>;
       },
       list<T>(skillId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/skills/${encodeSegment(skillId)}/versions`,
-          beta: SKILLS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.skills.versions.list(skillId, params, requestOptions(workspaceId)),
+        );
       },
       retrieve<T>(skillId: string, version: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'GET',
-          path: `/v1/skills/${encodeSegment(skillId)}/versions/${encodeSegment(version)}`,
-          beta: SKILLS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.skills.versions.retrieve(
+            version,
+            { skill_id: skillId },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       delete<T>(skillId: string, version: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'DELETE',
-          path: `/v1/skills/${encodeSegment(skillId)}/versions/${encodeSegment(version)}`,
-          beta: SKILLS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.skills.versions.delete(version, { skill_id: skillId }, requestOptions(workspaceId)),
+        ) as Promise<T>;
       },
     },
   },
   channels: {
     authorization<T>(workspaceId: string, id?: string, body?: { name: string }) {
-      return apiRequest<T>({
-        method: body ? 'POST' : 'GET',
-        path: `/v1/channels/authorizations${id ? `/${encodeSegment(id)}` : ''}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-        ...(body ? { body } : {}),
-      });
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: `/v1/channels/authorizations${id ? `/${encodeURIComponent(id)}` : ''}`,
+          method: body ? 'post' : 'get',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+          ...(body ? { body } : {}),
+        }),
+      );
     },
     checkCredentials(workspaceId: string, body: { app_id: string; app_secret: string }) {
-      return apiRequest<{ ok: boolean }>({
-        method: 'POST',
-        path: '/v1/channels/credentials/check',
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-        body,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().request<{ ok: boolean }>({
+          path: '/v1/channels/credentials/check',
+          method: 'post',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+          body,
+        }),
+      );
     },
     qr<T>(workspaceId: string, channelId: string, agentId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/channels/${encodeSegment(channelId)}/qr`,
-        beta: MANAGED_AGENTS_BETA,
-        query: agentId ? { agent_id: agentId } : undefined,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: `/v1/channels/${encodeURIComponent(channelId)}/qr`,
+          method: 'get',
+          query: { beta: true, ...(agentId ? { agent_id: agentId } : {}) },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+        }),
+      );
     },
     list<T>(workspaceId: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: '/v1/channels',
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: '/v1/channels',
+          method: 'get',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+        }),
+      );
     },
   },
   agents: {
@@ -541,249 +374,176 @@ export const anthropicBetaApi = {
       method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',
       body?: unknown,
     ) {
-      return apiRequest<T>({
-        method,
-        path: `/v1/agents/${encodeSegment(agentId)}/channels${suffix}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-        ...(body === undefined ? {} : { body }),
-      });
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: `/v1/agents/${encodeURIComponent(agentId)}/channels${suffix}`,
+          method: ({ GET: 'get', POST: 'post', PATCH: 'patch', DELETE: 'delete' } as const)[method],
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+          ...(body === undefined ? {} : { body }),
+        }),
+      );
     },
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/agents',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.agents.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({ method: 'GET', path: '/v1/agents', beta: MANAGED_AGENTS_BETA, query: params, workspaceId });
+      return sdkPage<T>(() => getAnthropicClient().beta.agents.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/agents/${encodeSegment(agentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/agents/${encodeSegment(agentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.agents.update(agentId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(agentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/agents/${encodeSegment(agentId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.agents.archive(agentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     versions: {
       list<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/agents/${encodeSegment(agentId)}/versions`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.agents.versions.list(agentId, params, requestOptions(workspaceId)),
+        );
       },
     },
   },
   sessions: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/sessions',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.sessions.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({ method: 'GET', path: '/v1/sessions', beta: MANAGED_AGENTS_BETA, query: params, workspaceId });
+      return sdkPage<T>(() => getAnthropicClient().beta.sessions.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(sessionId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/sessions/${encodeSegment(sessionId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.sessions.retrieve(sessionId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/sessions/${encodeSegment(sessionId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.sessions.update(sessionId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(sessionId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/sessions/${encodeSegment(sessionId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.sessions.archive(sessionId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(sessionId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/sessions/${encodeSegment(sessionId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.sessions.delete(sessionId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     events: {
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/events`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.sessions.events.list(sessionId, params, requestOptions(workspaceId)),
+        );
       },
       send<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/events`,
-          beta: MANAGED_AGENTS_BETA,
-          body: params,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.sessions.events.send(sessionId, sdkParams(params), requestOptions(workspaceId)),
+        ) as Promise<T>;
       },
     },
     resources: {
       update<T>(sessionId: string, resourceId: string, authorizationToken: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/resources/${encodeSegment(resourceId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          body: { authorization_token: authorizationToken },
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.sessions.resources.update(
+            resourceId,
+            {
+              session_id: sessionId,
+              authorization_token: authorizationToken,
+            },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       add<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/resources`,
-          beta: MANAGED_AGENTS_BETA,
-          body: params,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.sessions.resources.add(sessionId, sdkParams(params), requestOptions(workspaceId)),
+        ) as Promise<T>;
       },
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/resources`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.sessions.resources.list(sessionId, params, requestOptions(workspaceId)),
+        );
       },
     },
     threads: {
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/sessions/${encodeSegment(sessionId)}/threads`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.sessions.threads.list(sessionId, params, requestOptions(workspaceId)),
+        );
       },
     },
   },
   environments: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/environments',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({
-        method: 'GET',
-        path: '/v1/environments',
-        beta: MANAGED_AGENTS_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkPage<T>(() => getAnthropicClient().beta.environments.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(environmentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/environments/${encodeSegment(environmentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/environments/${encodeSegment(environmentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.environments.update(environmentId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(environmentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/environments/${encodeSegment(environmentId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.environments.archive(environmentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(environmentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/environments/${encodeSegment(environmentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.environments.delete(environmentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     prebuild: {
       retrieve<T>(environmentId: string, workspaceId: string, signal?: AbortSignal) {
-        return apiRequest<T>({
-          method: 'GET',
-          path: `/v1/environments/${encodeSegment(environmentId)}/prebuild`,
-          includeBetaQuery: true,
-          workspaceId,
-          signal,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
+            ...requestOptions(workspaceId),
+            query: { beta: true },
+            signal,
+          }),
+        );
       },
       start(environmentId: string, workspaceId: string) {
-        return apiRequest<void>({
-          method: 'POST',
-          path: `/v1/environments/${encodeSegment(environmentId)}/prebuild`,
-          includeBetaQuery: true,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
+            ...requestOptions(workspaceId),
+            query: { beta: true },
+          }),
+        );
       },
       cancel(environmentId: string, workspaceId: string, body: { job_id: string }) {
-        return apiRequest<void>({
-          method: 'POST',
-          path: `/v1/environments/${encodeSegment(environmentId)}/prebuild/cancel`,
-          includeBetaQuery: true,
-          workspaceId,
-          body,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/cancel`, {
+            ...requestOptions(workspaceId),
+            query: { beta: true },
+            body,
+          }),
+        );
       },
       logs<T>(
         environmentId: string,
@@ -791,308 +551,216 @@ export const anthropicBetaApi = {
         params: { stage: string; job_id: string; cursor: string },
         signal?: AbortSignal,
       ) {
-        return apiRequest<T>({
-          method: 'GET',
-          path: `/v1/environments/${encodeSegment(environmentId)}/prebuild/logs`,
-          includeBetaQuery: true,
-          query: params,
-          workspaceId,
-          signal,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/logs`, {
+            ...requestOptions(workspaceId),
+            query: { beta: true, ...params },
+            signal,
+          }),
+        );
       },
     },
     work: {
       list<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/environments/${encodeSegment(environmentId)}/work`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.environments.work.list(environmentId, params, requestOptions(workspaceId)),
+        );
       },
     },
   },
   deployments: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/deployments',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({
-        method: 'GET',
-        path: '/v1/deployments',
-        beta: MANAGED_AGENTS_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkPage<T>(() => getAnthropicClient().beta.deployments.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(deploymentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.retrieve(deploymentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(deploymentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.update(deploymentId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(deploymentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.archive(deploymentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     run<T>(deploymentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}/run`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.run(deploymentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     pause<T>(deploymentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}/pause`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.pause(deploymentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     unpause<T>(deploymentId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/deployments/${encodeSegment(deploymentId)}/unpause`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.deployments.unpause(deploymentId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
   },
   deploymentRuns: {
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({
-        method: 'GET',
-        path: '/v1/deployment_runs',
-        beta: MANAGED_AGENTS_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkPage<T>(() => getAnthropicClient().beta.deploymentRuns.list(params, requestOptions(workspaceId)));
     },
   },
   vaults: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/vaults',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.vaults.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({ method: 'GET', path: '/v1/vaults', beta: MANAGED_AGENTS_BETA, query: params, workspaceId });
+      return sdkPage<T>(() => getAnthropicClient().beta.vaults.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(vaultId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/vaults/${encodeSegment(vaultId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.vaults.retrieve(vaultId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/vaults/${encodeSegment(vaultId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.vaults.update(vaultId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(vaultId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/vaults/${encodeSegment(vaultId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.vaults.archive(vaultId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(vaultId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/vaults/${encodeSegment(vaultId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.vaults.delete(vaultId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     credentials: {
       create<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials`,
-          beta: MANAGED_AGENTS_BETA,
-          body: params,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.vaults.credentials.create(vaultId, sdkParams(params), requestOptions(workspaceId)),
+        ) as Promise<T>;
       },
       list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId)),
+        );
       },
       retrieve<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'GET',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials/${encodeSegment(credentialId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.vaults.credentials.retrieve(
+            credentialId,
+            { vault_id: vaultId },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       update<T>(vaultId: string, credentialId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials/${encodeSegment(credentialId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          body: params,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.vaults.credentials.update(
+            credentialId,
+            sdkParams({ vault_id: vaultId, ...params }),
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       archive<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials/${encodeSegment(credentialId)}/archive`,
-          beta: MANAGED_AGENTS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.vaults.credentials.archive(
+            credentialId,
+            { vault_id: vaultId },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       delete<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'DELETE',
-          path: `/v1/vaults/${encodeSegment(vaultId)}/credentials/${encodeSegment(credentialId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.vaults.credentials.delete(
+            credentialId,
+            { vault_id: vaultId },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
     },
   },
   memoryStores: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: '/v1/memory_stores',
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.memoryStores.create(sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return apiPage<T>({
-        method: 'GET',
-        path: '/v1/memory_stores',
-        beta: MANAGED_AGENTS_BETA,
-        query: params,
-        workspaceId,
-      });
+      return sdkPage<T>(() => getAnthropicClient().beta.memoryStores.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(memoryStoreId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'GET',
-        path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.memoryStores.retrieve(memoryStoreId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     update<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        body: params,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.memoryStores.update(memoryStoreId, sdkParams(params), requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     archive<T>(memoryStoreId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'POST',
-        path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/archive`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.memoryStores.archive(memoryStoreId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     delete<T>(memoryStoreId: string, workspaceId?: string) {
-      return apiRequest<T>({
-        method: 'DELETE',
-        path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}`,
-        beta: MANAGED_AGENTS_BETA,
-        workspaceId,
-      });
+      return sdkCall(() =>
+        getAnthropicClient().beta.memoryStores.delete(memoryStoreId, {}, requestOptions(workspaceId)),
+      ) as Promise<T>;
     },
     memories: {
       create<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-        const { view, ...body } = params;
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/memories`,
-          beta: MANAGED_AGENTS_BETA,
-          query: view !== undefined ? { view } : undefined,
-          body,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.memoryStores.memories.create(
+            memoryStoreId,
+            sdkParams(params),
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       list<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiPage<T>({
-          method: 'GET',
-          path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/memories`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkPage<T>(() =>
+          getAnthropicClient().beta.memoryStores.memories.list(memoryStoreId, params, requestOptions(workspaceId)),
+        );
       },
       retrieve<T>(memoryStoreId: string, memoryId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'GET',
-          path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/memories/${encodeSegment(memoryId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          query: params,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.memoryStores.memories.retrieve(
+            memoryId,
+            sdkParams({ memory_store_id: memoryStoreId, ...params }),
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       update<T>(memoryStoreId: string, memoryId: string, params: Record<string, unknown>, workspaceId?: string) {
-        const { view, ...body } = params;
-        return apiRequest<T>({
-          method: 'POST',
-          path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/memories/${encodeSegment(memoryId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          query: view !== undefined ? { view } : undefined,
-          body,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.memoryStores.memories.update(
+            memoryId,
+            sdkParams({ memory_store_id: memoryStoreId, ...params }),
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
       delete<T>(memoryStoreId: string, memoryId: string, workspaceId?: string) {
-        return apiRequest<T>({
-          method: 'DELETE',
-          path: `/v1/memory_stores/${encodeSegment(memoryStoreId)}/memories/${encodeSegment(memoryId)}`,
-          beta: MANAGED_AGENTS_BETA,
-          workspaceId,
-        });
+        return sdkCall(() =>
+          getAnthropicClient().beta.memoryStores.memories.delete(
+            memoryId,
+            { memory_store_id: memoryStoreId },
+            requestOptions(workspaceId),
+          ),
+        ) as Promise<T>;
       },
     },
   },

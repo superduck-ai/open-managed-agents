@@ -8,7 +8,7 @@ import {
   WorkbenchPage,
 } from './feature-pages';
 import { RetiredConsolePage } from './RetiredConsolePage';
-import { currentSkillId } from './model';
+import { currentSkillId } from './workspace-scope';
 
 type DashboardPageProps = {
   section?: string;

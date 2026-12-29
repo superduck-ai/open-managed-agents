@@ -17,16 +17,21 @@ var directoryServersETag = computeDirectoryETag(directoryServersData)
 
 func computeDirectoryETag(data []byte) string {
 	sum := sha256.Sum256(data)
-	return `"` + hex.EncodeToString(sum[:16]) + `"`
+	return `W/"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func normalizeWeakETag(tag string) string {
+	return strings.TrimPrefix(strings.TrimSpace(tag), "W/")
 }
 
 func matchesETag(ifNoneMatch string, etag string) bool {
 	if ifNoneMatch == "" {
 		return false
 	}
+	target := normalizeWeakETag(etag)
 	for _, candidate := range strings.Split(ifNoneMatch, ",") {
 		tag := strings.TrimSpace(candidate)
-		if tag == "*" || tag == etag || strings.TrimPrefix(tag, "W/") == etag {
+		if tag == "*" || normalizeWeakETag(tag) == target {
 			return true
 		}
 	}
@@ -42,7 +47,7 @@ func handleDirectoryServers(w http.ResponseWriter, r *http.Request) {
 	writeDirectoryCORSHeaders(w, r)
 	w.Header().Set("ETag", directoryServersETag)
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.Header().Add("Vary", "Accept-Encoding")
+	w.Header().Set("Vary", "Origin, Accept-Encoding")
 	if matchesETag(r.Header.Get("If-None-Match"), directoryServersETag) {
 		w.WriteHeader(http.StatusNotModified)
 		return

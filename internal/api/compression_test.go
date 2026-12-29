@@ -2,11 +2,17 @@ package api
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
+	platformapi "github.com/superduck-ai/open-managed-agents/internal/platformapi"
 )
 
 func TestGzipMiddlewareCompressesLargeJSON(t *testing.T) {
@@ -80,6 +86,113 @@ func TestGzipMiddlewareSkipsSmallResponsesAndRespectsQZero(t *testing.T) {
 	}
 	if qZeroRec.Body.String() != largePayload {
 		t.Fatalf("unexpected uncompressed payload")
+	}
+}
+
+func TestGzipMiddlewarePreservesContentLengthAndExposesTruncatedDownloads(t *testing.T) {
+	for _, writtenBytes := range []int{1023, 1024, 1025} {
+		t.Run(fmt.Sprintf("truncated_at_%d_bytes", writtenBytes), func(t *testing.T) {
+			server := httptest.NewServer(gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				w.Header().Set("Content-Length", "4096")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, strings.Repeat("x", writtenBytes))
+			})))
+			defer server.Close()
+
+			req, err := http.NewRequest(http.MethodGet, server.URL+"/v1/files/file_1/content", nil)
+			if err != nil {
+				t.Fatalf("build request: %v", err)
+			}
+			req.Header.Set("Accept-Encoding", "gzip")
+			client := &http.Client{
+				Transport: &http.Transport{DisableCompression: true},
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+
+			if got := resp.Header.Get("Content-Encoding"); got != "" {
+				t.Fatalf("expected uncompressed passthrough for explicit Content-Length, got %q", got)
+			}
+			if got := resp.Header.Get("Content-Length"); got != "4096" {
+				t.Fatalf("expected Content-Length 4096, got %q", got)
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			if readErr == nil {
+				t.Fatalf("expected truncated body error for %d/%d bytes, got nil error with %d bytes", writtenBytes, 4096, len(body))
+			}
+		})
+	}
+}
+
+func TestGzipMiddlewareDirectoryServersPlainAndGzipETag304(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(gzipMiddleware)
+	platformapi.RegisterDirectoryRoutes(r)
+
+	plainReq := httptest.NewRequest(http.MethodGet, "/api/directory/servers", nil)
+	plainRec := httptest.NewRecorder()
+	r.ServeHTTP(plainRec, plainReq)
+	if plainRec.Code != http.StatusOK {
+		t.Fatalf("plain expected 200, got %d", plainRec.Code)
+	}
+	if got := plainRec.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("expected plain response, got %q", got)
+	}
+	plainETag := plainRec.Header().Get("ETag")
+	if !strings.HasPrefix(plainETag, `W/"`) {
+		t.Fatalf("expected weak ETag, got %q", plainETag)
+	}
+
+	gzipReq := httptest.NewRequest(http.MethodGet, "/api/directory/servers", nil)
+	gzipReq.Header.Set("Accept-Encoding", "gzip")
+	gzipReq.Header.Set("Origin", "https://oma.example.test")
+	gzipRec := httptest.NewRecorder()
+	r.ServeHTTP(gzipRec, gzipReq)
+	if gzipRec.Code != http.StatusOK {
+		t.Fatalf("gzip expected 200, got %d", gzipRec.Code)
+	}
+	if got := gzipRec.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", got)
+	}
+	gzipETag := gzipRec.Header().Get("ETag")
+	if gzipETag != plainETag {
+		t.Fatalf("expected matching weak ETag across plain and gzip: %q vs %q", plainETag, gzipETag)
+	}
+	if got := gzipRec.Header().Get("Vary"); !strings.Contains(got, "Origin") || !strings.Contains(got, "Accept-Encoding") {
+		t.Fatalf("expected Vary Origin, Accept-Encoding, got %q", got)
+	}
+
+	for _, tc := range []struct {
+		name           string
+		acceptEncoding string
+		ifNoneMatch    string
+	}{
+		{name: "plain_weak_etag", acceptEncoding: "", ifNoneMatch: plainETag},
+		{name: "gzip_weak_etag", acceptEncoding: "gzip", ifNoneMatch: gzipETag},
+		{name: "gzip_strong_etag", acceptEncoding: "gzip", ifNoneMatch: strings.TrimPrefix(gzipETag, "W/")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/directory/servers", nil)
+			if tc.acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", tc.acceptEncoding)
+			}
+			req.Header.Set("If-None-Match", tc.ifNoneMatch)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotModified {
+				t.Fatalf("expected 304, got %d", rec.Code)
+			}
+			if rec.Body.Len() != 0 {
+				t.Fatalf("expected empty 304 body, got %d bytes", rec.Body.Len())
+			}
+			if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") || !strings.Contains(got, "Accept-Encoding") {
+				t.Fatalf("expected Vary Origin, Accept-Encoding on 304, got %q", got)
+			}
+		})
 	}
 }
 
@@ -173,5 +286,33 @@ func TestGzipMiddlewareFlushesStreamingJSONUncompressedWhenFlushedEarly(t *testi
 	}
 	if rec.flushes < 2 {
 		t.Fatalf("expected flushes forwarded, got %d", rec.flushes)
+	}
+}
+
+func TestCaddyfileSeparatesMissingAssetsFromSPAFallback(t *testing.T) {
+	caddyfilePath := filepath.Join("..", "..", "deploy", "docker-compose", "Caddyfile")
+	raw, err := os.ReadFile(caddyfilePath)
+	if err != nil {
+		t.Fatalf("read Caddyfile: %v", err)
+	}
+	content := string(raw)
+	for _, required := range []string{
+		"handle /assets/*",
+		"@existingAsset file",
+		`header Cache-Control "public, max-age=31536000, immutable"`,
+		`header Cache-Control "no-store"`,
+		`respond "Not Found" 404`,
+		"encode zstd gzip",
+		`header @htmlFallback Cache-Control "no-cache"`,
+		"try_files {path} /index.html",
+	} {
+		if !strings.Contains(content, required) {
+			t.Fatalf("expected Caddyfile to contain %q", required)
+		}
+	}
+	assetsIdx := strings.Index(content, "handle /assets/*")
+	fallbackIdx := strings.Index(content, "try_files {path} /index.html")
+	if assetsIdx == -1 || fallbackIdx == -1 || assetsIdx >= fallbackIdx {
+		t.Fatalf("expected /assets/* handler before SPA fallback")
 	}
 }

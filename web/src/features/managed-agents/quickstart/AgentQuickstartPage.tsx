@@ -13,7 +13,7 @@ import { Button } from '../../../shared/ui/button';
 import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
-import { listCreateAgentModels } from '../agents/create-dialog-api';
+import { listCreateAgentModels } from '../agents/create-dialog-models';
 import { QuickstartWizardPage } from './QuickstartWizardPage';
 
 export function AgentQuickstartPage() {

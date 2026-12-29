@@ -154,4 +154,189 @@ describe('cold-load bootstrap and non-blocking invitation invariants', () => {
     });
     expect(bootstrapCalls).toEqual([null, null, 'org-b']);
   });
+
+  test('does not reuse unscoped startup bootstrap for dual-role platform admins so org-scoped admin permissions stay intact', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    Object.assign(globalThis, { scrollTo: () => {} });
+    const bootstrapCalls: Array<string | null> = [];
+
+    globalThis.fetch = mock((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      if (url === '/api/bootstrap') {
+        const orgHeader = headers.get('X-Organization-UUID');
+        bootstrapCalls.push(orgHeader);
+        return Promise.resolve(
+          Response.json({
+            account: {
+              uuid: 'acct-admin',
+              email_address: 'super@example.com',
+              default_organization_uuid: 'org-member',
+              permissions: orgHeader ? ['organization:manage', 'workspaces:manage'] : [],
+              memberships: [{ organization: { uuid: 'org-member', name: 'Member Org' }, role: 'user' }],
+            },
+            csrf_token: orgHeader ? 'csrf-scoped' : 'csrf-initial',
+            platform_access: { role: 'super_admin', permissions: ['platform:access'] },
+            organization_access: orgHeader
+              ? {
+                  source: 'platform_admin',
+                  organization: { uuid: 'org-member', name: 'Member Org' },
+                  organization_role: 'admin',
+                  workspace_role: 'workspace_admin',
+                }
+              : {
+                  source: 'organization_member',
+                  organization: { uuid: 'org-member', name: 'Member Org' },
+                  organization_role: 'user',
+                  workspace_role: 'workspace_user',
+                },
+          }),
+        );
+      }
+      if (url === '/api/console/organizations/org-member/workspaces') {
+        return Promise.resolve(
+          Response.json([
+            {
+              id: 'ws-default',
+              name: 'Default',
+              type: 'workspace',
+              is_default: true,
+              effective_role: 'workspace_user',
+            },
+          ]),
+        );
+      }
+      if (url === '/api/invitations') {
+        return Promise.resolve(Response.json({ data: [] }));
+      }
+      return Promise.resolve(Response.json({}));
+    }) as typeof fetch;
+
+    const root = createRootRoute({ component: InvitationEntryGate });
+    const dashboard = createRoute({ getParentRoute: () => root, path: '/dashboard', component: ConsoleProbe });
+    const router = createRouter({
+      routeTree: root.addChildren([dashboard]),
+      history: createMemoryHistory({ initialEntries: ['/dashboard'] }),
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <WorkspaceProvider>
+              <RouterProvider router={router} />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    await screen.findByText('Console Ready');
+    await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('org-member:ws-default:csrf-scoped:true'));
+    expect(bootstrapCalls).toEqual([null, 'org-member']);
+  });
+
+  test('does not hijack route or discard user draft when delayed /api/invitations resolves after editing or navigating', async () => {
+    resetTestDom('https://oma.duck.ai/draft');
+    Object.assign(globalThis, { scrollTo: () => {} });
+    let resolveInvitations!: (value: Response) => void;
+
+    globalThis.fetch = mock((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/bootstrap') {
+        return Promise.resolve(
+          Response.json({
+            account: {
+              uuid: 'acct-editor',
+              email_address: 'editor@example.com',
+              default_organization_uuid: 'org-a',
+              memberships: [{ organization: { uuid: 'org-a', name: 'Org A' }, role: 'admin' }],
+            },
+            csrf_token: 'csrf-a',
+            organization_access: {
+              source: 'organization_member',
+              organization: { uuid: 'org-a', name: 'Org A' },
+              organization_role: 'admin',
+              workspace_role: 'workspace_admin',
+            },
+          }),
+        );
+      }
+      if (url === '/api/console/organizations/org-a/workspaces') {
+        return Promise.resolve(
+          Response.json([
+            { id: 'ws-a', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
+          ]),
+        );
+      }
+      if (url === '/api/invitations') {
+        return new Promise<Response>((resolve) => {
+          resolveInvitations = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({}));
+    }) as typeof fetch;
+
+    function DraftForm() {
+      return (
+        <div>
+          <h1>Draft Editor</h1>
+          <input aria-label="Agent draft" defaultValue="" />
+        </div>
+      );
+    }
+
+    const root = createRootRoute({ component: InvitationEntryGate });
+    const draft = createRoute({ getParentRoute: () => root, path: '/draft', component: DraftForm });
+    const invites = createRoute({
+      getParentRoute: () => root,
+      path: '/invites',
+      component: () => <h1>Invites View</h1>,
+      validateSearch: (search: Record<string, unknown>) => ({
+        returnTo: invitationReturnTo(typeof search.returnTo === 'string' ? search.returnTo : undefined),
+      }),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([draft, invites]),
+      history: createMemoryHistory({ initialEntries: ['/draft'] }),
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <WorkspaceProvider>
+              <RouterProvider router={router} />
+            </WorkspaceProvider>
+          </AuthProvider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    const input = (await screen.findByLabelText('Agent draft')) as HTMLInputElement;
+    await waitFor(() => expect(resolveInvitations).toBeDefined());
+    fireEvent.input(input, { target: { value: 'Unsaved prompt text' } });
+
+    resolveInvitations(
+      Response.json({
+        data: [
+          {
+            id: 'inv-late',
+            organization_uuid: 'org-invited',
+            organization_name: 'Invited Org',
+            role: 'user',
+            invited_at: '2026-09-01',
+            expires_at: '2027-01-01',
+          },
+        ],
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(router.state.location.pathname).toBe('/draft');
+    expect(screen.queryByText('Invites View')).toBeNull();
+    expect(input.value).toBe('Unsaved prompt text');
+  });
 });

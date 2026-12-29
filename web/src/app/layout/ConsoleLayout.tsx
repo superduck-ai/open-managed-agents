@@ -55,6 +55,7 @@ import {
   useSidebar,
 } from '@/shared/ui/sidebar';
 import { Tooltip, TooltipTrigger, TooltipContent } from '@/shared/ui/tooltip';
+import { OptionalLazyBoundary } from '@/shared/ui/optional-lazy-boundary';
 import { Skeleton } from '@/shared/ui/skeleton';
 import {
   DropdownMenu,
@@ -243,15 +244,17 @@ function ConsoleSidebar({ account, currentPath = '/', onLogout, onNavigate }: Om
       <ShellSidebarHeader currentPath={currentPath} onNavigate={navigate} />
       <AppSidebarContent className="console-sidebar-content scrollbar-none px-2 py-2" data-sidebar-scroll-area="true">
         {settings ? (
-          <Suspense fallback={null}>
-            <LazySettingsNavigation
-              key={orgUuid}
-              account={account}
-              currentPath={currentPath}
-              onNavigate={navigate}
-              returnHref={history.returnHref}
-            />
-          </Suspense>
+          <OptionalLazyBoundary>
+            <Suspense fallback={null}>
+              <LazySettingsNavigation
+                key={orgUuid}
+                account={account}
+                currentPath={currentPath}
+                onNavigate={navigate}
+                returnHref={history.returnHref}
+              />
+            </Suspense>
+          </OptionalLazyBoundary>
         ) : (
           <nav data-sidebar-navigation="main" aria-label={msg('nav.consoleNavigation', 'Console navigation')}>
             <SidebarMenu>
@@ -548,9 +551,11 @@ function WorkspaceSwitcher({ currentPath, onNavigate }: { currentPath: string; o
       </SidebarMenuItem>
 
       {createOpen ? (
-        <Suspense fallback={null}>
-          <LazyCreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
-        </Suspense>
+        <OptionalLazyBoundary>
+          <Suspense fallback={null}>
+            <LazyCreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
+          </Suspense>
+        </OptionalLazyBoundary>
       ) : null}
     </SidebarMenu>
   );
@@ -734,9 +739,11 @@ export function AccountMenu({
             </DropdownMenuGroup>
 
             {open ? (
-              <Suspense fallback={null}>
-                <LazyOrganizationMenu />
-              </Suspense>
+              <OptionalLazyBoundary>
+                <Suspense fallback={null}>
+                  <LazyOrganizationMenu />
+                </Suspense>
+              </OptionalLazyBoundary>
             ) : null}
 
             <DropdownMenuSeparator />

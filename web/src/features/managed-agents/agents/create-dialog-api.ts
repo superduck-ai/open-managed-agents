@@ -1,13 +1,9 @@
-import { anthropicApi, anthropicBetaApi } from '../../../shared/api/anthropic';
+import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import { exactAgentIdPattern, listAgents, retrieveAgent, searchAgentsByName } from '../api';
 import { type AgentApiResponse } from '../types';
-import { type AgentModelOption, type AgentSkillOption } from './create-dialog-model';
-import { parseModelEffort } from './model-effort';
+import { type AgentSkillOption } from './create-dialog-model';
+import { listCreateAgentModels } from './create-dialog-models';
 import { loadMcpDirectoryServers } from './tools/api';
-
-type ModelsResponse = {
-  data?: Array<{ id?: string; display_name?: string; api_backend?: string; oma_effort?: unknown }>;
-};
 
 type SkillsResponse = {
   data?: Array<{
@@ -19,22 +15,7 @@ type SkillsResponse = {
   next_page?: string | null;
 };
 
-export async function listCreateAgentModels(workspaceId: string): Promise<AgentModelOption[]> {
-  const response = (await anthropicApi.models.list({ limit: 1000 }, workspaceId)) as ModelsResponse;
-  return (response.data ?? []).flatMap((model): AgentModelOption[] => {
-    if (!model.id) {
-      return [];
-    }
-    const effort = parseModelEffort(model.oma_effort);
-    return [
-      {
-        id: model.id,
-        displayName: model.display_name || model.id,
-        ...(effort ? { effort } : {}),
-      },
-    ];
-  });
-}
+export { listCreateAgentModels };
 
 export async function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
   const rows: AgentSkillOption[] = [];

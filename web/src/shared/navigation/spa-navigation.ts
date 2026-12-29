@@ -1,4 +1,4 @@
-import type { MouseEvent } from 'react';
+import type { ComponentPropsWithoutRef, MouseEvent } from 'react';
 import { isPlainNavigationClick } from './navigation-paths';
 
 export type SpaNavigateOptions = {
@@ -78,14 +78,20 @@ export function navigateSpa(href: string, options?: SpaNavigateOptions) {
   window.dispatchEvent(event);
 }
 
+function hasDownloadDirective(download: unknown, element?: HTMLAnchorElement | null): boolean {
+  if (element?.hasAttribute('download')) {
+    return true;
+  }
+  return download !== undefined && download !== false;
+}
+
 export function handleSpaLinkClick(
   event: MouseEvent<HTMLAnchorElement>,
   href?: string,
   options?: SpaNavigateOptions & { target?: string; download?: unknown },
 ): boolean {
   const target = options?.target ?? event.currentTarget?.target;
-  const hasDownload =
-    options?.download !== undefined ? Boolean(options.download) : event.currentTarget?.hasAttribute('download');
+  const hasDownload = hasDownloadDirective(options?.download, event.currentTarget);
   if (event.defaultPrevented || target || hasDownload || !isPlainNavigationClick(event)) {
     return false;
   }
@@ -96,4 +102,34 @@ export function handleSpaLinkClick(
   event.preventDefault();
   navigateSpa(resolved, options);
   return true;
+}
+
+export function spaAnchorProps({
+  href,
+  target,
+  download,
+  onClick,
+  onMouseEnter,
+  onFocus,
+  ...rest
+}: ComponentPropsWithoutRef<'a'>): ComponentPropsWithoutRef<'a'> {
+  const hasDownload = download !== undefined && download !== false;
+  return {
+    ...rest,
+    href,
+    target,
+    download,
+    onClick: (event) => {
+      onClick?.(event);
+      handleSpaLinkClick(event, href, { target, download });
+    },
+    onMouseEnter: (event) => {
+      onMouseEnter?.(event);
+      if (!target && !hasDownload) preloadSpaHref(href);
+    },
+    onFocus: (event) => {
+      onFocus?.(event);
+      if (!target && !hasDownload) preloadSpaHref(href);
+    },
+  };
 }

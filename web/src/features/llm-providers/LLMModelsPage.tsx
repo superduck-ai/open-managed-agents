@@ -1,6 +1,6 @@
 import { productIcons } from '@/shared/icons/product-icons';
 import { quickstartModelSetupReturn } from '../../shared/workspaces/model-setup-navigation';
-import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-api';
+import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-models';
 import type { DiscoverModels } from './useModelDiscovery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';

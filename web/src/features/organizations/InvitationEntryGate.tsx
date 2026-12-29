@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../../shared/auth/context';
 import { useOrganizations } from '../../shared/organizations/context';
 import { readPreference } from '../../shared/organizations/scope';
+import { hasScopeUnsavedChanges } from '../../shared/organizations/unsaved';
 import { returnToFromSearch } from '../../shared/auth/redirects';
 import { invitationReturnTo, listInvitations } from './api';
 
@@ -13,26 +14,52 @@ export function InvitationEntryGate() {
   const organizations = useOrganizations();
   const inPlatformAdmin = location.pathname === '/platform-admin' || location.pathname.startsWith('/platform-admin/');
   const wasInPlatformAdmin = useRef(inPlatformAdmin);
+
   useEffect(() => {
     const returning = wasInPlatformAdmin.current && !inPlatformAdmin;
     wasInPlatformAdmin.current = inPlatformAdmin;
     if (returning && status === 'authenticated' && account && !organizations?.platformScope)
       void organizations?.switchOrganization(readPreference(account.uuid));
   }, [account, inPlatformAdmin, organizations, status]);
-  if (inPlatformAdmin) return <Outlet />;
-  if (status !== 'authenticated' || !account) return <Outlet />;
+
   return (
-    <AuthenticatedInvitationEntry key={account.uuid} accountUuid={account.uuid}>
+    <>
+      {!inPlatformAdmin && status === 'authenticated' && account ? (
+        <AuthenticatedInvitationEntry key={account.uuid} accountUuid={account.uuid} />
+      ) : null}
       <Outlet />
-    </AuthenticatedInvitationEntry>
+    </>
   );
 }
 
-function AuthenticatedInvitationEntry({ accountUuid, children }: { accountUuid: string; children: ReactNode }) {
+function AuthenticatedInvitationEntry({ accountUuid }: { accountUuid: string }) {
   const location = useLocation();
   const navigate = useNavigate();
   const [checked, setChecked] = useState(location.pathname === '/invites');
   const redirecting = useRef(false);
+  const initialHref = useRef(location.href);
+  const userMovedOrEdited = useRef(false);
+
+  useEffect(() => {
+    if (checked) return;
+    if (location.href !== initialHref.current) {
+      userMovedOrEdited.current = true;
+    }
+  }, [checked, location.href]);
+
+  useEffect(() => {
+    if (checked || typeof document === 'undefined') return;
+    const markEdited = () => {
+      userMovedOrEdited.current = true;
+    };
+    document.addEventListener('input', markEdited, true);
+    document.addEventListener('change', markEdited, true);
+    return () => {
+      document.removeEventListener('input', markEdited, true);
+      document.removeEventListener('change', markEdited, true);
+    };
+  }, [checked]);
+
   const invitations = useQuery({
     queryKey: ['invitations', accountUuid],
     queryFn: listInvitations,
@@ -47,6 +74,10 @@ function AuthenticatedInvitationEntry({ accountUuid, children }: { accountUuid: 
       return;
     }
     if (!invitations.data?.data.length) {
+      setChecked(true);
+      return;
+    }
+    if (userMovedOrEdited.current || location.href !== initialHref.current || hasScopeUnsavedChanges()) {
       setChecked(true);
       return;
     }
@@ -68,5 +99,5 @@ function AuthenticatedInvitationEntry({ accountUuid, children }: { accountUuid: 
     navigate,
   ]);
 
-  return children;
+  return null;
 }

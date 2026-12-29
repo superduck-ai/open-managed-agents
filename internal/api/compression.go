@@ -149,7 +149,7 @@ func (w *gzipResponseWriter) mustPassthroughForHeaders(statusCode int) bool {
 		return true
 	}
 	header := w.Header()
-	if header.Get("Content-Encoding") != "" {
+	if header.Get("Content-Encoding") != "" || header.Get("Content-Length") != "" {
 		return true
 	}
 	if ct := header.Get("Content-Type"); ct != "" && !isCompressibleContentType(ct) {

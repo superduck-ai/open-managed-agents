@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader } from '@/shared/ui/card';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/ui/select';
 import { Textarea } from '@/shared/ui/textarea';
 import { ConsolePageFrame, ControlRow, DataTable, EmptyState, PanelCard, PrimaryAction } from './frame';
-import { formatRole, titleize } from './model';
+import { formatRole, titleize } from './workspace-scope';
 
 const workbenchModelOptions = [
   { value: 'sonnet-4-6', label: 'Claude Sonnet 4.6' },

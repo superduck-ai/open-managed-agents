@@ -3189,3 +3189,97 @@ test('editing deployment from agent A to B refreshes A and B without touching un
     expect(cachedC?.isStaleByTime(15_000)).toBe(false);
   }
 });
+
+test('archiving sole page-2 deployment moved from filtered Agent A to B refills and returns to page 1 with 15 Agent A rows', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const agentA = makeAgent('agent_a', 'Agent Alpha');
+  const agentB = makeAgent('agent_b', 'Agent Beta');
+  const page1AgentARows = Array.from({ length: 15 }, (_, index) =>
+    makeDeployment(`depl_a_${index + 1}`, `Agent A Dep ${index + 1}`, 'agent_a'),
+  );
+  const page2SoleRow = makeDeployment('depl_a_16', 'Agent A Dep 16', 'agent_a');
+  const archivedUnderB = {
+    ...makeDeployment('depl_a_16', 'Agent A Dep 16', 'agent_b'),
+    archived_at: '2026-08-05T00:00:00Z',
+    status: 'archived',
+  };
+  let archived = false;
+  let agentAPage1Gets = 0;
+  let agentAPage2Gets = 0;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/deployments/depl_a_16/archive' && init?.method === 'POST') {
+      archived = true;
+      return Promise.resolve(Response.json(archivedUnderB));
+    }
+    if (url.pathname === '/v1/agents') {
+      return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+    }
+    if (url.pathname === '/v1/deployments') {
+      const agentFilter = url.searchParams.get('agent_id');
+      const page = url.searchParams.get('page');
+      if (agentFilter === 'agent_a') {
+        if (page === 'cursor_a_p2') {
+          agentAPage2Gets += 1;
+          return Promise.resolve(
+            Response.json({
+              data: archived ? [] : [page2SoleRow],
+              next_page: null,
+              total_count: archived ? 15 : 16,
+            }),
+          );
+        }
+        agentAPage1Gets += 1;
+        return Promise.resolve(
+          Response.json({
+            data: page1AgentARows,
+            next_page: archived ? null : 'cursor_a_p2',
+            total_count: archived ? 15 : 16,
+          }),
+        );
+      }
+      return Promise.resolve(
+        Response.json({
+          data: page1AgentARows,
+          next_page: 'cursor_all_p2',
+          total_count: 16,
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs.deployments} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Agent A Dep 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
+  fireEvent.click(await screen.findByRole('option', { name: /Agent Alpha/i }));
+  await waitFor(() => expect(agentAPage1Gets).toBe(1));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Agent A Dep 16')).toBeTruthy();
+  expect(agentAPage2Gets).toBe(1);
+
+  const row = screen.getByText('Agent A Dep 16').closest('tr')!;
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Archive deployment' }));
+  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
+
+  expect(await screen.findByText('Agent A Dep 1')).toBeTruthy();
+  expect(screen.getByText('Agent A Dep 15')).toBeTruthy();
+  expect(screen.queryByText('Agent A Dep 16')).toBeNull();
+  expect(screen.queryByText('No matching deployments')).toBeNull();
+  expect(agentAPage2Gets).toBe(2);
+  expect(agentAPage1Gets).toBe(2);
+});

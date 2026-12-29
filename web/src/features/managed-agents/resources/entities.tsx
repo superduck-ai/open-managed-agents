@@ -207,14 +207,35 @@ function entityMutationDropsListRow(
   section: ManagedEntitySection,
   filters: ManagedEntityListFilters | undefined,
   deploymentStatus: DeploymentStatusFilter,
+  returnedEntity?: ManagedEntityApiResponse | null,
 ) {
   if (action === 'delete') {
     return true;
   }
   if (section === 'deployments') {
-    return deploymentStatus !== 'all';
+    if (deploymentStatus !== 'all') {
+      return true;
+    }
+    const filterAgentId = filters?.agentId;
+    const returnedAgentId = returnedEntity ? entityAgentId(returnedEntity) : '';
+    return Boolean(filterAgentId && returnedAgentId && returnedAgentId !== filterAgentId);
   }
   return filters?.includeArchived !== true;
+}
+
+function patchEntityListRow(
+  section: ManagedEntitySection,
+  current: ManagedEntityApiResponse[],
+  updated: ManagedEntityApiResponse,
+  deploymentAgentFilter: string,
+) {
+  if (section === 'deployments' && deploymentAgentFilter) {
+    const updatedAgentId = entityAgentId(updated);
+    if (updatedAgentId && updatedAgentId !== deploymentAgentFilter) {
+      return current.filter((item) => item.id !== updated.id);
+    }
+  }
+  return current.map((item) => (item.id === updated.id ? updated : item));
 }
 
 function managedFilterValueLabel(
@@ -1040,7 +1061,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         displayedQueryKey,
         () => isShowingQueryKey(displayedQueryKey),
         () => activeListQueryKeyRef.current,
-        () => setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item))),
+        () => setEntities((current) => patchEntityListRow(config.section, current, updated, deploymentAgentFilter)),
       );
       if (config.section === 'deployments') {
         await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
@@ -1129,7 +1150,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       if (isStaleMutation(mutationGeneration)) {
         return;
       }
-      if (entityMutationDropsListRow(action, config.section, scopeFilters, deploymentStatusFilter)) {
+      if (entityMutationDropsListRow(action, config.section, scopeFilters, deploymentStatusFilter, archivedEntity)) {
         refillInFlightRef.current = true;
         setEntities((current) => current.filter((item) => item.id !== entity.id));
         void invalidateScopedSiblingQueries(queryClient, scopePrefix, targetQueryKey, activeListQueryKeyRef.current);
@@ -1213,7 +1234,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           displayedQueryKey,
           () => isShowingQueryKey(displayedQueryKey),
           () => activeListQueryKeyRef.current,
-          () => setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item))),
+          () => setEntities((current) => patchEntityListRow(config.section, current, updated, deploymentAgentFilter)),
         );
         await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, [
           entityAgentId(entity),

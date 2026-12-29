@@ -2323,6 +2323,238 @@ export function registerManagedAgentsResourceTests() {
     }
   });
 
+  test('schedules a fresh thread refresh when reconciled history reveals a child created between return list and SSE subscribe', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'running';
+    api.resources.sessionEvents = [
+      {
+        id: 'evt_running_initial',
+        type: 'session.status_running',
+        created_at: new Date().toISOString(),
+        processed_at: new Date().toISOString(),
+      },
+    ];
+    let threadCallCount = 0;
+    let streamCount = 0;
+    let releaseReturnStream: (() => void) | undefined;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/v1/sessions/sesn_one123456/events/stream?') && requestMethod(input, init) === 'GET') {
+        streamCount += 1;
+        if (streamCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseReturnStream = resolve;
+          });
+        }
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(': connected\n\n'));
+              init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+            },
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      if (url.startsWith('/v1/sessions/sesn_one123456/threads?') && requestMethod(input, init) === 'GET') {
+        threadCallCount += 1;
+        if (threadCallCount <= 2) {
+          return Response.json({ data: api.resources.sessionThreads, next_page: null });
+        }
+        return Response.json({
+          data: [
+            ...api.resources.sessionThreads,
+            {
+              id: 'sthr_gap_child',
+              type: 'session_thread',
+              name: 'gap-helper',
+              parent_thread_id: 'sthr_primary123456',
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              status: 'idle',
+            },
+          ],
+          next_page: null,
+        });
+      }
+      return baseFetch(input, init);
+    });
+
+    const originalSetTimeout = window.setTimeout;
+    const delayedRefreshCallbacks: Array<() => void> = [];
+    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+      if (delay === 600 && typeof handler === 'function') {
+        delayedRefreshCallbacks.push(handler as () => void);
+        return (72_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return originalSetTimeout(handler, delay, ...args);
+    });
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      await waitFor(() => expect(threadCallCount).toBe(1));
+
+      await act(async () => setTestVisibility('hidden'));
+      await act(async () => setTestVisibility('visible'));
+      await waitFor(() => expect(threadCallCount).toBe(2));
+      await waitFor(() => expect(releaseReturnStream).toBeDefined());
+
+      api.resources.sessionEvents = [
+        ...api.resources.sessionEvents,
+        {
+          id: 'evt_gap_child_created',
+          type: 'session.thread_created',
+          session_thread_id: 'sthr_gap_child',
+          agent_name: 'gap-helper',
+          created_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
+        },
+        {
+          id: 'evt_gap_idle',
+          type: 'session.status_idle',
+          created_at: new Date().toISOString(),
+          processed_at: new Date().toISOString(),
+        },
+      ];
+      await act(async () => releaseReturnStream?.());
+
+      await waitFor(() => expect(screen.getAllByText('Idle').length).toBeGreaterThan(0));
+      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+
+      await act(async () => delayedRefreshCallbacks[0]?.());
+      await waitFor(() => expect(threadCallCount).toBe(3));
+      expect(await screen.findByRole('tab', { name: 'gap-helper' })).toBeTruthy();
+    } finally {
+      setTimeoutSpy.mockRestore();
+      resetTestVisibility();
+    }
+  });
+
+  test('surfaces a 503 warning from the 600ms timed thread refresh and clears a prior return failure on timed recovery', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'running';
+    api.resources.sessionEvents = [
+      {
+        id: 'evt_running_initial',
+        type: 'session.status_running',
+        created_at: new Date().toISOString(),
+        processed_at: new Date().toISOString(),
+      },
+    ];
+    let emitStreamEvent: ((chunk: string) => void) | undefined;
+    let threadCallCount = 0;
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = requestUrl(input);
+      if (url.startsWith('/v1/sessions/sesn_one123456/events/stream?') && requestMethod(input, init) === 'GET') {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              const encoder = new TextEncoder();
+              controller.enqueue(encoder.encode(': connected\n\n'));
+              emitStreamEvent = (chunk: string) => controller.enqueue(encoder.encode(chunk));
+              init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+            },
+          }),
+          { headers: { 'Content-Type': 'text/event-stream' } },
+        );
+      }
+      if (url.startsWith('/v1/sessions/sesn_one123456/threads?') && requestMethod(input, init) === 'GET') {
+        threadCallCount += 1;
+        if (threadCallCount === 2) {
+          return new Response(JSON.stringify({ error: { message: 'Timed threads outage' } }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (threadCallCount === 3) {
+          return new Response(JSON.stringify({ error: { message: 'Return threads outage' } }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (threadCallCount === 4) {
+          return Response.json({
+            data: [
+              ...api.resources.sessionThreads,
+              {
+                id: 'sthr_timed_recovered',
+                type: 'session_thread',
+                name: 'timed-recovered',
+                parent_thread_id: 'sthr_primary123456',
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                status: 'idle',
+              },
+            ],
+            next_page: null,
+          });
+        }
+      }
+      return baseFetch(input, init);
+    });
+
+    const originalSetTimeout = window.setTimeout;
+    const delayedRefreshCallbacks: Array<() => void> = [];
+    const setTimeoutSpy = spyOn(window, 'setTimeout').mockImplementation((handler, delay, ...args) => {
+      if (delay === 600 && typeof handler === 'function') {
+        delayedRefreshCallbacks.push(handler as () => void);
+        return (73_000 + delayedRefreshCallbacks.length) as unknown as ReturnType<typeof window.setTimeout>;
+      }
+      return originalSetTimeout(handler, delay, ...args);
+    });
+
+    try {
+      renderManagedAgentsPage('sessions');
+      expect(await screen.findByTestId('session-detail-page')).toBeTruthy();
+      await waitFor(() => expect(threadCallCount).toBe(1));
+      await waitFor(() => expect(emitStreamEvent).toBeDefined());
+
+      await act(async () => {
+        emitStreamEvent?.(
+          sseFrame('session.thread_created', {
+            id: 'evt_timed_err',
+            type: 'session.thread_created',
+            created_at: new Date().toISOString(),
+            processed_at: new Date().toISOString(),
+          }),
+        );
+      });
+      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(1));
+      await act(async () => delayedRefreshCallbacks[0]?.());
+      await waitFor(() => expect(threadCallCount).toBe(2));
+      expect(await screen.findByText(/Timed threads outage/)).toBeTruthy();
+
+      await act(async () => setTestVisibility('hidden'));
+      await act(async () => setTestVisibility('visible'));
+      await waitFor(() => expect(threadCallCount).toBe(3));
+      expect(await screen.findByText(/Return threads outage/)).toBeTruthy();
+
+      await act(async () => {
+        emitStreamEvent?.(
+          sseFrame('session.thread_created', {
+            id: 'evt_timed_recover',
+            type: 'session.thread_created',
+            created_at: new Date().toISOString(),
+            processed_at: new Date().toISOString(),
+          }),
+        );
+      });
+      await waitFor(() => expect(delayedRefreshCallbacks).toHaveLength(2));
+      await act(async () => delayedRefreshCallbacks[1]?.());
+      await waitFor(() => expect(threadCallCount).toBe(4));
+      expect(await screen.findByRole('tab', { name: 'timed-recovered' })).toBeTruthy();
+      await waitFor(() => expect(screen.queryByText(/Return threads outage/)).toBeNull());
+    } finally {
+      setTimeoutSpy.mockRestore();
+      resetTestVisibility();
+    }
+  });
+
   test('does not subscribe to session streams after a terminated session detail loads', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
     const api = mockManagedResourceApi();

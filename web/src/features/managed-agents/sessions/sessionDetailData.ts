@@ -344,7 +344,6 @@ export function useSessionDetailEventData({
       onCacheChange: bump,
       onHistorySynced: () => {
         loadedScopesRef.current.add(scope);
-        bump();
         setLoading(false);
       },
       onPrimaryEvent,
@@ -501,9 +500,6 @@ export async function runSessionEventStreamLoop({
         workspaceId,
         signal: attempt.signal,
         onOpen: () => {
-          consecutiveFailures = 0;
-          backoff = 0;
-          queryClient.removeQueries({ queryKey: rateLimitKey, exact: true });
           historyScan = syncSessionEventHistory({
             queryClient,
             sessionId,
@@ -514,6 +510,9 @@ export async function runSessionEventStreamLoop({
           })
             .then(() => {
               if (!attempt.signal.aborted) {
+                consecutiveFailures = 0;
+                backoff = 0;
+                queryClient.removeQueries({ queryKey: rateLimitKey, exact: true });
                 onCacheChange();
                 onHistorySynced?.();
                 setConnected(true);
@@ -551,7 +550,6 @@ export async function runSessionEventStreamLoop({
       setConnected(false);
       attempt.abort(streamError);
       await historyScan;
-      idleReconciliation.cancel();
       if (signal.aborted) return;
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
@@ -565,9 +563,6 @@ export async function runSessionEventStreamLoop({
       }
       await sleepWithAbort(delay, signal).catch(() => undefined);
     } finally {
-      attemptClosed = true;
-      setConnected(false);
-      idleReconciliation.cancel();
       signal.removeEventListener('abort', abortAttempt);
     }
   }

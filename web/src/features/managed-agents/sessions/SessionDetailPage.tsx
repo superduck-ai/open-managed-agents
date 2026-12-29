@@ -249,8 +249,8 @@ function syncSessionThreadsList(
   workspaceId: string,
   setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>,
   isActive: () => boolean,
+  onError: (message: string | null) => void,
   fresh = false,
-  onError?: (message: string | null) => void,
 ) {
   const load = fresh
     ? refreshAllSessionThreads(sessionId, workspaceId, isActive)
@@ -260,7 +260,7 @@ function syncSessionThreadsList(
       if (!threadsPage || !isActive()) {
         return;
       }
-      onError?.(null);
+      onError(null);
       const nextThreads = threadsPage.data ?? [];
       setThreads((currentThreads) =>
         sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
@@ -269,10 +269,62 @@ function syncSessionThreadsList(
       );
     })
     .catch((error: unknown) => {
-      if (onError && isActive()) {
+      if (isActive()) {
         onError(errorMessage(error));
       }
     });
+}
+
+function findMissingCreatedThreadIds(
+  events: QuickstartSessionEvent[],
+  threads: SessionThreadApiResponse[],
+  seen: ReadonlySet<string>,
+) {
+  const known = new Set(threads.map((thread) => thread.id));
+  const missing: string[] = [];
+  for (const event of events) {
+    if (sessionEventType(event) !== 'session.thread_created') continue;
+    const threadId = sessionEventThreadId(event);
+    if (threadId && threadId !== SESSION_MAIN_LANE_ID && !known.has(threadId) && !seen.has(threadId)) {
+      missing.push(threadId);
+    }
+  }
+  return missing;
+}
+
+function useMissingThreadRefresh({
+  metadataLoaded,
+  sessionId,
+  pageVisible,
+  workspaceId,
+  refreshKey,
+  events,
+  threads,
+  onMissing,
+}: {
+  metadataLoaded: boolean;
+  sessionId: string | null;
+  pageVisible: boolean;
+  workspaceId: string;
+  refreshKey: number;
+  events: QuickstartSessionEvent[];
+  threads: SessionThreadApiResponse[];
+  onMissing: () => void;
+}) {
+  const seenRef = useRef(new Set<string>());
+  const scopeKey = `${workspaceId}:${sessionId ?? ''}:${refreshKey}`;
+  const scopeRef = useRef(scopeKey);
+  useEffect(() => {
+    if (scopeRef.current !== scopeKey) {
+      scopeRef.current = scopeKey;
+      seenRef.current.clear();
+    }
+    if (!metadataLoaded || !sessionId || !pageVisible) return;
+    const missing = findMissingCreatedThreadIds(events, threads, seenRef.current);
+    if (!missing.length) return;
+    missing.forEach((threadId) => seenRef.current.add(threadId));
+    onMissing();
+  }, [events, metadataLoaded, onMissing, pageVisible, scopeKey, sessionId, threads]);
 }
 
 function useSessionThreadSync({
@@ -280,13 +332,13 @@ function useSessionThreadSync({
   workspaceId,
   pageVisible,
   setThreads,
-  onCatchUpError,
+  onError,
 }: {
   session: SessionApiResponse | null;
   workspaceId: string;
   pageVisible: boolean;
   setThreads: Dispatch<SetStateAction<SessionThreadApiResponse[]>>;
-  onCatchUpError: (message: string | null) => void;
+  onError: (message: string | null) => void;
 }) {
   const sessionId = session?.id ?? null;
   const streamable = sessionShouldStreamEvents(session);
@@ -305,11 +357,11 @@ function useSessionThreadSync({
       return;
     }
     let active = true;
-    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, true, onCatchUpError);
+    syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, onError, true);
     return () => {
       active = false;
     };
-  }, [onCatchUpError, pageVisible, sessionId, setThreads, workspaceId]);
+  }, [onError, pageVisible, sessionId, setThreads, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live || !pageVisible) {
@@ -317,14 +369,14 @@ function useSessionThreadSync({
     }
     let active = true;
     const interval = window.setInterval(
-      () => syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active),
+      () => syncSessionThreadsList(sessionId, workspaceId, setThreads, () => active, onError),
       SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
     );
     return () => {
       active = false;
       window.clearInterval(interval);
     };
-  }, [live, pageVisible, sessionId, setThreads, workspaceId]);
+  }, [live, onError, pageVisible, sessionId, setThreads, workspaceId]);
 }
 
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
@@ -398,6 +450,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         activeWorkspaceId,
         setThreads,
         () => threadRefreshGenerationRef.current === generation,
+        setMetadataError,
         true,
       );
     }, 600);
@@ -500,7 +553,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     workspaceId: activeWorkspaceId,
     pageVisible,
     setThreads,
-    onCatchUpError: setMetadataError,
+    onError: setMetadataError,
   });
 
   useEffect(() => {
@@ -526,6 +579,16 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     refreshKey: refreshKey + eventRefreshKey,
   });
   const events = eventData.events;
+  useMissingThreadRefresh({
+    metadataLoaded,
+    sessionId: activeSessionId,
+    pageVisible,
+    workspaceId: activeWorkspaceId,
+    refreshKey,
+    events,
+    threads,
+    onMissing: refreshSessionThreads,
+  });
   useSessionTitleSync(session, events, activeWorkspaceId, setSession, sessionId);
   const { budget, budgetReached } = useSessionBudgetSync(session, events, activeWorkspaceId, mutationError, setSession);
   const eventsLoading = eventData.loading || eventData.childLoading;

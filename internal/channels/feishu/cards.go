@@ -294,7 +294,13 @@ func renderCardWithLimits(r contracts.Reply, streaming bool, maxTools, maxTextRu
 			"print_strategy":     "fast",
 		}
 	}
-	card := map[string]any{"schema": "2.0", "config": config, "header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}, "body": map[string]any{"elements": elements}}
+	card := map[string]any{"schema": "2.0", "config": config}
+	if r.Ended && len(elements) == 0 {
+		elements = []map[string]any{{"tag": "markdown", "content": title}}
+	} else {
+		card["header"] = map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}
+	}
+	card["body"] = map[string]any{"elements": elements}
 	encoded, _ := json.Marshal(card)
 	streamIdx, streamID, streamText := detectStreamTarget(elements, active, r.Thinking, len(r.Interactions) > 0)
 	layoutKey := cardLayoutKey(config, title, color, elements, streamIdx)

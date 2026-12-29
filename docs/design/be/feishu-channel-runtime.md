@@ -256,7 +256,7 @@ channel_reply_deliveries 只保存平台交付信息：渠道/输入事件/Sessi
 - 实时非终态正式事件（工具调用/结果、思考、中间正文）与流式预览共用 250ms 节流脏标记合并；中间态 `Patch` 失败时按 1s~10s 非阻塞退避并保留脏标记，不中止流式消费；仅终态与需立即响应的交互态执行同步重试。
 - 飞书适配器对明确不可恢复的 `Patch` 错误码（如消息不存在/已撤回、卡片内容非法 `230099`、卡片超限等）标记为 `ErrReplyUpdatePermanent`，共享重试层立即终止重试；卡片渲染内置 28 KiB JSON 体积上限，超限时依次折叠历史工具列表并保留末尾结论正文裁剪。
 - 飞书普通回复卡片优先走官方 CardKit（`cardkit/v1`）：创建开启 `streaming_mode=true` 的卡片实体并以 `card_id` 引用发消息；纯文本增长走 `card_element.content` 增量打字机快路径，结构变更或终态走 `card.update` 并关闭 `streaming_mode`；流式超过 8.5 分钟或收到 `300309` 时自动降级全卡更新，收到 `300317` 自动跳跃序号自愈，无 `cardkit` 权限的存量应用自动回退 `im.v1.message.patch`；`card_id` 与 `sequence` 持久化在 `artifact_delivery.card_state` 中供跨实例接管恢复。
-- 为触发飞书新消息未读红点与推送提醒，正常完成（`normalEnd`）且包含正式文本回复时，渠道先将原过程流式卡片收口为耗时标题与工具过程摘要（无工具时仅保留终态标题栏），再通过可选 `FinalReplyNotifier` 接口新发一条最终回答卡片（`im.v1.message.create` / `reply`），并将摘要写入 `config.summary.content`；通过基于 `input_event_id` 派生的 `uuid` 幂等键及 `artifact_delivery.final_message_id` 回执防止恢复重发，且仅在最终回答成功送达后才将本轮交付标记为完成。
+- 为触发飞书新消息未读红点与推送提醒，正常完成（`normalEnd`）且包含正式文本回复时，渠道先将原过程流式卡片收口为耗时标题与工具过程摘要（无工具时收口为无标题栏的单行状态卡），再通过可选 `FinalReplyNotifier` 接口新发一条最终回答卡片（`im.v1.message.create` / `reply`），并将摘要写入 `config.summary.content`；通过基于 `input_event_id` 派生的 `uuid` 幂等键及 `artifact_delivery.final_message_id` 回执防止恢复重发，且仅在最终回答成功送达后才将本轮交付标记为完成。
 - 卡片到达终态并完成最终刷新后，若仍需等待产物交付，在 `channel_reply_deliveries.artifact_delivery` 中持久化 `card_completed=true`；后续产物重试恢复时直接续传文件，不再重新订阅会话事件流或再次 `Patch` 已完成的卡片。
 
 

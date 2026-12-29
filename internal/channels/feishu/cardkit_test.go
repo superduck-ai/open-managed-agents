@@ -242,3 +242,10 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 		t.Fatalf("最终回复卡片格式不符合预期: uuid=%v content=%s", sentBody["uuid"], content)
 	}
 }
+
+func TestRenderEmptyEndedProcessCardIsHeaderlessSingleLine(t *testing.T) {
+	rendered := Render(contracts.Reply{Ended: true, Status: "已完成", Title: "已完成 · 3s"})
+	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"content":"已完成 · 3s"`) {
+		t.Fatalf("无工具终态过程卡应为无头单行卡: %s", rendered)
+	}
+}

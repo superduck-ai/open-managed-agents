@@ -71,6 +71,21 @@ export type ToolPermissions = Record<string, ToolPermission>;
 
 export class ToolNotForwardedError extends Error {}
 
+export type RecoveredQuestionResult =
+  | { status: "pending" }
+  | { status: "interrupted" }
+  | { status: "not_requested" }
+  | { status: "answered"; content: { type: string; text?: string }[]; is_error: boolean; interrupted_after: boolean };
+
+export function validatedExternalToolResult(value: unknown): { content: { type: "text"; text: string }[]; isError: boolean } {
+  const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  if (typeof result.isError !== "boolean" || !Array.isArray(result.content) || !result.content.length
+    || result.content.some((block: unknown) => !block || typeof block !== "object" || (block as Record<string, unknown>).type !== "text" || typeof (block as Record<string, unknown>).text !== "string")) {
+    throw new Error("Invalid external tool result");
+  }
+  return { content: result.content as { type: "text"; text: string }[], isError: result.isError };
+}
+
 export const SHUTDOWN_CANCEL = { kind: "hook", reason: "oma-worker-shutdown", deferToolResults: true } as const;
 
 export function isShutdownCancel(reason: unknown): boolean {
@@ -86,6 +101,8 @@ export interface ThreadMcpContext {
 export interface SandboxRecovery {
   interrupt: AbortSignal;
   blocking(): void;
+  questionResult?(callId: string, signal: AbortSignal): Promise<RecoveredQuestionResult>;
+  onQuestionRecovered?(callId: string, outcome: { verified: boolean; interrupted: boolean }): void;
 }
 
 /** Host-provided sandbox readiness and execution. Resource creation belongs to the provider service. */

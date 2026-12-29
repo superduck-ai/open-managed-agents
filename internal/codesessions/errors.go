@@ -295,6 +295,14 @@ func tunnelCredentialFailure(cause error) error {
 
 var ErrModelPriceUnavailable = errors.New("model price unavailable for budgeted session")
 
+func invalidQuestionResultRequest(message string) error {
+	return apperr.New(apperr.InvalidArgument, message, nil)
+}
+
+func questionResultUnavailable(cause error) error {
+	return internalError("Could not load question result", cause)
+}
+
 func toolOAuthCredentialError(err error) error {
 	if _, ok := errors.AsType[*apperr.Error](err); !ok {
 		switch {

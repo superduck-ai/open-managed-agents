@@ -104,10 +104,10 @@ export function registerManagedAgentsQuickstartTests() {
 
     await waitFor(() => expect(document.documentElement.lang).toBe('zh-CN'));
 
-    fireEvent.click(screen.getAllByRole('button', { name: '创建智能体' })[0]);
+    fireEvent.click((await screen.findAllByRole('button', { name: '创建智能体' }))[0]);
 
-    const dialog = screen.getByRole('main', { name: '创建智能体' });
-    fireEvent.click(within(dialog).getByRole('tab', { name: '模板' }));
+    const dialog = await screen.findByRole('main', { name: '创建智能体' });
+    fireEvent.click(await within(dialog).findByRole('tab', { name: '模板' }));
     fireEvent.click(within(dialog).getByRole('button', { name: /深度调研助手/i }));
 
     expect(within(dialog).getByRole('button', { name: '起点：深度调研助手' }).getAttribute('aria-expanded')).toBe(

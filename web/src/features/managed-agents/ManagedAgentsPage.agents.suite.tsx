@@ -38,9 +38,9 @@ export function registerManagedAgentsAgentsTests() {
       { seedModels: false },
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Create agent' }))[0]);
 
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('No models configured');
@@ -60,11 +60,10 @@ export function registerManagedAgentsAgentsTests() {
       { auth: managedAgentsAuth('developer'), seedModels: false },
     );
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Create agent' }))[0]);
 
-    const emptyState = await within(screen.getByRole('main', { name: 'Create agent' })).findByTestId(
-      'llm-provider-required',
-    );
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
+    const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('Configure a model to get started.');
     expect(within(emptyState).getByRole('button', { name: 'Configure models' })).toBeTruthy();
   });

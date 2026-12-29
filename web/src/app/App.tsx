@@ -3,8 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
 import { preloadRouteForHref } from './route-preload';
-import { AuthProvider, STARTUP_BOOTSTRAP_MAX_AGE_MS } from '../shared/auth/AuthProvider';
-import { fetchBootstrap } from '../shared/auth/api';
+import { AuthProvider, fetchStartupBootstrap, STARTUP_BOOTSTRAP_MAX_AGE_MS } from '../shared/auth/AuthProvider';
 import { I18nProvider, useI18n, type Locale } from '../shared/i18n';
 import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
 import { ThemeProvider } from '../shared/theme/ThemeProvider';
@@ -35,7 +34,7 @@ const queryClient = new QueryClient({
 export function prefetchInitialBootstrap(client: QueryClient = queryClient) {
   return client.prefetchQuery({
     queryKey: ['auth', 'bootstrap'],
-    queryFn: () => fetchBootstrap(),
+    queryFn: () => fetchStartupBootstrap(),
     retry: false,
     staleTime: STARTUP_BOOTSTRAP_MAX_AGE_MS,
   });

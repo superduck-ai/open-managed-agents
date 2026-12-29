@@ -166,6 +166,19 @@ globalThis.fetch = async (input) => {
       },
     });
   }
+  if (url.pathname === '/api/organizations/org-a/workspaces/ws-a/overview') {
+    return Response.json({
+      start_time: '2026-12-22T00:00:00Z',
+      end_time: '2026-12-29T00:00:00Z',
+      timezone: 'UTC',
+      agent_count: 1,
+      session_count: 0,
+      failed_session_count: 0,
+      active_agent_count: 0,
+      daily: [],
+      agents: [],
+    });
+  }
   if (url.pathname === '/api/console/organizations/org-a/workspaces') {
     return Response.json([
       { id: 'ws-a', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
@@ -192,10 +205,17 @@ async function waitForCondition(predicate, description, timeoutMs = 4000) {
   throw new Error(`Timed out waiting for ${description}. Body snippet: ${snippet}`);
 }
 
+function mainText() {
+  return domWindow.document.querySelector('main')?.textContent ?? '';
+}
+
 function assertCleanRender(routeLabel) {
   const text = domWindow.document.body.textContent ?? '';
   if (BOUNDARY_ERROR_PATTERN.test(text)) {
     throw new Error(`RouteChunkErrorBoundary rendered on ${routeLabel}`);
+  }
+  if (!domWindow.document.querySelector('main')) {
+    throw new Error(`Missing <main> content on ${routeLabel}`);
   }
   if (runtimeErrors.length > 0) {
     throw new Error(`Runtime errors on ${routeLabel}:\n${runtimeErrors.join('\n')}`);
@@ -220,36 +240,34 @@ try {
     () =>
       Boolean(domWindow.document.querySelector('a[href$="/agents"]')) &&
       !domWindow.document.querySelector('[role="status"][aria-busy="true"]') &&
-      ((domWindow.document.body.textContent ?? '').includes('Overview') ||
-        (domWindow.document.body.textContent ?? '').includes('Dashboard')),
-    'Dashboard render',
+      mainText().includes('No sessions in this period'),
+    'Dashboard main overview render',
   );
   await new Promise((resolveTimer) => setTimeout(resolveTimer, 100));
   assertCleanRender('/dashboard');
   if (bootstrapCalls !== 1) {
     throw new Error(`Expected exactly 1 /api/bootstrap call on cold Dashboard load, got ${bootstrapCalls}`);
   }
-  console.log('Built-bundle smoke PASS: /dashboard (1 /api/bootstrap)');
+  console.log('Built-bundle smoke PASS: /dashboard (1 /api/bootstrap, main overview verified)');
 
   await navigateViaSidebarLink('/agents', 'Agents');
   await waitForCondition(
-    () => (domWindow.document.body.textContent ?? '').includes('Create agent'),
-    'Agents page render',
+    () => mainText().includes('Create agent') && mainText().includes('No agents yet'),
+    'Agents main page render',
   );
   await new Promise((resolveTimer) => setTimeout(resolveTimer, 80));
   assertCleanRender('/workspaces/ws-a/agents');
-  console.log('Built-bundle smoke PASS: /workspaces/ws-a/agents');
+  console.log('Built-bundle smoke PASS: /workspaces/ws-a/agents (main verified)');
 
   await navigateViaSidebarLink('/sessions', 'Sessions');
   await waitForCondition(
     () =>
-      (domWindow.document.body.textContent ?? '').includes('Sessions') &&
-      !domWindow.document.querySelector('[role="status"][aria-busy="true"]'),
-    'Sessions page render',
+      mainText().includes('No sessions yet') && !domWindow.document.querySelector('[role="status"][aria-busy="true"]'),
+    'Sessions main page render',
   );
   await new Promise((resolveTimer) => setTimeout(resolveTimer, 80));
   assertCleanRender('/workspaces/ws-a/sessions');
-  console.log('Built-bundle smoke PASS: /workspaces/ws-a/sessions');
+  console.log('Built-bundle smoke PASS: /workspaces/ws-a/sessions (main verified)');
 
   const keyChunks = readdirSync(ASSETS_DIR).filter(
     (name) =>

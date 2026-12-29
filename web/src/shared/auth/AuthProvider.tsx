@@ -13,11 +13,26 @@ function isBootstrapAuthUnauthorized(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && (error as Partial<ApiError>).status === 401);
 }
 
-function clearUnauthorizedBootstrapState(queryClient: QueryClient) {
+function clearUnauthorizedScopeState() {
   clearPlatformScope();
   cancelScopeRequests();
   setConsoleRequestContext({});
+}
+
+function clearUnauthorizedBootstrapState(queryClient: QueryClient) {
+  clearUnauthorizedScopeState();
   queryClient.setQueryData<BootstrapResponse>(bootstrapQueryKey, { account: null });
+}
+
+export async function fetchStartupBootstrap(): Promise<BootstrapResponse> {
+  try {
+    return await fetchBootstrap();
+  } catch (error) {
+    if (isBootstrapAuthUnauthorized(error)) {
+      clearUnauthorizedScopeState();
+    }
+    throw error;
+  }
 }
 
 export function discardExpiredStartupBootstrap(queryClient: QueryClient, now: number = Date.now()): boolean {
@@ -43,7 +58,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const bootstrapQuery = useQuery({
     queryKey: bootstrapQueryKey,
-    queryFn: () => fetchBootstrap(),
+    queryFn: () => fetchStartupBootstrap(),
     retry: false,
     retryOnMount: false,
     staleTime: STARTUP_BOOTSTRAP_MAX_AGE_MS,

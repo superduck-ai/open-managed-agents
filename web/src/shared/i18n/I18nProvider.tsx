@@ -136,7 +136,6 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
   const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
   const [catalogRevision, setCatalogRevision] = useState(0);
   const [startupLoadFailed, setStartupLoadFailed] = useState(false);
-  const [retryNonce, setRetryNonce] = useState(0);
   const activeRef = useRef(true);
   const switchVersionRef = useRef(0);
   const cachedMessages = loadedCatalogs.get(locale);
@@ -185,7 +184,7 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     return () => {
       active = false;
     };
-  }, [locale, retryNonce, startupLoadFailed]);
+  }, [locale, startupLoadFailed]);
 
   const intl = useMemo(
     () =>
@@ -242,14 +241,7 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
 
   if (!hasLoadedCatalog) {
     if (startupLoadFailed) {
-      return (
-        <StartupLocaleErrorFallback
-          onRetry={() => {
-            setStartupLoadFailed(false);
-            setRetryNonce((value) => value + 1);
-          }}
-        />
-      );
+      return <StartupLocaleErrorFallback onRetry={() => setStartupLoadFailed(false)} />;
     }
     return <StartupLocaleLoadingFallback />;
   }

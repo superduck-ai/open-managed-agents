@@ -778,6 +778,147 @@ describe('cold-load bootstrap and non-blocking invitation invariants', () => {
     expect(getConsoleRequestContext()).toEqual({});
   });
 
+  test.each([14_999, 15_000, 15_001])(
+    'clears saved platform scope immediately on early 401 (age %d ms) so same-account sign-in lands on default org and workspace',
+    async (ageMs) => {
+      resetTestDom('https://oma.duck.ai/');
+      const originalDateNow = Date.now;
+      let fakeNow = 1_700_000_000_000;
+      Date.now = () => fakeNow;
+
+      savePlatformScope({
+        accountUuid: 'acct-platform',
+        targetOrganizationUuid: 'org-prior-impersonated',
+        targetWorkspaceId: 'ws-prior',
+      });
+      setConsoleRequestContext({
+        organizationUuid: 'org-prior-impersonated',
+        workspaceId: 'ws-prior',
+        csrfToken: 'csrf-prior',
+      });
+
+      let bootstrapPhase: 'early-401' | 'anonymous' | 'signed-in' = 'early-401';
+      let bootstrapCalls = 0;
+
+      globalThis.fetch = mock((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        if (url === '/api/bootstrap') {
+          bootstrapCalls += 1;
+          if (bootstrapPhase === 'early-401') {
+            return Promise.resolve(Response.json({ error: { message: 'unauthorized' } }, { status: 401 }));
+          }
+          if (bootstrapPhase === 'anonymous') {
+            return Promise.resolve(Response.json({ account: null }));
+          }
+          const orgHeader = headers.get('X-Organization-UUID');
+          const activeOrg = orgHeader ?? 'org-default';
+          return Promise.resolve(
+            Response.json({
+              account: {
+                uuid: 'acct-platform',
+                email_address: 'admin@example.com',
+                default_organization_uuid: 'org-default',
+                permissions: ['organization:manage', 'workspaces:manage'],
+                memberships: [
+                  { organization: { uuid: 'org-default', name: 'Default Org' }, role: 'admin' },
+                  { organization: { uuid: 'org-prior-impersonated', name: 'Prior Org' }, role: 'admin' },
+                ],
+              },
+              csrf_token: 'csrf-fresh',
+              platform_access: { role: 'super_admin', permissions: ['platform:access'] },
+              organization_access: {
+                source: 'platform_admin',
+                organization: {
+                  uuid: activeOrg,
+                  name: activeOrg === 'org-default' ? 'Default Org' : 'Prior Org',
+                },
+                organization_role: 'admin',
+                workspace_role: 'workspace_admin',
+              },
+            }),
+          );
+        }
+        if (url === '/api/console/organizations/org-default/workspaces') {
+          return Promise.resolve(
+            Response.json([
+              {
+                id: 'ws-default',
+                name: 'Default',
+                type: 'workspace',
+                is_default: true,
+                effective_role: 'workspace_admin',
+              },
+            ]),
+          );
+        }
+        if (url === '/api/console/organizations/org-prior-impersonated/workspaces') {
+          return Promise.resolve(
+            Response.json([
+              { id: 'ws-prior', name: 'Prior', type: 'workspace', is_default: true, effective_role: 'workspace_admin' },
+            ]),
+          );
+        }
+        return Promise.resolve(Response.json({ data: [] }));
+      }) as typeof fetch;
+
+      function SignInProbe() {
+        const auth = useAuth();
+        const orgs = useOrganizations();
+        const workspace = useWorkspace();
+        return (
+          <div>
+            <output data-testid="auth-status">{auth.status}</output>
+            <output data-testid="active-scope">
+              {orgs?.orgUuid}:{workspace.activeWorkspaceId}
+            </output>
+            <button
+              type="button"
+              onClick={() => {
+                bootstrapPhase = 'signed-in';
+                void auth.refresh();
+              }}
+            >
+              Sign in again
+            </button>
+          </div>
+        );
+      }
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      try {
+        await prefetchInitialBootstrap(queryClient);
+        expect(bootstrapCalls).toBe(1);
+        expect(readPlatformScope('acct-platform')).toBeUndefined();
+        expect(getConsoleRequestContext()).toEqual({});
+
+        bootstrapPhase = 'anonymous';
+        fakeNow += ageMs;
+
+        render(
+          <I18nProvider initialLocale="en">
+            <QueryClientProvider client={queryClient}>
+              <AuthProvider>
+                <WorkspaceProvider>
+                  <SignInProbe />
+                </WorkspaceProvider>
+              </AuthProvider>
+            </QueryClientProvider>
+          </I18nProvider>,
+        );
+
+        await waitFor(() => expect(screen.getByTestId('auth-status').textContent).toBe('anonymous'));
+        expect(bootstrapCalls).toBe(ageMs >= 15_000 ? 2 : 1);
+
+        fireEvent.click(screen.getByRole('button', { name: 'Sign in again' }));
+        await waitFor(() => expect(screen.getByTestId('active-scope').textContent).toBe('org-default:ws-default'));
+        expect(readPlatformScope('acct-platform')).toBeUndefined();
+      } finally {
+        Date.now = originalDateNow;
+      }
+    },
+  );
+
   test.each(['before-catalog', 'after-catalog', 'after-dual-locale-failure'] as const)(
     'avoids duplicate bootstrap on 503 prefetch (%s) and recovers on explicit retry',
     async (mode) => {

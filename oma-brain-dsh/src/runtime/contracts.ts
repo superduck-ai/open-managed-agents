@@ -71,6 +71,12 @@ export type ToolPermissions = Record<string, ToolPermission>;
 
 export class ToolNotForwardedError extends Error {}
 
+export class SessionParkedError extends Error {
+  constructor(message = "Session is parked waiting for user action") {
+    super(message);
+  }
+}
+
 export type RecoveredQuestionResult =
   | { status: "pending" }
   | { status: "interrupted" }

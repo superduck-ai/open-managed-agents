@@ -153,13 +153,28 @@ func clearStoppedToolRequestsTx(ctx context.Context, executor yourbatis.Executor
 	if err != nil {
 		return err
 	}
-	clearDetails := threadID == "" || threadID == primaryID
-	if clearDetails || !bytes.Equal(metadata, worker.WorkerExternalMetadata) {
+	if len(metadata) == 0 {
+		metadata = []byte("{}")
+	}
+	remaining, err := maevents.PendingToolEventIDs(metadata, primaryID, "")
+	if err != nil {
+		return err
+	}
+	resetRequiresAction := len(remaining) == 0
+	clearDetails := resetRequiresAction || threadID == "" || threadID == primaryID
+	if resetRequiresAction {
+		if _, err := NewCodeSessionMapper(executor).ResetStoppedWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata); err != nil {
+			return err
+		}
+	} else if clearDetails || !bytes.Equal(metadata, worker.WorkerExternalMetadata) {
 		if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, clearDetails); err != nil {
 			return err
 		}
 	}
 	worker.WorkerExternalMetadata = metadata
+	if resetRequiresAction && worker.WorkerStatus == "requires_action" {
+		worker.WorkerStatus = "idle"
+	}
 	return nil
 }
 

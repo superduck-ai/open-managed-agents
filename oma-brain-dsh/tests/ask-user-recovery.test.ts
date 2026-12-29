@@ -1,4 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { SessionSeq, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { createAssistantMessage, createToolResultMessage, ToolCallId } from "@deepseek-ai/dsh-llm";
@@ -6,6 +11,8 @@ import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
 import { createOmaSession } from "../src/oma-session.ts";
 import { BrainClaimClient } from "../src/claim.ts";
+import { SessionParkedError } from "../src/ccrv2/index.ts";
+import { openWorkerSession } from "../src/worker-session.ts";
 import { startWorkers } from "../src/worker.ts";
 import { Backend, eventually, textEvents, toolEvents } from "./backend.ts";
 import { completedInputs } from "./session-log.ts";
@@ -73,14 +80,65 @@ test("failed question-result GET fails admission instead of falling back", async
   expect(b.requests).toHaveLength(1);
 });
 
-test("pending question falls through without parking before server wake is enabled", async () => {
+test("pending question parks openState before runtime.open and openWorkerSession retires idle once", async () => {
   const b = new Backend();
   cleanups.push(async () => b.stop());
-  await parkOnQuestion(b, "pending_input", "ask_pending");
-  const next = await createMounted(b);
+  await parkOnQuestion(b);
+  const statusesBefore = b.statuses.length;
+  const next = await createMounted(b, false);
+  let parkedRetires = 0;
+  let inboundRetires = 0;
+  let watched = 0;
+  await openWorkerSession(
+    next.session,
+    next.client,
+    () => { watched++; },
+    async () => { inboundRetires++; },
+    () => {},
+    async (session) => { parkedRetires++; await session.close(); },
+  );
+  expect(parkedRetires).toBe(1);
+  expect(inboundRetires).toBe(0);
+  expect(watched).toBe(0);
+  expect(b.statuses.length).toBe(statusesBefore);
+  expect(b.connections).toBe(0);
   expect(b.requests).toHaveLength(1);
-  expect(b.publicLog.get("pending_input_recovery_result")?.is_error).toBe(true);
-  expect(completedInputs(next.session)).toContain("pending_input");
+});
+
+test("SIGTERM while parked on AskUserQuestion releases idle without overwriting requires_action", async () => {
+  const b = new Backend();
+  b.a.launch.tools.push("ask_user_question");
+  b.modelScript = [askEvents("ask_sigterm")];
+  await b.ready;
+  const transcriptRoot = await mkdtemp(join(tmpdir(), "oma-ask-sigterm-"));
+  cleanups.push(async () => rm(transcriptRoot, { recursive: true, force: true }));
+  cleanups.push(async () => b.stop());
+  const child = spawn(process.execPath, [process.env.BRAIN_TEST_ENTRY ?? "src/main.ts"], {
+    env: { ...process.env, OMA_BRAIN_TRANSCRIPT_DIR: transcriptRoot, OMA_API_URL: b.url, OMA_BRAIN_CLAIM_TOKEN: b.claimToken },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  try {
+    b.queueClaim();
+    await eventually(() => b.connections === 1);
+    b.deliver("input_sigterm", { type: "user", message: { content: "ask me" } });
+    await eventually(() => b.statuses.includes("requires_action"));
+    child.kill("SIGTERM");
+    const [code] = await exited;
+    expect(code).toBe(0);
+    expect(b.releases).toEqual([{
+      session_id: b.a.session_id,
+      worker_id: b.claimRequests[0]!.workerId,
+      worker_epoch: b.a.worker_epoch,
+      reason: "idle",
+    }]);
+    expect(b.statuses.at(-1)).toBe("requires_action");
+    expect([...b.publicLog.values()].some(event => event.type === "result")).toBe(false);
+    expect(b.processed).not.toContain("input_sigterm");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await exited;
+  }
 });
 
 test("offline AskUserQuestion answer recovers, continues once, ignores redelivered control_response, and accepts next user message", async () => {
@@ -191,7 +249,7 @@ test("scoped interrupt suppression prevents auto-continuation for answered+inter
   }
 });
 
-test("batched AskUserQuestion continues once when all calls are answered", async () => {
+test("batched AskUserQuestion parks without partial writes if any call is pending, and continues once when all answered", async () => {
   const b = new Backend();
   cleanups.push(async () => b.stop());
   const firstAsk = askEvents("ask_a");
@@ -211,6 +269,13 @@ test("batched AskUserQuestion continues once when all calls are answered", async
     is_error: false,
     interrupted_after: false,
   });
+  b.questionResults.set("ask_b", { status: "pending" });
+  const parked = await createMounted(b, false);
+  await expect(parked.session.open()).rejects.toBeInstanceOf(SessionParkedError);
+  const persistedToolResults = [...b.privateLog.values()].filter(entry => entry.data?.type === "tool/result");
+  expect(persistedToolResults).toHaveLength(0);
+
+  b.a.worker_epoch++;
   b.questionResults.set("ask_b", {
     status: "answered",
     content: [{ type: "text", text: validAnswerText("Full") }],
@@ -578,6 +643,247 @@ test("disposing worker while initial running status write during open is held pe
   await startWorkers(ctx, api, client, new BrainClaimClient(api, b.claimToken, "worker-init-race"), { maxSessions: 4, claimConcurrency: 1 });
   b.queueClaim();
   await statusStarted.promise;
+  await ctx.fiber.dispose();
+  expect(b.releases).toHaveLength(1);
+  expect(b.releases[0]!.reason).toBe("shutdown");
+});
+
+function seedRunningChildLog(b: Backend, childId: string, extraEvents: Record<string, unknown>[] = []) {
+  const putChild = (key: string, data: Record<string, unknown>) => {
+    b.privateLog.set(key, { type: "dsh_log", uuid: key, data });
+    b.privateAgentIds.set(key, childId);
+  };
+  putChild(`dsh_log:${childId}:header`, {
+    version: 4,
+    id: childId,
+    origin: "subagent",
+    parentSession: b.a.session_id,
+    cwd: b.a.launch.work_dir,
+    createdAt: Date.now(),
+    isSeeded: false,
+  });
+  const baseEvents: Record<string, unknown>[] = [
+    {
+      type: "subagent/descriptor",
+      seq: 0,
+      time: Date.now(),
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${b.a.session_id}`, label: "worker" },
+    },
+    {
+      type: "plugin:oma/subagent-config",
+      ignorable: true,
+      seq: 1,
+      time: Date.now(),
+      data: { version: 1, name: "worker", systemPrompt: "help" },
+    },
+    { type: "turn/start", seq: 2, time: Date.now(), data: { turn: 1 } },
+    ...extraEvents.map((event, idx) => ({ ...event, seq: 3 + idx, time: Date.now() })),
+  ];
+  for (const event of baseEvents) putChild(`dsh_log:${childId}:${event.seq}`, event);
+  b.publicLog.set(`${childId}_created`, { type: "session.thread_created", session_thread_id: childId });
+}
+
+test("interrupted child repaired while parked suppresses root continuation after user answers", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnQuestion(b, "parked_with_child", "ask_root_pending");
+  b.questionResults.set("ask_root_pending", { status: "pending" });
+  const childId = "sthr_running_child";
+  seedRunningChildLog(b, childId);
+  const firstOpen = await createMounted(b, false);
+  await expect(firstOpen.session.open()).rejects.toBeInstanceOf(SessionParkedError);
+  await firstOpen.close();
+  const childIdle = [...b.publicLog.values()].find(
+    event => event.type === "session.thread_status_idle" && event.session_thread_id === childId,
+  );
+  expect(childIdle).toBeDefined();
+  const rootToolResults = [...b.privateLog.values()].filter(
+    entry => !b.privateAgentIds.has(entry.uuid) && entry.data?.type === "tool/result",
+  );
+  expect(rootToolResults).toHaveLength(0);
+
+  b.a.worker_epoch++;
+  b.questionResults.set("ask_root_pending", {
+    status: "answered",
+    content: [{ type: "text", text: validAnswerText("Small") }],
+    is_error: false,
+    interrupted_after: false,
+  });
+  b.modelScript = [textEvents("must not continue")];
+  const reopened = await createMounted(b);
+  expect(b.requests).toHaveLength(1);
+  expect(b.publicLog.get("parked_with_child_recovery_result")?.is_error).toBe(true);
+  expect(completedInputs(reopened.session)).toContain("parked_with_child");
+});
+
+function childAssistantToolCall(b: Backend, callId: string, command: string) {
+  return {
+    type: "assistant/message",
+    data: {
+      turn: 1,
+      step: 1,
+      stream: [],
+      message: createAssistantMessage({
+        content: [{ type: "tool-call", id: ToolCallId(callId), name: "Bash", arguments: JSON.stringify({ command }) }],
+        source: { provider: `oma:${b.a.session_id}`, model: b.a.launch.model },
+      }),
+    },
+    surfaceOp: "append",
+  };
+}
+
+test("repairing running child while parked with root-only watermark publishes unpublished child tool result", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnQuestion(b, "watermark_input", "ask_watermark");
+  b.questionResults.set("ask_watermark", { status: "pending" });
+  const rootEventCount = [...b.privateLog.values()].filter(entry => !b.privateAgentIds.has(entry.uuid) && "seq" in entry.data).length;
+  b.workerMetadata.oma_published_events = { [b.a.session_id]: rootEventCount };
+  const childId = "sthr_child_watermark";
+  seedRunningChildLog(b, childId, [
+    { type: "step/start", data: { turn: 1, step: 1 } },
+    childAssistantToolCall(b, "child_call_1", "echo child"),
+    { type: "tool/call", data: { turn: 1, step: 1, callId: "child_call_1", name: "Bash", arguments: JSON.stringify({ command: "echo child" }) } },
+    {
+      type: "tool/result",
+      data: {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({
+          callId: ToolCallId("child_call_1"),
+          content: [{ type: "text", text: "child stdout output" }],
+          isError: false,
+        }),
+      },
+      surfaceOp: "append",
+      sourceEventSeqs: [5],
+    },
+  ]);
+  const parked = await createMounted(b, false);
+  await expect(parked.session.open()).rejects.toBeInstanceOf(SessionParkedError);
+  await parked.close();
+  const childPublishedResult = [...b.publicLog.values()].find(
+    event => event.type === "user" && event.session_thread_id === childId && event.message?.content?.[0]?.tool_use_id === "child_call_1",
+  );
+  expect(childPublishedResult).toBeDefined();
+  const savedCounts = b.workerMetadata.oma_published_events as Record<string, number>;
+  expect(savedCounts[b.a.session_id]).toBe(rootEventCount);
+  expect(savedCounts[childId]).toBeGreaterThan(0);
+});
+
+test("running child sandbox call polling while parked does not open inbound stream and releases idle once", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnQuestion(b, "child_poll_input", "ask_child_poll");
+  b.questionResults.set("ask_child_poll", { status: "pending" });
+  const childId = "sthr_child_polling";
+  seedRunningChildLog(b, childId, [
+    { type: "step/start", data: { turn: 1, step: 1 } },
+    childAssistantToolCall(b, "child_bash_poll", "echo hi"),
+    { type: "tool/call", data: { turn: 1, step: 1, callId: "child_bash_poll", name: "Bash", arguments: JSON.stringify({ command: "echo hi" }) } },
+  ]);
+  let pollCount = 0;
+  b.toolCallResults.set(`${childId}/child_bash_poll`, { state: "running" });
+  const origRoute = b.route.bind(b);
+  b.route = async (request) => {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname.endsWith(`/threads/${childId}/tool-calls/child_bash_poll`)) {
+      pollCount++;
+      if (pollCount === 1) return Response.json({ state: "running" });
+      return Response.json({ state: "succeeded", result: { content: [{ type: "text", text: "done from poll" }] } });
+    }
+    return origRoute(request);
+  };
+  const next = await createMounted(b, false);
+  let parkedRetires = 0;
+  let inboundRetires = 0;
+  await openWorkerSession(
+    next.session,
+    next.client,
+    () => {},
+    async () => { inboundRetires++; },
+    () => {},
+    async (session) => { parkedRetires++; await session.close(); },
+  );
+  expect(pollCount).toBeGreaterThanOrEqual(2);
+  expect(b.connections).toBe(0);
+  expect(parkedRetires).toBe(1);
+  expect(inboundRetires).toBe(0);
+});
+
+test("crash between child idle publication and published_events metadata still retains interrupted child marker", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnQuestion(b, "crash_mid_park", "ask_crash_mid");
+  b.questionResults.set("ask_crash_mid", { status: "pending" });
+  const childId = "sthr_crash_mid_child";
+  seedRunningChildLog(b, childId);
+  let sawInterruptedMarkerBeforeChildIdle = false;
+  const origRoute = b.route.bind(b);
+  b.route = async (request) => {
+    const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname.endsWith("/worker/events")) {
+      const cloned = request.clone();
+      const body = await cloned.json() as { events?: { payload?: { type?: string; session_thread_id?: string } }[] };
+      if (body.events?.some(e => e.payload?.type === "session.thread_status_idle" && e.payload.session_thread_id === childId)) {
+        sawInterruptedMarkerBeforeChildIdle = b.workerMetadata.oma_interrupted_subagent_input === "crash_mid_park";
+        await origRoute(request);
+        return new Response(null, { status: 409 });
+      }
+    }
+    return origRoute(request);
+  };
+  const firstOpen = await createMounted(b, false);
+  await expect(firstOpen.session.open()).rejects.toThrow();
+  await firstOpen.close();
+  expect(sawInterruptedMarkerBeforeChildIdle).toBe(true);
+
+  b.route = origRoute;
+  b.a.worker_epoch++;
+  b.questionResults.set("ask_crash_mid", {
+    status: "answered",
+    content: [{ type: "text", text: validAnswerText("Small") }],
+    is_error: false,
+    interrupted_after: false,
+  });
+  b.modelScript = [textEvents("must not continue after crash")];
+  const reopened = await createMounted(b);
+  expect(b.requests).toHaveLength(1);
+  expect(b.publicLog.get("crash_mid_park_recovery_result")?.is_error).toBe(true);
+  expect(completedInputs(reopened.session)).toContain("crash_mid_park");
+});
+
+test("SIGTERM while parked child sandbox call is polling cancels promptly and emits one claim release", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnQuestion(b, "sigterm_child_poll", "ask_sigterm_child");
+  b.questionResults.set("ask_sigterm_child", { status: "pending" });
+  const childId = "sthr_sigterm_child_poll";
+  seedRunningChildLog(b, childId, [
+    { type: "step/start", data: { turn: 1, step: 1 } },
+    childAssistantToolCall(b, "child_stuck_poll", "sleep 60"),
+    { type: "tool/call", data: { turn: 1, step: 1, callId: "child_stuck_poll", name: "Bash", arguments: JSON.stringify({ command: "sleep 60" }) } },
+  ]);
+  const pollEntered = Promise.withResolvers<void>();
+  const origRoute = b.route.bind(b);
+  b.route = async (request) => {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname.endsWith(`/threads/${childId}/tool-calls/child_stuck_poll`)) {
+      pollEntered.resolve();
+      await new Promise<void>((resolve) => {
+        if (request.signal.aborted) resolve();
+        else request.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return new Response(null, { status: 499 });
+    }
+    return origRoute(request);
+  };
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  const client = await mountOma(ctx, api);
+  await startWorkers(ctx, api, client, new BrainClaimClient(api, b.claimToken, "worker-sigterm-child"), { maxSessions: 4, claimConcurrency: 1 });
+  b.queueClaim();
+  await pollEntered.promise;
   await ctx.fiber.dispose();
   expect(b.releases).toHaveLength(1);
   expect(b.releases[0]!.reason).toBe("shutdown");

@@ -122,6 +122,7 @@ export async function startWorkers(
         (task) => watch(task, session.id),
         (opened) => retire(opened, "inbound_ended"),
         stage,
+        (parked) => retireIdle(parked, "idle"),
       );
     } catch (error) {
       await retire(session, "admission_failed");
@@ -149,8 +150,11 @@ export async function startWorkers(
     abort.abort();
     clearInterval(timer);
     const current = [...sessions.values()].filter((session) => !session.initializing);
-    const handoff = current.filter((session) => session.busy).map(claimedTask).filter((task) => task !== undefined);
-    const idle = current.filter((session) => !session.busy && !session.abort.signal.aborted && !retiring.has(session.id))
+    const active = current.filter((session) => !session.abort.signal.aborted && !retiring.has(session.id));
+    const parked = new Set(active.filter((session) => session.parkedOnApproval));
+    const handoff = current.filter((session) => session.busy && !parked.has(session))
+      .map(claimedTask).filter((task) => task !== undefined);
+    const idle = active.filter((session) => !session.busy || parked.has(session))
       .map(claimedTask).filter((task) => task !== undefined);
     for (const session of sessions.values()) session.stop();
     await Promise.allSettled(handoff.map((task) => releaseClaim(claims, task, "shutdown")));

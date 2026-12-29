@@ -48,6 +48,7 @@ type Summary struct {
 	Usage               json.RawMessage `json:"usage,omitempty"`
 	ModelUsage          json.RawMessage `json:"model_usage,omitempty"`
 	ModelRequestStartID string          `json:"model_request_start_id,omitempty"`
+	SessionThreadID     string          `json:"session_thread_id,omitempty"`
 }
 
 type payloadMetadata struct {
@@ -64,6 +65,7 @@ type payloadMetadata struct {
 	Usage               json.RawMessage `json:"usage"`
 	ModelUsage          json.RawMessage `json:"model_usage"`
 	ModelRequestStartID json.RawMessage `json:"model_request_start_id"`
+	SessionThreadID     json.RawMessage `json:"session_thread_id"`
 }
 
 // Store holds stable database and object storage dependencies at the service boundary.
@@ -104,6 +106,10 @@ func Summarize(payload []byte, eventType string) (Summary, *string, error) {
 	if value := metadataString(metadata.ModelRequestStartID); value != nil {
 		modelRequestStartID = *value
 	}
+	sessionThreadID := ""
+	if value := metadataString(metadata.SessionThreadID); value != nil {
+		sessionThreadID = *value
+	}
 	return Summary{
 		Type:                eventType,
 		Name:                metadataString(metadata.Name),
@@ -117,6 +123,7 @@ func Summarize(payload []byte, eventType string) (Summary, *string, error) {
 		Usage:               metadata.Usage,
 		ModelUsage:          metadata.ModelUsage,
 		ModelRequestStartID: modelRequestStartID,
+		SessionThreadID:     sessionThreadID,
 	}, toolID, nil
 }
 

@@ -246,7 +246,7 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 
 func TestRenderEmptyEndedProcessCardIsHeaderlessSingleLine(t *testing.T) {
 	rendered := Render(contracts.Reply{Ended: true, Status: "已完成", Title: "已完成 · 3s"})
-	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"token":"yes_outlined"`) || !strings.Contains(rendered, `"content":"已完成 · 3s"`) {
+	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"token":"yes_outlined"`) || !strings.Contains(rendered, `"content":"完成 · 3s"`) {
 		t.Fatalf("无工具终态过程卡应为无头原生图标状态卡: %s", rendered)
 	}
 	stopped := Render(contracts.Reply{Ended: true, Interrupted: true, Status: "已停止", Title: "已停止 · 1m 33s", Blocks: []contracts.ReplyBlock{{Text: "已停止本轮任务。"}}})

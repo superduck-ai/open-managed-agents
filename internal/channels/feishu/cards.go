@@ -330,6 +330,7 @@ func compactEndedProcessBody(r contracts.Reply, title string, elements []map[str
 			return nil, nil, false
 		}
 		token, iconColor = "yes_outlined", "green"
+		title = strings.Replace(title, "已完成", "完成", 1)
 	case "已停止", "已暂停":
 		token, iconColor = "stop_outlined", "grey"
 		if len(bodyElements) == 1 && bodyElements[0]["tag"] == "markdown" && bodyElements[0]["content"] == "已停止本轮任务。" {

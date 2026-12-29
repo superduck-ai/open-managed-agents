@@ -100,6 +100,7 @@ import {
 const SESSION_INSPECTOR_DETAIL_DEFAULT_HEIGHT = 360;
 const SESSION_INSPECTOR_DETAIL_MIN_HEIGHT = 120;
 const VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD = 60;
+const INITIAL_INSPECTOR_VIRTUAL_PREVIEW_ITEMS = 30;
 const MAX_INLINE_INSPECTOR_TURN_ROWS = 8;
 const INSPECTOR_VIRTUAL_OVERSCAN = 10;
 const INSPECTOR_EVENT_ROW_HEIGHT = 24;
@@ -966,7 +967,8 @@ function InspectorEventsPanel({
     eventRowsRef.current = node;
     setScrollViewport(node?.closest<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null);
   }, []);
-  const virtualized = visibleRows.length > VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD && scrollViewport !== null;
+  const shouldVirtualize = visibleRows.length > VIRTUALIZE_INSPECTOR_EVENTS_THRESHOLD;
+  const virtualized = shouldVirtualize && scrollViewport !== null;
   const virtualizer = useVirtualizer({
     count: virtualized ? virtualInspectorItems.length : 0,
     enabled: virtualized,
@@ -1159,6 +1161,8 @@ function InspectorEventsPanel({
                     );
                   })}
                 </div>
+              ) : shouldVirtualize ? (
+                virtualInspectorItems.slice(0, INITIAL_INSPECTOR_VIRTUAL_PREVIEW_ITEMS).map(renderVirtualItem)
               ) : (
                 virtualInspectorItems.map(renderVirtualItem)
               )}

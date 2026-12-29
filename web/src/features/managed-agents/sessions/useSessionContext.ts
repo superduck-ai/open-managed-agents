@@ -5,6 +5,10 @@ import type { QuickstartSessionEvent, SessionApiResponse } from '../types';
 import { sessionStatusIsLive } from './sessionDetailModel';
 import { sessionComposerModel, type ContextReading } from './sessionUsage';
 
+export function sessionContextQueryKey(orgUuid: string, workspaceId: string, sessionId: string) {
+  return ['console', 'session-context', orgUuid, workspaceId, sessionId] as const;
+}
+
 export function useSessionContext(
   session: Pick<SessionApiResponse, 'id' | 'agent' | 'status'> | null,
   events: QuickstartSessionEvent[] | undefined,
@@ -14,7 +18,7 @@ export function useSessionContext(
   const model = mainLane ? sessionComposerModel(session?.agent, events ?? []) : '';
   const sessionId = session?.id ?? '';
   const enabled = Boolean(mainLane && orgUuid && activeWorkspaceId && sessionId);
-  const scope = ['console', 'session-context', orgUuid, activeWorkspaceId, sessionId];
+  const scope = sessionContextQueryKey(orgUuid, activeWorkspaceId, sessionId);
   const query = useQuery<ContextReading | null>({
     queryKey: [...scope, session?.status],
     placeholderData: (previous, query) =>

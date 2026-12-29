@@ -657,7 +657,7 @@ export function DebugDetailPanel({ entry }: { entry: Exclude<SessionEventListEnt
             <TabsTrigger value="deltas" className="h-5 px-2 text-xs">
               {msg('managedAgents.sessions.trace.deltas', 'Deltas')}
               {entry.type === 'agent.message'
-                ? ` (${frame.frames.filter((event) => sessionEventType(event) === 'event_delta').length})`
+                ? ` (${frame.frames.filter((event) => sessionEventType(event) === 'event_delta').length + (frame.omittedFrames ?? 0)})`
                 : ''}
             </TabsTrigger>
           ) : (
@@ -680,7 +680,12 @@ export function DebugDetailPanel({ entry }: { entry: Exclude<SessionEventListEnt
         <DebugEventDetail event={contentEvent} type={entry.type} />
       </TabsContent>
       <TabsContent value="deltas">
-        <EventDeltasDetail eventId={entry.displayEvent.id} eventType={entry.type} frames={frame?.frames ?? []} />
+        <EventDeltasDetail
+          eventId={entry.displayEvent.id}
+          eventType={entry.type}
+          frames={frame?.frames ?? []}
+          omittedFrames={frame?.omittedFrames ?? 0}
+        />
       </TabsContent>
     </Tabs>
   );

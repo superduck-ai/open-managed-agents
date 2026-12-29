@@ -672,25 +672,47 @@ export const SESSION_DETAIL_STREAM_IDLE_TIMEOUT_MS = 90_000;
 export const SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS = 5000;
 
 export const sessionDetailRequestInFlight = new Map<string, Promise<unknown>>();
+const sessionDetailRequestStartedAt = new Map<string, number>();
 
-export function sessionDetailSingleFlight<T>(key: string, load: () => Promise<T>): Promise<T> {
+export type SessionDetailSingleFlightOptions = {
+  fresh?: boolean;
+  minStartedAt?: number;
+};
+
+export function sessionDetailSingleFlight<T>(
+  key: string,
+  load: () => Promise<T>,
+  options?: SessionDetailSingleFlightOptions,
+): Promise<T> {
   const current = sessionDetailRequestInFlight.get(key) as Promise<T> | undefined;
-  if (current) {
+  const currentStartedAt = sessionDetailRequestStartedAt.get(key) ?? 0;
+  const minStartedAt = options?.minStartedAt;
+  if (!options?.fresh && current && (minStartedAt === undefined || currentStartedAt >= minStartedAt)) {
     return current;
   }
-  const request = load().finally(() => {
+  const startedAt = Math.max(Date.now(), minStartedAt ?? 0);
+  const start =
+    !options?.fresh && current && minStartedAt !== undefined ? () => current.catch(() => undefined).then(load) : load;
+  const request = start().finally(() => {
     if (sessionDetailRequestInFlight.get(key) === request) {
       sessionDetailRequestInFlight.delete(key);
+      sessionDetailRequestStartedAt.delete(key);
     }
   });
   sessionDetailRequestInFlight.set(key, request);
+  sessionDetailRequestStartedAt.set(key, startedAt);
   return request;
 }
 
-export function retrieveSessionDetailSession(sessionId: string, workspaceId: string) {
+export function retrieveSessionDetailSession(
+  sessionId: string,
+  workspaceId: string,
+  options?: SessionDetailSingleFlightOptions,
+) {
   return sessionDetailSingleFlight(
     `session:${workspaceId}:${sessionId}`,
     () => retrieveManagedEntity('sessions', sessionId, workspaceId) as Promise<SessionApiResponse>,
+    options,
   );
 }
 
@@ -702,17 +724,25 @@ export function listSessionThreads(sessionId: string, workspaceId: string, page?
   ) as Promise<PageResponse<SessionThreadApiResponse>>;
 }
 
-export async function listAllSessionThreads(sessionId: string, workspaceId: string) {
-  return sessionDetailSingleFlight(`threads:${workspaceId}:${sessionId}`, async () => {
-    const data: SessionThreadApiResponse[] = [];
-    let page: PageCursor = null;
-    do {
-      const response = await listSessionThreads(sessionId, workspaceId, page, SESSION_DETAIL_EVENT_PAGE_LIMIT);
-      data.push(...(response.data ?? []));
-      page = response.next_page ?? null;
-    } while (page);
-    return { data, next_page: null } satisfies PageResponse<SessionThreadApiResponse>;
-  });
+export async function listAllSessionThreads(
+  sessionId: string,
+  workspaceId: string,
+  options?: SessionDetailSingleFlightOptions,
+) {
+  return sessionDetailSingleFlight(
+    `threads:${workspaceId}:${sessionId}`,
+    async () => {
+      const data: SessionThreadApiResponse[] = [];
+      let page: PageCursor = null;
+      do {
+        const response = await listSessionThreads(sessionId, workspaceId, page, SESSION_DETAIL_EVENT_PAGE_LIMIT);
+        data.push(...(response.data ?? []));
+        page = response.next_page ?? null;
+      } while (page);
+      return { data, next_page: null } satisfies PageResponse<SessionThreadApiResponse>;
+    },
+    options,
+  );
 }
 
 export function listSessionEvents(
@@ -1260,13 +1290,15 @@ function sessionDeltaFrameIsCompleted(frames: QuickstartSessionEvent[]) {
   return last !== undefined && sessionFinalAgentEventId(last) !== null;
 }
 
-const MAX_RETAINED_DELTA_FRAMES_PER_EVENT = 2_000;
+export const MAX_RETAINED_DELTA_FRAMES_PER_EVENT = 2_000;
 const MAX_RETAINED_COMPLETED_DELTA_EVENTS = 20;
 
 function appendBoundedDeltaFrames(
   existing: QuickstartSessionEvent[],
   incoming: QuickstartSessionEvent[],
-): QuickstartSessionEvent[] {
+  previousOmitted = 0,
+  reserveFinalSlot = false,
+): { frames: QuickstartSessionEvent[]; omittedFrames: number } {
   const next: QuickstartSessionEvent[] = [];
   for (let index = 0; index < existing.length; index += 1) {
     next.push(existing[index]);
@@ -1274,11 +1306,24 @@ function appendBoundedDeltaFrames(
   for (let index = 0; index < incoming.length; index += 1) {
     next.push(incoming[index]);
   }
-  if (next.length <= MAX_RETAINED_DELTA_FRAMES_PER_EVENT) {
-    return next;
+  const maxFrames = reserveFinalSlot ? MAX_RETAINED_DELTA_FRAMES_PER_EVENT - 1 : MAX_RETAINED_DELTA_FRAMES_PER_EVENT;
+  if (next.length <= maxFrames) {
+    return { frames: next, omittedFrames: previousOmitted };
   }
-  const kept = next.slice(next.length - (MAX_RETAINED_DELTA_FRAMES_PER_EVENT - 1));
-  return [next[0], ...kept];
+  const dropped = next.length - maxFrames;
+  const kept = next.slice(next.length - (maxFrames - 1));
+  return {
+    frames: [next[0], ...kept],
+    omittedFrames: previousOmitted + dropped,
+  };
+}
+
+function withOmittedFrames(
+  message: QuickstartSessionEvent,
+  frames: QuickstartSessionEvent[],
+  omittedFrames: number,
+): SessionDetailDeltaFrame {
+  return omittedFrames > 0 ? { message, frames, omittedFrames } : { message, frames };
 }
 
 function pruneCompletedDeltaFrames(cache: SessionDetailDeltaFrames): SessionDetailDeltaFrames {
@@ -1320,16 +1365,13 @@ function reconcileSessionDeltaFrame(
       .getQueryData<SessionDetailEventCache>(sessionDetailEventCacheKey(workspaceId, sessionId, threadId))
       ?.events.find((event) => sessionStableEventId(event) === eventId && sessionFinalAgentEventId(event) !== null);
     if (completed) {
-      const nextFrames = cache[eventId].frames.filter((frame) =>
+      const existing = cache[eventId].frames.filter((frame) =>
         ['event_start', 'event_delta'].includes(sessionEventType(frame)),
       );
-      nextFrames.push(completed);
+      const bounded = appendBoundedDeltaFrames(existing, [completed], cache[eventId].omittedFrames ?? 0, false);
       return pruneCompletedDeltaFrames({
         ...cache,
-        [eventId]: {
-          message: completed,
-          frames: nextFrames,
-        },
+        [eventId]: withOmittedFrames(completed, bounded.frames, bounded.omittedFrames),
       });
     }
     const next = { ...cache };
@@ -1415,12 +1457,9 @@ export function mergeSessionDeltaFramesBatch(
         continue;
       }
       const nextMessage = sessionStreamingMessageFromDeltas(current.message, deltaEvents);
-      const nextFrames = appendBoundedDeltaFrames(current.frames, deltaEvents);
+      const bounded = appendBoundedDeltaFrames(current.frames, deltaEvents, current.omittedFrames ?? 0, true);
       nextCache = nextCache ?? { ...baseCache };
-      nextCache[eventId] = {
-        message: nextMessage,
-        frames: nextFrames,
-      };
+      nextCache[eventId] = withOmittedFrames(nextMessage, bounded.frames, bounded.omittedFrames);
       touched.add(eventId);
     }
     return nextCache ?? cache ?? {};
@@ -1475,13 +1514,6 @@ export function sessionStreamingMessageFromStart(
     },
     threadId || undefined,
   );
-}
-
-export function sessionStreamingMessageFromDelta(
-  message: QuickstartSessionEvent,
-  event: QuickstartSessionEvent,
-): QuickstartSessionEvent {
-  return sessionStreamingMessageFromDeltas(message, [event]);
 }
 
 export function cleanupIncompleteSessionStreamEvents(
@@ -1551,9 +1583,19 @@ export async function reconcileIncompleteSessionStreamEvents(
   threadId = '',
   signal?: AbortSignal,
   eventIds?: ReadonlySet<string>,
+  onBeforePageMerge?: () => void,
 ) {
-  await syncSessionEventHistory({ queryClient, workspaceId, sessionId, threadId, signal, mode: 'refresh' });
+  await syncSessionEventHistory({
+    queryClient,
+    workspaceId,
+    sessionId,
+    threadId,
+    signal,
+    mode: 'refresh',
+    onBeforePageMerge,
+  });
   if (!signal?.aborted) {
+    onBeforePageMerge?.();
     cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId, eventIds);
   }
 }

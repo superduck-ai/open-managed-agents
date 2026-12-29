@@ -126,7 +126,7 @@ Agent 生成的 HTML 与 DOCX 转换结果属于不可信内容，只在不带 `
 
 输出列表直接调用 `GET /v1/files?scope_id={session_id}&beta=true`，同时携带 Files 与 `managed-agents-2026-04-01` beta 请求头，读取完整分页并只显示 `downloadable=true` 的文件；按 file ID 去重。Session `resources[]` 的输出摘要存在数量上限，因此卡片不依赖资源摘要是否包含某个输出文件。Files 列表和文件元数据缓存按 workspace/session 或 workspace/file ID/资源版本隔离；作用域切换取消旧请求，列表结果也会填充 Inspector 使用的元数据缓存。分页游标缺失或重复会终止读取并展示可重试错误。
 
-运行中每 3 秒刷新输出列表，状态改变（含 idle）、工具结果、资源变更和手动刷新时及时同步；后台页签暂停轮询。列表刷新失败时保留已加载的卡片，展示错误与重试入口；下载失败提示错误并恢复下载动作。
+运行中每 3 秒刷新输出列表；会话转入空闲后的 30 秒收尾窗口采用指数退避（`1.5s -> 4s -> 8s -> 15s`）而非持续高频轮询；已终止（`terminated`/`deleted`）或已归档会话停止后台轮询。状态改变（含 idle）、工具结果、资源变更和手动刷新时及时同步；页面不可见（`document.hidden`）时暂停轮询，切回前台后为活跃会话触发一次作用域内的补拉刷新。列表刷新失败时保留已加载的卡片，展示错误与重试入口；下载失败提示错误并恢复下载动作。
 
 ```mermaid
 flowchart LR
@@ -140,7 +140,7 @@ flowchart LR
   Download --> Content[Files SDK: file content]
 ```
 
-进入 Resources 页签时重新请求 Session retrieve，以获取后端最新挂载关系；再次点击已激活的 Resources 页签也会刷新。资源缓存按 workspace/session 隔离，切换作用域后旧响应不得更新新页面。运行中的会话每 3 秒刷新资源，Resources 可见的非运行会话每 10 秒刷新，后台页签暂停轮询；恢复可见时由 TanStack Query 刷新。状态切换（含运行结束）和工具结果事件立即触发刷新。资源查询只订阅 `resources[]`，资源深度相等时保留当前 Session 对象；`usage`、`updated_at` 等非资源字段变化不会通过资源轮询更新 Session 状态。文件元数据按 workspace/file ID/资源更新时间缓存，各文件独立更新，避免一个慢请求阻塞整个列表。打开 File 表单时按需读取 Files list，提交后调用 Session resources add，并再次刷新 Session。Memory Store 资源直接使用 Session 快照里的 `name` 和 `memory_store_id`，不额外请求 Memory Store retrieve。资源表格下载按钮以 Files metadata 的 `downloadable` 为准：未加载或不可下载时禁用。生成的输出文件通过 SDK 的 Files download（`GET /v1/files/{file_id}/content?beta=true`）下载，并保留文件名、workspace/org 范围和 cookie 鉴权；失败展示错误，不生成空文件。Files 页面复用相同下载 helper。
+进入 Resources 页签时重新请求 Session retrieve，以获取后端最新挂载关系；再次点击已激活的 Resources 页签也会刷新。资源缓存按 workspace/session 隔离，切换作用域后旧响应不得更新新页面。运行中的会话每 3 秒刷新资源，空闲收尾窗口沿用 `1.5s -> 4s -> 8s -> 15s` 退避，Resources 可见的非终止/非归档空闲会话每 10 秒刷新；已终止或已归档会话停止定时轮询，后台页签暂停所有轮询并在恢复可见时由 TanStack Query 补拉。状态切换（含运行结束）和工具结果事件立即触发刷新；当 `budget_reached` 停机事件到达而共享 Session 读取早于该事件发起时，预算同步会在其完成后再发起一次新鲜读取以应用最新消费与预算状态。资源查询只订阅 `resources[]`，资源深度相等时保留当前 Session 对象；`usage`、`updated_at` 等非资源字段变化不会通过资源轮询更新 Session 状态。文件元数据按 workspace/file ID/资源更新时间缓存，各文件独立更新，避免一个慢请求阻塞整个列表。打开 File 表单时按需读取 Files list，提交后调用 Session resources add，并再次刷新 Session。Memory Store 资源直接使用 Session 快照里的 `name` 和 `memory_store_id`，不额外请求 Memory Store retrieve。资源表格下载按钮以 Files metadata 的 `downloadable` 为准：未加载或不可下载时禁用。生成的输出文件通过 SDK 的 Files download（`GET /v1/files/{file_id}/content?beta=true`）下载，并保留文件名、workspace/org 范围和 cookie 鉴权；失败展示错误，不生成空文件。Files 页面复用相同下载 helper。
 
 ## 输入框内的上下文圆环与模型名
 
@@ -150,7 +150,7 @@ flowchart LR
 
 上下文圆环与侧栏累计用量使用不同的数据来源。会话成本的计算规则见[会话成本](../../be/session-cost.md)。
 
-- 圆环读取 [Brain 原生计量快照](../../be/brain-runtime.md)，按组织、工作区、会话和状态隔离查询。进入主线程或状态变化时刷新，运行期间前台每 5 秒刷新。同一会话刷新时保留圆环和已打开的浮层，切换组织、工作区或会话时不复用上一份快照。缺少快照或读取失败时隐藏圆环，仍可显示模型名。前端不扫描历史内容来估算分项，也不查询供应商或模型能力目录。
+- 圆环读取 [Brain 原生计量快照](../../be/brain-runtime.md)，按组织、工作区、会话和状态隔离查询。进入主线程或状态变化时刷新，运行期间仅在前台（`!document.hidden`）每 5 秒刷新；后台页签暂停轮询并在恢复可见时按当前会话作用域触发一次补拉；空闲/已终止会话不持续轮询。同一会话刷新时保留圆环和已打开的浮层，切换组织、工作区或会话时不复用上一份快照。缺少快照或读取失败时隐藏圆环，仍可显示模型名。前端不扫描历史内容来估算分项，也不查询供应商或模型能力目录。
 - 浮层展示占用率、预计已用量和窗口容量。占用率上限为 100%，非零且不足 1% 时显示 `<1%`，超过 99% 且未满时显示 `>99%`。
 - 已用部分按系统提示词、工具定义、对话消息的相对大小分段，浅色底表示空余。总量和分项分别用 `~` 标记估算。两者口径不同，分项保留原值，不按总量折算或补差。
 - 右侧「会话」的「用量」比较最近的 `session.usage` 事件和 Session 详情，选取累计 Token 较大的整份快照，相同时优先使用事件。避免上轮空闲事件覆盖本轮刷新后的累计用量，不叠加历史快照。累计 Token 包含全部输入和输出。公开快照沿用 `cache_creation` 时长分项。侧栏只在已加载请求的输入、输出和缓存读取三项累计数都与快照一致时，用请求写入量补齐未按时长分类的写入。每次请求取 `model_usage.cache_creation_input_tokens`，缺失时取两个时长分项之和。兼容已有显式总量的快照，直接采用其总量。缓存命中率为缓存读取除以全部输入，无输入时省略。没有费用曲线时也能查看累计用量。

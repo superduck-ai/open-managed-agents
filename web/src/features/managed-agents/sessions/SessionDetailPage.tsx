@@ -118,7 +118,7 @@ import {
 import { SessionHeaderSummaryClock } from './SessionHeaderSummary';
 import { latestSessionIdlePresentationState } from './sessionExecutionState';
 import { buildSessionEntriesByLane } from './sessionLaneEntries';
-import { useSessionContext } from './useSessionContext';
+import { sessionContextQueryKey, useSessionContext } from './useSessionContext';
 import { SessionMessageComposer } from './SessionMessageComposer';
 import { SessionStartState } from './SessionStartState';
 import { SessionOutputFiles } from './SessionOutputFiles';
@@ -149,8 +149,10 @@ function scrollTranscriptToEntry(
 
 function useSessionDeepLinkSeek({
   sessionId,
+  activeLane,
+  selectedLaneId,
   eventsLoading,
-  eventsSettled,
+  activeLaneSettled,
   metadataLoaded,
   filteredEntries,
   scrollerRef,
@@ -158,8 +160,10 @@ function useSessionDeepLinkSeek({
   suppressScrollSeekUntilRef,
 }: {
   sessionId: string;
+  activeLane: string;
+  selectedLaneId: string;
   eventsLoading: boolean;
-  eventsSettled: boolean;
+  activeLaneSettled: boolean;
   metadataLoaded: boolean;
   filteredEntries: SessionEventListEntry[];
   scrollerRef: React.RefObject<HTMLDivElement | null>;
@@ -219,9 +223,13 @@ function useSessionDeepLinkSeek({
     if (!targetId || eventsLoading) {
       return;
     }
+    const laneReady = metadataLoaded && selectedLaneId === activeLane;
+    if (!laneReady) {
+      return;
+    }
     const target = resolveSelectedSessionEventEntry(filteredEntries, targetId);
     if (!target) {
-      if (eventsSettled && metadataLoaded) {
+      if (activeLaneSettled) {
         restoreAutoScroll();
       }
       return;
@@ -245,12 +253,14 @@ function useSessionDeepLinkSeek({
       setAutoScrollEnabled(true);
     }, 300);
   }, [
+    activeLane,
+    activeLaneSettled,
     eventsLoading,
-    eventsSettled,
     filteredEntries,
     metadataLoaded,
     restoreAutoScroll,
     scrollerRef,
+    selectedLaneId,
     suppressScrollSeekUntilRef,
     transcriptControllerRef,
   ]);
@@ -393,7 +403,7 @@ function SessionNotFound({
 
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
   const queryClient = useQueryClient();
-  const { activeWorkspaceId } = useWorkspace();
+  const { orgUuid = '', activeWorkspaceId } = useWorkspace();
   const { msg } = useI18n();
   const location = useLocation();
   const { listHref, listLabel, backLabel } = sessionDetailChrome({
@@ -429,6 +439,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const suppressScrollSeekUntilRef = useRef(0);
   const threadRefreshTimerRef = useRef<number | null>(null);
   const scopeGenerationRef = useRef(0);
+  const previousLoadRefreshKeyRef = useRef(refreshKey);
   const recordServerSnapshot = useCallback((updatedAt: string | number | undefined) => {
     const parsed = typeof updatedAt === 'number' ? updatedAt : updatedAt ? Date.parse(updatedAt) : NaN;
     if (Number.isFinite(parsed)) {
@@ -532,8 +543,11 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMetadataError(null);
     setThreads([]);
     setMetadataLoaded(false);
-    const sessionPromise = retrieveSessionDetailSession(sessionId, activeWorkspaceId);
-    const threadsPromise = listAllSessionThreads(sessionId, activeWorkspaceId)
+    const isExplicitRefresh = refreshKey !== previousLoadRefreshKeyRef.current;
+    previousLoadRefreshKeyRef.current = refreshKey;
+    const requestOptions = isExplicitRefresh ? { fresh: true } : undefined;
+    const sessionPromise = retrieveSessionDetailSession(sessionId, activeWorkspaceId, requestOptions);
+    const threadsPromise = listAllSessionThreads(sessionId, activeWorkspaceId, requestOptions)
       .then((threadsPage) => ({ ok: true as const, data: threadsPage.data ?? [] }))
       .catch((error: unknown) => ({ ok: false as const, error }));
     void (async () => {
@@ -550,7 +564,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
         const threadsResult =
           loadedSession.id === sessionId
             ? await threadsPromise
-            : await listAllSessionThreads(loadedSession.id, activeWorkspaceId)
+            : await listAllSessionThreads(loadedSession.id, activeWorkspaceId, requestOptions)
                 .then((threadsPage) => ({ ok: true as const, data: threadsPage.data ?? [] }))
                 .catch((error: unknown) => ({ ok: false as const, error }));
         if (!active || scopeGenerationRef.current !== generation) {
@@ -602,7 +616,11 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     if (!session?.id) return;
     fetchGuardedThreads(session.id, scopeGenerationRef.current);
     void queryClient.invalidateQueries({ queryKey: sessionFilesQueryKey(activeWorkspaceId, session.id) });
-    void queryClient.invalidateQueries({ queryKey: ['console', 'session-context'] });
+    if (orgUuid) {
+      void queryClient.invalidateQueries({
+        queryKey: sessionContextQueryKey(orgUuid, activeWorkspaceId, session.id),
+      });
+    }
   });
 
   const laneState = useMemo(
@@ -778,8 +796,10 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
 
   const { defaultScrollPosition, autoScrollEnabled, restoreAutoScroll } = useSessionDeepLinkSeek({
     sessionId,
+    activeLane,
+    selectedLaneId,
     eventsLoading,
-    eventsSettled: eventData.eventsSettled,
+    activeLaneSettled: eventData.activeLaneSettled,
     metadataLoaded,
     filteredEntries,
     scrollerRef,
@@ -955,7 +975,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     if (session?.id) {
       void queryClient.invalidateQueries({ queryKey: sessionFilesQueryKey(activeWorkspaceId, session.id) });
       void queryClient.invalidateQueries({ queryKey: ['files', activeWorkspaceId, 'metadata'] });
-      void queryClient.invalidateQueries({ queryKey: ['console', 'session-context'] });
     }
   }, [activeWorkspaceId, queryClient, session?.id]);
   if (loading) {

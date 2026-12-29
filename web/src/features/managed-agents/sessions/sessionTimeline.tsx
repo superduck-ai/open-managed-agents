@@ -898,7 +898,7 @@ export const EventsMinimap = memo(function EventsMinimap({
                       key={tick.id}
                       tick={tick}
                       selected={tick.id === selectedEntryId}
-                      hovered={tick.id === pointedTickId}
+                      hovered={timelineTickMatchesHoverId(tick, pointedTickId)}
                       hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
                     />
                   ))}

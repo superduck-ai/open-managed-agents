@@ -1,5 +1,6 @@
-import { afterEach, expect, mock, spyOn, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Profiler } from 'react';
 import hljs from 'highlight.js/lib/core';
 import {
   act,
@@ -21,6 +22,7 @@ import { I18nProvider } from '../../../shared/i18n';
 import { MessageScrollerProvider } from '../../../shared/ui/message-scroller';
 import { TooltipProvider } from '../../../shared/ui/tooltip';
 import {
+  MAX_RETAINED_DELTA_FRAMES_PER_EVENT,
   mergeSessionDeltaFramesBatch,
   mergeSessionStreamFrame,
   sessionDetailDeltaFrames,
@@ -29,15 +31,20 @@ import {
 } from '../api';
 import { budgetWireBody } from '../resources/budget';
 import type { QuickstartSessionEvent } from '../types';
+import { navigateToInternalHref } from '../utils';
+import { EventDeltasDetail } from './EventDeltasDetail';
 import {
   runSessionEventStreamLoop,
   SessionDetailDeltaStoreContext,
   useSessionDetailEventData,
 } from './sessionDetailData';
+import * as sessionDetailModel from './sessionDetailModel';
 import { createSessionHoverStore, SessionHoverStoreContext } from './sessionHoverStore';
 import { SessionInspector } from './SessionInspector';
+import * as sessionInspectorModel from './sessionInspectorModel';
 import { buildSessionEventEntries } from './sessionTraceModel';
 import { SessionTranscriptView } from './SessionTranscriptView';
+import type { SessionTranscriptController } from './sessionVirtualizer';
 
 const { render, renderHook } = await import('@testing-library/react');
 
@@ -907,30 +914,62 @@ test('3-way hover sync highlights transcript, inspector, and minimap consistentl
   });
 });
 
-test('late debounced thread GET for session A cannot overwrite idle session B', async () => {
+test('late debounced thread GET for session A cannot overwrite idle session B and explicit Refresh starts fresh thread GET', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
   const api = mockManagedResourceApi();
   api.resources.sessions[0].status = 'running';
+  api.resources.sessions.push({
+    ...api.resources.sessions[0],
+    id: 'sesn_two987654',
+    title: 'Session B Idle',
+    status: 'idle',
+    updated_at: '2026-10-14T06:00:00Z',
+  });
   api.resources.sessionThreads.length = 0;
   api.resources.sessionEvents.length = 0;
 
-  let resolveStaleThreads: ((response: Response) => void) | undefined;
+  let resolveStaleThreadsA: ((response: Response) => void) | undefined;
   let threadRequestsForA = 0;
-  const sse = makeSseStream();
+  const childEventRequests: string[] = [];
+  let activeSse = makeSseStream();
   const baseFetch = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
     const url = String(input);
     if (url.includes('/events/stream?')) {
-      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
-      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+      activeSse = makeSseStream();
+      const streamRef = activeSse;
+      init?.signal?.addEventListener('abort', () => streamRef.close(), { once: true });
+      return new Response(streamRef.stream, { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (url.startsWith('/v1/sessions/sesn_one123456/threads?')) {
       threadRequestsForA += 1;
-      if (threadRequestsForA >= 2) {
+      if (threadRequestsForA === 2) {
         return new Promise<Response>((resolve) => {
-          resolveStaleThreads = resolve;
+          resolveStaleThreadsA = resolve;
         });
       }
+      if (threadRequestsForA >= 3) {
+        return Response.json({
+          data: [
+            {
+              id: 'sthr_fresh_lane',
+              type: 'session_thread',
+              parent_thread_id: 'sthr_main',
+              name: 'Fresh Lane',
+              status: 'idle',
+              created_at: '2026-10-14T06:01:00Z',
+            },
+          ],
+          next_page: null,
+        });
+      }
+      return Response.json({ data: [], next_page: null });
+    }
+    if (url.startsWith('/v1/sessions/sesn_two987654/threads?')) {
+      return Response.json({ data: [], next_page: null });
+    }
+    if (url.includes('/threads/sthr_')) {
+      childEventRequests.push(url);
       return Response.json({ data: [], next_page: null });
     }
     return baseFetch(input, init);
@@ -939,28 +978,29 @@ test('late debounced thread GET for session A cannot overwrite idle session B', 
   const page = renderManagedAgentsPage('sessions');
   await page.findByTestId('session-trace-list-pane');
   act(() => {
-    sse.push({
+    activeSse.push({
       id: 'sevt_thread_created',
       type: 'session.thread_created',
       processed_at: '2026-10-14T06:00:10Z',
     });
   });
-  await waitFor(() => expect(resolveStaleThreads).toBeDefined(), { timeout: 2000 });
+  await waitFor(() => expect(resolveStaleThreadsA).toBeDefined(), { timeout: 2000 });
 
-  api.resources.sessions[0].status = 'idle';
   fireEvent.click(page.getByRole('button', { name: 'Actions' }));
   fireEvent.click(await page.findByRole('menuitem', { name: 'Refresh' }));
-  await act(async () => Bun.sleep(50));
+  await waitFor(() => expect(threadRequestsForA).toBeGreaterThanOrEqual(3));
+  await page.findByRole('tab', { name: /Fresh Lane/ });
+  await waitFor(() => expect(childEventRequests.some((url) => url.includes('sthr_fresh_lane'))).toBe(true));
 
   await act(async () => {
-    resolveStaleThreads?.(
+    resolveStaleThreadsA?.(
       Response.json({
         data: [
           {
             id: 'sthr_stale_ghost',
             type: 'session_thread',
             parent_thread_id: 'sthr_main',
-            name: 'Stale Ghost Thread',
+            name: 'Stale Ghost',
             status: 'idle',
             created_at: '2026-10-14T06:00:00Z',
           },
@@ -970,8 +1010,53 @@ test('late debounced thread GET for session A cannot overwrite idle session B', 
     );
   });
   await act(async () => Bun.sleep(50));
-  expect(page.queryByText('Stale Ghost Thread')).toBeNull();
-  sse.close();
+  expect(page.queryByText('Stale Ghost')).toBeNull();
+  expect(childEventRequests.some((url) => url.includes('sthr_stale_ghost'))).toBe(false);
+
+  let resolveSwitchStaleA: ((response: Response) => void) | undefined;
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/sessions/sesn_one123456/threads?')) {
+      return new Promise<Response>((resolve) => {
+        resolveSwitchStaleA = resolve;
+      });
+    }
+    return previousFetch(input, init);
+  };
+  act(() => {
+    activeSse.push({
+      id: 'sevt_thread_created_before_switch',
+      type: 'session.thread_created',
+      processed_at: '2026-10-14T06:02:00Z',
+    });
+  });
+  await waitFor(() => expect(resolveSwitchStaleA).toBeDefined(), { timeout: 2000 });
+
+  act(() => {
+    navigateToInternalHref('/workspaces/default/sessions/sesn_two987654');
+  });
+  await page.findByText('Session B Idle');
+  await act(async () => {
+    resolveSwitchStaleA?.(
+      Response.json({
+        data: [
+          {
+            id: 'sthr_session_a_leak',
+            type: 'session_thread',
+            parent_thread_id: 'sthr_main',
+            name: 'Leaked Lane',
+            status: 'idle',
+            created_at: '2026-10-14T06:02:00Z',
+          },
+        ],
+        next_page: null,
+      }),
+    );
+  });
+  await act(async () => Bun.sleep(50));
+  expect(page.queryByText('Leaked Lane')).toBeNull();
+  activeSse.close();
 });
 
 test('manual Actions -> Refresh refetches files on terminated session and visibility return triggers active catch-up', async () => {
@@ -1193,26 +1278,37 @@ test('SessionInspector stays lazy when closed and virtualizes 1,000 events when 
   expect(closedView.container.querySelectorAll('[role="option"]')).toHaveLength(0);
   closedView.unmount();
 
+  let peakRenderedOptions = 0;
   const openView = render(
     <QueryClientProvider client={queryClient}>
       <I18nProvider initialLocale="en">
         <TooltipProvider>
-          <SessionInspector
-            activeTab="events"
-            activeLane=""
-            events={events}
-            eventsByLaneId={eventsByLaneId}
-            lanes={lanes}
-            onActiveTabChange={() => {}}
-            onClose={() => {}}
-            onSelectEntry={() => {}}
-            onSelectLane={() => {}}
-            open
-            refreshKey={0}
-            selectedEntry={null}
-            session={session}
-            workspaceId="ws_perf"
-          />
+          <Profiler
+            id="inspector-initial-mount"
+            onRender={() => {
+              const currentCount = document.querySelectorAll(
+                '[data-testid="session-inspector-events-list"] [role="option"]',
+              ).length;
+              peakRenderedOptions = Math.max(peakRenderedOptions, currentCount);
+            }}
+          >
+            <SessionInspector
+              activeTab="events"
+              activeLane=""
+              events={events}
+              eventsByLaneId={eventsByLaneId}
+              lanes={lanes}
+              onActiveTabChange={() => {}}
+              onClose={() => {}}
+              onSelectEntry={() => {}}
+              onSelectLane={() => {}}
+              open
+              refreshKey={0}
+              selectedEntry={null}
+              session={session}
+              workspaceId="ws_perf"
+            />
+          </Profiler>
         </TooltipProvider>
       </I18nProvider>
     </QueryClientProvider>,
@@ -1221,6 +1317,7 @@ test('SessionInspector stays lazy when closed and virtualizes 1,000 events when 
   const mountedOptions = openView.container.querySelectorAll('[role="option"]').length;
   expect(mountedOptions).toBeGreaterThan(0);
   expect(mountedOptions).toBeLessThan(100);
+  expect(peakRenderedOptions).toBeLessThanOrEqual(60);
 });
 
 test('EventsMinimap avoids 4Hz polling when no span is open and avoids DOM querySelectorAll thrashing on virtualized scroll', async () => {
@@ -1248,4 +1345,709 @@ test('EventsMinimap avoids 4Hz polling when no span is open and avoids DOM query
   const eventIdScans = queryAllSpy.mock.calls.filter((call) => String(call[0]).includes('data-event-id'));
   expect(eventIdScans).toHaveLength(0);
   queryAllSpy.mockRestore();
+});
+
+test('slow in-flight 0-cent resource GET across budget_reached triggers fresh post-stop read and disables composer', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  Object.assign(api.resources.sessions[0], {
+    status: 'running',
+    budget: budgetWireBody(100),
+    usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+    updated_at: '2026-10-14T06:00:00.000Z',
+  });
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push({
+    id: 'sevt_initial',
+    type: 'user.message',
+    processed_at: '2026-10-14T06:00:00.000Z',
+    content: [{ type: 'text', text: 'Start task' }],
+  });
+
+  const sse = makeSseStream();
+  let sessionGetIndex = 0;
+  let resolveSlowPreStopGet: ((response: Response) => void) | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (/^\/v1\/sessions\/sesn_one123456\?/.test(url) && (!init?.method || init.method === 'GET')) {
+      sessionGetIndex += 1;
+      if (sessionGetIndex === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowPreStopGet = resolve;
+        });
+      }
+      if (sessionGetIndex >= 3) {
+        return Response.json({
+          ...api.resources.sessions[0],
+          status: 'idle',
+          usage: { list_cost: { amount: '7.00', currency: 'USD' } },
+          updated_at: '2026-10-14T06:05:00.000Z',
+        });
+      }
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Start task');
+  expect(sessionGetIndex).toBe(1);
+
+  fireEvent.click(page.getByRole('tab', { name: 'Resources', exact: true }));
+  await waitFor(() => expect(resolveSlowPreStopGet).toBeDefined());
+
+  act(() => {
+    sse.push({
+      id: 'sevt_budget_idle_slow',
+      type: 'session.status_idle',
+      processed_at: '2026-10-14T06:05:00.000Z',
+      stop_reason: { type: 'budget_reached' },
+    });
+  });
+  await act(async () => Bun.sleep(20));
+
+  await act(async () => {
+    resolveSlowPreStopGet?.(
+      Response.json({
+        ...api.resources.sessions[0],
+        status: 'running',
+        usage: { list_cost: { amount: '0.00', currency: 'USD' } },
+        updated_at: '2026-10-14T06:01:00.000Z',
+      }),
+    );
+  });
+
+  await waitFor(() => expect(sessionGetIndex).toBeGreaterThanOrEqual(3));
+  await page.findByText(/Budget reached: \$7\.000000 spent of \$1\.000000\./);
+  await waitFor(() => {
+    expect(page.getByRole('textbox', { name: 'Message' }).hasAttribute('disabled')).toBe(true);
+  });
+  sse.close();
+});
+
+test('child deep link ?lane=sthr_A&event=child_100 waits for delayed thread metadata and child history before scrolling', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456?lane=sthr_A&event=child_100');
+  const api = mockManagedResourceApi();
+  api.resources.sessions[0].status = 'terminated';
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push(...buildSyntheticEvents(6));
+
+  const childEvents: QuickstartSessionEvent[] = Array.from({ length: 160 }, (_, index) => ({
+    id: `child_${index}`,
+    type: index % 2 === 0 ? 'user.message' : 'agent.message',
+    thread_id: 'sthr_A',
+    processed_at: new Date(Date.parse('2026-10-14T06:05:00.000Z') + index * 1000).toISOString(),
+    content: [{ type: 'text', text: `Child lane entry ${index}` }],
+  }));
+
+  let resolveThreads: ((response: Response) => void) | undefined;
+  let resolveChildEvents: ((response: Response) => void) | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/sessions/sesn_one123456/threads?')) {
+      return new Promise<Response>((resolve) => {
+        resolveThreads = resolve;
+      });
+    }
+    if (url.includes('/threads/sthr_A/events?')) {
+      return new Promise<Response>((resolve) => {
+        resolveChildEvents = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  };
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByText('Answer line 5 unique-marker-5');
+  await waitFor(() => expect(resolveThreads).toBeDefined());
+
+  await act(async () => {
+    resolveThreads?.(
+      Response.json({
+        data: [
+          {
+            id: 'sthr_A',
+            type: 'session_thread',
+            parent_thread_id: 'sthr_root',
+            name: 'Worker Alpha',
+            status: 'idle',
+            created_at: '2026-10-14T06:01:00Z',
+          },
+        ],
+        next_page: null,
+      }),
+    );
+  });
+  await waitFor(() => expect(resolveChildEvents).toBeDefined());
+
+  await act(async () => {
+    resolveChildEvents?.(Response.json({ data: childEvents, next_page: null }));
+  });
+
+  await waitFor(() => {
+    const targetRow = page.container.querySelector('[data-testid="session-trace-column"] [data-event-id^="child_100"]');
+    expect(targetRow).toBeTruthy();
+  });
+  const viewport = page.getByTestId('session-trace-list-pane');
+  expect(viewport.scrollTop).toBeGreaterThan(1000);
+});
+
+test('idle reconciliation flushes rAF-queued deltas arriving during grace-period GET before applying history final', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_idle_drain');
+  const queryClient = new QueryClient();
+  const sse = makeSseStream();
+  let historyCalls = 0;
+  let resolveIdleHistory: ((response: Response) => void) | undefined;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    historyCalls += 1;
+    if (historyCalls === 1) {
+      return Response.json({ data: [], next_page: null });
+    }
+    return new Promise<Response>((resolve) => {
+      resolveIdleHistory = resolve;
+    });
+  };
+
+  const rafQueue: Array<FrameRequestCallback> = [];
+  const rafSpy = spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+    rafQueue.push(callback);
+    return rafQueue.length;
+  });
+  const cancelRafSpy = spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+  const controller = new AbortController();
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_idle_drain',
+    workspaceId: 'ws_idle',
+    threadId: '',
+    signal: controller.signal,
+    onCacheChange: () => {},
+    onDeltaChange: () => {},
+  });
+
+  await waitFor(() => expect(historyCalls).toBe(1));
+
+  sse.push({
+    type: 'event_start',
+    event: { id: 'sevt_idle_msg', type: 'agent.message', content: [] },
+  });
+  sse.push({
+    id: 'sevt_idle_trigger',
+    type: 'session.status_idle',
+    processed_at: '2026-10-14T06:00:05Z',
+  });
+  await waitFor(() => expect(resolveIdleHistory).toBeDefined(), { timeout: 3000 });
+
+  sse.push({
+    type: 'event_delta',
+    event_id: 'sevt_idle_msg',
+    delta: { index: 0, content: { type: 'text', text: 'late-' } },
+  });
+  sse.push({
+    type: 'event_delta',
+    event_id: 'sevt_idle_msg',
+    delta: { index: 0, content: { type: 'text', text: 'token' } },
+  });
+  await waitFor(() => expect(rafQueue.length).toBeGreaterThan(0));
+
+  resolveIdleHistory?.(
+    Response.json({
+      data: [
+        {
+          id: 'sevt_idle_msg',
+          type: 'agent.message',
+          processed_at: '2026-10-14T06:00:04Z',
+          content: [{ type: 'text', text: 'late-token' }],
+        },
+        {
+          id: 'sevt_idle_trigger',
+          type: 'session.status_idle',
+          processed_at: '2026-10-14T06:00:05Z',
+        },
+      ],
+      next_page: null,
+    }),
+  );
+
+  await waitFor(() => {
+    const frames =
+      sessionDetailDeltaFrames(queryClient, 'ws_idle', 'sesn_idle_drain', ['']).sevt_idle_msg?.frames ?? [];
+    expect(frames.map((frame) => frame.type)).toEqual(['event_start', 'event_delta', 'event_delta', 'agent.message']);
+  });
+
+  controller.abort();
+  await loop;
+  rafSpy.mockRestore();
+  cancelRafSpy.mockRestore();
+});
+
+test('explicit preview cleanups prune in-flight fallback store and prevent late delta revival across 50 cleanups', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_cleanup_50');
+  const queryClient = new QueryClient();
+  const sse = makeSseStream();
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ data: [], next_page: null });
+  };
+
+  const controller = new AbortController();
+  const inFlightFrames = new Map();
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_cleanup_50',
+    workspaceId: 'ws_cleanup',
+    threadId: '',
+    signal: controller.signal,
+    inFlightFrames,
+    onCacheChange: () => {},
+    onDeltaChange: () => {},
+  });
+
+  const cleanedIds: string[] = [];
+  for (let index = 0; index < 50; index += 1) {
+    const id = `sevt_drop_${index}`;
+    cleanedIds.push(id);
+    sse.push({
+      type: 'event_start',
+      event: { id, type: 'agent.message', content: [] },
+    });
+    sse.push({
+      type: 'event_delta',
+      event_id: id,
+      delta: { index: 0, content: { type: 'text', text: `discard-${index}` } },
+    });
+    sse.push({
+      id: `sevt_span_end_${index}`,
+      type: 'span.model_request_end',
+      event_ids: [id],
+      processed_at: new Date(Date.parse('2026-10-14T06:00:00.000Z') + index * 1000).toISOString(),
+    });
+  }
+
+  await waitFor(() => {
+    const cached = sessionDetailScopeEvents(queryClient, 'ws_cleanup', 'sesn_cleanup_50', ['']);
+    expect(cached.some((event) => event.id === 'sevt_span_end_49')).toBe(true);
+  });
+  expect(inFlightFrames.size).toBe(0);
+
+  sse.push({
+    type: 'event_delta',
+    event_id: cleanedIds[25],
+    delta: { index: 0, content: { type: 'text', text: 'revived-ghost' } },
+  });
+  await act(async () => Bun.sleep(40));
+  expect(inFlightFrames.size).toBe(0);
+  expect(sessionDetailDeltaFrames(queryClient, 'ws_cleanup', 'sesn_cleanup_50', [''])[cleanedIds[25]]).toBeUndefined();
+
+  controller.abort();
+  await loop;
+});
+
+test('streaming 20 flushed delta batches on mounted 1,000-event SessionDetailPage triggers 0 extra page or inspector renders', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  api.resources.sessions[0].status = 'running';
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push(...buildSyntheticEvents(1000));
+
+  const sse = makeSseStream();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return baseFetch(input, init);
+  };
+
+  const laneStateSpy = spyOn(sessionDetailModel, 'buildSessionDetailLaneState');
+  const inspectorRowsSpy = spyOn(sessionInspectorModel, 'buildInspectorEventRows');
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByTestId('session-transcript-virtual-list');
+  fireEvent.click(page.getByRole('tab', { name: 'Events', exact: true }));
+  await page.findByTestId('session-inspector-events-virtual-list');
+
+  act(() => {
+    sse.push({
+      type: 'event_start',
+      event: { id: 'sevt_stream_1001', type: 'agent.message', content: [] },
+    });
+  });
+  await waitFor(() => {
+    expect(
+      sessionDetailScopeEvents(page.queryClient, 'default', 'sesn_one123456', ['']).some(
+        (e) => e.id === 'sevt_stream_1001',
+      ),
+    ).toBe(true);
+  });
+  await act(async () => Bun.sleep(40));
+
+  const pageComputesBefore = laneStateSpy.mock.calls.length;
+  const inspectorComputesBefore = inspectorRowsSpy.mock.calls.length;
+
+  for (let batch = 1; batch <= 20; batch += 1) {
+    act(() => {
+      sse.push({
+        type: 'event_delta',
+        event_id: 'sevt_stream_1001',
+        delta: { index: 0, content: { type: 'text', text: `b${batch} ` } },
+      });
+    });
+    await act(async () => await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  }
+
+  await waitFor(() => {
+    const frame = sessionDetailDeltaFrames(page.queryClient, 'default', 'sesn_one123456', ['']).sevt_stream_1001;
+    const text = (frame?.message.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? '';
+    expect(text).toContain('b20');
+  });
+
+  expect(laneStateSpy.mock.calls.length).toBe(pageComputesBefore);
+  expect(inspectorRowsSpy.mock.calls.length).toBe(inspectorComputesBefore);
+  laneStateSpy.mockRestore();
+  inspectorRowsSpy.mockRestore();
+  sse.close();
+});
+
+test('MemoTranscriptBlock updates rendered token count and inference duration when span.model_request_end arrives', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_bracket_memo');
+  const queryClient = new QueryClient();
+  const baseEvents: QuickstartSessionEvent[] = [
+    {
+      id: 'sevt_user_1',
+      type: 'user.message',
+      processed_at: '2026-10-14T06:00:00.000Z',
+      content: [{ type: 'text', text: 'Calculate' }],
+    },
+    {
+      id: 'sevt_span_start',
+      type: 'span.model_request_start',
+      processed_at: '2026-10-14T06:00:01.000Z',
+    },
+    {
+      id: 'sevt_agent_1',
+      type: 'agent.message',
+      processed_at: '2026-10-14T06:00:02.000Z',
+      content: [{ type: 'text', text: 'Done calculating.' }],
+    },
+  ];
+  const entriesBefore = buildSessionEventEntries(
+    baseEvents,
+    'transcript',
+    Date.parse('2026-10-14T06:00:00.000Z'),
+    (_k, f) => f,
+  );
+  const threadNames = new Map<string, string>();
+  const noopSelect = () => {};
+  const noopThread = () => {};
+
+  const renderView = (entries: ReturnType<typeof buildSessionEventEntries>) => (
+    <QueryClientProvider client={queryClient}>
+      <I18nProvider initialLocale="en">
+        <TooltipProvider>
+          <MessageScrollerProvider autoScroll defaultScrollPosition="end">
+            <SessionTranscriptView
+              entries={entries}
+              visibleEntries={entries}
+              selectedEntryId={null}
+              onSelectEntry={noopSelect}
+              threadNameById={threadNames}
+              onThreadClick={noopThread}
+            />
+          </MessageScrollerProvider>
+        </TooltipProvider>
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+
+  const view = render(renderView(entriesBefore));
+  expect(view.getByText('Done calculating.')).toBeTruthy();
+  expect(view.queryByText(/250/)).toBeNull();
+
+  const entriesAfter = buildSessionEventEntries(
+    [
+      ...baseEvents,
+      {
+        id: 'sevt_span_end',
+        type: 'span.model_request_end',
+        model_request_start_id: 'sevt_span_start',
+        processed_at: '2026-10-14T06:00:04.200Z',
+        model_usage: { input_tokens: 150, output_tokens: 100 },
+      },
+    ],
+    'transcript',
+    Date.parse('2026-10-14T06:00:00.000Z'),
+    (_k, f) => f,
+  );
+  view.rerender(renderView(entriesAfter));
+
+  expect(view.container.textContent).toContain('3.2s');
+  expect(view.container.textContent).toContain('150');
+  expect(view.container.textContent).toContain('100');
+});
+
+test('delta queue drains early at 256 high-water mark, reserves final slot at 2,000 cap, and exposes omitted count in Deltas detail', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_hwm');
+  const queryClient = new QueryClient();
+  const sse = makeSseStream();
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes('/events/stream?')) {
+      init?.signal?.addEventListener('abort', () => sse.close(), { once: true });
+      return new Response(sse.stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json({ data: [], next_page: null });
+  };
+
+  const rafSpy = spyOn(window, 'requestAnimationFrame').mockImplementation(() => 999);
+  const cancelRafSpy = spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+  const controller = new AbortController();
+  const loop = runSessionEventStreamLoop({
+    queryClient,
+    sessionId: 'sesn_hwm',
+    workspaceId: 'ws_hwm',
+    threadId: '',
+    signal: controller.signal,
+    onCacheChange: () => {},
+    onDeltaChange: () => {},
+  });
+
+  sse.push({
+    type: 'event_start',
+    event: { id: 'sevt_hwm', type: 'agent.message', content: [] },
+  });
+  for (let index = 0; index < 300; index += 1) {
+    sse.push({
+      type: 'event_delta',
+      event_id: 'sevt_hwm',
+      delta: { index: 0, content: { type: 'text', text: 'x' } },
+    });
+  }
+
+  await waitFor(() => {
+    const frame = sessionDetailDeltaFrames(queryClient, 'ws_hwm', 'sesn_hwm', ['']).sevt_hwm;
+    expect(frame?.frames.length ?? 0).toBeGreaterThanOrEqual(257);
+  });
+
+  controller.abort();
+  await loop;
+  rafSpy.mockRestore();
+  cancelRafSpy.mockRestore();
+
+  const capClient = new QueryClient();
+  mergeSessionStreamFrame(capClient, 'ws_cap', 'sesn_cap', '', {
+    type: 'event_start',
+    event: { id: 'sevt_cap', type: 'agent.message', content: [] },
+  });
+  const flood: QuickstartSessionEvent[] = Array.from({ length: 2200 }, (_, index) => ({
+    type: 'event_delta',
+    event_id: 'sevt_cap',
+    delta: { index: 0, content: { type: 'text', text: `c${index}` } },
+  }));
+  mergeSessionDeltaFramesBatch(capClient, 'ws_cap', 'sesn_cap', '', flood);
+  const inFlightCap = sessionDetailDeltaFrames(capClient, 'ws_cap', 'sesn_cap', ['']).sevt_cap!;
+  expect(inFlightCap.frames).toHaveLength(MAX_RETAINED_DELTA_FRAMES_PER_EVENT - 1);
+  expect(inFlightCap.frames[0]?.type).toBe('event_start');
+  expect(inFlightCap.omittedFrames).toBe(202);
+
+  mergeSessionStreamFrame(capClient, 'ws_cap', 'sesn_cap', '', {
+    id: 'sevt_cap',
+    type: 'agent.message',
+    processed_at: '2026-10-14T06:10:00Z',
+    content: [{ type: 'text', text: 'done' }],
+  });
+  const finalized = sessionDetailDeltaFrames(capClient, 'ws_cap', 'sesn_cap', ['']).sevt_cap!;
+  expect(finalized.frames).toHaveLength(MAX_RETAINED_DELTA_FRAMES_PER_EVENT);
+  expect(finalized.frames[0]?.type).toBe('event_start');
+  expect(finalized.frames[finalized.frames.length - 1]?.type).toBe('agent.message');
+  expect(finalized.omittedFrames).toBe(202);
+
+  const detailView = render(
+    <I18nProvider initialLocale="en">
+      <EventDeltasDetail
+        eventId="sevt_cap"
+        eventType="agent.message"
+        frames={finalized.frames.slice(0, 3)}
+        omittedFrames={finalized.omittedFrames}
+      />
+    </I18nProvider>,
+  );
+  expect(detailView.getByTestId('event-deltas-omitted').textContent).toContain('202');
+});
+
+test('multi-lane 3-way hover sync highlights child-lane minimap tick, inspector row, and transcript consistently', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
+  const api = mockManagedResourceApi();
+  api.resources.sessions[0].status = 'terminated';
+  api.resources.sessionThreads.length = 0;
+  api.resources.sessionThreads.push({
+    id: 'sthr_child_hover',
+    type: 'session_thread',
+    parent_thread_id: 'sthr_root',
+    name: 'Child Lane',
+    status: 'idle',
+    created_at: '2026-10-14T06:00:05Z',
+  });
+  api.resources.sessionEvents.length = 0;
+  api.resources.sessionEvents.push(...buildSyntheticEvents(4));
+  api.resources.sessionThreadEvents.sthr_child_hover = [
+    {
+      id: 'sevt_child_msg_1',
+      type: 'agent.message',
+      thread_id: 'sthr_child_hover',
+      processed_at: '2026-10-14T06:00:10Z',
+      content: [{ type: 'text', text: 'Child message body' }],
+    },
+  ];
+
+  const page = renderManagedAgentsPage('sessions');
+  await page.findByRole('tab', { name: /Child Lane/ });
+  fireEvent.click(page.getByRole('tab', { name: /Child Lane/ }));
+  await page.findByText('Child message body');
+
+  fireEvent.click(page.getByRole('tab', { name: 'Events', exact: true }));
+  const childInspectorOption = await waitFor(() => {
+    const option = page.container.querySelector(
+      '[data-testid="session-inspector-events-list"] [data-event-id="sevt_child_msg_1"]',
+    );
+    expect(option).toBeTruthy();
+    return option!;
+  });
+
+  fireEvent.mouseEnter(childInspectorOption);
+  await waitFor(() => {
+    expect(childInspectorOption.getAttribute('data-hovered')).toBe('true');
+    const transcriptRow = page.container.querySelector(
+      '[data-testid="session-trace-column"] [data-event-id^="sevt_child_msg_1"]',
+    );
+    expect(transcriptRow?.closest('[data-transcript-entry-hovered="true"]')).toBeTruthy();
+    const childMinimapTick = page.container.querySelector(
+      '[data-testid="session-minimap-rail"] [data-timeline-tick-id*="sevt_child_msg_1"]',
+    );
+    expect(childMinimapTick?.getAttribute('data-hovered')).toBe('true');
+  });
+
+  fireEvent.mouseLeave(childInspectorOption);
+  await waitFor(() => expect(childInspectorOption.getAttribute('data-hovered')).toBeNull());
+
+  const childTranscriptTarget = page.container.querySelector(
+    '[data-testid="session-trace-column"] [data-event-id^="sevt_child_msg_1"]',
+  )!;
+  fireEvent.mouseEnter(childTranscriptTarget.parentElement!);
+  await waitFor(() => {
+    expect(childInspectorOption.getAttribute('data-hovered')).toBe('true');
+    const childMinimapTick = page.container.querySelector(
+      '[data-testid="session-minimap-rail"] [data-timeline-tick-id*="sevt_child_msg_1"]',
+    );
+    expect(childMinimapTick?.getAttribute('data-hovered')).toBe('true');
+  });
+});
+
+test('getVisibleRowIds excludes offscreen rows inside a tall inline agent group based on DOM bounds', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_group_vis');
+  const queryClient = new QueryClient();
+  const baseMs = Date.parse('2026-10-14T06:00:00.000Z');
+  const groupedEvents: QuickstartSessionEvent[] = [
+    {
+      id: 'grp_span_start',
+      type: 'span.model_request_start',
+      processed_at: new Date(baseMs - 11_000).toISOString(),
+    },
+    ...Array.from({ length: 5 }, (_, index) => ({
+      id: `grp_msg_${index}`,
+      type: 'agent.message',
+      processed_at: new Date(baseMs - 10_000 + index * 1000).toISOString(),
+      content: [{ type: 'text', text: `Grouped row ${index}` }],
+    })),
+    {
+      id: 'grp_span_end',
+      type: 'span.model_request_end',
+      model_request_start_id: 'grp_span_start',
+      processed_at: new Date(baseMs - 4_000).toISOString(),
+    },
+    ...buildSyntheticEvents(45),
+  ];
+  const entries = buildSessionEventEntries(groupedEvents, 'transcript', baseMs, (_k, f) => f);
+  const scroller = document.createElement('div');
+  scroller.getBoundingClientRect = () =>
+    ({ top: 0, bottom: 200, left: 0, right: 720, width: 720, height: 200, x: 0, y: 0, toJSON: () => {} }) as DOMRect;
+  Object.defineProperties(scroller, {
+    clientHeight: { configurable: true, value: 200 },
+    scrollTop: { configurable: true, writable: true, value: 0 },
+  });
+  document.body.appendChild(scroller);
+  const scrollerRef = { current: scroller };
+  const controllerRef = { current: null as SessionTranscriptController | null };
+
+  const view = render(
+    <QueryClientProvider client={queryClient}>
+      <I18nProvider initialLocale="en">
+        <TooltipProvider>
+          <MessageScrollerProvider autoScroll defaultScrollPosition="start">
+            <SessionTranscriptView
+              entries={entries}
+              visibleEntries={entries}
+              selectedEntryId={null}
+              onSelectEntry={() => {}}
+              threadNameById={new Map()}
+              onThreadClick={() => {}}
+              scrollerRef={scrollerRef}
+              controllerRef={controllerRef}
+            />
+          </MessageScrollerProvider>
+        </TooltipProvider>
+      </I18nProvider>
+    </QueryClientProvider>,
+    { container: scroller },
+  );
+
+  await view.findByTestId('session-transcript-virtual-list');
+  const groupedRowElements = Array.from(
+    scroller.querySelectorAll<HTMLElement>('[data-transcript-block="agent"] [data-event-id]'),
+  );
+  expect(groupedRowElements.length).toBe(5);
+  groupedRowElements.forEach((element, index) => {
+    const top = index * 120;
+    element.getBoundingClientRect = () =>
+      ({
+        top,
+        bottom: top + 100,
+        left: 0,
+        right: 720,
+        width: 720,
+        height: 100,
+        x: 0,
+        y: top,
+        toJSON: () => {},
+      }) as DOMRect;
+  });
+
+  const visibleIds = controllerRef.current?.getVisibleRowIds();
+  expect(visibleIds?.has(groupedRowElements[0].dataset.eventId!)).toBe(true);
+  expect(visibleIds?.has(groupedRowElements[1].dataset.eventId!)).toBe(true);
+  expect(visibleIds?.has(groupedRowElements[3].dataset.eventId!)).toBe(false);
+  expect(visibleIds?.has(groupedRowElements[4].dataset.eventId!)).toBe(false);
+  view.unmount();
+  scroller.remove();
 });

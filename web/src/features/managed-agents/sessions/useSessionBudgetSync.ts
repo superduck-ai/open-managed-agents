@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import { retrieveSessionDetailSession } from '../api';
 import { type QuickstartSessionEvent, type SessionApiResponse } from '../types';
 import { isBudgetReachedError, sessionBudgetState } from '../resources/budget';
@@ -42,6 +42,10 @@ export function useSessionBudgetSync(
       : session?.updated_at
         ? Date.parse(session.updated_at)
         : NaN;
+  const snapshotAtMsRef = useRef<number | null>(
+    typeof snapshotAtMs === 'number' && Number.isFinite(snapshotAtMs) ? snapshotAtMs : null,
+  );
+  snapshotAtMsRef.current = typeof snapshotAtMs === 'number' && Number.isFinite(snapshotAtMs) ? snapshotAtMs : null;
   const alreadyCoveredBySnapshot =
     !needsBudgetReachedRefresh &&
     latestProcessedAtMs > 0 &&
@@ -54,10 +58,15 @@ export function useSessionBudgetSync(
       return;
     }
     let active = true;
-    void retrieveSessionDetailSession(sessionId, workspaceId)
+    const minStartedAt = Date.now();
+    void retrieveSessionDetailSession(sessionId, workspaceId, { minStartedAt })
       .then((updated) => {
         if (!active) return;
         const updatedMs = updated.updated_at ? Date.parse(updated.updated_at) : NaN;
+        const knownSnapshotMs = snapshotAtMsRef.current;
+        if (Number.isFinite(updatedMs) && knownSnapshotMs !== null && updatedMs < knownSnapshotMs) {
+          return;
+        }
         if (Number.isFinite(updatedMs)) {
           onServerSnapshot?.(updatedMs);
         }

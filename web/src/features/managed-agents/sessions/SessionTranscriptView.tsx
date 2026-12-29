@@ -4,7 +4,7 @@ import { memo, type MutableRefObject, type ReactNode, type RefObject, useEffect,
 import { useI18n } from '../../../shared/i18n';
 import { Message, MessageContent } from '../../../shared/ui/message';
 import { MessageScrollerItem } from '../../../shared/ui/message-scroller';
-import { type QuickstartSessionEvent, type SessionEventListEntry } from '../types';
+import { type QuickstartSessionEvent, type SessionEventListEntry, type SessionEventUsage } from '../types';
 import { useSessionFiles } from './SessionFileContext';
 import { SessionOutputFileList } from './SessionOutputFiles';
 import {
@@ -166,6 +166,60 @@ function areOutputFileListsEqual(left: SessionOutputFile[] | undefined, right: S
   return left.every((file, index) => file.id === right[index].id && file.path === right[index].path);
 }
 
+function areSessionEventUsagesEqual(left: SessionEventUsage | undefined, right: SessionEventUsage | undefined) {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.input === right.input &&
+    left.output === right.output &&
+    left.input_tokens === right.input_tokens &&
+    left.output_tokens === right.output_tokens &&
+    left.cache_creation_input_tokens === right.cache_creation_input_tokens &&
+    left.cache_read_input_tokens === right.cache_read_input_tokens
+  );
+}
+
+function areModelBracketMetadataEqual(
+  left: {
+    bracketId?: string;
+    bracketStartMs?: number;
+    bracketEndMs?: number;
+    bracketOpen?: boolean;
+    inferenceMs?: number;
+    usage?: SessionEventUsage;
+  },
+  right: {
+    bracketId?: string;
+    bracketStartMs?: number;
+    bracketEndMs?: number;
+    bracketOpen?: boolean;
+    inferenceMs?: number;
+    usage?: SessionEventUsage;
+  },
+) {
+  return (
+    left.bracketId === right.bracketId &&
+    left.bracketStartMs === right.bracketStartMs &&
+    left.bracketEndMs === right.bracketEndMs &&
+    left.bracketOpen === right.bracketOpen &&
+    left.inferenceMs === right.inferenceMs &&
+    areSessionEventUsagesEqual(left.usage, right.usage)
+  );
+}
+
+function areIterationMetaEqual(left: IterationMeta, right: IterationMeta) {
+  if (left === right) return true;
+  if (!left || !right) return false;
+  return (
+    left.durationMs === right.durationMs &&
+    left.lifecycle === right.lifecycle &&
+    left.isError === right.isError &&
+    left.relativeTime === right.relativeTime &&
+    left.processedAtMs === right.processedAtMs &&
+    areSessionEventUsagesEqual(left.usage, right.usage)
+  );
+}
+
 function areToolCallEntriesEqual(
   left: Extract<SessionEventListEntry, { kind: 'tool_call' }>,
   right: Extract<SessionEventListEntry, { kind: 'tool_call' }>,
@@ -173,9 +227,11 @@ function areToolCallEntriesEqual(
   return (
     left.lifecycle === right.lifecycle &&
     left.isError === right.isError &&
+    left.executionMs === right.executionMs &&
     left.event === right.event &&
     left.resultEvent === right.resultEvent &&
-    left.confirmationEvent === right.confirmationEvent
+    left.confirmationEvent === right.confirmationEvent &&
+    areModelBracketMetadataEqual(left, right)
   );
 }
 
@@ -193,7 +249,8 @@ function areDisplayEventEntriesEqual(
     left.displayEvent.label === right.displayEvent.label &&
     left.traceEntry.state === right.traceEntry.state &&
     left.traceEntry.preview === right.traceEntry.preview &&
-    left.event === right.event
+    left.event === right.event &&
+    areModelBracketMetadataEqual(left, right)
   );
 }
 
@@ -523,7 +580,9 @@ const MemoAgentEntrySlice = memo(
     prev.item.isFirstInIteration === next.item.isFirstInIteration &&
     prev.item.isLastInIteration === next.item.isLastInIteration &&
     prev.item.isLastInBlock === next.item.isLastInBlock &&
+    prev.item.thinkingOnly === next.item.thinkingOnly &&
     prev.item.open === next.item.open &&
+    areIterationMetaEqual(prev.item.meta, next.item.meta) &&
     areSessionEntriesEqual(prev.item.entry, next.item.entry) &&
     areOutputFileListsEqual(prev.outputFiles, next.outputFiles),
 );
@@ -546,6 +605,48 @@ function blockOutputFiles(
     }
   }
   return result;
+}
+
+function collectVisibleVirtualRowIds(
+  scroller: HTMLDivElement,
+  virtualItems: Array<{ index: number; start: number; end: number }>,
+  itemRowIds: string[][],
+) {
+  const top = scroller.scrollTop;
+  const bottom = top + (scroller.clientHeight || TRANSCRIPT_FALLBACK_HEIGHT);
+  const scrollerRect = scroller.getBoundingClientRect();
+  const hasMeasuredViewport = scrollerRect.height > 0;
+  const ids = new Set<string>();
+  for (const item of virtualItems) {
+    if (item.end < top || item.start > bottom) continue;
+    const rowIds = itemRowIds[item.index];
+    if (!rowIds?.length) continue;
+    if (rowIds.length === 1 || !hasMeasuredViewport) {
+      rowIds.forEach((rowId) => ids.add(rowId));
+      continue;
+    }
+    const container = scroller.querySelector<HTMLElement>(`[data-index="${item.index}"]`);
+    const rowElements = container?.querySelectorAll<HTMLElement>('[data-event-id]');
+    if (!rowElements?.length) {
+      rowIds.forEach((rowId) => ids.add(rowId));
+      continue;
+    }
+    let measuredAny = false;
+    for (const element of rowElements) {
+      const rowId = element.dataset.eventId;
+      if (!rowId) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.height <= 0 && rect.top === 0 && rect.bottom === 0) continue;
+      measuredAny = true;
+      if (rect.bottom >= scrollerRect.top && rect.top <= scrollerRect.bottom) {
+        ids.add(rowId);
+      }
+    }
+    if (!measuredAny) {
+      rowIds.forEach((rowId) => ids.add(rowId));
+    }
+  }
+  return ids;
 }
 
 export const SessionTranscriptView = memo(function SessionTranscriptView({
@@ -645,15 +746,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
         if (!virtualized) return null;
         const scroller = scrollerRef?.current;
         if (!scroller) return new Set<string>();
-        const top = scroller.scrollTop;
-        const bottom = top + (scroller.clientHeight || TRANSCRIPT_FALLBACK_HEIGHT);
-        const ids = new Set<string>();
-        for (const item of virtualizer.getVirtualItems()) {
-          if (item.end >= top && item.start <= bottom) {
-            itemRowIds[item.index]?.forEach((rowId) => ids.add(rowId));
-          }
-        }
-        return ids;
+        return collectVisibleVirtualRowIds(scroller, virtualizer.getVirtualItems(), itemRowIds);
       },
     };
     return () => {

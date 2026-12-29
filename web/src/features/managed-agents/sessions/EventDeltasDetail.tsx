@@ -9,10 +9,12 @@ export function EventDeltasDetail({
   eventId,
   eventType,
   frames,
+  omittedFrames = 0,
 }: {
   eventId: string;
   eventType: string;
   frames: QuickstartSessionEvent[];
+  omittedFrames?: number;
 }) {
   const { msg } = useI18n();
   return (
@@ -27,6 +29,15 @@ export function EventDeltasDetail({
           'Ephemeral data — only events streamed live in this browser tab are captured.',
         )}
       </p>
+      {omittedFrames > 0 ? (
+        <p className="mb-3 text-xs text-muted-foreground" data-testid="event-deltas-omitted">
+          {msg(
+            'managedAgents.sessions.trace.omittedFrames',
+            '{omitted} earlier delta frames were omitted to keep memory bounded.',
+            { omitted: omittedFrames },
+          )}
+        </p>
+      ) : null}
       <Accordion
         multiple
         defaultValue={eventType === 'agent.thinking' ? [0, 1] : []}

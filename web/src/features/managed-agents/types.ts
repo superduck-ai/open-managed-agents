@@ -388,6 +388,7 @@ export type SessionDetailEventCache = {
 export type SessionDetailDeltaFrame = {
   message: QuickstartSessionEvent;
   frames: QuickstartSessionEvent[];
+  omittedFrames?: number;
 };
 
 export type SessionDetailDeltaFrames = Record<string, SessionDetailDeltaFrame>;

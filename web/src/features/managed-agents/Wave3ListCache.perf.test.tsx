@@ -3283,3 +3283,391 @@ test('archiving sole page-2 deployment moved from filtered Agent A to B refills 
   expect(agentAPage2Gets).toBe(2);
   expect(agentAPage1Gets).toBe(2);
 });
+
+test('editing, pausing, or unpausing sole page-3 Agent A deployment moved to B steps cleanly to page 2 without fetching page 1 or double-fetching page 3', async () => {
+  const initialEvents = [{ type: 'user.message', content: [{ type: 'text', text: 'Run scheduled task' }] }];
+  for (const action of ['edit', 'pause', 'unpause'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const agentA = makeAgent('agent_a', 'Agent Alpha');
+    const agentB = makeAgent('agent_b', 'Agent Beta');
+    const makeRow = (index: number, status: 'active' | 'paused' = 'active') => ({
+      ...makeDeployment(`depl_p3_${action}_${index}`, `Page3 ${action} Dep ${index}`, 'agent_a'),
+      status,
+      initial_events: initialEvents,
+      schedule: null,
+    });
+    const page1Rows = Array.from({ length: 15 }, (_, index) => makeRow(index + 1));
+    const page2Rows = Array.from({ length: 15 }, (_, index) => makeRow(index + 16));
+    const page3Row = makeRow(31, action === 'unpause' ? 'paused' : 'active');
+    const movedToB = {
+      ...page3Row,
+      name: action === 'edit' ? `Page3 ${action} Dep 31 Updated` : page3Row.name,
+      status: action === 'pause' ? 'paused' : 'active',
+      agent: { id: 'agent_b', version: 1 },
+    };
+    let moved = false;
+    let agentAPage1Gets = 0;
+    const postMutationCursors: Array<string | null> = [];
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === `/v1/deployments/${page3Row.id}` && (init?.method === 'POST' || init?.method === 'PATCH')) {
+        moved = true;
+        return Promise.resolve(Response.json(movedToB));
+      }
+      if (
+        (url.pathname === `/v1/deployments/${page3Row.id}/pause` ||
+          url.pathname === `/v1/deployments/${page3Row.id}/unpause`) &&
+        init?.method === 'POST'
+      ) {
+        moved = true;
+        return Promise.resolve(Response.json(movedToB));
+      }
+      if (url.pathname === '/v1/agents') {
+        return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+      }
+      if (url.pathname === '/v1/environments') {
+        return Promise.resolve(
+          Response.json({
+            data: [{ id: 'env_1', type: 'environment', name: 'Default Env', archived_at: null }],
+            next_page: null,
+          }),
+        );
+      }
+      if (url.pathname === '/v1/deployments') {
+        const agentFilter = url.searchParams.get('agent_id');
+        const page = url.searchParams.get('page');
+        if (agentFilter === 'agent_a') {
+          if (moved) {
+            postMutationCursors.push(page);
+          }
+          if (page === 'cursor_3') {
+            return Promise.resolve(
+              Response.json({
+                data: moved ? [] : [page3Row],
+                next_page: null,
+                total_count: moved ? 30 : 31,
+              }),
+            );
+          }
+          if (page === 'cursor_2') {
+            return Promise.resolve(
+              Response.json({
+                data: page2Rows,
+                next_page: moved ? null : 'cursor_3',
+                total_count: moved ? 30 : 31,
+              }),
+            );
+          }
+          agentAPage1Gets += 1;
+          return Promise.resolve(
+            Response.json({
+              data: page1Rows,
+              next_page: 'cursor_2',
+              total_count: moved ? 30 : 31,
+            }),
+          );
+        }
+        return Promise.resolve(Response.json({ data: page1Rows, next_page: 'cursor_2', total_count: 31 }));
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Page3 ${action} Dep 1`)).toBeTruthy();
+    fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
+    fireEvent.click(await screen.findByRole('option', { name: /Agent Alpha/i }));
+    await waitFor(() => expect(agentAPage1Gets).toBe(1));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText(`Page3 ${action} Dep 16`)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(await screen.findByText(`Page3 ${action} Dep 31`)).toBeTruthy();
+
+    const row = screen.getByText(`Page3 ${action} Dep 31`).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    if (action === 'edit') {
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit deployment' }));
+      const dialog = await screen.findByRole('dialog');
+      fireEvent.change(within(dialog).getByLabelText(/name/i), {
+        target: { value: `Page3 ${action} Dep 31 Updated` },
+      });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+    } else if (action === 'pause') {
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+    } else {
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Unpause deployment' }));
+    }
+
+    expect(await screen.findByText(`Page3 ${action} Dep 16`)).toBeTruthy();
+    expect(screen.getByText(`Page3 ${action} Dep 30`)).toBeTruthy();
+    expect(screen.queryByText(`Page3 ${action} Dep 31`)).toBeNull();
+    expect(screen.queryByText(`Page3 ${action} Dep 1`)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Previous page' }).hasAttribute('disabled')).toBe(false);
+    expect(postMutationCursors).toEqual(['cursor_3', 'cursor_2']);
+  }
+});
+
+test('pausing or unpausing a deployment on 16-row page 1 refills to 15 rows and disables Next', async () => {
+  const cases = [
+    { name: 'pause-status-active', action: 'pause' as const, mode: 'status' as const },
+    { name: 'unpause-status-paused', action: 'unpause' as const, mode: 'status' as const },
+    { name: 'pause-moved-agent', action: 'pause' as const, mode: 'agent' as const },
+    { name: 'unpause-moved-agent', action: 'unpause' as const, mode: 'agent' as const },
+  ];
+  for (const testCase of cases) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const agentA = makeAgent('agent_a', 'Agent Alpha');
+    const agentB = makeAgent('agent_b', 'Agent Beta');
+    const initialStatus = testCase.action === 'pause' ? 'active' : 'paused';
+    const nextStatus = testCase.action === 'pause' ? 'paused' : 'active';
+    const allRows = Array.from({ length: 16 }, (_, index) => ({
+      ...makeDeployment(`depl_16_${testCase.name}_${index + 1}`, `Refill16 ${testCase.name} ${index + 1}`, 'agent_a'),
+      status: initialStatus,
+    }));
+    const mutatedRow = {
+      ...allRows[0],
+      status: nextStatus,
+      agent: { id: testCase.mode === 'agent' ? 'agent_b' : 'agent_a', version: 1 },
+    };
+    let mutated = false;
+    let filteredPage1Gets = 0;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === `/v1/deployments/${allRows[0].id}/${testCase.action}` && init?.method === 'POST') {
+        mutated = true;
+        return Promise.resolve(Response.json(mutatedRow));
+      }
+      if (url.pathname === '/v1/agents') {
+        return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+      }
+      if (url.pathname === '/v1/deployments') {
+        const status = url.searchParams.get('status');
+        const agentId = url.searchParams.get('agent_id');
+        const matchesFilteredScope = testCase.mode === 'status' ? status === initialStatus : agentId === 'agent_a';
+        if (matchesFilteredScope) {
+          filteredPage1Gets += 1;
+          const remaining = mutated ? allRows.slice(1) : allRows.slice(0, 15);
+          return Promise.resolve(
+            Response.json({
+              data: remaining,
+              next_page: mutated ? null : 'cursor_2',
+              total_count: mutated ? 15 : 16,
+            }),
+          );
+        }
+        return Promise.resolve(
+          Response.json({
+            data: allRows.slice(0, 15),
+            next_page: 'cursor_2',
+            total_count: 16,
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Refill16 ${testCase.name} 1`)).toBeTruthy();
+    if (testCase.mode === 'status') {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+      fireEvent.click(await screen.findByRole('option', { name: initialStatus === 'active' ? 'Active' : 'Paused' }));
+    } else {
+      fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
+      fireEvent.click(await screen.findByRole('option', { name: /Agent Alpha/i }));
+    }
+    await waitFor(() => expect(filteredPage1Gets).toBe(1));
+    expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(false);
+
+    const row = screen.getByText(`Refill16 ${testCase.name} 1`).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(
+      await screen.findByRole('menuitem', {
+        name: testCase.action === 'pause' ? 'Pause deployment' : 'Unpause deployment',
+      }),
+    );
+
+    expect(await screen.findByText(`Refill16 ${testCase.name} 16`)).toBeTruthy();
+    expect(screen.queryByText(`Refill16 ${testCase.name} 1`)).toBeNull();
+    expect(screen.getByText(`Refill16 ${testCase.name} 2`)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+    expect(filteredPage1Gets).toBe(2);
+  }
+});
+
+test('pausing row 2 during a held archive refill retires the old refill and keeps row 2 Paused with complete page in both response orders', async () => {
+  for (const order of ['old-refill-first', 'new-refill-first'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const agentA = makeAgent('agent_a', 'Agent Alpha');
+    const agentB = makeAgent('agent_b', 'Agent Beta');
+    const rows = Array.from({ length: 16 }, (_, index) =>
+      makeDeployment(`depl_race_${order}_${index + 1}`, `Race ${order} Dep ${index + 1}`, 'agent_a'),
+    );
+    const archivedRow1UnderB = {
+      ...rows[0],
+      agent: { id: 'agent_b', version: 1 },
+      archived_at: '2026-08-06T00:00:00Z',
+      status: 'archived',
+    };
+    const pausedRow2 = { ...rows[1], status: 'paused' };
+    let agentAGets = 0;
+    let resolveOldRefill: ((response: Response) => void) | null = null;
+    let resolveNewRefill: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === `/v1/deployments/${rows[0].id}/archive` && init?.method === 'POST') {
+        return Promise.resolve(Response.json(archivedRow1UnderB));
+      }
+      if (url.pathname === `/v1/deployments/${rows[1].id}/pause` && init?.method === 'POST') {
+        return Promise.resolve(Response.json(pausedRow2));
+      }
+      if (url.pathname === '/v1/agents') {
+        return Promise.resolve(Response.json({ data: [agentA, agentB], next_page: null }));
+      }
+      if (url.pathname === '/v1/deployments') {
+        if (url.searchParams.get('agent_id') === 'agent_a') {
+          agentAGets += 1;
+          if (agentAGets === 1) {
+            return Promise.resolve(
+              Response.json({
+                data: rows.slice(0, 15),
+                next_page: 'cursor_2',
+                total_count: 16,
+              }),
+            );
+          }
+          if (agentAGets === 2) {
+            return new Promise<Response>((resolve) => {
+              resolveOldRefill = resolve;
+            });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveNewRefill = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            data: rows.slice(0, 15),
+            next_page: 'cursor_2',
+            total_count: 16,
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Race ${order} Dep 1`)).toBeTruthy();
+    fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
+    fireEvent.click(await screen.findByRole('option', { name: /Agent Alpha/i }));
+    await waitFor(() => expect(agentAGets).toBe(1));
+
+    const row1 = screen.getByText(`Race ${order} Dep 1`).closest('tr')!;
+    fireEvent.click(within(row1).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Archive deployment' }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Archive' }));
+    await waitFor(() => expect(resolveOldRefill).not.toBeNull());
+    expect(screen.queryByText(`Race ${order} Dep 1`)).toBeNull();
+
+    const row2 = screen.getByText(`Race ${order} Dep 2`).closest('tr')!;
+    fireEvent.click(within(row2).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+    await waitFor(() =>
+      expect(within(screen.getByText(`Race ${order} Dep 2`).closest('tr')!).getByText('Paused')).toBeTruthy(),
+    );
+    await waitFor(() => expect(resolveNewRefill).not.toBeNull());
+
+    const staleOldRefillPayload = {
+      data: rows.slice(1),
+      next_page: null,
+      total_count: 15,
+    };
+    const freshNewRefillPayload = {
+      data: [pausedRow2, ...rows.slice(2)],
+      next_page: null,
+      total_count: 15,
+    };
+
+    if (order === 'old-refill-first') {
+      await act(async () => {
+        resolveOldRefill?.(Response.json(staleOldRefillPayload));
+        await Promise.resolve();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(within(screen.getByText(`Race ${order} Dep 2`).closest('tr')!).getByText('Paused')).toBeTruthy();
+      expect(screen.queryByText(`Race ${order} Dep 16`)).toBeNull();
+
+      await act(async () => {
+        resolveNewRefill?.(Response.json(freshNewRefillPayload));
+        await Promise.resolve();
+      });
+    } else {
+      await act(async () => {
+        resolveNewRefill?.(Response.json(freshNewRefillPayload));
+        await Promise.resolve();
+      });
+      expect(await screen.findByText(`Race ${order} Dep 16`)).toBeTruthy();
+      expect(within(screen.getByText(`Race ${order} Dep 2`).closest('tr')!).getByText('Paused')).toBeTruthy();
+
+      await act(async () => {
+        resolveOldRefill?.(Response.json(staleOldRefillPayload));
+        await Promise.resolve();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    expect(await screen.findByText(`Race ${order} Dep 16`)).toBeTruthy();
+    expect(within(screen.getByText(`Race ${order} Dep 2`).closest('tr')!).getByText('Paused')).toBeTruthy();
+    expect(screen.queryByText(`Race ${order} Dep 1`)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(true);
+    expect(agentAGets).toBe(3);
+
+    const page1Query = client.getQueryCache().find({
+      queryKey: managedEntitiesQueryKey('org_1', 'ws_a', 'deployments', null, {
+        agentId: 'agent_a',
+        status: 'all',
+      }),
+      exact: true,
+    });
+    expect(page1Query?.state.isInvalidated).toBe(false);
+  }
+});

@@ -87,7 +87,7 @@ async function openCreate() {
 test('创建工作区前确认未保存内容，取消保持草稿且不创建或导航', async () => {
   const { createRequest, scopeNavigation, shellNavigation } = mount(true);
   await openCreate();
-  expect(screen.getByRole('alertdialog')).toBeTruthy();
+  expect(await screen.findByRole('alertdialog')).toBeTruthy();
   expect(screen.queryByLabelText('Name')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }));
   await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());

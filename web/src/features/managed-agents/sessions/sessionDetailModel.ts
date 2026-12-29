@@ -5,7 +5,7 @@ import {
   sessionThreadIsArchived,
   sessionThreadIsChild,
 } from '../api';
-import { entityAgentId, entityVaultIds, localizedEntityStatusLabel } from '../resources/ManagedResources';
+import { entityAgentId, entityVaultIds, localizedEntityStatusLabel } from '../resources/model';
 import {
   type DisplayEventEntry,
   type DisplayEventType,

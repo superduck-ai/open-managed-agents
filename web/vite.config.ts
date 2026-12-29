@@ -4,7 +4,6 @@ import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vite';
 import { harnessPlugin } from './harness-plugin';
 
-// Match restart-server.sh so local SSE proxying works even when Vite is started directly.
 const backendTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:38080';
 
 export default defineConfig({
@@ -12,6 +11,33 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: 'vendor-codemirror',
+              test: /[\\/]node_modules[\\/](@codemirror|@lezer|@uiw\/react-codemirror|yaml)[\\/]/,
+            },
+            {
+              name: 'vendor-tiptap',
+              test: /[\\/]node_modules[\\/](@tiptap|prosemirror-|orderedmap|rope-sequence|w3c-keyname)[\\/]/,
+            },
+            {
+              name: 'vendor-charts',
+              test: /[\\/]node_modules[\\/](recharts|d3-|victory-vendor|@reduxjs\/toolkit|redux|react-redux|reselect)[\\/]/,
+            },
+            {
+              name: 'vendor-markdown',
+              test: /[\\/]node_modules[\\/](highlight\.js|react-markdown|remark-|rehype-|unified|mdast-|micromark|hast-|unist-|vfile)[\\/]/,
+            },
+          ],
+        },
+      },
     },
   },
   server: {

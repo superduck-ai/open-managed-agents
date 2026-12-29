@@ -1,14 +1,37 @@
 package platformapi
 
 import (
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 )
 
 //go:embed directory_servers.json
 var directoryServersData []byte
+
+var directoryServersETag = computeDirectoryETag(directoryServersData)
+
+func computeDirectoryETag(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:16]) + `"`
+}
+
+func matchesETag(ifNoneMatch string, etag string) bool {
+	if ifNoneMatch == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(ifNoneMatch, ",") {
+		tag := strings.TrimSpace(candidate)
+		if tag == "*" || tag == etag || strings.TrimPrefix(tag, "W/") == etag {
+			return true
+		}
+	}
+	return false
+}
 
 func RegisterDirectoryRoutes(r chi.Router) {
 	r.Get("/api/directory/servers", handleDirectoryServers)
@@ -17,6 +40,13 @@ func RegisterDirectoryRoutes(r chi.Router) {
 
 func handleDirectoryServers(w http.ResponseWriter, r *http.Request) {
 	writeDirectoryCORSHeaders(w, r)
+	w.Header().Set("ETag", directoryServersETag)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	w.Header().Add("Vary", "Accept-Encoding")
+	if matchesETag(r.Header.Get("If-None-Match"), directoryServersETag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(directoryServersData)

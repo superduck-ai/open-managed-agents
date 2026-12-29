@@ -627,7 +627,7 @@ describe('ConsoleShell', () => {
     fireEvent.click(getWorkspaceMenuButton(/Default/i));
     fireEvent.click(screen.getByRole('menuitem', { name: 'Create workspace' }));
 
-    expect(screen.getByRole('button', { name: 'Create' }).hasAttribute('disabled')).toBe(true);
+    expect((await screen.findByRole('button', { name: 'Create' })).hasAttribute('disabled')).toBe(true);
 
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'bar' } });
     fireEvent.click(screen.getByRole('radio', { name: 'Sage' }));

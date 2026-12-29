@@ -11,15 +11,17 @@ import { useIsMobile } from '@/shared/hooks/use-mobile';
 import { cn } from '@/shared/lib/utils';
 import { Button } from '@/shared/ui/button';
 import { Separator } from '@/shared/ui/separator';
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/shared/ui/sheet';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/shared/ui/tooltip';
 
 const SIDEBAR_COOKIE_NAME = 'sidebar_state';
 const SIDEBAR_COOKIE_MAX_AGE = 60 * 60 * 24 * 7;
 const SIDEBAR_WIDTH = '16rem';
-const SIDEBAR_WIDTH_MOBILE = '18rem';
 const SIDEBAR_WIDTH_ICON = '3rem';
 const SIDEBAR_KEYBOARD_SHORTCUT = 'b';
+
+const LazyMobileSidebarSheet = React.lazy(() =>
+  import('@/shared/ui/MobileSidebarSheet').then((module) => ({ default: module.MobileSidebarSheet })),
+);
 
 function sidebarDefaultOpen(defaultOpen: boolean) {
   if (typeof document === 'undefined') return defaultOpen;
@@ -155,7 +157,6 @@ function Sidebar({
   collapsible?: 'offcanvas' | 'icon' | 'none';
 }) {
   const { isMobile, openMobile, setOpenMobile, state } = useSidebar();
-  const { msg } = useI18n();
 
   if (collapsible === 'none') {
     return (
@@ -170,28 +171,13 @@ function Sidebar({
   }
 
   if (isMobile) {
+    if (!openMobile) return null;
     return (
-      <Sheet open={openMobile} onOpenChange={setOpenMobile} {...props}>
-        <SheetContent
-          dir={dir}
-          side={side}
-          data-sidebar="sidebar"
-          data-slot="sidebar"
-          data-mobile="true"
-          className="w-(--sidebar-width) bg-sidebar p-0 text-sidebar-foreground [&>button]:hidden"
-          style={
-            {
-              '--sidebar-width': SIDEBAR_WIDTH_MOBILE,
-            } as React.CSSProperties
-          }
-        >
-          <SheetHeader className="sr-only">
-            <SheetTitle>{msg('common.sidebar', 'Sidebar')}</SheetTitle>
-            <SheetDescription>{msg('common.mobileSidebar', 'Displays the mobile sidebar.')}</SheetDescription>
-          </SheetHeader>
-          <div className="flex h-full w-full flex-col">{children}</div>
-        </SheetContent>
-      </Sheet>
+      <React.Suspense fallback={null}>
+        <LazyMobileSidebarSheet open={openMobile} onOpenChange={setOpenMobile} dir={dir} side={side}>
+          {children}
+        </LazyMobileSidebarSheet>
+      </React.Suspense>
     );
   }
 

@@ -15,6 +15,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/ui/select';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/shared/ui/tooltip';
 import { useI18n } from '@/shared/i18n';
+import { handleSpaLinkClick, navigateSpa, preloadSpaHref } from '@/shared/navigation/spa-navigation';
 import { MetricStrip } from '@/shared/ui/metric-strip';
 import { documentationHref } from '@/shared/documentation';
 import { localizedWorkspaceName } from '@/shared/workspaces/display-name';
@@ -102,7 +103,7 @@ function OverviewStart({
       {data.agent_count === 0 && needsModels ? (
         <LLMProviderRequired
           compact
-          onConfigure={() => window.location.assign(quickstartModelSetupHref(workspaceId, '?mode=chat'))}
+          onConfigure={() => navigateSpa(quickstartModelSetupHref(workspaceId, '?mode=chat'))}
         />
       ) : (
         <>
@@ -174,12 +175,25 @@ export function OverviewPage() {
                   { label: text('会话', 'Session'), path: 'sessions', icon: productIcons.sessions },
                   { label: text('部署', 'Deployment'), path: 'deployments', icon: productIcons.deployments },
                   { label: text('环境', 'Environment'), path: 'environments/new', icon: productIcons.environments },
-                ].map(({ label, path, icon: Icon }) => (
-                  <DropdownMenuItem key={path} render={<a href={`${workspacePath}/${path}`} />}>
-                    <Icon className="size-4" aria-hidden />
-                    {label}
-                  </DropdownMenuItem>
-                ))}
+                ].map(({ label, path, icon: Icon }) => {
+                  const href = `${workspacePath}/${path}`;
+                  return (
+                    <DropdownMenuItem
+                      key={path}
+                      render={
+                        <a
+                          href={href}
+                          onClick={(event) => handleSpaLinkClick(event, href)}
+                          onMouseEnter={() => preloadSpaHref(href)}
+                          onFocus={() => preloadSpaHref(href)}
+                        />
+                      }
+                    >
+                      <Icon className="size-4" aria-hidden />
+                      {label}
+                    </DropdownMenuItem>
+                  );
+                })}
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
@@ -208,6 +222,9 @@ export function OverviewPage() {
               <>
                 <a
                   href={`${workspacePath}/${path}`}
+                  onClick={(event) => handleSpaLinkClick(event, `${workspacePath}/${path}`)}
+                  onMouseEnter={() => preloadSpaHref(`${workspacePath}/${path}`)}
+                  onFocus={() => preloadSpaHref(`${workspacePath}/${path}`)}
                   className="hover:underline focus-visible:outline-[0.5px] focus-visible:outline-foreground"
                 >
                   {label}

@@ -93,6 +93,7 @@ import {
   downloadTextFile,
   errorMessage,
   formatBytes,
+  navigateToInternalHref,
   formatKilobytes,
   managedEntityDetailHref,
   managedEntityListHref,
@@ -212,7 +213,7 @@ export function ManagedEntityDetailPage({
       await deleteManagedEntity(config.section, entity.id, activeWorkspaceId);
       setConfirmAction(null);
       setBusyAction(null);
-      window.location.assign(listHref);
+      navigateToInternalHref(listHref);
     } catch (error) {
       setMutationError(
         config.section === 'environments' ? environmentErrorMessage(error, 'delete', msg) : errorMessage(error),
@@ -546,7 +547,7 @@ function VaultDetailPage({
       await deleteManagedEntity('credential-vaults', vault.id, workspaceId);
       setConfirmAction(null);
       onBusyAction(null);
-      window.location.assign(listHref);
+      navigateToInternalHref(listHref);
     } catch (error) {
       onMutationError(errorMessage(error));
       setConfirmAction(null);

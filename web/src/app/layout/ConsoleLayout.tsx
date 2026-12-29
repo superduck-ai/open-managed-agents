@@ -7,7 +7,9 @@ import {
 } from '../../shared/navigation/navigation-paths';
 import { currentOrganizationName, isSettingsPath, settingScope } from '../../shared/navigation/settings-navigation';
 import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
-import { SettingsNavigation, SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigation';
+import { navigateSpa } from '../../shared/navigation/spa-navigation';
+import { preloadRouteForHref } from '../route-preload';
+import { SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigationHelpers';
 import { useSettingsHistory } from './use-settings-navigation';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
 import { ConsoleTopbar } from '../../features/console-topbar/ConsoleTopbar';
@@ -15,13 +17,14 @@ import '../../shared/ui/console-navigation.css';
 import { productIcons as navigationIcons } from '@/shared/icons/product-icons';
 import { AppearanceMenuRow } from './AppearanceMenuRow';
 import { workspaceSwitchPath } from '../../shared/workspaces/presentation';
-import { OrganizationMenu } from '../../features/organizations/OrganizationMenu';
 import { PlatformAdminMenuItem } from '../../features/platform-admin/PlatformAdminMenuItem';
 import { useScopeConfirmation } from '../../features/organizations/useScopeConfirmation';
 import { useOrganizations } from '../../shared/organizations/context';
 import { Building2, ChevronDown, Globe2, LogOut, Plus, Settings } from 'lucide-react';
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import {
+  Suspense,
+  lazy,
   useCallback,
   useContext,
   useEffect,
@@ -71,7 +74,6 @@ import { AuthContext, useAuth } from '../../shared/auth/context';
 import type { AuthAccount } from '../../shared/auth/api';
 import { useWorkspace } from '../../shared/workspaces/context';
 import type { Workspace } from '../../shared/workspaces/api';
-import { CreateWorkspaceDialog } from '../../shared/workspaces/CreateWorkspaceDialog';
 import { buildCreateWorkspaceInput, workspaceColor, workspaceIdFromPath } from '../../shared/workspaces/presentation';
 import { localeLabels, useI18n, useLocale } from '../../shared/i18n';
 import { localizedWorkspaceName } from '../../shared/workspaces/display-name';
@@ -95,10 +97,22 @@ type ShellLinkProps = Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'> & {
   href: string;
   onNavigate?: NavigateHandler;
 };
+const loadSettingsNavigation = () => import('./SettingsNavigation');
+const LazySettingsNavigation = lazy(() =>
+  loadSettingsNavigation().then((module) => ({ default: module.SettingsNavigation })),
+);
+const loadOrganizationMenu = () => import('../../features/organizations/OrganizationMenu');
+const LazyOrganizationMenu = lazy(() =>
+  loadOrganizationMenu().then((module) => ({ default: module.OrganizationMenu })),
+);
+const LazyCreateWorkspaceDialog = lazy(() =>
+  import('../../shared/workspaces/CreateWorkspaceDialog').then((module) => ({ default: module.CreateWorkspaceDialog })),
+);
+
 const interactiveMotionClass = 'transition-colors duration-150 ease-out motion-reduce:transition-none';
 
 const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLink(
-  { href, onNavigate, onClick, target, children, ...props },
+  { href, onNavigate, onClick, onMouseEnter, onFocus, target, children, ...props },
   ref,
 ) {
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -112,7 +126,21 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
   };
 
   return (
-    <a {...props} ref={ref} href={href} target={target} onClick={handleClick}>
+    <a
+      {...props}
+      ref={ref}
+      href={href}
+      target={target}
+      onClick={handleClick}
+      onMouseEnter={(event) => {
+        onMouseEnter?.(event);
+        preloadRouteForHref(href);
+      }}
+      onFocus={(event) => {
+        onFocus?.(event);
+        preloadRouteForHref(href);
+      }}
+    >
       {children}
     </a>
   );
@@ -208,20 +236,22 @@ function ConsoleSidebar({ account, currentPath = '/', onLogout, onNavigate }: Om
     resetConsoleScroll();
     setOpenMobile(false);
     if (onNavigate) return onNavigate(href);
-    window.location.assign(href);
+    navigateSpa(href);
   };
   return (
     <AppSidebar collapsible="icon" data-sidebar-state={collapsed ? 'collapsed' : 'expanded'}>
       <ShellSidebarHeader currentPath={currentPath} onNavigate={navigate} />
       <AppSidebarContent className="console-sidebar-content scrollbar-none px-2 py-2" data-sidebar-scroll-area="true">
         {settings ? (
-          <SettingsNavigation
-            key={orgUuid}
-            account={account}
-            currentPath={currentPath}
-            onNavigate={navigate}
-            returnHref={history.returnHref}
-          />
+          <Suspense fallback={null}>
+            <LazySettingsNavigation
+              key={orgUuid}
+              account={account}
+              currentPath={currentPath}
+              onNavigate={navigate}
+              returnHref={history.returnHref}
+            />
+          </Suspense>
         ) : (
           <nav data-sidebar-navigation="main" aria-label={msg('nav.consoleNavigation', 'Console navigation')}>
             <SidebarMenu>
@@ -251,7 +281,14 @@ function ConsoleSidebar({ account, currentPath = '/', onLogout, onNavigate }: Om
           !settings && (
             <SidebarMenuItem>
               <SidebarMenuButton
-                render={<ShellLink href={history.settingsHref} onNavigate={navigate} />}
+                render={
+                  <ShellLink
+                    href={history.settingsHref}
+                    onNavigate={navigate}
+                    onMouseEnter={() => void loadSettingsNavigation().catch(() => undefined)}
+                    onFocus={() => void loadSettingsNavigation().catch(() => undefined)}
+                  />
+                }
                 aria-label={msg('nav.settings', 'Settings')}
                 tooltip={msg('nav.settings', 'Settings')}
               >
@@ -510,7 +547,11 @@ function WorkspaceSwitcher({ currentPath, onNavigate }: { currentPath: string; o
         </DropdownMenu>
       </SidebarMenuItem>
 
-      <CreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
+      {createOpen ? (
+        <Suspense fallback={null}>
+          <LazyCreateWorkspaceDialog open={createOpen} onOpenChange={setCreateOpen} onCreate={handleCreate} />
+        </Suspense>
+      ) : null}
     </SidebarMenu>
   );
 }
@@ -607,9 +648,7 @@ export function AccountMenu({
       await onNavigate(href);
       return;
     }
-    if (typeof window !== 'undefined') {
-      window.location.assign(href);
-    }
+    navigateSpa(href);
   };
 
   const handleLogout = async () => {
@@ -645,6 +684,8 @@ export function AccountMenu({
                         collapsed ? 'justify-center' : '',
                       )}
                       aria-label={collapsed ? identity.name : undefined}
+                      onMouseEnter={() => void loadOrganizationMenu().catch(() => undefined)}
+                      onFocus={() => void loadOrganizationMenu().catch(() => undefined)}
                     />
                   }
                 />
@@ -692,7 +733,11 @@ export function AccountMenu({
               </DropdownMenuLabel>
             </DropdownMenuGroup>
 
-            <OrganizationMenu />
+            {open ? (
+              <Suspense fallback={null}>
+                <LazyOrganizationMenu />
+              </Suspense>
+            ) : null}
 
             <DropdownMenuSeparator />
 
@@ -756,9 +801,7 @@ async function navigateToMatchingWorkspacePath(currentPath: string, workspaceId:
     return;
   }
 
-  if (typeof window !== 'undefined') {
-    window.location.assign(nextPath);
-  }
+  navigateSpa(nextPath);
 }
 
 function WorkspaceSwitcherTitle({ name, isLoading }: { name: string; isLoading: boolean }) {

@@ -6,6 +6,7 @@ import { BuilderPage } from './builder/BuilderPage';
 import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
+import { navigateSpa } from '../../../shared/navigation/spa-navigation';
 import { useWorkspace } from '../../../shared/workspaces/context';
 import { isModelConfigurationUnavailable } from '../../../shared/api/client';
 import { Button } from '../../../shared/ui/button';
@@ -29,9 +30,7 @@ export function AgentQuickstartPage() {
     return (
       <div className="flex min-h-96 items-center justify-center">
         <LLMProviderRequired
-          onConfigure={() =>
-            window.location.assign(quickstartModelSetupHref(activeWorkspaceId, window.location.search))
-          }
+          onConfigure={() => navigateSpa(quickstartModelSetupHref(activeWorkspaceId, window.location.search))}
         />
       </div>
     );

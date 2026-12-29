@@ -1,5 +1,6 @@
 import { type ApiError } from '../../shared/api/client';
 import { copyText } from '../../shared/lib/clipboard';
+import { handleSpaLinkClick, navigateSpa } from '../../shared/navigation/spa-navigation';
 import { type MouseEvent } from 'react';
 import { type ManagedEntitySection } from './types';
 
@@ -135,36 +136,11 @@ export function navigateToAgentConfig(workspaceId: string, agentId: string) {
 }
 
 export function handleInternalLinkClick(event: MouseEvent<HTMLAnchorElement>, href: string) {
-  if (
-    event.defaultPrevented ||
-    event.button !== 0 ||
-    event.currentTarget.target ||
-    event.metaKey ||
-    event.altKey ||
-    event.ctrlKey ||
-    event.shiftKey ||
-    typeof window === 'undefined'
-  ) {
-    return;
-  }
-
-  const targetUrl = new URL(href, window.location.href);
-  if (targetUrl.origin !== window.location.origin) {
-    return;
-  }
-
-  event.preventDefault();
-  navigateToInternalHref(`${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`);
+  handleSpaLinkClick(event, href);
 }
 
 export function navigateToInternalHref(href: string) {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  window.history.pushState(null, '', href);
-  const event =
-    typeof window.PopStateEvent === 'function' ? new window.PopStateEvent('popstate') : new window.Event('popstate');
-  window.dispatchEvent(event);
+  navigateSpa(href);
 }
 
 export function cloneJsonValue<T>(value: T): T {

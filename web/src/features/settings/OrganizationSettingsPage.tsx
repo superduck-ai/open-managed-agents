@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { TelemetryDestinationsPage } from '../telemetry-destinations/TelemetryDestinationsPage';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { Copy, Save, X } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes } from 'react';
+import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type ReactElement } from 'react';
 import { CostPage } from '../analytics/AnalyticsPages';
 import { canManageMembers } from '../../shared/permissions/members';
 import { MembersAccessDenied } from './MembersAccessDenied';
@@ -61,7 +61,11 @@ const emptyForm: FormState = {
   postalCode: '',
 };
 
-export function OrganizationSettingsPage({ section = 'organization' }: { section?: SettingsPageSection }) {
+export function OrganizationSettingsPage({
+  section = 'organization',
+}: {
+  section?: SettingsPageSection;
+}): ReactElement {
   const location = useLocation();
   const navigate = useNavigate();
   const resolvedSection = section === 'organization' ? settingsSectionFromPath(location.pathname) : section;

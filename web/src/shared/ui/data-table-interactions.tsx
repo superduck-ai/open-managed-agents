@@ -13,6 +13,7 @@ import {
 import { useI18n } from '@/shared/i18n';
 import { copyText } from '@/shared/lib/clipboard';
 import { cn } from '@/shared/lib/utils';
+import { handleSpaLinkClick, preloadSpaHref } from '@/shared/navigation/spa-navigation';
 import { Button } from '@/shared/ui/button';
 import { TableCell, TableRow } from '@/shared/ui/table';
 
@@ -86,8 +87,37 @@ export function DataTableCell({ edge, className, ...props }: DataTableCellProps)
   );
 }
 
-export function DataTableResourceLink({ className, ...props }: ComponentProps<'a'>) {
-  return <a className={cn('underline-offset-4 hover:underline focus-visible:underline', className)} {...props} />;
+export function DataTableResourceLink({
+  className,
+  href,
+  target,
+  download,
+  onClick,
+  onMouseEnter,
+  onFocus,
+  ...props
+}: ComponentProps<'a'>) {
+  return (
+    <a
+      className={cn('underline-offset-4 hover:underline focus-visible:underline', className)}
+      href={href}
+      target={target}
+      download={download}
+      onClick={(event) => {
+        onClick?.(event);
+        handleSpaLinkClick(event, href, { target, download });
+      }}
+      onMouseEnter={(event) => {
+        onMouseEnter?.(event);
+        if (!target && !download) preloadSpaHref(href);
+      }}
+      onFocus={(event) => {
+        onFocus?.(event);
+        if (!target && !download) preloadSpaHref(href);
+      }}
+      {...props}
+    />
+  );
 }
 
 export function CopyIdCell({

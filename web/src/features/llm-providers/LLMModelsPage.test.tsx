@@ -429,8 +429,9 @@ describe('LLM models page', () => {
       await screen.findByText('No providers yet');
       await createProvider('Setup', 'https://model.example.test', 'test-key', ['test-model']);
       await waitFor(() => expect(modelReads).toBe(1));
-      if (available) expect(assign).toHaveBeenCalledWith(returnTo);
-      else expect(assign).not.toHaveBeenCalled();
+      expect(assign).not.toHaveBeenCalled();
+      if (available) expect(`${window.location.pathname}${window.location.search}`).toBe(returnTo);
+      else expect(`${window.location.pathname}${window.location.search}`).not.toBe(returnTo);
     } finally {
       assign.mockRestore();
     }

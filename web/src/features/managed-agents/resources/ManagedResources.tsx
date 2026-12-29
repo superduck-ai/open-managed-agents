@@ -4,13 +4,31 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../../shared/ui/e
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { Bot, Brain } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
-import { AgentDetailPage, AgentsResourcePage } from '../agents/AgentsResourcePage';
+import { lazyRoute } from '../../../app/lazy-route';
 import { CompactChip, StatusPill } from '../components/common';
-import { SessionDetailPage } from '../sessions/SessionDetailPage';
 import { type ManagedAgentSection, type ManagedEntitySection, type ResourceConfig } from '../types';
 import { currentPathname, managedAgentIdFromPath, managedEntityIdFromPath } from '../utils';
-import { ManagedEntityDetailPage } from './detail';
-import { ManagedEntitiesPage } from './entities';
+
+const LazyAgentsResourcePage = lazyRoute(
+  () => import('../agents/AgentsResourcePage'),
+  (m) => m.AgentsResourcePage,
+);
+const LazyAgentDetailPage = lazyRoute(
+  () => import('../agents/detail'),
+  (m) => m.AgentDetailPage,
+);
+const LazySessionDetailPage = lazyRoute(
+  () => import('../sessions/SessionDetailPage'),
+  (m) => m.SessionDetailPage,
+);
+const LazyManagedEntityDetailPage = lazyRoute(
+  () => import('./detail'),
+  (m) => m.ManagedEntityDetailPage,
+);
+const LazyManagedEntitiesPage = lazyRoute(
+  () => import('./entities'),
+  (m) => m.ManagedEntitiesPage,
+);
 
 export * from './detail';
 export * from './dialogs';
@@ -195,19 +213,29 @@ export function ManagedResourcePage({
     const detailId = managedEntityIdFromPath(entityConfig.section, pathname);
     if (detailId) {
       if (entityConfig.section === 'sessions') {
-        return <SessionDetailPage config={entityConfig} sessionId={detailId} />;
+        return <LazySessionDetailPage config={entityConfig} sessionId={detailId} />;
       }
-      return <ManagedEntityDetailPage config={entityConfig} entityId={detailId} />;
+      return <LazyManagedEntityDetailPage config={entityConfig} entityId={detailId} />;
     }
-    return <ManagedEntitiesPage config={entityConfig} />;
+    return <LazyManagedEntitiesPage config={entityConfig} />;
   }
 
   const agentId = managedAgentIdFromPath(pathname);
   if (agentId) {
-    return <AgentDetailPage agentId={agentId} routeWorkspaceId={routeWorkspaceId} />;
+    return <LazyAgentDetailPage agentId={agentId} routeWorkspaceId={routeWorkspaceId} />;
   }
 
-  return <AgentsResourcePage config={config} routeWorkspaceId={routeWorkspaceId} />;
+  return <LazyAgentsResourcePage config={config} routeWorkspaceId={routeWorkspaceId} />;
+}
+
+export function ManagedResourceSectionPage({
+  section,
+  routeWorkspaceId,
+}: {
+  section: Exclude<ManagedAgentSection, 'quickstart' | 'dreams' | 'observability'>;
+  routeWorkspaceId?: string;
+}) {
+  return <ManagedResourcePage config={resourceConfigs[section]} routeWorkspaceId={routeWorkspaceId} />;
 }
 
 export function DreamingPage() {

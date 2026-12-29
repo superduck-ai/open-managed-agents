@@ -15,16 +15,49 @@ import {
   type Locale,
   type MessageValues,
 } from './context';
-import enMessages from './messages/en.json';
-import zhCnMessages from './messages/zh-CN.json';
 
 const storageKey = 'oma.locale';
 const intlCache = createIntlCache();
+const emptyMessages: Record<string, string> = {};
 
-const messageCatalogs: Record<Locale, Record<string, string>> = {
-  en: enMessages,
-  'zh-CN': zhCnMessages,
+const localeLoaders: Record<Locale, () => Promise<{ default: Record<string, string> }>> = {
+  en: () => import('./messages/en.json'),
+  'zh-CN': () => import('./messages/zh-CN.json'),
 };
+
+const loadedCatalogs = new Map<Locale, Record<string, string>>();
+const pendingCatalogs = new Map<Locale, Promise<Record<string, string>>>();
+
+export function preloadLocale(locale: Locale): Promise<Record<string, string>> {
+  const cached = loadedCatalogs.get(locale);
+  if (cached) {
+    return Promise.resolve(cached);
+  }
+  const inflight = pendingCatalogs.get(locale);
+  if (inflight) {
+    return inflight;
+  }
+  const request = localeLoaders[locale]()
+    .then((module) => {
+      const catalog = module.default;
+      loadedCatalogs.set(locale, catalog);
+      return catalog;
+    })
+    .finally(() => {
+      pendingCatalogs.delete(locale);
+    });
+  pendingCatalogs.set(locale, request);
+  return request;
+}
+
+export function seedLocaleCatalog(locale: Locale, messages: Record<string, string>) {
+  loadedCatalogs.set(locale, messages);
+}
+
+export function clearLocaleCatalogCacheForTest() {
+  loadedCatalogs.clear();
+  pendingCatalogs.clear();
+}
 
 export function initializeLocale() {
   if (typeof window === 'undefined') {
@@ -35,19 +68,39 @@ export function initializeLocale() {
 
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
   const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
-  const messages = messageCatalogs[locale];
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const cachedMessages = loadedCatalogs.get(locale);
+  const messages = cachedMessages ?? emptyMessages;
+
+  useEffect(() => {
+    if (loadedCatalogs.has(locale)) {
+      return;
+    }
+    let active = true;
+    void preloadLocale(locale)
+      .then(() => {
+        if (active) {
+          setCatalogRevision((value) => value + 1);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [locale]);
+
   const intl = useMemo(
     () =>
       createIntl(
         {
           locale,
           defaultLocale,
-          messages,
+          messages: loadedCatalogs.get(locale) ?? emptyMessages,
           onError: handleIntlError,
         },
         intlCache,
       ),
-    [locale, messages],
+    [locale, catalogRevision],
   );
 
   useEffect(() => {
@@ -55,7 +108,7 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
     try {
       window.localStorage.setItem(storageKey, locale);
     } catch {
-      // Locale still applies for the current session when storage is unavailable.
+      return;
     }
   }, [locale]);
 

@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { useCallback, useRef, useState, type FormEvent } from 'react';
 
+import { handleSpaLinkClick } from '../../../shared/navigation/spa-navigation';
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button } from '../../../shared/ui/button';
@@ -240,6 +241,12 @@ function SessionSubmitError({
             {agentId ? (
               <a
                 href={`/workspaces/${encodeURIComponent(workspaceId || 'default')}/agents/${encodeURIComponent(agentId)}`}
+                onClick={(event) =>
+                  handleSpaLinkClick(
+                    event,
+                    `/workspaces/${encodeURIComponent(workspaceId || 'default')}/agents/${encodeURIComponent(agentId)}`,
+                  )
+                }
                 className="inline-flex items-center font-medium underline underline-offset-4 hover:opacity-80"
               >
                 {msg('managedAgents.sessions.editAgent', 'Edit agent')}

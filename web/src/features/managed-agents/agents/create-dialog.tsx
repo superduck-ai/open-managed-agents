@@ -1,4 +1,5 @@
 import { useI18n } from '../../../shared/i18n';
+import { navigateSpa } from '../../../shared/navigation/spa-navigation';
 import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { Badge } from '../../../shared/ui/badge';
 import { Button } from '../../../shared/ui/button';
@@ -83,7 +84,7 @@ function CreateAgentEditorLoading({
     <CreateAgentPageLayout workspaceId={workspaceId} busy={error ? undefined : true}>
       {noModels ? (
         <>
-          <LLMProviderRequired compact onConfigure={() => window.location.assign('/settings/llm')} />
+          <LLMProviderRequired compact onConfigure={() => navigateSpa('/settings/llm')} />
           <div className="flex justify-end">
             <Button type="button" variant="outline" onClick={onClose}>
               {msg('common.cancel', 'Cancel')}

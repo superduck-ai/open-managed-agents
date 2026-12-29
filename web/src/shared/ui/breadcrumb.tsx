@@ -1,6 +1,7 @@
 import { ChevronRight, MoreHorizontal } from 'lucide-react';
 import { type ComponentProps } from 'react';
 import { cn } from '../lib/utils';
+import { handleSpaLinkClick, preloadSpaHref } from '../navigation/spa-navigation';
 
 export function Breadcrumb({ className, ...props }: ComponentProps<'nav'>) {
   return <nav aria-label="breadcrumb" data-slot="breadcrumb" className={className} {...props} />;
@@ -23,9 +24,37 @@ export function BreadcrumbItem({ className, ...props }: ComponentProps<'li'>) {
   return <li data-slot="breadcrumb-item" className={cn('inline-flex items-center gap-1.5', className)} {...props} />;
 }
 
-export function BreadcrumbLink({ className, ...props }: ComponentProps<'a'>) {
+export function BreadcrumbLink({
+  className,
+  href,
+  target,
+  download,
+  onClick,
+  onMouseEnter,
+  onFocus,
+  ...props
+}: ComponentProps<'a'>) {
   return (
-    <a data-slot="breadcrumb-link" className={cn('transition-colors hover:text-foreground', className)} {...props} />
+    <a
+      data-slot="breadcrumb-link"
+      className={cn('transition-colors hover:text-foreground', className)}
+      href={href}
+      target={target}
+      download={download}
+      onClick={(event) => {
+        onClick?.(event);
+        handleSpaLinkClick(event, href, { target, download });
+      }}
+      onMouseEnter={(event) => {
+        onMouseEnter?.(event);
+        if (!target && !download) preloadSpaHref(href);
+      }}
+      onFocus={(event) => {
+        onFocus?.(event);
+        if (!target && !download) preloadSpaHref(href);
+      }}
+      {...props}
+    />
   );
 }
 

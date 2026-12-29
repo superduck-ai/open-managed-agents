@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
 import { resetTestDom } from '../test/setup';
 import { createMemoryHistory } from '@tanstack/react-router';
 
@@ -6,9 +6,14 @@ const { cleanup, fireEvent, render, screen, waitFor, act } = await import('@test
 const { App } = await import('./App');
 const { router } = await import('./router');
 const originalFetch = globalThis.fetch;
+const originalEvent = globalThis.Event;
+beforeEach(() => {
+  globalThis.Event = window.Event as unknown as typeof Event;
+});
 afterEach(() => {
   cleanup();
   globalThis.fetch = originalFetch;
+  globalThis.Event = originalEvent;
 });
 
 test('未登录跳转及邮箱提交不重复导航或重建验证码页面', async () => {

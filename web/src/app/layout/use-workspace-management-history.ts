@@ -1,10 +1,19 @@
-import { z } from 'zod';
 import { isSettingsPath } from '../../shared/navigation/settings-navigation';
 import { normalizeReturnTo } from '../../shared/auth/redirects';
 import { quickstartModelSetupReturn } from '../../shared/workspaces/model-setup-navigation';
 import { workspaceIdFromPath, workspaceSwitchPath } from '../../shared/workspaces/presentation';
 
-const managementOriginSchema = z.object({ href: z.string(), workspaceId: z.string() });
+type ManagementOrigin = {
+  href: string;
+  workspaceId: string;
+};
+
+function parseManagementOrigin(value: unknown): ManagementOrigin | null {
+  if (!value || typeof value !== 'object') return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.href !== 'string' || typeof candidate.workspaceId !== 'string') return null;
+  return { href: candidate.href, workspaceId: candidate.workspaceId };
+}
 
 function managementOriginKey(accountId: string | undefined, organizationId: string | undefined) {
   return accountId && organizationId
@@ -15,15 +24,13 @@ function managementOriginKey(accountId: string | undefined, organizationId: stri
 export function readWorkspaceManagementOrigin(accountId: string | undefined, organizationId: string | undefined) {
   const key = managementOriginKey(accountId, organizationId);
   try {
-    const stored = managementOriginSchema.safeParse(
-      JSON.parse(key ? (window.sessionStorage.getItem(key) ?? 'null') : 'null'),
-    );
+    const stored = parseManagementOrigin(JSON.parse(key ? (window.sessionStorage.getItem(key) ?? 'null') : 'null'));
     if (
-      stored.success &&
-      normalizeReturnTo(stored.data.href) === stored.data.href &&
-      !isSettingsPath(new URL(stored.data.href, window.location.origin).pathname)
+      stored &&
+      normalizeReturnTo(stored.href) === stored.href &&
+      !isSettingsPath(new URL(stored.href, window.location.origin).pathname)
     )
-      return stored.data;
+      return stored;
   } catch {
     return null;
   }
@@ -33,7 +40,7 @@ export function readWorkspaceManagementOrigin(accountId: string | undefined, org
 export function saveWorkspaceManagementOrigin(
   accountId: string | undefined,
   organizationId: string | undefined,
-  origin: z.infer<typeof managementOriginSchema>,
+  origin: ManagementOrigin,
 ) {
   const key = managementOriginKey(accountId, organizationId);
   if (!key) return;
@@ -60,7 +67,7 @@ export function initialWorkspaceManagementOrigin(
       });
 }
 
-export function workspaceManagementReturnHref(origin: z.infer<typeof managementOriginSchema>, workspaceId: string) {
+export function workspaceManagementReturnHref(origin: ManagementOrigin, workspaceId: string) {
   if (origin.workspaceId === workspaceId) return origin.href;
   const url = new URL(origin.href, window.location.origin);
   const search = /^(?:\/quickstart|\/workspaces\/[^/]+\/agent-quickstart)\/?$/.test(url.pathname) ? url.search : '';

@@ -1,4 +1,10 @@
 import { Window } from 'happy-dom';
+import enMessages from '../shared/i18n/messages/en.json';
+import zhCnMessages from '../shared/i18n/messages/zh-CN.json';
+import { seedLocaleCatalog } from '../shared/i18n/I18nProvider';
+
+seedLocaleCatalog('en', enMessages);
+seedLocaleCatalog('zh-CN', zhCnMessages);
 
 const testWindow = new Window({ url: 'https://oma.duck.ai/' });
 const globalScope = globalThis as unknown as Record<string, unknown>;
@@ -35,7 +41,11 @@ if (typeof HTMLElement.prototype.getAnimations !== 'function') {
 }
 
 export function resetTestDom(url: string) {
-  testWindow.history.replaceState(null, '', url);
+  const parsed = new URL(url, 'https://oma.duck.ai/');
+  if (testWindow.location.origin !== parsed.origin) {
+    testWindow.happyDOM.setURL(parsed.href);
+  }
+  testWindow.history.replaceState(null, '', parsed.href);
   testWindow.document.body.innerHTML = '';
   for (const cookie of testWindow.document.cookie.split(';')) {
     const name = cookie.split('=')[0]?.trim();

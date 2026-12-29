@@ -77,7 +77,7 @@ import {
   type PageCursor,
   type SessionApiResponse,
 } from '../types';
-import { agentDetailHref, compactEntityId, copyText, errorMessage } from '../utils';
+import { agentDetailHref, compactEntityId, copyText, errorMessage, navigateToInternalHref } from '../utils';
 import {
   agentDetailDeploymentFromSearch,
   agentDetailSessionCreatedFromSearch,
@@ -339,7 +339,7 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
               <DropdownMenuItem
                 disabled={Boolean(agent.archived_at)}
                 onClick={() => {
-                  window.location.assign(`${agentDetailHref(workspaceId, agent.id)}/guided-edit`);
+                  navigateToInternalHref(`${agentDetailHref(workspaceId, agent.id)}/guided-edit`);
                 }}
               >
                 <Sparkles className="size-4" aria-hidden />

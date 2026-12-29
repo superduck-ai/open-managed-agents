@@ -36,7 +36,7 @@ import { AlertCircle, Archive, ArrowUpRight, Search, Trash2, TriangleAlert } fro
 import { type FormEvent, type ReactNode, useId, useState } from 'react';
 import { compactAgentId } from '../agents/AgentsResourcePage';
 import { entityKindLabel, resourceEmptyBody, resourceEmptyTitle } from '../labels';
-import { entityDisplayName } from '../resources/ManagedResources';
+import { entityDisplayName } from '../resources/model';
 import {
   type AgentApiResponse,
   type EntityOption,

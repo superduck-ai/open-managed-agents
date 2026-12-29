@@ -9,8 +9,8 @@ import {
 import { consumeSseBuffer, postJsonSseStream } from '../../shared/api/streaming';
 import { consoleResourceListLimit } from '../../shared/console-list';
 import { type QueryClient, replaceEqualDeep } from '@tanstack/react-query';
-import { agentDetailCreatedRange, agentDetailStatusValues } from './agents/AgentsResourcePage';
-import { credentialAuthBody, credentialDisplayName, normalizeMemoryFolderPath } from './resources/ManagedResources';
+import { agentDetailCreatedRange, agentDetailStatusValues } from './agents/model';
+import { credentialAuthBody, credentialDisplayName, normalizeMemoryFolderPath } from './resources/model';
 import { sessionFileResourcePayload } from './sessions/file-resource-form';
 import { managedResourcesBody } from './resources/git-resource';
 import { budgetCreateBody, budgetUpdateBody } from './resources/budget';

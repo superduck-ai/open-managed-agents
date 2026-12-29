@@ -13,6 +13,7 @@ import { sendMagicLink, verifyMagicLink } from '../../shared/auth/api';
 import { useAuth } from '../../shared/auth/context';
 import { returnToFromSearch } from '../../shared/auth/redirects';
 import { useI18n } from '../../shared/i18n';
+import { handleSpaLinkClick } from '../../shared/navigation/spa-navigation';
 import { documentationHref } from '../../shared/documentation';
 
 type LoginStep = 'email' | 'code';
@@ -310,7 +311,11 @@ function LoginShell({ children }: { children: ReactNode }) {
     <div className="flex min-h-dvh flex-col bg-background text-foreground">
       <header className="shrink-0 border-b-[0.5px] border-border bg-background">
         <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-5 lg:px-8">
-          <a className="inline-flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground" href="/">
+          <a
+            className="inline-flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground"
+            href="/"
+            onClick={(event) => handleSpaLinkClick(event, '/')}
+          >
             <BrandLogo decorative />
             <span className="ml-2 border-l-[0.5px] border-border pl-4 text-xs text-muted-foreground sm:text-sm">
               {msg('app.productName', 'Open Managed Agents')}

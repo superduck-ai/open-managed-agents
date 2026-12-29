@@ -8,6 +8,7 @@ import { AlertCircle, Plus } from 'lucide-react';
 import type { ApiError } from '../../shared/api/client';
 import { useAuth } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
+import { navigateSpa } from '../../shared/navigation/spa-navigation';
 import { useWorkspace } from '../../shared/workspaces/context';
 import { AccessDenied } from '../../shared/ui/access-denied';
 import { Alert, AlertDescription } from '../../shared/ui/alert';
@@ -184,7 +185,7 @@ function OrganizationModelsPage() {
         void listCreateAgentModels(workspaceId)
           .then((models) => {
             if (models.length > 0 && version === quickstartReturnVersion.current && window.location.href === setupHref)
-              window.location.assign(returnTo);
+              navigateSpa(returnTo);
           })
           .catch(() => undefined);
       }

@@ -99,24 +99,24 @@ function mount(path = '/agents/original', status: AuthStatus = 'authenticated', 
   return { router, refresh, switchOrganization, queryClient };
 }
 
-test('查询失败不会渲染业务页面，可重试进入邀请页', async () => {
-  let failed = true;
-  globalThis.fetch = mock(async () =>
-    failed ? Response.json({}, { status: 503 }) : Response.json({ data: [invitation] }),
-  ) as typeof fetch;
-  mount();
-  await screen.findByText('组织邀请检查失败。');
-  expect(screen.queryByText('原始资源页面')).toBeNull();
-  failed = false;
-  fireEvent.click(screen.getByRole('button', { name: '重试' }));
-  await screen.findByRole('heading', { name: '接受组织邀请' });
-});
-
-test('查询失败可继续，不会在业务导航中重复检查', async () => {
-  globalThis.fetch = mock(async () => Response.json({}, { status: 503 })) as typeof fetch;
-  mount();
-  fireEvent.click(await screen.findByRole('button', { name: '继续控制台' }));
+test('邀请查询进行中与失败时均不阻塞业务页面，且不会在业务导航中重复检查', async () => {
+  let resolveFetch!: (value: Response) => void;
+  const fetchMock = mock(
+    () =>
+      new Promise<Response>((resolve) => {
+        resolveFetch = resolve;
+      }),
+  );
+  globalThis.fetch = fetchMock as typeof fetch;
+  const { router } = mount();
   await screen.findByText('原始资源页面');
+  expect(screen.queryByText('正在检查组织邀请…')).toBeNull();
+  resolveFetch(Response.json({}, { status: 503 }));
+  await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+  await screen.findByText('原始资源页面');
+  await router.navigate({ href: '/' });
+  await screen.findByText('控制台首页');
+  expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
 test('未登录直达邀请页先登录，保留返回邀请页的目标', async () => {

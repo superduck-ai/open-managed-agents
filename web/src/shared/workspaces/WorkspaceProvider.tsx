@@ -71,6 +71,42 @@ function selectPlatformScope(
   return { orgUuid, workspaces, activeWorkspaceId: selected.id, account, access, platform };
 }
 
+function reusableStartupBootstrap(
+  cached: BootstrapResponse | undefined,
+  accountUuid: string,
+  orgUuid: string,
+): BootstrapResponse | undefined {
+  if (
+    cached?.account?.uuid === accountUuid &&
+    cached.organization_access?.source === 'organization_member' &&
+    cached.organization_access.organization.uuid === orgUuid
+  ) {
+    return cached;
+  }
+  return undefined;
+}
+
+async function resolveOrganizationBootstrap(
+  queryClient: ReturnType<typeof useQueryClient>,
+  params: {
+    refresh: boolean;
+    knownAccount?: AuthAccount | null;
+    previousOrgUuid?: string;
+    accountUuid: string;
+    orgUuid: string;
+  },
+): Promise<BootstrapResponse> {
+  if (!params.refresh && !params.knownAccount && !params.previousOrgUuid) {
+    const cached = reusableStartupBootstrap(
+      queryClient.getQueryData<BootstrapResponse>(['auth', 'bootstrap']),
+      params.accountUuid,
+      params.orgUuid,
+    );
+    if (cached) return cached;
+  }
+  return fetchBootstrap({ organizationUuid: params.orgUuid });
+}
+
 function matchesRequestedOrganization(installed: boolean, requested: string | undefined, resolved: string) {
   return installed && (!requested || resolved === requested);
 }
@@ -156,7 +192,13 @@ export function WorkspaceProvider({
         if (!orgUuid || !account) {
           return await installScope(emptyScope, ticket, navigate);
         }
-        const effective = await fetchBootstrap({ organizationUuid: orgUuid });
+        const effective = await resolveOrganizationBootstrap(queryClient, {
+          refresh,
+          knownAccount,
+          previousOrgUuid: previous.orgUuid,
+          accountUuid: account.uuid,
+          orgUuid,
+        });
         if (ticket !== generation.current) return false;
         const workspaces = await listConsoleWorkspaces(orgUuid);
         const preferred = workspacePreference(account.uuid, orgUuid, workspaceId, navigate);

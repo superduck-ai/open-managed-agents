@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createIntl, createIntlCache } from 'react-intl';
 import { resetTestDom } from '../../test/setup';
-import { I18nProvider, normalizeLocale, readLocale, useI18n, useLocale } from './index';
+import {
+  clearLocaleCatalogCacheForTest,
+  I18nProvider,
+  normalizeLocale,
+  preloadLocale,
+  readLocale,
+  seedLocaleCatalog,
+  useI18n,
+  useLocale,
+} from './index';
 import enMessages from './messages/en.json';
 import zhCnMessages from './messages/zh-CN.json';
 
@@ -61,6 +70,23 @@ describe('i18n locale handling', () => {
     expect(document.documentElement.dataset.locale).toBe('zh-CN');
     expect(window.localStorage.getItem('oma.locale')).toBe('zh-CN');
     expect(screen.getByText('仪表盘')).toBeTruthy();
+  });
+
+  test('dynamically loads only the requested locale catalog when cache starts empty', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    clearLocaleCatalogCacheForTest();
+    try {
+      await preloadLocale('zh-CN');
+      render(
+        <I18nProvider initialLocale="zh-CN">
+          <LocaleProbe />
+        </I18nProvider>,
+      );
+      expect(screen.getByText('仪表盘')).toBeTruthy();
+    } finally {
+      seedLocaleCatalog('en', enMessages);
+      seedLocaleCatalog('zh-CN', zhCnMessages);
+    }
   });
 });
 

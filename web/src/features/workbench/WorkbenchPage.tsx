@@ -1,4 +1,6 @@
+import '../../styles/workbench.css';
 import { DialogClose } from '@/shared/ui/dialog';
+import { navigateSpa } from '@/shared/navigation/spa-navigation';
 import { useScopeUnsavedChanges } from '../../shared/organizations/unsaved';
 import {
   AlertCircle,
@@ -2849,7 +2851,7 @@ export function WorkbenchPage() {
         onOpen={openGeneratedPromptInWorkbench}
         onSelectExample={selectPromptGeneratorExample}
         onBuyCredits={() => {
-          window.location.href = '/settings/billing';
+          navigateSpa('/settings/billing');
         }}
         onClose={closePromptGenerator}
       />
@@ -2892,7 +2894,7 @@ function WorkbenchUnavailable({ loadError, retry }: { loadError: unknown; retry:
   return (
     <WorkbenchShell>
       <div className="flex h-full items-center justify-center px-6">
-        <LLMProviderRequired onConfigure={() => window.location.assign('/settings/llm')} />
+        <LLMProviderRequired onConfigure={() => navigateSpa('/settings/llm')} />
       </div>
     </WorkbenchShell>
   );

@@ -32,7 +32,8 @@ test.each(['chat', 'api'])('missing models route %s quickstart to workspace setu
   try {
     renderManagedAgentsPage('quickstart');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure models' }));
-    expect(assign).toHaveBeenCalledWith(
+    expect(assign).not.toHaveBeenCalled();
+    expect(`${window.location.pathname}${window.location.search}`).toBe(
       `/settings/llm?returnTo=${encodeURIComponent(`/workspaces/default/agent-quickstart?mode=${mode}`)}`,
     );
     expect(screen.queryByRole('heading', { name: 'What would you like to build?' })).toBeNull();

@@ -1,13 +1,17 @@
+import { Suspense, lazy, useEffect } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RouterProvider } from '@tanstack/react-router';
 import { router } from './router';
+import { preloadRouteForHref } from './route-preload';
 import { AuthProvider } from '../shared/auth/AuthProvider';
 import { I18nProvider, useI18n } from '../shared/i18n';
+import { registerSpaNavigator, registerSpaPreloader } from '../shared/navigation/spa-navigation';
 import { ThemeProvider } from '../shared/theme/ThemeProvider';
-import { Toaster } from '../shared/ui/sonner';
 import { WorkspaceProvider } from '../shared/workspaces/WorkspaceProvider';
 import { startupWorkspaceId } from '../shared/workspaces/workspace-link';
 import { workspaceIdFromPath, workspaceSwitchPath } from '../shared/workspaces/presentation';
+
+const LazyToaster = lazy(() => import('../shared/ui/sonner').then((module) => ({ default: module.Toaster })));
 
 async function navigateScope(workspaceId: string) {
   if (workspaceIdFromPath(router.state.location.pathname) === workspaceId) return;
@@ -32,6 +36,15 @@ function currentWorkspaceTarget() {
 }
 
 export function App() {
+  useEffect(() => {
+    registerSpaNavigator((href, options) => router.navigate({ href, replace: options?.replace }));
+    registerSpaPreloader(preloadRouteForHref);
+    return () => {
+      registerSpaNavigator(null);
+      registerSpaPreloader(null);
+    };
+  }, []);
+
   return (
     <I18nProvider>
       <ThemeProvider>
@@ -52,11 +65,13 @@ function AppToaster() {
   const { msg } = useI18n();
 
   return (
-    <Toaster
-      duration={4000}
-      closeButton
-      containerAriaLabel={msg('common.notifications', 'Notifications')}
-      toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
-    />
+    <Suspense fallback={null}>
+      <LazyToaster
+        duration={4000}
+        closeButton
+        containerAriaLabel={msg('common.notifications', 'Notifications')}
+        toastOptions={{ closeButtonAriaLabel: msg('common.close', 'Close') }}
+      />
+    </Suspense>
   );
 }

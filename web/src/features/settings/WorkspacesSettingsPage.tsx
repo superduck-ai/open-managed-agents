@@ -14,6 +14,7 @@ import {
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useI18n } from '../../shared/i18n';
+import { navigateSpa } from '../../shared/navigation/spa-navigation';
 import { useFormatters } from '../../shared/i18n/formatters';
 import { CreateWorkspaceDialog } from '../../shared/workspaces/CreateWorkspaceDialog';
 import { ArchiveWorkspaceDialog } from '../../shared/workspaces/ArchiveWorkspaceDialog';
@@ -541,7 +542,7 @@ function WorkspaceRowActions({
           {!workspace.archived_at ? (
             <DropdownMenuItem
               onClick={() =>
-                window.location.assign(
+                navigateSpa(
                   workspaceMembersPath(workspace.is_default ? undefined : workspace.external_id || workspace.id),
                 )
               }
@@ -554,15 +555,15 @@ function WorkspaceRowActions({
               </span>
             </DropdownMenuItem>
           ) : null}
-          <DropdownMenuItem onClick={() => window.location.assign(workspaceApiKeysPath(workspace.id))}>
+          <DropdownMenuItem onClick={() => navigateSpa(workspaceApiKeysPath(workspace.id))}>
             <KeyRound className="size-4" aria-hidden />
             <span>{msg('settings.workspaces.manageApiKeys', 'Manage API keys')}</span>
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => window.location.assign(workspaceWebhooksPath(workspace.id))}>
+          <DropdownMenuItem onClick={() => navigateSpa(workspaceWebhooksPath(workspace.id))}>
             <Webhook className="size-4" aria-hidden />
             <span>{msg('nav.webhooks', 'Webhooks')}</span>
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => window.location.assign(workspaceTelemetryPath(workspace.id))}>
+          <DropdownMenuItem onClick={() => navigateSpa(workspaceTelemetryPath(workspace.id))}>
             <Activity className="size-4" aria-hidden />
             <span>{msg('nav.telemetry', 'OpenTelemetry')}</span>
           </DropdownMenuItem>

@@ -1,13 +1,51 @@
-import { useWorkspace } from '../../shared/workspaces/context';
 import { useEffect } from 'react';
-import { EnvironmentsPage } from './environments/EnvironmentsPage';
-import { AgentQuickstartPage } from './quickstart/AgentQuickstartPage';
-import { ObservabilityPage } from '../observability/ObservabilityPage';
-import { DreamingPage, ManagedResourcePage, resourceConfigs } from './resources/ManagedResources';
+import { Brain } from 'lucide-react';
+import { lazyRoute } from '../../app/lazy-route';
+import { useI18n } from '../../shared/i18n';
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../shared/ui/empty';
+import { ResourcePageHeader } from '../../shared/ui/resource-page-header';
+import { useWorkspace } from '../../shared/workspaces/context';
+import { isAgentCreateLocation } from './agents/creation-route';
 import { type ManagedAgentSection } from './types';
 import { currentPathname, managedWorkspaceIdFromPath } from './utils';
-import { AgentCreatePage } from './agents/AgentCreatePage';
-import { isAgentCreateLocation } from './agents/creation-route';
+
+const LazyEnvironmentsPage = lazyRoute(
+  () => import('./environments/EnvironmentsPage'),
+  (m) => m.EnvironmentsPage,
+);
+const LazyAgentQuickstartPage = lazyRoute(
+  () => import('./quickstart/AgentQuickstartPage'),
+  (m) => m.AgentQuickstartPage,
+);
+const LazyObservabilityPage = lazyRoute(
+  () => import('../observability/ObservabilityPage'),
+  (m) => m.ObservabilityPage,
+);
+const LazyAgentCreatePage = lazyRoute(
+  () => import('./agents/AgentCreatePage'),
+  (m) => m.AgentCreatePage,
+);
+const LazyManagedResourceSection = lazyRoute(
+  () => import('./resources/ManagedResources'),
+  (m) => m.ManagedResourceSectionPage,
+);
+
+function DreamingSectionPage() {
+  const { msg } = useI18n();
+  return (
+    <section className="min-h-[calc(100vh-48px)] text-foreground">
+      <ResourcePageHeader title={msg('managedAgents.dreams.title', 'Dreaming')} contentGap="content" />
+      <Empty className="min-h-[260px] py-12">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Brain className="size-5" aria-hidden />
+          </EmptyMedia>
+          <EmptyTitle>{msg('managedAgents.dreams.unavailable', 'Dreaming is not connected.')}</EmptyTitle>
+        </EmptyHeader>
+      </Empty>
+    </section>
+  );
+}
 
 export function ManagedAgentsPage({ section }: { section: ManagedAgentSection }) {
   const { activeWorkspaceId, selectWorkspace } = useWorkspace();
@@ -19,26 +57,26 @@ export function ManagedAgentsPage({ section }: { section: ManagedAgentSection })
   }, [activeWorkspaceId, routeWorkspaceId, selectWorkspace]);
 
   if (section === 'agents' && isAgentCreateLocation()) {
-    return <AgentCreatePage workspaceId={routeWorkspaceId || activeWorkspaceId} />;
+    return <LazyAgentCreatePage workspaceId={routeWorkspaceId || activeWorkspaceId} />;
   }
 
   if (section === 'quickstart') {
-    return <AgentQuickstartPage />;
+    return <LazyAgentQuickstartPage />;
   }
 
   if (section === 'observability') {
-    return <ObservabilityPage key={activeWorkspaceId} scope={{ kind: 'workspace' }} />;
+    return <LazyObservabilityPage key={activeWorkspaceId} scope={{ kind: 'workspace' }} />;
   }
 
   if (section === 'environments') {
-    return <EnvironmentsPage />;
+    return <LazyEnvironmentsPage />;
   }
 
   if (section === 'dreams') {
-    return <DreamingPage />;
+    return <DreamingSectionPage />;
   }
 
-  return <ManagedResourcePage config={resourceConfigs[section]} routeWorkspaceId={routeWorkspaceId} />;
+  return <LazyManagedResourceSection section={section} routeWorkspaceId={routeWorkspaceId} />;
 }
 
 export type { ManagedAgentSection } from './types';

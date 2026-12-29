@@ -4,6 +4,7 @@ import { Dispatch, ReactNode, SetStateAction } from 'react';
 import clsx from 'clsx';
 import type { AuthAccount } from '../../shared/auth/api';
 import { Button } from '@/shared/ui/button';
+import { navigateSpa } from '@/shared/navigation/spa-navigation';
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from '@/shared/ui/command';
 import { Label } from '@/shared/ui/label';
 import { PopoverContent, PopoverHeader, PopoverTitle } from '@/shared/ui/popover';
@@ -34,7 +35,7 @@ export function WorkbenchAccessUnavailable({ productName }: { productName: strin
             type="button"
             className="mt-5 rounded-md bg-foreground px-4 py-2 text-sm font-medium text-background hover:opacity-90"
             onClick={() => {
-              window.location.assign('/dashboard');
+              navigateSpa('/dashboard');
             }}
           >
             Go to Dashboard

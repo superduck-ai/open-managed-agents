@@ -1,4 +1,5 @@
 import { useI18n } from '../../shared/i18n';
+import { handleSpaLinkClick } from '../../shared/navigation/spa-navigation';
 import { BrandLogo } from '@/shared/brand/BrandLogo';
 import { useCallback, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from '@tanstack/react-router';
@@ -25,7 +26,12 @@ export function InvitationsPage() {
   return (
     <div className="flex min-h-svh flex-col bg-background text-foreground">
       <header className="flex justify-center px-6 py-8">
-        <a href="/" aria-label="Open Managed Agents" className="rounded-sm">
+        <a
+          href="/"
+          aria-label="Open Managed Agents"
+          className="rounded-sm"
+          onClick={(event) => handleSpaLinkClick(event, '/')}
+        >
           <BrandLogo decorative className="h-10 w-[119px]" />
         </a>
       </header>

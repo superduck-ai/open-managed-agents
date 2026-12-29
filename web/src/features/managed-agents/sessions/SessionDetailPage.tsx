@@ -52,7 +52,7 @@ import {
   type ToolCallEntry,
 } from '../types';
 import { channelSessionsBackHref } from './sessionReturn';
-import { copyText, errorMessage, managedEntityListHref } from '../utils';
+import { copyText, errorMessage, managedEntityListHref, navigateToInternalHref } from '../utils';
 import { Archive, ArrowDown, ChevronDown, Copy, PanelRightOpen, RotateCcw, X } from 'lucide-react';
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -701,7 +701,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     setMutationError(null);
     try {
       await deleteManagedEntity('sessions', session.id, activeWorkspaceId);
-      window.location.assign(listHref);
+      navigateToInternalHref(listHref);
     } catch (error) {
       setMutationError(errorMessage(error));
     } finally {

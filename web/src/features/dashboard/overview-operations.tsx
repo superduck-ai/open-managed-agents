@@ -2,6 +2,7 @@ import { ArrowUpRight } from 'lucide-react';
 import { productIcons } from '@/shared/icons/product-icons';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/shared/ui/table';
 import { useI18n } from '@/shared/i18n';
+import { handleSpaLinkClick, preloadSpaHref } from '@/shared/navigation/spa-navigation';
 import type { OverviewAgent } from './overview-api';
 
 type OperationsProps = {
@@ -20,7 +21,13 @@ export function OverviewOperations({ agents, period, workspacePath, selectedAgen
     <section aria-label={text('智能体运行情况', 'Agent activity')} className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-sm font-medium">{text('智能体运行情况', 'Agent activity')}</h2>
-        <a href={`${workspacePath}/agents`} className="text-xs text-muted-foreground hover:text-foreground">
+        <a
+          href={`${workspacePath}/agents`}
+          onClick={(event) => handleSpaLinkClick(event, `${workspacePath}/agents`)}
+          onMouseEnter={() => preloadSpaHref(`${workspacePath}/agents`)}
+          onFocus={() => preloadSpaHref(`${workspacePath}/agents`)}
+          className="text-xs text-muted-foreground hover:text-foreground"
+        >
           {text('全部智能体', 'All agents')} <ArrowUpRight className="inline size-3.5" aria-hidden />
         </a>
       </div>

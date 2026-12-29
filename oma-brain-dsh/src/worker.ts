@@ -116,7 +116,13 @@ export async function startWorkers(
       releaseSlot();
     }
     try {
-      await openWorkerSession(session, client, (task) => watch(task, session.id), (opened) => retire(opened, "inbound_ended"), stage);
+      await openWorkerSession(
+        session,
+        client,
+        (task) => watch(task, session.id),
+        (opened) => retire(opened, "inbound_ended"),
+        stage,
+      );
     } catch (error) {
       await retire(session, "admission_failed");
       throw error;
@@ -142,7 +148,7 @@ export async function startWorkers(
     if (capacityReported) brainMetrics().sessionsCapacity.add(-maxActiveSessions);
     abort.abort();
     clearInterval(timer);
-    const current = [...sessions.values()];
+    const current = [...sessions.values()].filter((session) => !session.initializing);
     const handoff = current.filter((session) => session.busy).map(claimedTask).filter((task) => task !== undefined);
     const idle = current.filter((session) => !session.busy && !session.abort.signal.aborted && !retiring.has(session.id))
       .map(claimedTask).filter((task) => task !== undefined);

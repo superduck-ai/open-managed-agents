@@ -15,6 +15,7 @@ export async function openWorkerSession(
     watch(inbound);
   };
   session.onRecoveryBlocked(startInbound);
+  session.onRecoveryContinuation(watch);
   stage("open_session");
   await session.open();
   stage("start_inbound");

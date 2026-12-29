@@ -101,6 +101,13 @@ Runner 在 brain 模式下把 `metadata.config.worker_transport` 写为 `claim`�
 
 Brain 会话收到新输入时不再通过 sandbox 续期路径延长 worker 租约或安排 Work 恢复；沙箱由工具调用提交入口按需准备。
 
+### AskUserQuestion 与 requires_action 跨重启恢复
+
+当 Brain 在等待 `AskUserQuestion`（或确认审批）期间发生重启、SIGTERM 或崩溃时，服务端和 DSH 以现有公开 `session_events`、待审批元数据、epoch 租约与私有 DSH 日志为唯一事实来源完成恢复，不新增公开 `/v1` 契约或数据库迁移：
+
+- **关闭抑制**：`CcrSession.stop()` 显式标记停机状态，抑制延迟取消（`SHUTDOWN_CANCEL`）导致的审批 `finally` 状态覆盖及 `afterRun`/`replay` 提前完成、发布与 ACK，同时保留底层持久化/租约异常并拒绝 `receive()`。
+- **离线恢复接口与单次续跑**：新增 Worker 专用只读端点 `GET /v1/code/sessions/{code_session_id}/worker/question-result?worker_epoch=N&call_id=X`（`Cache-Control: no-store`，严格校验当前正 epoch 与租户/会话归属，仅暴露主线程 `AskUserQuestion` 的回答内容块、`is_error` 与输入窗口内中断标记，对非 `AskUserQuestion` 或 `RequestOAuth` 返回 `not_requested`，还原外置大对象失败返回非 2xx）。DSH 在根会话 `agents.resume()` 前查询开放步中的所有 `AskUserQuestion` 调用：全部落定后按实时相同 `validatedExternalToolResult`、校验与拒答兜底逻辑写入 `tool/result`、落盘并复制到远端，再交由原生恢复（若仍为 `pending`，本阶段不提前停靠，留待服务端唤醒与停靠逻辑一起启用）。`replay()` 仅在最后实质结果为已验证的 `AskUserQuestion` 回答或拒答、无子线程/根中断或预算暂停、同步无不安全兄弟工具且其后无新的 `step/start` 时，使用确定性 `MessageId` 去重入队并续跑一次，在 Worker 模式下通过任务跟踪器后台执行不阻塞领取循环且避免停机重复释放；`receive()` 在检查重复输入前等待后台恢复续跑完成，确保重投原输入在续跑结束后正确 ACK 且后续新输入按序执行；停机释放列表排除仍在 `initializing` 阶段的会话，由 `claim.ts` 统一负责准入释放；`beforeModelRequest` 在实时和恢复回答后均强制先复制 `step/start` 再发模型请求；重投或未匹配的 `control_response` 仅确认不提前写 `idle`。缺失 `oma_published_events` 水位时推迟到 `runtime.open()` 之后仅对未完成输入（无 `plugin:oma/input-completion`）补发未发布后缀，不重复发布已完成输入。
+
 ## 活跃会话输入
 
 遵循 CMA 的输入队列契约：正常 running/rescheduling 时接收 `user.message`，不再返回忙时 409；同一请求也可以提交多条消息。输入在已有 `session_events` 中持久化，排队期间 `processed_at` 为 null。迁移 80 恢复该列可空，不增加表。

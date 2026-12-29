@@ -2611,3 +2611,280 @@ test('pausing deployment in Active then unmounting and remounting on Paused refe
     expect(pausedGets).toBe(2);
   }
 });
+
+test('pausing deployment on page 1 then clicking Next restores page 1 in both completion orders', async () => {
+  for (const order of ['pause-first', 'page2-fails-first'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    let paused = false;
+    let page2Calls = 0;
+    let resolvePause: ((response: Response) => void) | null = null;
+    let resolvePage2: ((response: Response) => void) | null = null;
+    const page1Rows = Array.from({ length: 15 }, (_, index) =>
+      makeDeployment(`depl_ord_${index + 1}`, `Order Dep ${order} ${index + 1}`, 'agent_1'),
+    );
+    const page2Row = makeDeployment('depl_ord_p2', `Order Page Two ${order}`, 'agent_1');
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === '/v1/deployments/depl_ord_1/pause' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePause = (response) => {
+            paused = true;
+            resolve(response);
+          };
+        });
+      }
+      if (url.pathname === '/v1/deployments') {
+        if (url.searchParams.get('page') === 'cursor_p2') {
+          page2Calls += 1;
+          if (page2Calls === 1) {
+            return new Promise<Response>((resolve) => {
+              resolvePage2 = resolve;
+            });
+          }
+          return Promise.resolve(Response.json({ data: [page2Row], next_page: null, total_count: 30 }));
+        }
+        return Promise.resolve(
+          Response.json({
+            data: page1Rows.map((row, index) => (index === 0 && paused ? { ...row, status: 'paused' } : row)),
+            next_page: 'cursor_p2',
+            total_count: 30,
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Order Dep ${order} 1`)).toBeTruthy();
+    const row = screen.getByText(`Order Dep ${order} 1`).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+    await waitFor(() => expect(resolvePause).not.toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(resolvePage2).not.toBeNull());
+
+    const pausedPayload = { ...page1Rows[0], status: 'paused' };
+    if (order === 'pause-first') {
+      await act(async () => {
+        resolvePause?.(Response.json(pausedPayload));
+        await Promise.resolve();
+      });
+      await waitFor(() =>
+        expect(within(screen.getByText(`Order Dep ${order} 1`).closest('tr')!).getByText('Paused')).toBeTruthy(),
+      );
+      expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(false);
+      expect(screen.getByRole('button', { name: 'Previous page' }).hasAttribute('disabled')).toBe(true);
+      await act(async () => {
+        resolvePage2?.(Response.json({ data: [page2Row], next_page: null, total_count: 30 }));
+        await Promise.resolve();
+      });
+      expect(screen.getByText(`Order Dep ${order} 1`)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+      expect(await screen.findByText(`Order Page Two ${order}`)).toBeTruthy();
+      expect(page2Calls).toBe(2);
+    } else {
+      await act(async () => {
+        resolvePage2?.(Response.json({ error: { message: 'Page 2 timed out' } }, { status: 500 }));
+        await Promise.resolve();
+      });
+      expect(await screen.findByText('Page 2 timed out')).toBeTruthy();
+      await act(async () => {
+        resolvePause?.(Response.json(pausedPayload));
+        await Promise.resolve();
+      });
+      await waitFor(() =>
+        expect(within(screen.getByText(`Order Dep ${order} 1`).closest('tr')!).getByText('Paused')).toBeTruthy(),
+      );
+      expect(screen.queryByText('Page 2 timed out')).toBeNull();
+      expect(screen.getByRole('button', { name: 'Next page' }).hasAttribute('disabled')).toBe(false);
+      expect(page2Calls).toBe(1);
+    }
+  }
+});
+
+test('creating a memory store on restored page 1 after page 2 fails does not refetch failed page 2', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/ws_a/memory-stores');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  let page1Calls = 0;
+  let page2Calls = 0;
+  const page1Stores = Array.from({ length: 15 }, (_, index) => ({
+    id: `mstr_${index + 1}`,
+    type: 'memory_store',
+    name: `Store ${index + 1}`,
+    description: '',
+    created_at: '2026-08-01T10:00:00Z',
+    updated_at: '2026-08-01T10:05:00Z',
+    archived_at: null,
+  }));
+  let createdStore: (typeof page1Stores)[number] | null = null;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/v1/memory_stores' && init?.method === 'POST') {
+      createdStore = {
+        id: 'mstr_fresh',
+        type: 'memory_store',
+        name: 'Fresh Store',
+        description: '',
+        created_at: '2026-08-02T10:00:00Z',
+        updated_at: '2026-08-02T10:00:00Z',
+        archived_at: null,
+      };
+      return Promise.resolve(Response.json(createdStore, { status: 201 }));
+    }
+    if (url.pathname === '/v1/memory_stores') {
+      if (url.searchParams.get('page') === 'cursor_p2') {
+        page2Calls += 1;
+        return Promise.resolve(Response.json({ error: { message: 'Memory page 2 down' } }, { status: 500 }));
+      }
+      page1Calls += 1;
+      const rows = createdStore ? [createdStore, ...page1Stores.slice(0, 14)] : page1Stores;
+      return Promise.resolve(
+        Response.json({ data: rows, next_page: 'cursor_p2', total_count: createdStore ? 31 : 30 }),
+      );
+    }
+    return Promise.resolve(Response.json({ data: [] }));
+  }) as typeof fetch;
+
+  render(
+    <I18nProvider initialLocale="en">
+      <QueryClientProvider client={client}>
+        <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+          <ManagedEntitiesPage config={resourceConfigs['memory-stores']} />
+        </WorkspaceContext.Provider>
+      </QueryClientProvider>
+    </I18nProvider>,
+  );
+
+  expect(await screen.findByText('Store 1')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+  expect(await screen.findByText('Memory page 2 down')).toBeTruthy();
+  expect(page2Calls).toBe(1);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Create memory store' }));
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.change(within(dialog).getByLabelText(/name/i), { target: { value: 'Fresh Store' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: /create/i }));
+
+  expect(await screen.findByText('Fresh Store')).toBeTruthy();
+  await waitFor(() => expect(screen.queryByText('Memory page 2 down')).toBeNull());
+  await waitFor(() => expect(page1Calls).toBeGreaterThanOrEqual(2));
+  expect(page2Calls).toBe(1);
+});
+
+test('pausing a deployment while navigating to agent Deployments tab refreshes live tab in both response orders', async () => {
+  for (const order of ['pause-first', 'tab-get-first'] as const) {
+    cleanup();
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/deployments');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    clients.push(client);
+    const agent = makeAgent('agent_live', 'Live Tab Agent');
+    const activeDep = makeDeployment('depl_live', `Live Tab Dep ${order}`, 'agent_live');
+    const pausedDep = { ...activeDep, status: 'paused' };
+    let paused = false;
+    let tabGets = 0;
+    let resolvePause: ((response: Response) => void) | null = null;
+    let resolveFirstTabGet: ((response: Response) => void) | null = null;
+
+    globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      if (url.pathname === '/v1/deployments/depl_live/pause' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolvePause = (response) => {
+            paused = true;
+            resolve(response);
+          };
+        });
+      }
+      if (url.pathname === '/v1/agents/agent_live/versions') {
+        return Promise.resolve(Response.json({ data: [agent], next_page: null }));
+      }
+      if (url.pathname === '/v1/agents/agent_live') {
+        return Promise.resolve(Response.json(agent));
+      }
+      if (url.pathname === '/v1/deployments' && url.searchParams.get('agent_id') === 'agent_live') {
+        tabGets += 1;
+        if (tabGets === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstTabGet = resolve;
+          });
+        }
+        return Promise.resolve(Response.json({ data: [paused ? pausedDep : activeDep], next_page: null }));
+      }
+      if (url.pathname === '/v1/deployments') {
+        return Promise.resolve(Response.json({ data: [paused ? pausedDep : activeDep], next_page: null }));
+      }
+      return Promise.resolve(Response.json({ data: [] }));
+    }) as typeof fetch;
+
+    const view = render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <ManagedEntitiesPage config={resourceConfigs.deployments} />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText(`Live Tab Dep ${order}`)).toBeTruthy();
+    const row = screen.getByText(`Live Tab Dep ${order}`).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
+    await waitFor(() => expect(resolvePause).not.toBeNull());
+
+    window.history.replaceState(null, '', '/workspaces/ws_a/agents/agent_live?tab=deployments');
+    view.rerender(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <WorkspaceContext.Provider value={workspaceValue('org_1', 'ws_a')}>
+            <AgentDetailPage agentId="agent_live" routeWorkspaceId="ws_a" />
+          </WorkspaceContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(resolveFirstTabGet).not.toBeNull());
+
+    if (order === 'pause-first') {
+      await act(async () => {
+        resolvePause?.(Response.json(pausedDep));
+        await Promise.resolve();
+      });
+      await act(async () => {
+        resolveFirstTabGet?.(Response.json({ data: [activeDep], next_page: null }));
+        await Promise.resolve();
+      });
+    } else {
+      await act(async () => {
+        resolveFirstTabGet?.(Response.json({ data: [activeDep], next_page: null }));
+        await Promise.resolve();
+      });
+      expect(await screen.findByText(`Live Tab Dep ${order}`)).toBeTruthy();
+      await act(async () => {
+        resolvePause?.(Response.json(pausedDep));
+        await Promise.resolve();
+      });
+    }
+
+    expect(await screen.findByText(`Live Tab Dep ${order}`)).toBeTruthy();
+    expect(await screen.findByText('Paused')).toBeTruthy();
+    expect(screen.queryByText('Loading deployments...')).toBeNull();
+    expect(tabGets).toBe(2);
+  }
+});

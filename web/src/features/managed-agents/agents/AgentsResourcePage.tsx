@@ -188,7 +188,6 @@ function selectAgentsQueryView(
     displayedCursor: showingPreviousPage && lastSuccessfulPage ? lastSuccessfulPage.cursor : currentPage.cursor,
     displayedHistory: showingPreviousPage && lastSuccessfulPage ? lastSuccessfulPage.history : currentPage.history,
     usingFallbackPage,
-    showingPreviousPage,
     pagingBusy: mode === 'list' && (agentsQuery.isPending || agentsQuery.isPlaceholderData),
     loadError:
       agentsQuery.isError && !hasRows
@@ -372,7 +371,6 @@ export function AgentsResourcePage({
     displayedCursor,
     displayedHistory,
     usingFallbackPage,
-    showingPreviousPage,
     pagingBusy,
     loadError,
     refreshError,
@@ -587,7 +585,7 @@ export function AgentsResourcePage({
   const removeArchivedAgents = (ids: string[]) => {
     const archived = new Set(ids);
     const archivedAt = new Date().toISOString();
-    if (showingPreviousPage) {
+    if (JSON.stringify(activeAgentsQueryKeyRef.current) !== displayedAgentsQueryKeySerialized) {
       setAgentPageState({
         workspaceId,
         requestKey: agentRequestKey,
@@ -628,6 +626,14 @@ export function AgentsResourcePage({
     const isStillShowingTarget = () =>
       mountedRef.current && activeDisplayedAgentsQueryKeyRef.current === targetQueryKeySerialized;
     const mutationGeneration = ++listRequestGeneration.current;
+    const isStaleArchive = () => {
+      const stillShowing = isStillShowingTarget();
+      if (stillShowing && mutationGeneration === listRequestGeneration.current) {
+        return false;
+      }
+      void invalidateScopedSiblingQueries(queryClient, scopePrefix, stillShowing ? targetQueryKey : undefined);
+      return true;
+    };
     try {
       const { archivedIds, archivedAgents, error: archiveFailure } = await archiveAgentBatch(ids, workspaceId);
       setArchiveError(archiveFailure);
@@ -638,12 +644,7 @@ export function AgentsResourcePage({
       await queryClient.cancelQueries({ queryKey: scopePrefix });
       patchCachedAgentsInScope(queryClient, scopePrefix, archivedIds, archivedAgents);
       invalidateAgentsLookupCache(queryClient, orgKey, workspaceId);
-      if (!isStillShowingTarget() || mutationGeneration !== listRequestGeneration.current) {
-        void invalidateScopedSiblingQueries(
-          queryClient,
-          scopePrefix,
-          isStillShowingTarget() ? targetQueryKey : undefined,
-        );
+      if (isStaleArchive()) {
         return;
       }
       if (agentLoadMode === 'list' && statusFilter !== 'all') {
@@ -656,22 +657,12 @@ export function AgentsResourcePage({
             displayedHistory,
             agentListFilters,
           );
-          if (!isStillShowingTarget() || mutationGeneration !== listRequestGeneration.current) {
-            void invalidateScopedSiblingQueries(
-              queryClient,
-              scopePrefix,
-              isStillShowingTarget() ? targetQueryKey : undefined,
-            );
+          if (isStaleArchive()) {
             return;
           }
           const refilledKey = [...agentsScopeKey, cursor];
           await queryClient.cancelQueries({ queryKey: scopePrefix });
-          if (!isStillShowingTarget() || mutationGeneration !== listRequestGeneration.current) {
-            void invalidateScopedSiblingQueries(
-              queryClient,
-              scopePrefix,
-              isStillShowingTarget() ? targetQueryKey : undefined,
-            );
+          if (isStaleArchive()) {
             return;
           }
           queryClient.setQueryData<AgentsQueryResult>(refilledKey, {

@@ -226,13 +226,6 @@ export async function syncDeletedAgentDetailSessionCache(
   void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
 }
 
-export function invalidateAgentDetailDeploymentsCache(queryClient: QueryClient, workspaceId: string, agentId?: string) {
-  return queryClient.invalidateQueries({
-    queryKey: agentDetailDeploymentsPrefix(workspaceId, agentId),
-    refetchType: 'none',
-  });
-}
-
 export async function syncArchivedAgentDetailDeploymentCache(
   queryClient: QueryClient,
   workspaceId: string,
@@ -240,7 +233,7 @@ export async function syncArchivedAgentDetailDeploymentCache(
 ) {
   const queryKey = agentDetailDeploymentsPrefix(workspaceId, agentId);
   await queryClient.cancelQueries({ queryKey });
-  void queryClient.invalidateQueries({ queryKey, refetchType: 'none' });
+  void invalidateScopedSiblingQueries(queryClient, queryKey);
 }
 
 export function invalidateSessionFileOptionsCache(queryClient: QueryClient, workspaceId: string) {

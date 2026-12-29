@@ -105,6 +105,7 @@ import {
   buildMemoryTreeNodes,
   deploymentRunStatus,
   detailRowsForEntity,
+  entityAgentId,
   entityDescription,
   entityDisplayName,
   initialFormValues,
@@ -129,7 +130,6 @@ import { EnvironmentInlineEditor } from './environment';
 import { environmentErrorMessage, environmentScopeLabel, localizedRelativeTime } from './environment-model';
 import {
   cancelManagedEntitiesQueries,
-  invalidateAgentDetailDeploymentsCache,
   invalidateManagedEntitiesCache,
   pruneManagedEntityFromCache,
   syncArchivedAgentDetailDeploymentCache,
@@ -202,7 +202,11 @@ export function ManagedEntityDetailPage({
       await cancelManagedEntitiesQueries(queryClient, activeWorkspaceId, config.section);
       void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
       if (config.section === 'deployments') {
-        await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId);
+        await syncArchivedAgentDetailDeploymentCache(
+          queryClient,
+          activeWorkspaceId,
+          entityAgentId(updated) || entityAgentId(entity) || undefined,
+        );
       }
       setEditing(false);
       setConfirmAction(null);
@@ -249,7 +253,13 @@ export function ManagedEntityDetailPage({
     setEntity(updated);
     void invalidateManagedEntitiesCache(queryClient, activeWorkspaceId, config.section);
     if (config.section === 'deployments') {
-      void invalidateAgentDetailDeploymentsCache(queryClient, activeWorkspaceId);
+      const beforeAgentId = entityAgentId(entity);
+      const afterAgentId = entityAgentId(updated);
+      const targetAgentId =
+        beforeAgentId && afterAgentId && beforeAgentId !== afterAgentId
+          ? undefined
+          : afterAgentId || beforeAgentId || undefined;
+      await syncArchivedAgentDetailDeploymentCache(queryClient, activeWorkspaceId, targetAgentId);
     }
     if (config.section !== 'deployments') {
       setEditing(false);

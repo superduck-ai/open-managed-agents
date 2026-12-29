@@ -462,6 +462,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterConsoleOrganizationMemberRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationInviteRoutes(r, s.db, invitations.NewMailer(s.cfg.Auth, s.db, s.logger.With("component", "invitation_mail")))
 			platformapi.RegisterConsoleWorkspaceMemberRoutes(r, s.db)
+			platformapi.RegisterConsoleWorkspaceSearchRoutes(r, s.db)
 			mcpCatalogHandler.RegisterRoutes(r)
 			mcpServerHandler.RegisterRoutes(r)
 			s.files.RegisterConsoleRoutes(r)
@@ -708,22 +709,41 @@ func (s *Server) resolvePlatformWorkspaceScope(r *http.Request, principal auth.P
 	return s.resolvePlatformWorkspace(r, principal, platformRequestWorkspaceID(r))
 }
 
+func (s *Server) resolvePlatformWorkspaceScopeWithUser(r *http.Request, principal auth.Principal, user db.AdminUser) (auth.Principal, *httpapi.Error) {
+	workspaceID := platformRequestWorkspaceID(r)
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	workspace, access, err := s.workspaceAccess.ResolveWithUser(r.Context(), principal.OrganizationUUID, user, workspaceID)
+	if err != nil {
+		return s.workspaceAccessError(r, err)
+	}
+	principal.WorkspaceUUID = workspace.UUID
+	principal.WorkspaceExternalID = workspace.ExternalID
+	principal.WorkspaceAccess = access
+	return principal, nil
+}
+
 func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Principal, workspaceID string) (auth.Principal, *httpapi.Error) {
 	if workspaceID == "" {
 		workspaceID = "default"
 	}
 	workspace, access, err := s.workspaceAccess.ResolvePrincipal(r.Context(), principal, workspaceID)
 	if err != nil {
-		if errors.Is(err, workspaceaccess.ErrDenied) {
-			return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
-		}
-		s.logger.ErrorContext(r.Context(), "resolve workspace access", "error", err)
-		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
+		return s.workspaceAccessError(r, err)
 	}
 	principal.WorkspaceUUID = workspace.UUID
 	principal.WorkspaceExternalID = workspace.ExternalID
 	principal.WorkspaceAccess = access
 	return principal, nil
+}
+
+func (s *Server) workspaceAccessError(r *http.Request, err error) (auth.Principal, *httpapi.Error) {
+	if errors.Is(err, workspaceaccess.ErrDenied) {
+		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
+	}
+	s.logger.ErrorContext(r.Context(), "resolve workspace access", "error", err)
+	return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 }
 
 func (s *Server) platformMirrorOrganizationAlias(r *http.Request, principal auth.Principal) string {

@@ -69,15 +69,22 @@ export function render(
     seedCreateAgentModels(queryClient, queryOptions.workspaceId ?? 'default', queryOptions.models);
   }
   const router = createRouter({ history: createBrowserHistory({ window }), routeTree: createRootRoute() });
-  return testingLibrary.render(
-    <AuthContext.Provider value={queryOptions.auth ?? managedAgentsAuthContextValue}>
-      <QueryClientProvider client={queryClient}>
-        <Toaster portal={false} closeButton toastOptions={{ closeButtonAriaLabel: 'Close' }} />
-        <ManagedAgentsTestRouterProvider router={router}>{ui}</ManagedAgentsTestRouterProvider>
-      </QueryClientProvider>
-    </AuthContext.Provider>,
-    options,
-  );
+  const BaseWrapper = options?.wrapper;
+  function ManagedAgentsTestWrapper({ children }: { children: React.ReactNode }) {
+    const content = BaseWrapper ? <BaseWrapper>{children}</BaseWrapper> : children;
+    return (
+      <AuthContext.Provider value={queryOptions.auth ?? managedAgentsAuthContextValue}>
+        <QueryClientProvider client={queryClient}>
+          <Toaster portal={false} closeButton toastOptions={{ closeButtonAriaLabel: 'Close' }} />
+          <ManagedAgentsTestRouterProvider router={router}>{content}</ManagedAgentsTestRouterProvider>
+        </QueryClientProvider>
+      </AuthContext.Provider>
+    );
+  }
+  return testingLibrary.render(ui, {
+    ...options,
+    wrapper: ManagedAgentsTestWrapper,
+  });
 }
 
 export function resetManagedAgentsTestState() {

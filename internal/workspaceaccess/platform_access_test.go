@@ -62,3 +62,33 @@ func TestResolvePlatformPrincipal(t *testing.T) {
 		t.Fatal("空成员普通来源不应通过")
 	}
 }
+
+func TestResolveWithUserSkipsGetAdminUser(t *testing.T) {
+	store := &platformWorkspaceStore{
+		workspace: db.AdminWorkspace{
+			UUID:             "ws-1",
+			ExternalID:       "wrkspc_1",
+			OrganizationUUID: "org-1",
+			IsDefault:        true,
+		},
+	}
+	user := db.AdminUser{
+		UUID:             "user-1",
+		ExternalID:       "usr_1",
+		OrganizationUUID: "org-1",
+		Role:             "user",
+	}
+	workspace, access, err := New(store).ResolveWithUser(t.Context(), "org-1", user, "default")
+	if err != nil {
+		t.Fatalf("ResolveWithUser err = %v", err)
+	}
+	if store.memberCalls != 0 {
+		t.Fatalf("expected 0 GetAdminUser/GetAdminWorkspaceMember calls, got %d", store.memberCalls)
+	}
+	if workspace.UUID != "ws-1" || access.Role != "workspace_user" || access.Source != "organization" {
+		t.Fatalf("unexpected workspace=%+v access=%+v", workspace, access)
+	}
+	if _, _, err := New(store).ResolveWithUser(t.Context(), "other-org", user, "default"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("cross-org user err = %v, want ErrDenied", err)
+	}
+}

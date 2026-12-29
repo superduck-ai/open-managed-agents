@@ -112,13 +112,14 @@ test('resource rows show their kind instead of the workspace name', async () => 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
   const originalFetch = globalThis.fetch;
-  let environmentCalls = 0;
+  const searchCalls: URL[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL) => {
-    if (String(input).includes('/environments')) {
-      environmentCalls += 1;
-      return Response.json({ data: [{ id: 'env_1', name: '测试' }] });
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname === '/api/console/organizations/org/workspaces/default/search') {
+      searchCalls.push(url);
+      return Response.json({ data: [{ id: 'env_1', name: '测试', type: 'environments' }] });
     }
-    return Response.json({ data: [] });
+    throw new Error(`unexpected fetch ${url.pathname}`);
   }) as typeof fetch;
   try {
     render(
@@ -156,9 +157,75 @@ test('resource rows show their kind instead of the workspace name', async () => 
     const option = await screen.findByRole('option', { name: /测试/ });
     expect(option.textContent).toContain('Environments');
     expect(option.textContent).not.toContain('Default');
+    expect(searchCalls).toHaveLength(1);
+    expect(searchCalls[0]?.searchParams.get('q')).toBe('测试');
     fireEvent.change(screen.getByPlaceholderText(/Search console/), { target: { value: 'Environments' } });
     expect(await screen.findByRole('option', { name: /测试/ })).toBeTruthy();
-    expect(environmentCalls).toBe(1);
+    expect(searchCalls).toHaveLength(2);
+    expect(searchCalls[1]?.searchParams.get('types')).toBe('environments');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('superseded search keystrokes abort the previous in-flight search request', async () => {
+  resetTestDom('https://oma.duck.ai/dashboard');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  const originalFetch = globalThis.fetch;
+  const signals: Array<AbortSignal | null | undefined> = [];
+  let resolveFirst: ((response: Response) => void) | null = null;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    signals.push(init?.signal);
+    if (url.searchParams.get('q') === 'alpha') {
+      return new Promise<Response>((resolve) => {
+        resolveFirst = resolve;
+      });
+    }
+    return Promise.resolve(Response.json({ data: [{ id: 'agent_2', name: 'Beta Agent', type: 'agents' }] }));
+  }) as typeof fetch;
+  try {
+    render(
+      <I18nProvider initialLocale="en">
+        <QueryClientProvider client={client}>
+          <AuthContext.Provider
+            value={{
+              account: { uuid: 'acct', email_address: 'a@example.com' },
+              status: 'authenticated',
+              refresh: async () => ({ account: null }),
+              logout: async () => undefined,
+            }}
+          >
+            <WorkspaceContext.Provider
+              value={{
+                orgUuid: 'org',
+                activeWorkspaceId: 'default',
+                activeWorkspace: defaultWorkspace,
+                workspaces: [defaultWorkspace],
+                isLoading: false,
+                error: null,
+                selectWorkspace: () => {},
+                createWorkspace: async () => defaultWorkspace,
+                refreshWorkspaces: async () => {},
+              }}
+            >
+              <ConsoleSearch currentPath="/dashboard" onNavigate={() => {}} />
+            </WorkspaceContext.Provider>
+          </AuthContext.Provider>
+        </QueryClientProvider>
+      </I18nProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Search console/ }));
+    const input = screen.getByPlaceholderText(/Search console/);
+    fireEvent.change(input, { target: { value: 'alpha' } });
+    await waitFor(() => expect(signals).toHaveLength(1));
+    expect(signals[0]?.aborted).toBe(false);
+    fireEvent.change(input, { target: { value: 'beta' } });
+    expect(await screen.findByRole('option', { name: /Beta Agent/ })).toBeTruthy();
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.aborted).toBe(true);
+    resolveFirst?.(Response.json({ data: [] }));
   } finally {
     globalThis.fetch = originalFetch;
   }

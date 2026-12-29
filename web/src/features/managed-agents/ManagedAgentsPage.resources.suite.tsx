@@ -2704,7 +2704,7 @@ export function registerManagedAgentsResourceTests() {
     expect(createSessionButton.hasAttribute('disabled')).toBe(true);
 
     await waitFor(() =>
-      expect(api.requests.some((request) => request.url === '/v1/files?beta=true&limit=1000')).toBe(true),
+      expect(api.requests.some((request) => request.url === '/v1/files?beta=true&limit=50')).toBe(true),
     );
     fireEvent.keyDown(fileIdInput, { key: 'ArrowDown' });
     expect(await screen.findByRole('option', { name: 'input.txt (108 B)' })).toBeTruthy();
@@ -3223,15 +3223,9 @@ export function registerManagedAgentsResourceTests() {
     fireEvent.click(screen.getByRole('combobox', { name: 'Status Paused' }));
     fireEvent.click(screen.getByRole('option', { name: 'All' }));
 
-    await waitFor(() => {
-      const latestRequest = api.requests
-        .filter((request) => request.url.startsWith('/v1/deployments?') && request.method === 'GET')
-        .at(-1);
-      expect(latestRequest).toBeTruthy();
-      const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
-      expect(params.get('status')).toBeNull();
-      expect(params.get('include_archived')).toBe('true');
-    });
+    expect(await screen.findByText('Deployment one')).toBeTruthy();
+    expect(screen.getByText('Paused deployment')).toBeTruthy();
+    expect(screen.getByText('Archived deployment')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
     fireEvent.click(await screen.findByRole('option', { name: 'Server agent' }));

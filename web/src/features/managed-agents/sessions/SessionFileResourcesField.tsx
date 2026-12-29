@@ -1,5 +1,6 @@
 import { ChevronDown, Database, FileText, Plus, Trash2 } from 'lucide-react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueries } from '@tanstack/react-query';
+import { useMemo } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { cn } from '@/shared/lib/utils';
 import { Button, ButtonLink } from '@/shared/ui/button';
@@ -15,7 +16,8 @@ import {
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/shared/ui/dropdown-menu';
 import { Field, FieldDescription, FieldLabel } from '@/shared/ui/field';
 import { InputGroup, InputGroupAddon, InputGroupInput, InputGroupText } from '@/shared/ui/input-group';
-import { listSessionFileOptions } from '../api';
+import { listSessionFileOptions, retrieveFileMetadata } from '../api';
+import { MANAGED_LIST_STALE_TIME_MS } from '../query-keys';
 import { MemoryStoreResourceCards } from '../resources/MemoryStoresAttachField';
 import { emptyMemoryAttach, MAX_MEMORY_ATTACHES } from '../resources/memory-attach';
 import type {
@@ -52,13 +54,52 @@ export function SessionFileResourcesField({
 }) {
   const { msg } = useI18n();
   const includeFiles = Boolean(onChange);
-  const filesQuery = useQuery({
+  const filesQuery = useInfiniteQuery({
     queryKey: ['managed-agents', 'session-file-options', workspaceId],
-    queryFn: () => listSessionFileOptions(workspaceId),
+    queryFn: ({ pageParam, signal }) =>
+      listSessionFileOptions(workspaceId, { afterId: pageParam ?? undefined, signal }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => (lastPage.has_more && lastPage.last_id ? lastPage.last_id : undefined),
     enabled: includeFiles && resources.length > 0 && Boolean(workspaceId),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
   });
-  const files = filesQuery.data?.data ?? [];
+  const loadedFiles = useMemo(() => {
+    const seen = new Set<string>();
+    const items: FileMetadataApiResponse[] = [];
+    for (const page of filesQuery.data?.pages ?? []) {
+      for (const file of page.data ?? []) {
+        if (!seen.has(file.id)) {
+          seen.add(file.id);
+          items.push(file);
+        }
+      }
+    }
+    return items;
+  }, [filesQuery.data]);
+  const missingSelectedIds = useMemo(() => {
+    const loadedIds = new Set(loadedFiles.map((file) => file.id));
+    return [...new Set(resources.map((resource) => resource.fileId).filter((id) => id && !loadedIds.has(id)))];
+  }, [loadedFiles, resources]);
+  const selectedFileQueries = useQueries({
+    queries: missingSelectedIds.map((fileId) => ({
+      queryKey: ['managed-agents', 'session-file-option', workspaceId, fileId],
+      queryFn: () => retrieveFileMetadata(fileId, workspaceId),
+      enabled: includeFiles && Boolean(workspaceId),
+      staleTime: MANAGED_LIST_STALE_TIME_MS,
+      retry: false,
+    })),
+  });
+  const files = useMemo(() => {
+    const extra = selectedFileQueries
+      .map((query) => query.data)
+      .filter((item): item is FileMetadataApiResponse => Boolean(item));
+    if (!extra.length) {
+      return loadedFiles;
+    }
+    const seen = new Set(loadedFiles.map((file) => file.id));
+    return [...loadedFiles, ...extra.filter((file) => !seen.has(file.id))];
+  }, [loadedFiles, selectedFileQueries]);
   const updateResource = (index: number, patch: Partial<SessionFileResourceFormValue>) => {
     onChange?.(
       resources.map((resource, resourceIndex) => (resourceIndex === index ? { ...resource, ...patch } : resource)),
@@ -145,6 +186,9 @@ export function SessionFileResourcesField({
                       files={files}
                       loading={filesQuery.isPending}
                       failed={filesQuery.isError}
+                      hasMore={Boolean(filesQuery.hasNextPage)}
+                      loadingMore={filesQuery.isFetchingNextPage}
+                      onLoadMore={() => void filesQuery.fetchNextPage()}
                       value={resource.fileId}
                       onChange={(fileId) => updateResource(index, { fileId })}
                     />
@@ -229,16 +273,22 @@ export function SessionFileResourcesField({
 function SessionFileCombobox({
   failed,
   files,
+  hasMore,
   id,
   loading,
+  loadingMore,
   onChange,
+  onLoadMore,
   value,
 }: {
   failed: boolean;
   files: FileMetadataApiResponse[];
+  hasMore: boolean;
   id: string;
   loading: boolean;
+  loadingMore: boolean;
   onChange: (fileId: string) => void;
+  onLoadMore: () => void;
   value: string;
 }) {
   const { msg } = useI18n();
@@ -280,6 +330,20 @@ function SessionFileCombobox({
             </ComboboxItem>
           )}
         </ComboboxList>
+        {hasMore ? (
+          <div className="border-t border-border p-1">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="w-full justify-center"
+              disabled={loadingMore}
+              onClick={onLoadMore}
+            >
+              {msg('select.loadMore', 'Load more')}
+            </Button>
+          </div>
+        ) : null}
       </ComboboxContent>
     </Combobox>
   );

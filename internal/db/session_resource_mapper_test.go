@@ -133,6 +133,26 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "list public resources batched by session external IDs",
+			contract: mapperBuilderContract{
+				statement:         sessionResourceMapperListBySessionExternalIDsStatement,
+				bound:             buildSessionResourceMapperListBySessionExternalIDs(yourbatis.DialectPostgres, "workspace-uuid", []string{"sesn_1", "sesn_2"}, 500),
+				wantID:            "SessionResourceMapper.ListBySessionExternalIDs",
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "sessionExternalID", "maxOutputResources"},
+				wantSQLFragments: []string{
+					"PARTITION BY resource.session_external_id",
+					"resource.workspace_uuid = $1",
+					"resource.session_external_id IN",
+					"$2",
+					"$3",
+					"resource.output_rank <= $4",
+					"ORDER BY resource.session_external_id ASC, resource.created_at DESC, resource.uuid DESC",
+				},
+				wantSQLAbsent: []string{"resource.payload", "payload IS NOT NULL"},
+			},
+		},
+		{
 			name: "update only GitHub Repository secret",
 			contract: mapperBuilderContract{
 				statement:                  sessionResourceMapperUpdateGitHubRepositorySecretStatement,

@@ -1204,10 +1204,15 @@ describe('managed agents API', () => {
 
     const page = await listSessionFileOptions('workspace_123');
 
+    expect(requestedAfterIds).toEqual([null]);
+    expect(page.data).toHaveLength(1000);
+    expect(page.data.at(-1)?.id).toBe('file_999');
+    expect(page).toMatchObject({ first_id: 'file_0', has_more: true, last_id: 'file_999' });
+
+    const nextPage = await listSessionFileOptions('workspace_123', { afterId: 'file_999' });
     expect(requestedAfterIds).toEqual([null, 'file_999']);
-    expect(page.data).toHaveLength(1001);
-    expect(page.data.at(-1)?.id).toBe('file_1000');
-    expect(page).toMatchObject({ first_id: 'file_0', has_more: false, last_id: 'file_1000' });
+    expect(nextPage.data).toHaveLength(1);
+    expect(nextPage.data[0]?.id).toBe('file_1000');
   });
 
   test('rejects a repeating cursor in scoped file pagination', async () => {

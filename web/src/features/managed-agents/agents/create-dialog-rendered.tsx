@@ -78,36 +78,29 @@ export function AgentConfigRenderedEditor({
   const skillsQuery = useQuery({
     queryKey: ['skills', workspaceId, 'agent-config-picker'],
     queryFn: () => listCreateAgentSkills(workspaceId),
+    staleTime: 30_000,
     retry: false,
   });
   const directoryQuery = useQuery({
     queryKey: ['managed-agents', 'mcp-directory', 'agent-config'],
     queryFn: loadMcpDirectoryServers,
+    staleTime: 30_000,
     retry: false,
   });
   const workspaceServersQuery = useQuery({
     queryKey: ['workspace-mcp-servers', orgUuid ?? '', workspaceId, 'agent-picker'],
     queryFn: () => listAllWorkspaceMCPServers(orgUuid ?? '', workspaceId),
     enabled: Boolean(orgUuid && workspaceId),
+    staleTime: 30_000,
     retry: false,
   });
   const tunnelsQuery = useQuery({
     queryKey: ['console-mcp-tunnels', orgUuid, workspaceId, false],
     queryFn: () => listMcpTunnels(orgUuid ?? '', workspaceId, false),
     enabled: Boolean(orgUuid && workspaceId),
+    staleTime: 30_000,
     retry: false,
   });
-  const refetchSkills = skillsQuery.refetch;
-  const refetchWorkspaceServers = workspaceServersQuery.refetch;
-
-  useEffect(() => {
-    const refresh = () => {
-      void refetchSkills();
-      void refetchWorkspaceServers();
-    };
-    window.addEventListener('focus', refresh);
-    return () => window.removeEventListener('focus', refresh);
-  }, [refetchSkills, refetchWorkspaceServers]);
 
   const selectedSkills = selectedSkillReferences(draft);
   const skillOptions = skillsQuery.data ?? [];

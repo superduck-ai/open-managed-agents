@@ -625,8 +625,20 @@ export function retrieveFileMetadata(fileId: string, workspaceId: string) {
   return anthropicBetaApi.files.retrieveMetadata<FileMetadataApiResponse>(fileId, workspaceId);
 }
 
-export function listSessionFileOptions(workspaceId: string) {
-  return listFileMetadataPages(workspaceId);
+export const SESSION_FILE_OPTIONS_PAGE_LIMIT = 50;
+
+export function listSessionFileOptions(
+  workspaceId: string,
+  options: { afterId?: string; limit?: number; signal?: AbortSignal } = {},
+) {
+  return anthropicBetaApi.files.list<FileMetadataApiResponse>(
+    {
+      limit: options.limit ?? SESSION_FILE_OPTIONS_PAGE_LIMIT,
+      ...(options.afterId ? { after_id: options.afterId } : {}),
+    },
+    workspaceId,
+    options.signal,
+  ) as Promise<FileMetadataPageResponse>;
 }
 
 export function listSessionFiles(sessionId: string, workspaceId: string, signal?: AbortSignal) {

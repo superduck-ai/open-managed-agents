@@ -52,8 +52,11 @@ func TestListConsoleWorkspaceAPIKeysResolvesExternalIDOnceAtBoundary(t *testing.
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
-	if store.workspaceListCalls != 1 {
-		t.Fatalf("workspace list calls = %d, want 1", store.workspaceListCalls)
+	if store.workspaceListCalls != 0 {
+		t.Fatalf("workspace list calls = %d, want 0", store.workspaceListCalls)
+	}
+	if store.workspaceLookupCalls != 1 {
+		t.Fatalf("workspace lookup calls = %d, want 1", store.workspaceLookupCalls)
 	}
 	if store.apiKeyListCalls != 1 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
 		t.Fatalf("API key query scope = %#v after %d calls, want %q", store.workspaceUUID, store.apiKeyListCalls, workspaceUUID)
@@ -100,12 +103,13 @@ func TestCreateConsoleWorkspaceAPIKeyUsesPrincipalUserUUID(t *testing.T) {
 }
 
 type consoleAPIKeyScopeStore struct {
-	workspaces         []ConsoleWorkspace
-	workspaceListCalls int
-	apiKeyListCalls    int
-	workspaceUUID      *string
-	createInput        *CreateConsoleAPIKeyInput
-	apiKeyCounts       map[string]int
+	workspaces           []ConsoleWorkspace
+	workspaceListCalls   int
+	workspaceLookupCalls int
+	apiKeyListCalls      int
+	workspaceUUID        *string
+	createInput          *CreateConsoleAPIKeyInput
+	apiKeyCounts         map[string]int
 }
 
 func (s *consoleAPIKeyScopeStore) ListConsoleWorkspaces(
@@ -224,9 +228,17 @@ func (s *consoleAPIKeyScopeStore) GetAdminUser(_ context.Context, orgUUID, userI
 	return db.AdminUser{UUID: "00000000-0000-4000-8000-000000000003", ExternalID: userID, OrganizationUUID: orgUUID, Role: "admin"}, nil
 }
 func (s *consoleAPIKeyScopeStore) GetAdminWorkspace(_ context.Context, orgUUID, workspaceID string) (db.AdminWorkspace, error) {
+	s.workspaceLookupCalls++
 	for _, workspace := range s.workspaces {
-		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID {
-			return db.AdminWorkspace{UUID: workspace.UUID, ExternalID: workspace.ExternalID, OrganizationUUID: orgUUID, IsDefault: workspace.IsDefault}, nil
+		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID ||
+			(workspaceID == defaultConsoleWorkspaceID && workspace.IsDefault) {
+			return db.AdminWorkspace{
+				UUID:             workspace.UUID,
+				ExternalID:       workspace.ExternalID,
+				OrganizationUUID: orgUUID,
+				IsDefault:        workspace.IsDefault,
+				ArchivedAt:       workspace.ArchivedAt,
+			}, nil
 		}
 	}
 	return db.AdminWorkspace{}, db.ErrNotFound

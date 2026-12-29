@@ -1,5 +1,5 @@
 import { useFormatters, useI18n } from '../../../shared/i18n';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Alert, AlertDescription, AlertTitle } from '../../../shared/ui/alert';
 import { Badge } from '../../../shared/ui/badge';
 import { Button, ButtonLink } from '../../../shared/ui/button';
@@ -108,70 +108,116 @@ import { AgentConfigRenderedEditor } from './create-dialog-rendered';
 import { AgentModelSummary } from './model-summary';
 import { useAgentEditDraft } from './use-agent-edit-draft';
 import { AgentStartSessionDialog } from './AgentStartSessionDialog';
+import {
+  keepScopedPreviousData,
+  MANAGED_LIST_STALE_TIME_MS,
+  managedAgentsListScopePrefix,
+  managedAgentsLookupQueryKey,
+} from '../query-keys';
+
+type AgentDetailSnapshot = {
+  agent: AgentApiResponse;
+  configAgent: AgentApiResponse | null;
+  configLoadError: string | null;
+  versions: AgentApiResponse[];
+};
+
+const emptyAgentDetailVersions: AgentApiResponse[] = [];
+const emptyAgentDetailSessions: SessionApiResponse[] = [];
+const emptyAgentDetailDeployments: DeploymentApiResponse[] = [];
+
+async function fetchAgentDetailSnapshot(
+  agentId: string,
+  workspaceId: string,
+  selectedVersion: number | null,
+): Promise<AgentDetailSnapshot> {
+  const latestAgentPromise = retrieveAgent(agentId, workspaceId, null);
+  const selectedAgentPromise = selectedVersion
+    ? retrieveAgent(agentId, workspaceId, selectedVersion)
+        .then((value) => ({ value }))
+        .catch((error: unknown) => ({ error }))
+    : latestAgentPromise.then((value) => ({ value }));
+  const [loadedAgent, selectedAgentResult, versionPage] = await Promise.all([
+    latestAgentPromise,
+    selectedAgentPromise,
+    listAgentVersions(agentId, workspaceId),
+  ]);
+  return {
+    agent: loadedAgent,
+    configAgent: 'error' in selectedAgentResult ? null : selectedAgentResult.value,
+    configLoadError: 'error' in selectedAgentResult ? errorMessage(selectedAgentResult.error) : null,
+    versions: sortAgentVersions(versionPage.data ?? [], loadedAgent),
+  };
+}
+
+async function fetchAgentSkillDetails(workspaceId: string, skillIds: string[]) {
+  const results = await Promise.all(
+    skillIds.map(async (skillId) => {
+      try {
+        return { skillId, detail: await retrieveAgentSkill(skillId, workspaceId), ok: true as const };
+      } catch {
+        return { skillId, ok: false as const };
+      }
+    }),
+  );
+  const detailsById: Record<string, AgentSkillApiResponse> = {};
+  const errorsById: Record<string, true> = {};
+  results.forEach((result) => {
+    if (result.ok) {
+      detailsById[result.skillId] = result.detail;
+    } else {
+      errorsById[result.skillId] = true;
+    }
+  });
+  return { detailsById, errorsById };
+}
+
+function selectAgentDetailState(detailQuery: {
+  data?: AgentDetailSnapshot;
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+}) {
+  return {
+    agent: detailQuery.data?.agent ?? null,
+    configAgent: detailQuery.data?.configAgent ?? null,
+    configLoadError: detailQuery.data?.configLoadError ?? null,
+    versions: detailQuery.data?.versions ?? emptyAgentDetailVersions,
+    loading: detailQuery.isPending,
+    loadError: detailQuery.isError && !detailQuery.data ? errorMessage(detailQuery.error) : null,
+  };
+}
 
 export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string; routeWorkspaceId?: string }) {
   const { msg, locale } = useI18n();
+  const queryClient = useQueryClient();
   const { activeWorkspaceId, orgUuid } = useWorkspace();
   const workspaceId = routeWorkspaceId || activeWorkspaceId;
-  const [agent, setAgent] = useState<AgentApiResponse | null>(null);
-  const [configAgent, setConfigAgent] = useState<AgentApiResponse | null>(null);
-  const [versions, setVersions] = useState<AgentApiResponse[]>([]);
+  const orgKey = orgUuid ?? '';
   const [selectedVersion, setSelectedVersion] = useState<number | null>(() => agentDetailVersionFromSearch());
   const [detailTab, setDetailTab] = useState<AgentDetailTab>(() => agentDetailTabFromSearch());
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [configLoadError, setConfigLoadError] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [startSessionOpen, setStartSessionOpen] = useState(false);
   const [deploymentCreateRequest, setDeploymentCreateRequest] = useState(0);
   const [confirmArchiveOpen, setConfirmArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-
-    const latestAgentPromise = retrieveAgent(agentId, workspaceId, null);
-    const selectedAgentPromise = selectedVersion
-      ? retrieveAgent(agentId, workspaceId, selectedVersion)
-          .then((value) => ({ value }))
-          .catch((error: unknown) => ({ error }))
-      : latestAgentPromise.then((value) => ({ value }));
-
-    void Promise.all([latestAgentPromise, selectedAgentPromise, listAgentVersions(agentId, workspaceId)])
-      .then(([loadedAgent, selectedAgentResult, versionPage]) => {
-        if (!active) {
-          return;
-        }
-        setAgent(loadedAgent);
-        if ('error' in selectedAgentResult) {
-          setConfigAgent(null);
-          setConfigLoadError(errorMessage(selectedAgentResult.error));
-        } else {
-          setConfigAgent(selectedAgentResult.value);
-          setConfigLoadError(null);
-        }
-        setVersions(sortAgentVersions(versionPage.data ?? [], loadedAgent));
-        setLoadError(null);
-        setLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (!active) {
-          return;
-        }
-        setAgent(null);
-        setConfigAgent(null);
-        setVersions([]);
-        setLoadError(errorMessage(error));
-        setConfigLoadError(null);
-        setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [agentId, refreshKey, selectedVersion, workspaceId]);
+  const detailScopeKey = useMemo(
+    () => ['managed-agents', 'agent-detail', orgKey, workspaceId, agentId] as const,
+    [orgKey, workspaceId, agentId],
+  );
+  const detailQueryKey = useMemo(
+    () => [...detailScopeKey, selectedVersion] as const,
+    [detailScopeKey, selectedVersion],
+  );
+  const detailQuery = useQuery({
+    queryKey: detailQueryKey,
+    queryFn: () => fetchAgentDetailSnapshot(agentId, workspaceId, selectedVersion),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+    placeholderData: keepScopedPreviousData(detailScopeKey),
+  });
+  const { agent, configAgent, configLoadError, versions, loading, loadError } = selectAgentDetailState(detailQuery);
 
   const listHref = `/workspaces/${encodeURIComponent(workspaceId || 'default')}/agents`;
   const latestVersion = latestAgentVersion(versions, agent);
@@ -207,14 +253,19 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
   };
 
   const handleSaved = (updated: AgentApiResponse) => {
-    setAgent(updated);
-    setConfigAgent(updated);
-    setConfigLoadError(null);
+    queryClient.setQueryData<AgentDetailSnapshot>([...detailScopeKey, null], (current) => ({
+      agent: updated,
+      configAgent: updated,
+      configLoadError: null,
+      versions: sortAgentVersions(current?.versions ?? [], updated),
+    }));
     setSelectedVersion(null);
     writeDetailUrl(detailTab, null);
     setEditOpen(false);
     toast.success(msg('managedAgents.agents.toastUpdated', 'Agent updated'));
-    setRefreshKey((value) => value + 1);
+    void queryClient.invalidateQueries({ queryKey: detailScopeKey });
+    void queryClient.invalidateQueries({ queryKey: managedAgentsListScopePrefix(orgKey, workspaceId) });
+    void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
   };
 
   const handleSelectVersion = (version: number) => {
@@ -235,7 +286,11 @@ export function AgentDetailPage({ agentId, routeWorkspaceId }: { agentId: string
     setArchiving(true);
     try {
       const archived = await archiveAgent(agent.id, workspaceId);
-      setAgent(archived);
+      queryClient.setQueryData<AgentDetailSnapshot>(detailQueryKey, (current) =>
+        current ? { ...current, agent: archived } : current,
+      );
+      void queryClient.invalidateQueries({ queryKey: managedAgentsListScopePrefix(orgKey, workspaceId) });
+      void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
       toast.success(msg('managedAgents.agents.toastArchived', 'Agent archived'));
       setConfirmArchiveOpen(false);
     } catch (error) {
@@ -508,50 +563,17 @@ export function AgentConfigTab({
     () => Array.from(new Set(skillRefs.map((skill) => skill.id).filter(Boolean))).join('\u0000'),
     [skillRefs],
   );
-  const [skillDetailsById, setSkillDetailsById] = useState<Record<string, AgentSkillApiResponse>>({});
-  const [skillDetailErrorsById, setSkillDetailErrorsById] = useState<Record<string, true>>({});
-  const [skillDetailsLoading, setSkillDetailsLoading] = useState(false);
-  useEffect(() => {
-    const skillIds = skillIdsKey ? skillIdsKey.split('\u0000') : [];
-    if (!skillIds.length) {
-      setSkillDetailsById({});
-      setSkillDetailErrorsById({});
-      setSkillDetailsLoading(false);
-      return;
-    }
-
-    let active = true;
-    setSkillDetailsLoading(true);
-    void Promise.all(
-      skillIds.map(async (skillId) => {
-        try {
-          return { skillId, detail: await retrieveAgentSkill(skillId, workspaceId), ok: true as const };
-        } catch {
-          return { skillId, ok: false as const };
-        }
-      }),
-    ).then((results) => {
-      if (!active) {
-        return;
-      }
-      const nextDetails: Record<string, AgentSkillApiResponse> = {};
-      const nextErrors: Record<string, true> = {};
-      results.forEach((result) => {
-        if (result.ok) {
-          nextDetails[result.skillId] = result.detail;
-        } else {
-          nextErrors[result.skillId] = true;
-        }
-      });
-      setSkillDetailsById(nextDetails);
-      setSkillDetailErrorsById(nextErrors);
-      setSkillDetailsLoading(false);
-    });
-
-    return () => {
-      active = false;
-    };
-  }, [skillIdsKey, workspaceId]);
+  const skillIds = useMemo(() => (skillIdsKey ? skillIdsKey.split('\u0000') : []), [skillIdsKey]);
+  const skillDetailsQuery = useQuery({
+    queryKey: ['managed-agents', 'agent-skill-details', workspaceId, skillIdsKey],
+    queryFn: () => fetchAgentSkillDetails(workspaceId, skillIds),
+    enabled: skillIds.length > 0,
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+  });
+  const skillDetailsById = skillDetailsQuery.data?.detailsById ?? {};
+  const skillDetailErrorsById = skillDetailsQuery.data?.errorsById ?? {};
+  const skillDetailsLoading = skillIds.length > 0 && skillDetailsQuery.isPending;
 
   return (
     <div className="space-y-6">
@@ -877,83 +899,58 @@ export function AgentSessionsTab({
   );
   const [deploymentFilter, setDeploymentFilter] = useState(() => agentDetailSessionDeploymentFromSearch());
   const [statusFilter, setStatusFilter] = useState<AgentDetailStatusFilter>(() => agentDetailSessionStatusFromSearch());
-  const [deployments, setDeployments] = useState<DeploymentApiResponse[]>([]);
-  const [deploymentsLoading, setDeploymentsLoading] = useState(true);
-  const [sessions, setSessions] = useState<SessionApiResponse[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [pageState, setPageState] = useState<{ cursor: PageCursor; history: PageCursor[]; nextPage: PageCursor }>({
+  const [pageState, setPageState] = useState<{ cursor: PageCursor; history: PageCursor[] }>({
     cursor: null,
     history: [],
-    nextPage: null,
   });
+  const deploymentsQuery = useQuery({
+    queryKey: ['managed-agents', 'agent-detail-deployments', workspaceId, agentId, null],
+    queryFn: () => listAgentDetailDeployments(agentId, workspaceId, { cursor: null }),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+  });
+  const sessionsScopeKey = useMemo(
+    () => [
+      'managed-agents',
+      'agent-detail-sessions',
+      workspaceId,
+      agentId,
+      createdFilter,
+      versionFilter,
+      deploymentFilter,
+      statusFilter,
+    ],
+    [workspaceId, agentId, createdFilter, versionFilter, deploymentFilter, statusFilter],
+  );
+  const sessionsQuery = useQuery({
+    queryKey: [...sessionsScopeKey, pageState.cursor],
+    queryFn: () =>
+      listAgentDetailSessions(agentId, workspaceId, {
+        created: createdFilter,
+        version: versionFilter,
+        deploymentId: deploymentFilter,
+        status: statusFilter,
+        cursor: pageState.cursor,
+      }),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+    placeholderData: keepScopedPreviousData(sessionsScopeKey),
+  });
+  const deployments = deploymentsQuery.data?.data ?? emptyAgentDetailDeployments;
+  const deploymentsLoading = deploymentsQuery.isPending;
+  const sessions = sessionsQuery.data?.data ?? emptyAgentDetailSessions;
+  const nextPage = sessionsQuery.data?.next_page ?? null;
+  const loading = sessionsQuery.isPending;
+  const loadError = sessionsQuery.isError && !sessionsQuery.data ? errorMessage(sessionsQuery.error) : null;
 
-  useEffect(() => {
-    let active = true;
-    setDeploymentsLoading(true);
-    void listAgentDetailDeployments(agentId, workspaceId, { cursor: null })
-      .then((page) => {
-        if (!active) {
-          return;
-        }
-        setDeployments(page.data ?? []);
-        setDeploymentsLoading(false);
-      })
-      .catch(() => {
-        if (!active) {
-          return;
-        }
-        setDeployments([]);
-        setDeploymentsLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [agentId, workspaceId]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-
-    void listAgentDetailSessions(agentId, workspaceId, {
-      created: createdFilter,
-      version: versionFilter,
-      deploymentId: deploymentFilter,
-      status: statusFilter,
-      cursor: pageState.cursor,
-    })
-      .then((page) => {
-        if (!active) {
-          return;
-        }
-        setSessions(page.data ?? []);
-        setPageState((current) => ({ ...current, nextPage: page.next_page ?? null }));
-        setLoadError(null);
-        setLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (!active) {
-          return;
-        }
-        setSessions([]);
-        setLoadError(errorMessage(error));
-        setLoading(false);
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [agentId, createdFilter, deploymentFilter, pageState.cursor, statusFilter, versionFilter, workspaceId]);
-
-  const resetPage = () => setPageState({ cursor: null, history: [], nextPage: null });
+  const resetPage = () => setPageState({ cursor: null, history: [] });
   const goNext = () => {
-    if (!pageState.nextPage) {
+    if (!nextPage) {
       return;
     }
     setPageState((current) => ({
-      cursor: current.nextPage,
+      cursor: nextPage,
       history: [...current.history, current.cursor],
-      nextPage: null,
     }));
   };
   const goPrevious = () => {
@@ -963,7 +960,6 @@ export function AgentSessionsTab({
     setPageState((current) => ({
       cursor: current.history[current.history.length - 1],
       history: current.history.slice(0, -1),
-      nextPage: null,
     }));
   };
 
@@ -1115,7 +1111,7 @@ export function AgentSessionsTab({
         </Button>
         <Button
           type="button"
-          disabled={!pageState.nextPage || loading}
+          disabled={!nextPage || loading}
           variant="outline"
           size="icon-lg"
           aria-label={msg('pagination.nextPage', 'Next page')}
@@ -1141,18 +1137,15 @@ export function AgentDeploymentsTab({
 }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
-  const [deployments, setDeployments] = useState<DeploymentApiResponse[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [expandedDeploymentId, setExpandedDeploymentId] = useState<string | null>(() =>
     agentDetailDeploymentFromSearch(),
   );
   const [refreshKey, setRefreshKey] = useState(0);
-  const [pageState, setPageState] = useState<{ cursor: PageCursor; history: PageCursor[]; nextPage: PageCursor }>({
+  const [pageState, setPageState] = useState<{ cursor: PageCursor; history: PageCursor[] }>({
     cursor: null,
     history: [],
-    nextPage: null,
   });
 
   useEffect(() => {
@@ -1181,42 +1174,31 @@ export function AgentDeploymentsTab({
     );
   }, []);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    void listAgentDetailDeployments(agent.id, workspaceId, { cursor: pageState.cursor })
-      .then((page) => {
-        if (!active) {
-          return;
-        }
-        setDeployments(page.data ?? []);
-        setPageState((current) => ({ ...current, nextPage: page.next_page ?? null }));
-        setLoadError(null);
-        setLoading(false);
-      })
-      .catch((error: unknown) => {
-        if (!active) {
-          return;
-        }
-        setDeployments([]);
-        setLoadError(errorMessage(error));
-        setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [agent.id, pageState.cursor, refreshKey, workspaceId]);
+  const deploymentsScopeKey = useMemo(
+    () => ['managed-agents', 'agent-detail-deployments', workspaceId, agent.id] as const,
+    [workspaceId, agent.id],
+  );
+  const deploymentsQuery = useQuery({
+    queryKey: [...deploymentsScopeKey, pageState.cursor],
+    queryFn: () => listAgentDetailDeployments(agent.id, workspaceId, { cursor: pageState.cursor }),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+    placeholderData: keepScopedPreviousData(deploymentsScopeKey),
+  });
+  const deployments = deploymentsQuery.data?.data ?? emptyAgentDetailDeployments;
+  const nextPage = deploymentsQuery.data?.next_page ?? null;
+  const loading = deploymentsQuery.isPending;
+  const loadError = deploymentsQuery.isError && !deploymentsQuery.data ? errorMessage(deploymentsQuery.error) : null;
 
-  const resetPage = () => setPageState({ cursor: null, history: [], nextPage: null });
+  const resetPage = () => setPageState({ cursor: null, history: [] });
   const openDialog = () => setDialogOpen(true);
   const goNext = () => {
-    if (!pageState.nextPage) {
+    if (!nextPage) {
       return;
     }
     setPageState((current) => ({
-      cursor: current.nextPage,
+      cursor: nextPage,
       history: [...current.history, current.cursor],
-      nextPage: null,
     }));
   };
   const goPrevious = () => {
@@ -1226,7 +1208,6 @@ export function AgentDeploymentsTab({
     setPageState((current) => ({
       cursor: current.history[current.history.length - 1],
       history: current.history.slice(0, -1),
-      nextPage: null,
     }));
   };
 
@@ -1313,7 +1294,10 @@ export function AgentDeploymentsTab({
                       deployment={deployment}
                       workspaceId={workspaceId}
                       refreshKey={refreshKey}
-                      onRefresh={() => setRefreshKey((value) => value + 1)}
+                      onRefresh={() => {
+                        setRefreshKey((value) => value + 1);
+                        void queryClient.invalidateQueries({ queryKey: deploymentsScopeKey });
+                      }}
                     />
                   </div>
                 </CollapsibleContent>
@@ -1342,7 +1326,7 @@ export function AgentDeploymentsTab({
         )}
       </Card>
 
-      {deployments.length || pageState.history.length || pageState.nextPage ? (
+      {deployments.length || pageState.history.length || nextPage ? (
         <div className="mt-7 flex items-center gap-2">
           <Button
             type="button"
@@ -1356,7 +1340,7 @@ export function AgentDeploymentsTab({
           </Button>
           <Button
             type="button"
-            disabled={!pageState.nextPage || loading}
+            disabled={!nextPage || loading}
             variant="outline"
             size="icon-lg"
             aria-label={msg('pagination.nextPage', 'Next page')}
@@ -1379,6 +1363,7 @@ export function AgentDeploymentsTab({
             setDialogOpen(false);
             resetPage();
             setRefreshKey((value) => value + 1);
+            void queryClient.invalidateQueries({ queryKey: deploymentsScopeKey });
             selectDeployment(deployment.id);
           }}
         />

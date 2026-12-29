@@ -260,13 +260,20 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list sessions: %w", err))
 	}
+	resourcesBySession := map[string][]db.SessionResource{}
+	if len(records) > 0 {
+		sessionIDs := make([]string, 0, len(records))
+		for _, record := range records {
+			sessionIDs = append(sessionIDs, record.ExternalID)
+		}
+		resourcesBySession, err = h.db.ListSessionResourcesBySessionIDs(r.Context(), params.WorkspaceUUID, sessionIDs)
+		if err != nil {
+			return internalError("Could not list sessions", fmt.Errorf("load session resources batch: %w", err))
+		}
+	}
 	data := make([]sessionResponse, 0, len(records))
 	for _, record := range records {
-		response, err := h.responseFromSession(r, record, false)
-		if err != nil {
-			return internalError("Could not list sessions", fmt.Errorf("load session %q response: %w", record.ExternalID, err))
-		}
-		data = append(data, response)
+		data = append(data, buildSessionResponse(record, resourcesBySession[record.ExternalID], httpapi.RawOr(record.Usage, `{}`)))
 	}
 	var nextPage *string
 	if hasMore && len(records) > 0 {

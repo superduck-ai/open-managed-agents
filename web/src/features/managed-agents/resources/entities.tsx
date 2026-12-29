@@ -30,8 +30,9 @@ import {
 } from '../../../shared/ui/resource-list-pagination';
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { useWorkspace } from '../../../shared/workspaces/context';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, Bot, Copy, Pencil, Play, Plus, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { agentDetailStatusValues } from '../agents/model';
 import {
   archiveManagedEntity,
@@ -64,7 +65,6 @@ import {
   type AgentDetailStatusFilter,
   type AgentStatusFilter,
   type DeploymentApiResponse,
-  type EntityOption,
   type ManagedEntityApiResponse,
   type ManagedEntityFormValues,
   type ManagedEntityListFilters,
@@ -94,6 +94,15 @@ import { ManagedEntityDialog } from './dialogs';
 import { useManagedEntityCells } from './environment-list';
 import { managedEntityErrorMessage } from './environment-model';
 import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entityStatusLabel } from './model';
+import {
+  keepScopedPreviousData,
+  MANAGED_LIST_STALE_TIME_MS,
+  managedAgentsLookupQueryKey,
+  managedEntitiesQueryKey,
+  managedEntitiesScopePrefix,
+} from '../query-keys';
+
+const emptyManagedEntities: ManagedEntityApiResponse[] = [];
 
 type ManagedFilterMenu = 'agent' | 'created' | 'deployment' | 'status';
 type DeploymentStatusFilter = NonNullable<ManagedEntityListFilters['status']>;
@@ -103,8 +112,6 @@ type ManagedEntityPageState = {
   section: ManagedEntitySection;
   cursor: PageCursor;
   history: PageCursor[];
-  nextPage: PageCursor;
-  totalCount: number | null;
 };
 
 function workspaceOrgUuid(orgUuid?: string) {
@@ -179,28 +186,7 @@ function currentManagedEntityPageState(
   if (state.orgUuid === orgUuid && state.workspaceId === workspaceId && state.section === section) {
     return state;
   }
-  return { cursor: null, history: [], nextPage: null, totalCount: null };
-}
-
-function withEntityPageResult(
-  current: ManagedEntityPageState,
-  orgUuid: string,
-  workspaceId: string,
-  section: ManagedEntitySection,
-  pageCursor: PageCursor,
-  nextPage: PageCursor,
-  totalCount: number | null,
-): ManagedEntityPageState {
-  const sameScope = current.orgUuid === orgUuid && current.workspaceId === workspaceId && current.section === section;
-  return {
-    orgUuid,
-    workspaceId,
-    section,
-    cursor: pageCursor,
-    history: sameScope ? current.history : [],
-    nextPage,
-    totalCount,
-  };
+  return { cursor: null, history: [] };
 }
 
 function entityMutationDropsListRow(
@@ -226,8 +212,57 @@ function managedFilterValueLabel(
   return options.find((option) => option.value === value)?.label ?? fallback;
 }
 
+function selectManagedEntityListState({
+  section,
+  listQuery,
+  refillError,
+  msg,
+}: {
+  section: ManagedEntitySection;
+  listQuery: {
+    data?: PageResponse<ManagedEntityApiResponse>;
+    isPending: boolean;
+    isError: boolean;
+    error: unknown;
+  };
+  refillError: string | null;
+  msg: ReturnType<typeof useI18n>['msg'];
+}) {
+  const queryError =
+    listQuery.isError && !listQuery.data ? managedEntityErrorMessage(section, listQuery.error, 'list', msg) : null;
+  return {
+    entities: listQuery.data?.data ?? emptyManagedEntities,
+    entityNextPage: listQuery.data?.next_page ?? null,
+    entityTotalCount: resourceListTotalCount(listQuery.data?.total_count),
+    loading: listQuery.isPending,
+    loadError: refillError ?? queryError,
+  };
+}
+
+function shouldResetEmptyNonInitialPage(
+  listQuery: { isPlaceholderData: boolean; data?: PageResponse<ManagedEntityApiResponse> },
+  cursor: PageCursor,
+  historyLength: number,
+) {
+  return (
+    !listQuery.isPlaceholderData &&
+    Boolean(listQuery.data) &&
+    (listQuery.data?.data ?? []).length === 0 &&
+    hasNonInitialPage(cursor, historyLength)
+  );
+}
+
+function agentNameLookupMap(agents?: ReadonlyArray<{ id: string; name?: string | null }>) {
+  return new Map((agents ?? []).map((agent) => [agent.id, agent.name || agent.id]));
+}
+
+function shouldFetchAgentsLookup(section: ManagedEntitySection) {
+  return section === 'deployments' || section === 'sessions';
+}
+
 export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { section: ManagedEntitySection } }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
   const workspace = useWorkspace();
   const orgUuid = workspaceOrgUuid(workspace.orgUuid);
   const activeWorkspaceId = workspace.activeWorkspaceId;
@@ -235,15 +270,9 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const [previewSession, setPreviewSession] = useState<{ workspaceId: string; session: SessionApiResponse } | null>(
     null,
   );
-  const [entities, setEntityRows] = useState<ManagedEntityApiResponse[]>([]);
   const pageRevision = useRef(0);
   const listRequestGeneration = useRef(0);
-  const setEntities = useCallback((next: SetStateAction<ManagedEntityApiResponse[]>) => {
-    pageRevision.current += 1;
-    setEntityRows(next);
-  }, []);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [refillError, setRefillError] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [dialogState, setDialogState] = useState<{ mode: 'create' | 'edit'; entity?: ManagedEntityApiResponse } | null>(
     null,
@@ -253,9 +282,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     entity: ManagedEntityApiResponse;
   } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
   const [selectedEntityIds, setSelectedEntityIds] = useState<Set<string>>(() => new Set());
-  const [deploymentAgentOptions, setDeploymentAgentOptions] = useState<EntityOption[]>([]);
   const [createdFilter, setCreatedFilter] = useState<AgentDetailCreatedFilter>('all_time');
   const [deploymentAgentFilter, setDeploymentAgentFilter] = useState('');
   const [deploymentStatusFilter, setDeploymentStatusFilter] = useState<DeploymentStatusFilter>('all');
@@ -273,13 +300,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     section: config.section,
     cursor: null,
     history: [],
-    nextPage: null,
-    totalCount: null,
   });
   const currentPage = currentManagedEntityPageState(entityPageState, orgUuid, activeWorkspaceId, config.section);
   const entityPageCursor = currentPage.cursor;
   const entityPageHistory = currentPage.history;
-  const entityNextPage = currentPage.nextPage;
   const title = resourceTitle(config, msg);
   const description = resourceDescription(config, msg);
   const createLabel = resourceCreateLabel(config, msg);
@@ -360,6 +384,48 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     ],
     [msg],
   );
+  const listQueryKey = useMemo(
+    () =>
+      managedEntitiesQueryKey(orgUuid, activeWorkspaceId, config.section, entityPageCursor, managedEntityListFilters),
+    [orgUuid, activeWorkspaceId, config.section, entityPageCursor, managedEntityListFilters],
+  );
+  const listQuery = useQuery({
+    queryKey: listQueryKey,
+    queryFn: () =>
+      fetchManagedEntityListPage(
+        config.section,
+        orgUuid,
+        activeWorkspaceId,
+        entityPageCursor,
+        managedEntityListFilters,
+      ),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+    placeholderData: keepScopedPreviousData(managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section)),
+  });
+  const agentsLookupQuery = useQuery({
+    queryKey: managedAgentsLookupQueryKey(orgUuid, activeWorkspaceId),
+    queryFn: () => listAgents(activeWorkspaceId),
+    enabled: shouldFetchAgentsLookup(config.section),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+  });
+  const { entities, entityNextPage, entityTotalCount, loading, loadError } = selectManagedEntityListState({
+    section: config.section,
+    listQuery,
+    refillError,
+    msg,
+  });
+  const setEntities = useCallback(
+    (updater: (current: ManagedEntityApiResponse[]) => ManagedEntityApiResponse[]) => {
+      pageRevision.current += 1;
+      queryClient.setQueryData<PageResponse<ManagedEntityApiResponse>>(listQueryKey, (current) => ({
+        ...(current ?? { data: [], next_page: null }),
+        data: updater(current?.data ?? []),
+      }));
+    },
+    [listQueryKey, queryClient],
+  );
   const sessionDeploymentFilterOptions = useMemo(() => {
     const options: Array<{ value: string; label: string }> = [{ value: '', label: msg('common.all', 'All') }];
     const seen = new Set(options.map((option) => option.value));
@@ -408,7 +474,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   useEffect(() => {
     setCreatedFilter('all_time');
     setPreviewSession(null);
-    setDeploymentAgentOptions([]);
+    setRefillError(null);
     setDeploymentAgentFilter('');
     setDeploymentStatusFilter('all');
     setGenericStatusFilter(defaultGenericStatusFilter(config.section));
@@ -419,40 +485,10 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setSessionSort('updated_at');
   }, [orgUuid, activeWorkspaceId, config.section]);
 
-  useEffect(() => {
-    if (config.section !== 'deployments' && config.section !== 'sessions') {
-      return;
-    }
-
-    let active = true;
-
-    void listAgents(activeWorkspaceId)
-      .then((page) => {
-        if (!active) {
-          return;
-        }
-        setDeploymentAgentOptions(
-          (page.data ?? []).map((agent) => ({
-            id: agent.id,
-            label: agent.name || agent.id,
-            secondary: agent.id,
-          })),
-        );
-      })
-      .catch(() => {
-        if (active) {
-          setDeploymentAgentOptions([]);
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [activeWorkspaceId, config.section]);
-
   const selectEntityPage = useCallback((page: ManagedEntityPageState) => {
     pageRevision.current += 1;
     listRequestGeneration.current += 1;
+    setRefillError(null);
     setEntityPageState(page);
   }, []);
 
@@ -463,8 +499,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       section: config.section,
       cursor: null,
       history: [],
-      nextPage: null,
-      totalCount: null,
     });
   }, [orgUuid, activeWorkspaceId, config.section, selectEntityPage]);
 
@@ -473,20 +507,14 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       const rows = page.data ?? [];
       if (rows.length === 0 && hasNonInitialPage(entityPageCursor, entityPageHistory.length)) {
         resetEntityPage();
+        void queryClient.invalidateQueries({
+          queryKey: managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
+        });
         return false;
       }
-      setEntities(rows);
-      setEntityPageState((current) =>
-        withEntityPageResult(
-          current,
-          orgUuid,
-          activeWorkspaceId,
-          config.section,
-          entityPageCursor,
-          page.next_page ?? null,
-          resourceListTotalCount(page.total_count),
-        ),
-      );
+      pageRevision.current += 1;
+      setRefillError(null);
+      queryClient.setQueryData(listQueryKey, page);
       return true;
     },
     [
@@ -495,71 +523,35 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       config.section,
       entityPageCursor,
       entityPageHistory.length,
+      listQueryKey,
+      queryClient,
       resetEntityPage,
-      setEntities,
     ],
   );
 
   useEffect(() => {
-    let active = true;
-    listRequestGeneration.current += 1;
-    const pageCursor = entityPageCursor;
-
-    void (async () => {
-      await Promise.resolve();
-      if (!active) {
-        return;
-      }
-
-      setLoading(true);
-      setLoadError(null);
-      try {
-        const page = await fetchManagedEntityListPage(
-          config.section,
-          orgUuid,
-          activeWorkspaceId,
-          pageCursor,
-          managedEntityListFilters,
-        );
-        if (active && applyEntityPage(page)) {
-          setLoading(false);
-        }
-      } catch (error) {
-        if (active) {
-          setEntities([]);
-          setLoadError(managedEntityErrorMessage(config.section, error, 'list', msg));
-          setEntityPageState((current) =>
-            withEntityPageResult(current, orgUuid, activeWorkspaceId, config.section, pageCursor, null, null),
-          );
-          setLoading(false);
-        }
-      }
-    })();
-
-    return () => {
-      active = false;
-      listRequestGeneration.current += 1;
-    };
+    if (shouldResetEmptyNonInitialPage(listQuery, entityPageCursor, entityPageHistory.length)) {
+      resetEntityPage();
+      void queryClient.invalidateQueries({
+        queryKey: managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
+      });
+    }
   }, [
     orgUuid,
     activeWorkspaceId,
-    applyEntityPage,
     config.section,
+    listQuery,
     entityPageCursor,
-    managedEntityListFilters,
-    msg,
-    refreshKey,
-    setEntities,
+    entityPageHistory.length,
+    queryClient,
+    resetEntityPage,
   ]);
 
   useEffect(() => {
     setSelectedEntityIds(new Set());
   }, [activeWorkspaceId, config.section]);
 
-  const sessionAgentNames = useMemo(
-    () => new Map(deploymentAgentOptions.map((option) => [option.id, option.label])),
-    [deploymentAgentOptions],
-  );
+  const sessionAgentNames = useMemo(() => agentNameLookupMap(agentsLookupQuery.data?.data), [agentsLookupQuery.data]);
 
   const visibleEntities = useMemo(() => {
     const normalized = search.trim().toLowerCase();
@@ -656,10 +648,15 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
 
   const reload = (resetPage = false) => {
     listRequestGeneration.current += 1;
+    setRefillError(null);
     if (resetPage) {
       resetEntityPage();
+      void queryClient.invalidateQueries({
+        queryKey: managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
+      });
+      return;
     }
-    setRefreshKey((value) => value + 1);
+    void listQuery.refetch();
   };
 
   const handleDeploymentAgentFilterChange = (value: string) => {
@@ -840,8 +837,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       section: config.section,
       cursor: entityNextPage,
       history: [...entityPageHistory, entityPageCursor],
-      nextPage: null,
-      totalCount: currentPage.totalCount,
     });
   };
 
@@ -855,8 +850,6 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       section: config.section,
       cursor: entityPageHistory[entityPageHistory.length - 1],
       history: entityPageHistory.slice(0, -1),
-      nextPage: null,
-      totalCount: currentPage.totalCount,
     });
   };
 
@@ -929,21 +922,32 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           if (refillGeneration !== listRequestGeneration.current) {
             return;
           }
-          setEntities(refilled.page.data ?? []);
+          pageRevision.current += 1;
+          setRefillError(null);
+          const refilledKey = managedEntitiesQueryKey(
+            orgUuid,
+            activeWorkspaceId,
+            config.section,
+            refilled.cursor,
+            managedEntityListFilters,
+          );
+          queryClient.setQueryData(refilledKey, refilled.page);
           setEntityPageState({
             orgUuid,
             workspaceId: activeWorkspaceId,
             section: config.section,
             cursor: refilled.cursor,
             history: refilled.history,
-            nextPage: refilled.page.next_page ?? null,
-            totalCount: resourceListTotalCount(refilled.page.total_count),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: managedEntitiesScopePrefix(orgUuid, activeWorkspaceId, config.section),
+            refetchType: 'inactive',
           });
         } catch (error) {
           if (refillGeneration !== listRequestGeneration.current) {
             return;
           }
-          setLoadError(errorMessage(error));
+          setRefillError(errorMessage(error));
         }
       } else if (action === 'archive' && config.section === 'deployments') {
         const archivedAt = new Date().toISOString();
@@ -1028,7 +1032,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         <SessionListHeader
           title={title}
           sort={sessionSort}
-          loading={loading || sessionIdSearch.loading}
+          loading={listQuery.isFetching || sessionIdSearch.loading}
           filters={listFilters}
           onSortChange={handleSessionSortChange}
           onCreate={() => setDialogState({ mode: 'create' })}
@@ -1160,7 +1164,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       >
         <ResourceListPagination
           currentPage={entityPageHistory.length + 1}
-          totalPages={resourceListPageCount(currentPage.totalCount, managedEntityListLimit)}
+          totalPages={resourceListPageCount(entityTotalCount, managedEntityListLimit)}
           canPrevious={entityPageHistory.length > 0 && !loading}
           canNext={Boolean(entityNextPage) && !loading}
           onPrevious={goToPreviousEntityPage}

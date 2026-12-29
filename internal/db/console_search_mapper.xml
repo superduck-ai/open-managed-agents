@@ -1,0 +1,197 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="ConsoleSearchMapper">
+    <sql id="visibleConsoleFilePredicate">
+        AND (
+            NOT EXISTS (
+                SELECT 1
+                FROM session_resources owner
+                WHERE owner.file_uuid = files.uuid
+                  AND owner.workspace_uuid = files.workspace_uuid
+                  AND (owner.file_ownership IN ('owned', 'referenced') OR owner.resource_type = 'skill_archive')
+            )
+            OR EXISTS (
+                SELECT 1
+                FROM session_resources owner
+                JOIN sessions session ON session.uuid = owner.session_uuid
+                    AND session.workspace_uuid = owner.workspace_uuid
+                    AND session.deleted_at IS NULL
+                WHERE owner.file_uuid = files.uuid
+                  AND owner.workspace_uuid = files.workspace_uuid
+                  AND owner.deleted_at IS NULL
+                  AND (owner.expires_at IS NULL OR owner.expires_at &gt; now())
+                  AND (
+                      (owner.source_file_uuid IS NOT NULL AND owner.file_ownership = 'referenced'
+                          AND left(owner.path, char_length('/uploads/')) = '/uploads/')
+                      OR (owner.file_ownership = 'owned'
+                          AND left(owner.path, char_length('/outputs/')) = '/outputs/')
+                  )
+            )
+        )
+    </sql>
+
+    <select id="SearchWorkspaceResources" resultType="consoleSearchRow">
+        SELECT resource_type, external_id, display_name
+        FROM (
+            (
+                SELECT CAST('agents' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(name, ''), external_id) AS display_name
+            FROM agents
+            WHERE #{params.IncludeAgents}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('sessions' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(title, ''), external_id) AS display_name
+            FROM sessions
+            WHERE #{params.IncludeSessions}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(title, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY updated_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('deployments' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(name, ''), external_id) AS display_name
+            FROM deployments
+            WHERE #{params.IncludeDeployments}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('environments' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(name, ''), external_id) AS display_name
+            FROM environments
+            WHERE #{params.IncludeEnvironments}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('memory-stores' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(name, ''), external_id) AS display_name
+            FROM memory_stores
+            WHERE #{params.IncludeMemoryStores}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('credential-vaults' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(display_name, ''), external_id) AS display_name
+            FROM vaults
+            WHERE #{params.IncludeCredentialVaults}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(display_name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('mcp-servers' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(name, ''), external_id) AS display_name
+            FROM mcp_servers
+            WHERE #{params.IncludeMCPServers}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(name, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('files' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(filename, ''), external_id) AS display_name
+            FROM files
+            WHERE #{params.IncludeFiles}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              <include refid="visibleConsoleFilePredicate"/>
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(filename, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        UNION ALL
+        (
+            SELECT CAST('skills' AS text) AS resource_type,
+                   external_id,
+                   COALESCE(NULLIF(display_title, ''), external_id) AS display_name
+            FROM skills
+            WHERE #{params.IncludeSkills}
+              AND workspace_uuid = #{params.WorkspaceUUID}
+              AND deleted_at IS NULL
+              AND latest_version IS NOT NULL
+              <if test="len(params.Terms) &gt; 0">
+                  <foreach collection="params.Terms" item="term">
+                      AND (POSITION(#{term} IN LOWER(external_id)) &gt; 0 OR POSITION(#{term} IN LOWER(COALESCE(display_title, ''))) &gt; 0)
+                  </foreach>
+              </if>
+            ORDER BY created_at DESC, uuid DESC
+            LIMIT #{params.PerTypeLimit}
+        )
+        ) AS results
+    </select>
+</mapper>

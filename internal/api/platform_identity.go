@@ -87,7 +87,7 @@ func (s *Server) resolvePlatformSessionPrincipal(r *http.Request, session platfo
 	principal.UserExternalID = user.ExternalID
 	principal.WorkspaceUUID = ""
 	principal.WorkspaceExternalID = ""
-	return s.resolvePlatformWorkspaceScope(r, principal)
+	return s.resolvePlatformWorkspaceScopeWithUser(r, principal, user)
 }
 
 func (s *Server) platformIdentityMiddleware(next http.Handler) http.Handler {

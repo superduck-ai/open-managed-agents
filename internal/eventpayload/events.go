@@ -11,6 +11,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"golang.org/x/sync/errgroup"
 )
 
 func (s *Store) PreparePublic(ctx context.Context, organizationUUID, workspaceUUID string, events []db.SessionEvent) ([]db.SessionEvent, error) {
@@ -68,6 +69,10 @@ func (s *Store) RestorePublic(ctx context.Context, event db.SessionEvent) (db.Se
 	if err != nil {
 		return db.SessionEvent{}, err
 	}
+	return stripEchoFields(event, payload)
+}
+
+func stripEchoFields(event db.SessionEvent, payload []byte) (db.SessionEvent, error) {
 	event.Payload = payload
 	if len(event.Payload) > 0 && strings.Contains(string(event.Payload), `"_echo_key"`) {
 		var stored map[string]any
@@ -76,6 +81,7 @@ func (s *Store) RestorePublic(ctx context.Context, event db.SessionEvent) (db.Se
 		}
 		delete(stored, "_echo_source")
 		delete(stored, "_echo_key")
+		var err error
 		event.Payload, err = jsonv2.Marshal(stored)
 		if err != nil {
 			return db.SessionEvent{}, err
@@ -132,10 +138,104 @@ func assistantEchoKey(raw json.RawMessage, eventType string) (requestID, source,
 	return payload.RequestID, source, fmt.Sprintf("%x", sha256.Sum256([]byte(content))), nil
 }
 
+const maxBlobHydrationConcurrency = 8
+
+type blobKey struct {
+	workspaceUUID string
+	blobUUID      string
+}
+
 func (s *Store) RestorePublicPage(ctx context.Context, events []db.SessionEvent) ([]db.SessionEvent, error) {
+	return s.restorePublicPageWithLoader(ctx, events, s.listEventPayloadBlobs)
+}
+
+func (s *Store) listEventPayloadBlobs(ctx context.Context, workspaceUUID string, blobUUIDs []string) (map[string]db.EventPayloadBlob, error) {
+	return s.database.ListEventPayloadBlobs(ctx, workspaceUUID, blobUUIDs)
+}
+
+func (s *Store) restorePublicPageWithLoader(
+	ctx context.Context,
+	events []db.SessionEvent,
+	loadBlobs func(context.Context, string, []string) (map[string]db.EventPayloadBlob, error),
+) ([]db.SessionEvent, error) {
 	restored := append([]db.SessionEvent(nil), events...)
+	blobsByWorkspace := map[string][]string{}
+	seenKeys := map[blobKey]int{}
+	uniqueKeys := make([]blobKey, 0)
 	for i := range restored {
-		event, err := s.RestorePublic(ctx, restored[i])
+		if restored[i].PayloadBlobUUID == nil {
+			continue
+		}
+		key := blobKey{workspaceUUID: restored[i].WorkspaceUUID, blobUUID: *restored[i].PayloadBlobUUID}
+		if _, exists := seenKeys[key]; exists {
+			continue
+		}
+		seenKeys[key] = len(uniqueKeys)
+		uniqueKeys = append(uniqueKeys, key)
+		blobsByWorkspace[key.workspaceUUID] = append(blobsByWorkspace[key.workspaceUUID], key.blobUUID)
+	}
+	if len(uniqueKeys) == 0 {
+		for i := range restored {
+			if err := liftTraceContext(&restored[i]); err != nil {
+				return nil, err
+			}
+			event, err := stripEchoFields(restored[i], restored[i].Payload)
+			if err != nil {
+				return nil, err
+			}
+			restored[i] = event
+		}
+		return restored, nil
+	}
+	if s.objects == nil {
+		return nil, errStorageUnavailable
+	}
+	for i := range restored {
+		if err := liftTraceContext(&restored[i]); err != nil {
+			return nil, err
+		}
+	}
+	resolvedBlobs := make([]db.EventPayloadBlob, len(uniqueKeys))
+	for workspaceUUID, blobUUIDs := range blobsByWorkspace {
+		found, err := loadBlobs(ctx, workspaceUUID, blobUUIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, blobUUID := range blobUUIDs {
+			blob, ok := found[blobUUID]
+			if !ok {
+				return nil, db.ErrNotFound
+			}
+			if blob.Bucket != s.objects.Name() {
+				return nil, errStorageUnavailable
+			}
+			resolvedBlobs[seenKeys[blobKey{workspaceUUID: workspaceUUID, blobUUID: blobUUID}]] = blob
+		}
+	}
+	hydrated := make([][]byte, len(uniqueKeys))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(maxBlobHydrationConcurrency)
+	for idx, blob := range resolvedBlobs {
+		idx, blob := idx, blob
+		group.Go(func() error {
+			payload, err := readBlob(groupCtx, s.objects, blob)
+			if err != nil {
+				return err
+			}
+			hydrated[idx] = payload
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	for i := range restored {
+		payload := restored[i].Payload
+		if restored[i].PayloadBlobUUID != nil {
+			key := blobKey{workspaceUUID: restored[i].WorkspaceUUID, blobUUID: *restored[i].PayloadBlobUUID}
+			payload = hydrated[seenKeys[key]]
+		}
+		event, err := stripEchoFields(restored[i], payload)
 		if err != nil {
 			return nil, err
 		}

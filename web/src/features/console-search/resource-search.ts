@@ -1,8 +1,4 @@
-import type { QueryClient } from '@tanstack/react-query';
-import { listAgentPickerPage } from '../managed-agents/agents/agent-picker-api';
-import { listManagedEntities } from '../managed-agents/api';
-import { listWorkspaceMCPServers } from '../../shared/api/workspaceMCPServers';
-import { anthropicBetaApi } from '../../shared/api/anthropic';
+import { consoleApi } from '../../shared/api/client';
 import type { ManagedEntitySection } from '../managed-agents/types';
 import type { I18nContextValue } from '../../shared/i18n/context';
 import { consoleNavigation } from '../../shared/navigation/navigation';
@@ -19,85 +15,78 @@ const managedSources: ManagedEntitySection[] = [
 type ResourceSource = 'agents' | ManagedEntitySection | 'mcp-servers' | 'files' | 'skills';
 const sources: ResourceSource[] = ['agents', ...managedSources, 'mcp-servers', 'files', 'skills'];
 const resourceNavigation = consoleNavigation.flatMap((item) => (item.type === 'group' ? item.children : [item]));
+const CONSOLE_SEARCH_PER_TYPE_LIMIT = 10;
 
 export function resourceContextLabel(source: string, msg: I18nContextValue['msg']) {
   const item = resourceNavigation.find((entry) => entry.href === `/${source}`);
   return item ? msg(item.labelId, item.label) : source;
 }
-type ResourceSummary = {
-  id: string;
-  name?: string;
-  title?: string | null;
-  display_name?: string;
-  filename?: string;
-  display_title?: string;
-};
-type ResourcePage = { data: ResourceSummary[]; next_page?: string | null; has_more?: boolean; last_id?: string | null };
+
 export type ResourceCursor = Partial<Record<ResourceSource | 'organizations', string | null>>;
 
-async function readPage(
-  source: ResourceSource,
-  organizationId: string,
-  workspaceId: string,
-  query: string,
-  page?: string,
-): Promise<ResourcePage> {
-  if (source === 'agents') return listAgentPickerPage(workspaceId, query, page);
-  if (source === 'mcp-servers') return listWorkspaceMCPServers(organizationId, workspaceId, { search: query, page });
-  if (source === 'files')
-    return anthropicBetaApi.files.list<ResourceSummary>(
-      { limit: 50, ...(page ? { after_id: page } : {}) },
-      workspaceId,
-    );
-  if (source === 'skills')
-    return anthropicBetaApi.skills.list<ResourceSummary>({ limit: 50, ...(page ? { page } : {}) }, workspaceId);
-  return listManagedEntities(source, workspaceId, page);
+type ConsoleSearchApiItem = {
+  id: string;
+  name: string;
+  type: ResourceSource;
+};
+
+type ConsoleSearchApiResponse = {
+  data: ConsoleSearchApiItem[];
+};
+
+function resolveKindFilter(query: string, msg?: I18nContextValue['msg']) {
+  if (!msg) {
+    return { textQuery: query, types: [] as ResourceSource[] };
+  }
+  const words = query.trim().split(/\s+/).filter(Boolean);
+  const labels = sources.map((source) => ({
+    source,
+    label: resourceContextLabel(source, msg).toLocaleLowerCase(),
+  }));
+  const matchedTypes = new Set<ResourceSource>();
+  const remainingWords: string[] = [];
+  for (const word of words) {
+    const lower = word.toLocaleLowerCase();
+    const matches = labels.filter((entry) => entry.label === lower);
+    if (matches.length > 0) {
+      matches.forEach((entry) => matchedTypes.add(entry.source));
+    } else {
+      remainingWords.push(word);
+    }
+  }
+  if (matchedTypes.size === 0) {
+    return { textQuery: query, types: [] as ResourceSource[] };
+  }
+  return { textQuery: remainingWords.join(' '), types: [...matchedTypes] };
 }
 
 export async function searchResourcePage(
-  queryClient: QueryClient,
   organizationId: string,
   workspaceId: string,
   query: string,
-  cursor: ResourceCursor,
+  signal?: AbortSignal,
+  msg?: I18nContextValue['msg'],
 ) {
-  const active = sources.filter((source) => cursor[source] !== null);
-  const settled = await Promise.allSettled(
-    active.map(async (source) => {
-      const pageCursor = cursor[source] || undefined;
-      const serverFiltered = source === 'agents' || source === 'mcp-servers';
-      const page = serverFiltered
-        ? await readPage(source, organizationId, workspaceId, query, pageCursor)
-        : await queryClient.fetchQuery({
-            queryKey: ['console-search-resource', organizationId, workspaceId, source, pageCursor || ''],
-            queryFn: () => readPage(source, organizationId, workspaceId, '', pageCursor),
-            staleTime: 30000,
-          });
-      return { source, page };
-    }),
-  );
-  const next: ResourceCursor = { ...cursor };
-  const records: SearchRecord[] = [];
-  const errors: string[] = [];
-  settled.forEach((result, index) => {
-    const source = active[index];
-    if (result.status === 'rejected') {
-      errors.push(source);
-      next[source] = null;
-      return;
-    }
-    const page = result.value.page;
-    next[source] = page.next_page || (page.has_more ? page.last_id || null : null);
-    records.push(
-      ...page.data.map((item): SearchRecord => ({
-        id: item.id,
-        name: item.name || item.title || item.display_name || item.filename || item.display_title || item.id,
-        context: source,
-        kind: 'resource',
-        icon: resourceNavigation.find((item) => item.href === `/${source}`)?.icon,
-        href: `${navigationHref(`/${source}`, workspaceId)}/${encodeURIComponent(item.id)}`,
-      })),
-    );
+  const { textQuery, types } = resolveKindFilter(query, msg);
+  const params = new URLSearchParams({ limit: String(CONSOLE_SEARCH_PER_TYPE_LIMIT) });
+  if (textQuery) {
+    params.set('q', textQuery);
+  }
+  if (types.length > 0) {
+    params.set('types', types.join(','));
+  }
+  const path = `/api/console/organizations/${encodeURIComponent(organizationId)}/workspaces/${encodeURIComponent(workspaceId)}/search?${params.toString()}`;
+  const response = await consoleApi<ConsoleSearchApiResponse>(path, {
+    signal,
+    context: { organizationUuid: organizationId, workspaceId },
   });
-  return { records, errors, next: Object.values(next).some(Boolean) ? next : undefined };
+  const records: SearchRecord[] = (response.data ?? []).map((item) => ({
+    id: item.id,
+    name: item.name || item.id,
+    context: item.type,
+    kind: 'resource',
+    icon: resourceNavigation.find((entry) => entry.href === `/${item.type}`)?.icon,
+    href: `${navigationHref(`/${item.type}`, workspaceId)}/${encodeURIComponent(item.id)}`,
+  }));
+  return { records, errors: [] as string[], next: undefined as ResourceCursor | undefined };
 }

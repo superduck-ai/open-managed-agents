@@ -9,6 +9,11 @@
  SELECT <include refid="columns"/> FROM event_payload_blobs
  WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{blobUUID} AND state = 'attached'
  </select>
+ <select id="FindByUUIDs" resultType="eventPayloadBlobRow">
+ SELECT <include refid="columns"/> FROM event_payload_blobs
+ WHERE workspace_uuid = #{workspaceUUID} AND state = 'attached'
+ AND uuid IN <foreach collection="blobUUIDs" item="blobUUID" open="(" separator="," close=")">#{blobUUID}</foreach>
+ </select>
  <update id="Attach" result="rows">
  UPDATE event_payload_blobs SET state = 'attached', updated_at = now()
  WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{blobUUID}

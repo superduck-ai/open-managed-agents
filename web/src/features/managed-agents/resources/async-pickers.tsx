@@ -12,6 +12,7 @@ import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
 import { Label } from '../../../shared/ui/label';
 import { listAgents, retrieveAgent, searchAgentsByNamePage } from '../api';
 import { DeploymentFieldHeader } from '../components/common';
+import { MANAGED_LIST_STALE_TIME_MS } from '../query-keys';
 import type { AgentApiResponse, EnvironmentApiResponse, MemoryStoreApiResponse, PageResponse } from '../types';
 
 const PICKER_PAGE_LIMIT = 20;
@@ -110,8 +111,8 @@ export function EnvironmentSelectField({
     getId: getEnvironmentId,
     getLabel: getEnvironmentLabel,
     isArchived: isEnvironmentArchived,
-    staleTime: 0,
-    refetchOnWindowFocus: true,
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    refetchOnWindowFocus: 'empty',
   });
 
   const firstId = picker.listItems[0]?.id;

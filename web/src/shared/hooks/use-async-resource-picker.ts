@@ -203,10 +203,15 @@ function usePickerStreams<TItem>({
   searchPage?: (search: string, page: string | null) => Promise<AsyncResourcePage<TItem>>;
   retrieveById?: (id: string) => Promise<TItem>;
   isArchived?: (item: TItem) => boolean;
-  refetchOnWindowFocus: boolean;
+  refetchOnWindowFocus: boolean | 'empty';
   staleTime?: number;
 }) {
   const queryEnabled = Boolean(scopeKey) && enabled;
+  const listRefetchOnWindowFocus =
+    refetchOnWindowFocus === 'empty'
+      ? (query: { state: { data?: { pages: Array<AsyncResourcePage<TItem>> } } }) =>
+          query.state.data?.pages.some((page) => page.data.length > 0) ? false : ('always' as const)
+      : refetchOnWindowFocus;
 
   const listQuery = useInfiniteQuery({
     queryKey: [...queryKeyPrefix, 'list', scopeKey],
@@ -216,7 +221,7 @@ function usePickerStreams<TItem>({
     enabled: queryEnabled,
     retry: false,
     staleTime,
-    refetchOnWindowFocus,
+    refetchOnWindowFocus: listRefetchOnWindowFocus,
   });
 
   const exactIdQuery = useQuery({
@@ -243,7 +248,7 @@ function usePickerStreams<TItem>({
     enabled: queryEnabled && useRemoteSearch,
     retry: false,
     staleTime,
-    refetchOnWindowFocus,
+    refetchOnWindowFocus: refetchOnWindowFocus === true,
   });
 
   return { listQuery, exactIdQuery, searchQuery };
@@ -357,7 +362,7 @@ export type UseAsyncResourcePickerConfig<TItem> = {
   isArchived?: (item: TItem) => boolean;
   localMatch?: (item: TItem, queryLower: string) => boolean;
   debounceMs?: number;
-  refetchOnWindowFocus?: boolean;
+  refetchOnWindowFocus?: boolean | 'empty';
   staleTime?: number;
 };
 

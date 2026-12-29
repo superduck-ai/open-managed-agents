@@ -1,3 +1,4 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ApiError } from '../../../shared/api/client';
 import { useI18n } from '../../../shared/i18n';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
@@ -54,8 +55,47 @@ import { agentCreateHref } from './creation-route';
 import { AgentListTable } from './AgentListTable';
 import { AgentListHeader } from './AgentListHeader';
 import { AgentListOverlays } from './AgentListOverlays';
+import {
+  keepScopedPreviousData,
+  MANAGED_LIST_STALE_TIME_MS,
+  managedAgentsListScopePrefix,
+  managedAgentsLookupQueryKey,
+} from '../query-keys';
 import { agentMatchesClientFilters, emptyAgents, rowFromAgent } from './model';
 import { archiveAgentBatch } from './archive';
+
+type AgentsQueryResult = {
+  data: AgentApiResponse[];
+  next_page?: PageCursor;
+  truncated: boolean;
+  total_count?: number | null;
+};
+
+async function fetchAgentsPage(
+  workspaceId: string,
+  mode: AgentLoadMode,
+  normalizedSearch: string,
+  cursor: PageCursor,
+  filters: { created: AgentCreatedFilter; status: AgentStatusFilter },
+): Promise<AgentsQueryResult> {
+  if (mode === 'retrieve') {
+    try {
+      const agent = await retrieveAgent(normalizedSearch, workspaceId);
+      return { data: [agent], next_page: null, truncated: false, total_count: 1 };
+    } catch (error: unknown) {
+      if ((error as ApiError)?.status === 404) {
+        return { data: [], next_page: null, truncated: false, total_count: 0 };
+      }
+      throw error;
+    }
+  }
+  if (mode === 'search') {
+    const page = await searchAgentsByName(workspaceId, normalizedSearch, filters);
+    return { ...page, data: page.data ?? [], truncated: Boolean(page.truncated) };
+  }
+  const page = await listAgents(workspaceId, cursor, filters, consoleResourceListLimit);
+  return { ...page, data: page.data ?? [], truncated: false };
+}
 
 const LazyAgentCreatePage = lazyRoute(
   () => import('./AgentCreatePage'),
@@ -70,17 +110,6 @@ export {
   relativeTime,
 } from './model';
 export { BUILT_IN_AGENT_TOOLSETS } from './tools/model';
-
-function scopedAgentTotalCount(
-  state: { workspaceId: string; requestKey: string; totalCount: number | null },
-  workspaceId: string,
-  requestKey: string,
-) {
-  if (state.workspaceId !== workspaceId || state.requestKey !== requestKey) {
-    return null;
-  }
-  return state.totalCount;
-}
 
 function agentListPager(
   mode: AgentLoadMode,
@@ -103,8 +132,10 @@ export function AgentsResourcePage({
   routeWorkspaceId?: string;
 }) {
   const { msg } = useI18n();
+  const queryClient = useQueryClient();
   const { activeWorkspaceId, orgUuid } = useWorkspace();
   const workspaceId = routeWorkspaceId || activeWorkspaceId;
+  const orgKey = orgUuid ?? '';
   const [quickViewAgentId, setQuickViewAgentId] = useState<string | null>(null);
   const [sessionAgent, setSessionAgent] = useState<AgentApiResponse | null>(null);
   const [search, setSearch] = useState('');
@@ -118,21 +149,6 @@ export function AgentsResourcePage({
       typeof window !== 'undefined' &&
       new URLSearchParams(window.location.search).get('create_agent') === '1',
   );
-  const [remoteAgentsState, setRemoteAgentsState] = useState<{
-    workspaceId: string;
-    requestKey: string;
-    mode: AgentLoadMode;
-    data: AgentApiResponse[] | null;
-    truncated: boolean;
-  }>({
-    workspaceId: '',
-    requestKey: '',
-    mode: 'list',
-    data: null,
-    truncated: false,
-  });
-  const [loadError, setLoadError] = useState<{ mode: 'list' | 'search'; message: string } | null>(null);
-  const [refreshKey, setRefreshKey] = useState(0);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archivingIds, setArchivingIds] = useState<Set<string>>(() => new Set());
   const [confirmArchiveAgentIds, setConfirmArchiveAgentIds] = useState<string[] | null>(null);
@@ -142,17 +158,13 @@ export function AgentsResourcePage({
     requestKey: string;
     cursor: PageCursor;
     history: PageCursor[];
-    nextPage: PageCursor;
     localPage: number;
-    totalCount: number | null;
   }>({
     workspaceId: '',
     requestKey: '',
     cursor: null,
     history: [],
-    nextPage: null,
     localPage: 0,
-    totalCount: null,
   });
   const isAgentsPage = config.section === 'agents';
   const normalizedSearch = debouncedSearch.trim();
@@ -166,14 +178,6 @@ export function AgentsResourcePage({
     [createdFilter, statusFilter],
   );
   const agentRequestKey = `${workspaceId}:${agentLoadMode}:${normalizedSearch}:${createdFilter}:${statusFilter}`;
-  const remoteAgents =
-    remoteAgentsState.workspaceId === workspaceId && remoteAgentsState.requestKey === agentRequestKey
-      ? remoteAgentsState.data
-      : null;
-  const remoteAgentsTruncated =
-    remoteAgentsState.workspaceId === workspaceId && remoteAgentsState.requestKey === agentRequestKey
-      ? remoteAgentsState.truncated
-      : false;
   const agentPageCursor =
     agentPageState.workspaceId === workspaceId && agentPageState.requestKey === agentRequestKey
       ? agentPageState.cursor
@@ -182,15 +186,41 @@ export function AgentsResourcePage({
     agentPageState.workspaceId === workspaceId && agentPageState.requestKey === agentRequestKey
       ? agentPageState.history
       : [];
-  const agentNextPage =
-    agentPageState.workspaceId === workspaceId && agentPageState.requestKey === agentRequestKey
-      ? agentPageState.nextPage
-      : null;
   const agentLocalPage =
     agentPageState.workspaceId === workspaceId && agentPageState.requestKey === agentRequestKey
       ? agentPageState.localPage
       : 0;
-  const agentListTotalCount = scopedAgentTotalCount(agentPageState, workspaceId, agentRequestKey);
+  const activeCursor = agentLoadMode === 'list' ? agentPageCursor : null;
+  const agentsScopeKey = useMemo(
+    () => [
+      ...managedAgentsListScopePrefix(orgKey, workspaceId),
+      agentLoadMode,
+      normalizedSearch,
+      createdFilter,
+      statusFilter,
+    ],
+    [orgKey, workspaceId, agentLoadMode, normalizedSearch, createdFilter, statusFilter],
+  );
+  const agentsQueryKey = useMemo(() => [...agentsScopeKey, activeCursor] as const, [agentsScopeKey, activeCursor]);
+  const agentsQuery = useQuery({
+    queryKey: agentsQueryKey,
+    queryFn: () => fetchAgentsPage(workspaceId, agentLoadMode, normalizedSearch, activeCursor, agentListFilters),
+    enabled: isAgentsPage,
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    retry: false,
+    placeholderData: keepScopedPreviousData(agentsScopeKey),
+  });
+  const remoteAgents = agentsQuery.data ? agentsQuery.data.data : null;
+  const remoteAgentsTruncated = Boolean(agentsQuery.data?.truncated);
+  const agentNextPage = agentsQuery.data?.next_page ?? null;
+  const agentListTotalCount = resourceListTotalCount(agentsQuery.data?.total_count);
+  const loadError =
+    agentsQuery.isError && !agentsQuery.data
+      ? {
+          mode: (agentLoadMode === 'list' ? 'list' : 'search') as 'list' | 'search',
+          message: errorMessage(agentsQuery.error),
+        }
+      : null;
   const agentsFromApi = remoteAgents ?? emptyAgents;
   const agentRowsFromApi = useMemo(() => agentsFromApi.map(rowFromAgent), [agentsFromApi]);
   const rows = isAgentsPage ? agentRowsFromApi : (config.rows ?? []);
@@ -228,7 +258,6 @@ export function AgentsResourcePage({
       return;
     }
     previousWorkspaceIdRef.current = workspaceId;
-    setRemoteAgentsState({ workspaceId, requestKey: '', mode: 'list', data: null, truncated: false });
     setOpenFilterMenu(null);
     setConfirmArchiveAgentIds(null);
     setQuickViewAgentId(null);
@@ -254,125 +283,19 @@ export function AgentsResourcePage({
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  useEffect(() => {
-    if (!isAgentsPage) {
-      return;
-    }
-
-    let active = true;
-    const requestWorkspaceId = workspaceId;
-    const pageCursor = agentLoadMode === 'list' ? agentPageCursor : null;
-    const requestKey = agentRequestKey;
-    setRemoteAgentsState({
-      workspaceId: requestWorkspaceId,
-      requestKey,
-      mode: agentLoadMode,
-      data: null,
-      truncated: false,
-    });
-    const request =
-      agentLoadMode === 'retrieve'
-        ? retrieveAgent(normalizedSearch, requestWorkspaceId)
-            .then((agent) => ({ data: [agent], next_page: null, truncated: false, total_count: 1 }))
-            .catch((error: unknown) => {
-              const apiError = error as ApiError;
-              if (apiError?.status === 404) {
-                return { data: [], next_page: null, truncated: false, total_count: 0 };
-              }
-              throw error;
-            })
-        : agentLoadMode === 'search'
-          ? searchAgentsByName(requestWorkspaceId, normalizedSearch, agentListFilters)
-          : listAgents(requestWorkspaceId, pageCursor, agentListFilters, consoleResourceListLimit).then((page) => ({
-              ...page,
-              truncated: false,
-            }));
-
-    request
-      .then((page) => {
-        if (active) {
-          setLoadError(null);
-          setArchiveError(null);
-          setRemoteAgentsState({
-            workspaceId: requestWorkspaceId,
-            requestKey,
-            mode: agentLoadMode,
-            data: page.data ?? [],
-            truncated: Boolean(page.truncated),
-          });
-          setAgentPageState((current) => ({
-            workspaceId: requestWorkspaceId,
-            requestKey,
-            cursor: pageCursor,
-            history:
-              current.workspaceId === requestWorkspaceId && current.requestKey === requestKey ? current.history : [],
-            nextPage: page.next_page ?? null,
-            localPage:
-              current.workspaceId === requestWorkspaceId && current.requestKey === requestKey ? current.localPage : 0,
-            totalCount: resourceListTotalCount(page.total_count),
-          }));
-        }
-      })
-      .catch((error: unknown) => {
-        if (active) {
-          setLoadError({ mode: agentLoadMode === 'list' ? 'list' : 'search', message: errorMessage(error) });
-          setRemoteAgentsState({
-            workspaceId: requestWorkspaceId,
-            requestKey,
-            mode: agentLoadMode,
-            data: [],
-            truncated: false,
-          });
-          setAgentPageState((current) => ({
-            workspaceId: requestWorkspaceId,
-            requestKey,
-            cursor: pageCursor,
-            history:
-              current.workspaceId === requestWorkspaceId && current.requestKey === requestKey ? current.history : [],
-            nextPage: null,
-            localPage: 0,
-            totalCount: null,
-          }));
-        }
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [
-    agentListFilters,
-    agentLoadMode,
-    agentPageCursor,
-    agentRequestKey,
-    isAgentsPage,
-    normalizedSearch,
-    refreshKey,
-    workspaceId,
-  ]);
-
   const resetAgentsPage = () => {
     setAgentPageState({
       workspaceId,
       requestKey: agentRequestKey,
       cursor: null,
       history: [],
-      nextPage: null,
       localPage: 0,
-      totalCount: null,
     });
     setArchiveError(null);
   };
 
   const retryAgentsLoad = () => {
-    setLoadError(null);
-    setRemoteAgentsState({
-      workspaceId,
-      requestKey: agentRequestKey,
-      mode: agentLoadMode,
-      data: null,
-      truncated: false,
-    });
-    setRefreshKey((value) => value + 1);
+    void agentsQuery.refetch();
   };
 
   const resetAgentFilters = () => {
@@ -387,9 +310,7 @@ export function AgentsResourcePage({
       requestKey: '',
       cursor: null,
       history: [],
-      nextPage: null,
       localPage: 0,
-      totalCount: null,
     });
   };
 
@@ -401,9 +322,7 @@ export function AgentsResourcePage({
       requestKey: '',
       cursor: null,
       history: [],
-      nextPage: null,
       localPage: 0,
-      totalCount: null,
     });
   };
 
@@ -420,7 +339,10 @@ export function AgentsResourcePage({
   };
 
   const handleCreateAgent = async (input: CreateAgentInput) => {
-    return createAgent(input, workspaceId);
+    const created = await createAgent(input, workspaceId);
+    void queryClient.invalidateQueries({ queryKey: managedAgentsListScopePrefix(orgKey, workspaceId) });
+    void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
+    return created;
   };
 
   const goToNextAgentsPage = () => {
@@ -433,9 +355,7 @@ export function AgentsResourcePage({
         requestKey: agentRequestKey,
         cursor: null,
         history: [],
-        nextPage: agentNextPage,
         localPage: agentLocalPage + 1,
-        totalCount: agentListTotalCount,
       });
       setArchiveError(null);
       return;
@@ -448,9 +368,7 @@ export function AgentsResourcePage({
       requestKey: agentRequestKey,
       cursor: agentNextPage,
       history: [...agentPageHistory, agentPageCursor],
-      nextPage: null,
       localPage: 0,
-      totalCount: agentListTotalCount,
     });
     setArchiveError(null);
   };
@@ -465,9 +383,7 @@ export function AgentsResourcePage({
         requestKey: agentRequestKey,
         cursor: null,
         history: [],
-        nextPage: agentNextPage,
         localPage: agentLocalPage - 1,
-        totalCount: agentListTotalCount,
       });
       setArchiveError(null);
       return;
@@ -480,9 +396,7 @@ export function AgentsResourcePage({
       requestKey: agentRequestKey,
       cursor: agentPageHistory[agentPageHistory.length - 1],
       history: agentPageHistory.slice(0, -1),
-      nextPage: null,
       localPage: 0,
-      totalCount: agentListTotalCount,
     });
     setArchiveError(null);
   };
@@ -490,8 +404,8 @@ export function AgentsResourcePage({
   const removeArchivedAgents = (ids: string[]) => {
     const archived = new Set(ids);
     const archivedAt = new Date().toISOString();
-    setRemoteAgentsState((current) =>
-      current.workspaceId === workspaceId && current.data
+    queryClient.setQueryData<AgentsQueryResult>(agentsQueryKey, (current) =>
+      current
         ? {
             ...current,
             data:
@@ -531,30 +445,34 @@ export function AgentsResourcePage({
             history = history.slice(0, -1);
             page = await listAgents(workspaceId, cursor, agentListFilters, consoleResourceListLimit);
           }
-          setRemoteAgentsState({
-            workspaceId,
-            requestKey: agentRequestKey,
-            mode: 'list',
+          queryClient.setQueryData<AgentsQueryResult>([...agentsScopeKey, cursor], {
+            ...page,
             data: page.data ?? [],
             truncated: false,
           });
-          setAgentPageState((current) =>
-            current.workspaceId === workspaceId && current.requestKey === agentRequestKey
-              ? {
-                  ...current,
-                  cursor,
-                  history,
-                  nextPage: page.next_page ?? null,
-                  totalCount: resourceListTotalCount(page.total_count),
-                }
-              : current,
-          );
+          setAgentPageState({
+            workspaceId,
+            requestKey: agentRequestKey,
+            cursor,
+            history,
+            localPage: 0,
+          });
+          void queryClient.invalidateQueries({
+            queryKey: managedAgentsListScopePrefix(orgKey, workspaceId),
+            refetchType: 'inactive',
+          });
+          void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
         } catch (error) {
           removeArchivedAgents(archivedIds);
           setArchiveError(archiveFailure ?? errorMessage(error));
         }
       } else {
         removeArchivedAgents(archivedIds);
+        void queryClient.invalidateQueries({
+          queryKey: managedAgentsListScopePrefix(orgKey, workspaceId),
+          refetchType: 'inactive',
+        });
+        void queryClient.invalidateQueries({ queryKey: managedAgentsLookupQueryKey(orgKey, workspaceId) });
       }
     } finally {
       setArchivingIds((current) => {

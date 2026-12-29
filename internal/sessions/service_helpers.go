@@ -551,6 +551,10 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		}
 		usage = sessionUsageJSON(totals, session.Budget)
 	}
+	return buildSessionResponse(session, resources, usage), nil
+}
+
+func buildSessionResponse(session db.Session, resources []db.SessionResource, usage json.RawMessage) sessionResponse {
 	return sessionResponse{
 		ID:                 session.ExternalID,
 		Agent:              httpapi.RawOr(session.AgentSnapshot, `{}`),
@@ -569,7 +573,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		UpdatedAt:          httpapi.FormatTime(session.UpdatedAt),
 		Usage:              usage,
 		VaultIDs:           append([]string{}, session.VaultIDs...),
-	}, nil
+	}
 }
 
 func responseFromThread(thread db.SessionThread) threadResponse {

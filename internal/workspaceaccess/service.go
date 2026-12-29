@@ -23,6 +23,10 @@ func (s *Service) Resolve(ctx context.Context, organizationUUID, userID, workspa
 	if err != nil {
 		return db.AdminWorkspace{}, auth.WorkspaceAccess{}, accessError(err)
 	}
+	return s.ResolveWithUser(ctx, organizationUUID, user, workspaceID)
+}
+
+func (s *Service) ResolveWithUser(ctx context.Context, organizationUUID string, user db.AdminUser, workspaceID string) (db.AdminWorkspace, auth.WorkspaceAccess, error) {
 	if user.OrganizationUUID != organizationUUID {
 		return db.AdminWorkspace{}, auth.WorkspaceAccess{}, ErrDenied
 	}
@@ -30,21 +34,25 @@ func (s *Service) Resolve(ctx context.Context, organizationUUID, userID, workspa
 	if err != nil {
 		return db.AdminWorkspace{}, auth.WorkspaceAccess{}, accessError(err)
 	}
-	if workspace.OrganizationUUID != organizationUUID || workspace.ArchivedAt != nil {
-		return workspace, auth.WorkspaceAccess{}, ErrDenied
+	access, err := s.ResolveWorkspaceWithUser(ctx, organizationUUID, user, workspace)
+	return workspace, access, err
+}
+
+func (s *Service) ResolveWorkspaceWithUser(ctx context.Context, organizationUUID string, user db.AdminUser, workspace db.AdminWorkspace) (auth.WorkspaceAccess, error) {
+	if user.OrganizationUUID != organizationUUID || workspace.OrganizationUUID != organizationUUID || workspace.ArchivedAt != nil {
+		return auth.WorkspaceAccess{}, ErrDenied
 	}
 	explicitRole := ""
 	if !workspace.IsDefault && user.Role != "admin" {
 		member, memberErr := s.store.GetAdminWorkspaceMember(ctx, organizationUUID, workspace.ExternalID, user.ExternalID)
 		if memberErr != nil && !errors.Is(memberErr, db.ErrNotFound) {
-			return workspace, auth.WorkspaceAccess{}, memberErr
+			return auth.WorkspaceAccess{}, memberErr
 		}
 		if memberErr == nil && member.UserUUID == user.UUID && member.WorkspaceUUID == workspace.UUID {
 			explicitRole = member.WorkspaceRole
 		}
 	}
-	access, err := Effective(user.Role, workspace.IsDefault, explicitRole)
-	return workspace, access, err
+	return Effective(user.Role, workspace.IsDefault, explicitRole)
 }
 
 func Effective(organizationRole string, isDefault bool, explicitRole string) (auth.WorkspaceAccess, error) {
@@ -87,10 +95,25 @@ func (s *Service) ResolvePrincipal(ctx context.Context, principal auth.Principal
 	if err != nil {
 		return workspace, auth.WorkspaceAccess{}, accessError(err)
 	}
+	access, err := s.ResolvePrincipalWorkspace(ctx, principal, workspace)
+	return workspace, access, err
+}
+
+func (s *Service) ResolvePrincipalWorkspace(ctx context.Context, principal auth.Principal, workspace db.AdminWorkspace) (auth.WorkspaceAccess, error) {
 	if workspace.OrganizationUUID != principal.OrganizationUUID || workspace.ArchivedAt != nil {
-		return workspace, auth.WorkspaceAccess{}, ErrDenied
+		return auth.WorkspaceAccess{}, ErrDenied
+	}
+	if !principal.PlatformOrganizationAdmin(principal.OrganizationUUID) {
+		if principal.UserExternalID == "" {
+			return auth.WorkspaceAccess{}, ErrDenied
+		}
+		user, err := s.store.GetAdminUser(ctx, principal.OrganizationUUID, principal.UserExternalID)
+		if err != nil {
+			return auth.WorkspaceAccess{}, accessError(err)
+		}
+		return s.ResolveWorkspaceWithUser(ctx, principal.OrganizationUUID, user, workspace)
 	}
 	access, err := Effective("admin", workspace.IsDefault, "")
 	access.Source = string(auth.OrganizationAccessPlatformAdmin)
-	return workspace, access, err
+	return access, err
 }

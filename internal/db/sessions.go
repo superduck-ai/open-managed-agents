@@ -746,6 +746,24 @@ func (d *DB) ListSessionResources(ctx context.Context, workspaceUUID string, ses
 	return sessionResourcesFromRows(rows), err
 }
 
+func (d *DB) ListSessionResourcesBySessionIDs(ctx context.Context, workspaceUUID string, sessionExternalIDs []string) (map[string][]SessionResource, error) {
+	result := make(map[string][]SessionResource, len(sessionExternalIDs))
+	unique := uniqueNonEmptyStrings(sessionExternalIDs)
+	if len(unique) == 0 {
+		return result, nil
+	}
+	mapper := NewSessionResourceMapper(d.mapperDB)
+	rows, err := mapper.ListBySessionExternalIDs(ctx, workspaceUUID, unique, MaxSessionOutputFileResources)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		resource := row.resource()
+		result[resource.SessionExternalID] = append(result[resource.SessionExternalID], resource)
+	}
+	return result, nil
+}
+
 func (d *DB) UpdateSessionGitHubRepositorySecret(ctx context.Context, workspaceUUID string, sessionExternalID, resourceExternalID string, secretPayload json.RawMessage) (SessionResource, error) {
 	mapper := NewSessionResourceMapper(d.mapperDB)
 	row, err := mapper.UpdateGitHubRepositorySecret(ctx, sessionResourceUpdateParams{

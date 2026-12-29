@@ -18,6 +18,7 @@ type eventPayloadBlobRow struct {
 type EventPayloadBlobMapper interface {
 	Insert(ctx context.Context, blob EventPayloadBlob) error
 	Find(ctx context.Context, workspaceUUID, blobUUID string) (eventPayloadBlobRow, error)
+	FindByUUIDs(ctx context.Context, workspaceUUID string, blobUUIDs []string) ([]eventPayloadBlobRow, error)
 	Attach(ctx context.Context, workspaceUUID, blobUUID string) (int64, error)
 	ClaimCleanup(ctx context.Context, limit int) ([]eventPayloadBlobRow, error)
 }

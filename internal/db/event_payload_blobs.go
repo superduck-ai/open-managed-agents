@@ -27,6 +27,23 @@ func (d *DB) GetEventPayloadBlob(ctx context.Context, workspaceUUID, blobUUID st
 	return EventPayloadBlob(row), mapNoRows(err)
 }
 
+func (d *DB) ListEventPayloadBlobs(ctx context.Context, workspaceUUID string, blobUUIDs []string) (map[string]EventPayloadBlob, error) {
+	result := make(map[string]EventPayloadBlob, len(blobUUIDs))
+	unique := uniqueNonEmptyStrings(blobUUIDs)
+	if len(unique) == 0 {
+		return result, nil
+	}
+	rows, err := NewEventPayloadBlobMapper(d.mapperDB).FindByUUIDs(ctx, workspaceUUID, unique)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		blob := EventPayloadBlob(row)
+		result[blob.UUID] = blob
+	}
+	return result, nil
+}
+
 func attachEventPayloadBlob(ctx context.Context, executor yourbatis.Executor, workspaceUUID string, blobUUID *string) error {
 	if blobUUID == nil {
 		return nil

@@ -245,7 +245,20 @@ func TestSendFinalReplyRendersCompactSummaryAndSendsMessage(t *testing.T) {
 
 func TestRenderEmptyEndedProcessCardIsHeaderlessSingleLine(t *testing.T) {
 	rendered := Render(contracts.Reply{Ended: true, Status: "已完成", Title: "已完成 · 3s"})
-	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"background_style":"blue-50"`) || !strings.Contains(rendered, `**已完成 · 3s**`) {
-		t.Fatalf("无工具终态过程卡应为无头淡蓝紧凑横幅: %s", rendered)
+	if strings.Contains(rendered, `"header"`) || !strings.Contains(rendered, `"token":"yes_outlined"`) || !strings.Contains(rendered, `"content":"已完成 · 3s"`) {
+		t.Fatalf("无工具终态过程卡应为无头原生图标状态卡: %s", rendered)
+	}
+	withTools := Render(contracts.Reply{
+		Ended:  true,
+		Status: "已完成",
+		Title:  "已完成 · 8s",
+		Blocks: []contracts.ReplyBlock{{Tool: &contracts.ReplyTool{Name: "Bash"}}},
+	})
+	var top map[string]any
+	if err := json.Unmarshal([]byte(withTools), &top); err != nil {
+		t.Fatal(err)
+	}
+	if top["header"] != nil || !strings.Contains(withTools, `"token":"yes_outlined"`) || !strings.Contains(withTools, `"collapsible_panel"`) {
+		t.Fatalf("带工具终态过程卡应保持同一无头原生图标样式并保留折叠面板: %s", withTools)
 	}
 }

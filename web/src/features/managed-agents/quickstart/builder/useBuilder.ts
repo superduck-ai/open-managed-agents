@@ -6,7 +6,7 @@ import {
   type QuickstartToolExecutionResult,
 } from '../chatModel';
 import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useI18n } from '../../../../shared/i18n';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
 import type { CreateAgentInput } from '../../types';
@@ -21,7 +21,9 @@ import {
   recoverBuilderOperation,
   selectBuilderEnvironment,
   missingBuilderCredentials,
+  type BuilderCatalog,
 } from './api';
+import { loadQuickstartEnvironmentsPage, quickstartEnvironmentPageLimit } from '../api';
 import {
   builderStorageKey,
   loadBuilderState,
@@ -47,9 +49,26 @@ import {
 } from './mutations';
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
+
+function mergeCatalogEnvironments(
+  existing: BuilderCatalog,
+  page: Awaited<ReturnType<typeof loadQuickstartEnvironmentsPage>>,
+): BuilderCatalog {
+  const seen = new Set(existing.environments.map((item) => item.id));
+  const added = page.environments.filter((item) => !seen.has(item.id));
+  return {
+    ...existing,
+    environments: [...existing.environments, ...added],
+    environmentsNextPage: page.nextPage,
+    environmentsHasMore: page.hasMore,
+  };
+}
+
 export function useBuilder(input: BuilderInput) {
   const { locale } = useI18n();
+  const queryClient = useQueryClient();
   const key = builderStorageKey(input.accountId, input.workspaceId);
+  const catalogQueryKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
   const [state, setState] = useState(
     () =>
       loadBuilderState(key) ??
@@ -68,12 +87,40 @@ export function useBuilder(input: BuilderInput) {
   const [vaultRevision, setVaultRevision] = useState(0);
   const [vaultsLoading, setVaultsLoading] = useState(false);
   const [vaultsError, setVaultsError] = useState('');
+  const [loadingMoreEnvironments, setLoadingMoreEnvironments] = useState(false);
   const testEvents = useRef('');
   const catalog = useQuery({
-    queryKey: ['builder-catalog', input.accountId, input.workspaceId],
-    queryFn: () => loadBuilderCatalog(input.orgUuid, input.workspaceId),
+    queryKey: catalogQueryKey,
+    queryFn: ({ signal }) => loadBuilderCatalog(input.orgUuid, input.workspaceId, signal),
     retry: false,
   });
+  async function ensureCatalog(): Promise<BuilderCatalog> {
+    return (
+      catalog.data ??
+      queryClient.ensureQueryData({
+        queryKey: catalogQueryKey,
+        queryFn: ({ signal }) => loadBuilderCatalog(input.orgUuid, input.workspaceId, signal),
+      })
+    );
+  }
+  async function loadMoreEnvironments() {
+    const nextPage = catalog.data?.environmentsNextPage;
+    if (!nextPage || loadingMoreEnvironments) return;
+    setLoadingMoreEnvironments(true);
+    try {
+      const page = await loadQuickstartEnvironmentsPage(input.workspaceId, {
+        page: nextPage,
+        limit: quickstartEnvironmentPageLimit,
+        includeArchived: false,
+      });
+      if (!mounted.current) return;
+      queryClient.setQueryData<BuilderCatalog>(catalogQueryKey, (existing) =>
+        existing ? mergeCatalogEnvironments(existing, page) : existing,
+      );
+    } finally {
+      if (mounted.current) setLoadingMoreEnvironments(false);
+    }
+  }
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -131,12 +178,12 @@ export function useBuilder(input: BuilderInput) {
     }
   }
   async function executeQuickstartTool(call: BuilderTool): Promise<QuickstartToolExecutionResult | null> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
+    const loadedCatalog = await ensureCatalog();
     try {
       const prepared = await prepareBuilderTool({
         state: current.current,
         tool: call,
-        catalog: catalog.data,
+        catalog: loadedCatalog,
         models: input.models,
         workspaceId: input.workspaceId,
       });
@@ -155,8 +202,17 @@ export function useBuilder(input: BuilderInput) {
       return { content: errorMessage(cause), isError: true };
     }
   }
+  async function runToolQueue(toolCalls: BuilderTool[]) {
+    for (const call of toolCalls) {
+      if (!mounted.current || controller.current?.signal.aborted) return false;
+      const result = await executeQuickstartTool(call);
+      if (!result) return false;
+      update((value) => toolResult(value, call, result.content, result.isError));
+    }
+    return true;
+  }
   async function startQuickstartTurn(round = 0): Promise<void> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
+    const loadedCatalog = await ensureCatalog();
     if (!mounted.current || current.current.operation || current.current.gate) return;
     if (round >= 16) throw new Error('The builder paused after several steps. Continue to resume.');
     let toolCalls = current.current.queue;
@@ -175,15 +231,15 @@ export function useBuilder(input: BuilderInput) {
       const turn = await streamBuilderTurn({
         ...input,
         model: input.models[0],
-        backend: builderBackend(input.models[0], catalog.data),
+        backend: builderBackend(input.models[0], loadedCatalog),
         system: builderSystem(
           value,
           locale,
           input.models,
-          catalog.data.skills,
+          loadedCatalog.skills,
           value.sessionID && !value.testClosed ? testEvents.current : '',
-          catalog.data.agents,
-          catalog.data.capabilities,
+          loadedCatalog.agents,
+          loadedCatalog.capabilities,
         ),
         tools: builderTools(input.models),
         messages: baseMessages,
@@ -193,21 +249,11 @@ export function useBuilder(input: BuilderInput) {
         },
       });
       if (!mounted.current || turnController.signal.aborted) return;
-      update((value) => ({ ...value, messages: [...value.messages, turn.message], queue: turn.tools }));
+      update((prev) => ({ ...prev, messages: [...prev.messages, turn.message], queue: turn.tools }));
       setPartial('');
       toolCalls = turn.tools;
     }
-    let hasAwaitingTool = false;
-    for (const call of toolCalls) {
-      if (!mounted.current || controller.current?.signal.aborted) return;
-      const result = await executeQuickstartTool(call);
-      if (!result) {
-        hasAwaitingTool = true;
-        break;
-      }
-      update((value) => toolResult(value, call, result.content, result.isError));
-    }
-    if (toolCalls.length && !hasAwaitingTool) await startQuickstartTurn(round + 1);
+    if (toolCalls.length && (await runToolQueue(toolCalls))) await startQuickstartTurn(round + 1);
   }
   function sendChatReply(text: string) {
     const trimmedReply = text.trim();
@@ -323,11 +369,11 @@ export function useBuilder(input: BuilderInput) {
     run(async () => {
       const tool = current.current.gate;
       if (!tool || current.current.operation || draftEditing) return;
-      if (!catalog.data) throw new Error('Load the workspace catalog before saving.');
+      const loadedCatalog = await ensureCatalog();
       const prepared = await prepareBuilderTool({
         state: current.current,
         tool,
-        catalog: catalog.data,
+        catalog: loadedCatalog,
         models: input.models,
         workspaceId: input.workspaceId,
       });
@@ -472,6 +518,8 @@ export function useBuilder(input: BuilderInput) {
     vaults,
     vaultsLoading,
     vaultsError,
+    loadingMoreEnvironments,
+    loadMoreEnvironments,
     retryVaults: () => setVaultRevision((value) => value + 1),
     retryRead: () =>
       run(async () => {

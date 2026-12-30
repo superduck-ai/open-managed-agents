@@ -4,7 +4,7 @@ import { diffLines } from 'diff';
 import { useI18n } from '../../../../shared/i18n';
 import { Button } from '../../../../shared/ui/button';
 import { ToggleGroup, ToggleGroupItem } from '../../../../shared/ui/toggle-group';
-import { AgentConfigEditor } from '../../components/AgentConfigEditor';
+import { LazyAgentConfigEditor } from '../../components/LazyAgentConfigEditor';
 import { createAgentDraftSchema } from '../../agents/create-dialog-model';
 import { ManagedErrorAlert } from '../../components/common';
 import { errorMessage } from '../../utils';
@@ -73,7 +73,7 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
             label={labels.changes}
           />
         ) : (
-          <AgentConfigEditor
+          <LazyAgentConfigEditor
             value={text}
             format={format}
             onChange={(next) => {

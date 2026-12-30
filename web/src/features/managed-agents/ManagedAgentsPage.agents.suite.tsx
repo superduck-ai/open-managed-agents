@@ -130,13 +130,13 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(dialog).getByDisplayValue('Untitled agent')).toBeTruthy();
     expect(within(dialog).getByText('Description (optional)').closest('label')?.className).toContain('grid gap-2');
     fireEvent.click(within(dialog).getByRole('tab', { name: 'Raw' }));
+    const yamlEditor = await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(dialog.textContent).toContain('name: Untitled agent');
     expect(dialog.textContent).toContain('mcp_servers: []');
     expect(within(dialog).getByRole('tab', { name: 'YAML' }).getAttribute('aria-selected')).toBe('true');
     const configFormatTablist = within(dialog).getByRole('tablist', { name: 'Config format' });
     expect(configFormatTablist.dataset.slot).toBe('tabs-list');
     expect(configFormatTablist.className.includes('bg-muted/70')).toBe(false);
-    const yamlEditor = within(dialog).getByRole('textbox', { name: 'Agent config YAML' });
     expect(yamlEditor.closest('.cm-editor')?.className).toContain('cm-editor');
     expect(yamlEditor.closest('.agent-config-codemirror')?.parentElement?.className).toContain('flex-1');
     expect(yamlEditor.closest('.agent-config-codemirror')?.parentElement?.className).toContain('overflow-hidden');

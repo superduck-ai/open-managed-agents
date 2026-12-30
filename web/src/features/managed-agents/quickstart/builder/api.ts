@@ -21,22 +21,51 @@ import type {
   VaultCredentialApiResponse,
   DeploymentApiResponse,
 } from '../../types';
-import { allPages, loadQuickstartResources, findQuickstartSession, createQuickstartSession } from '../api';
+import {
+  allPages,
+  loadQuickstartAgents,
+  loadQuickstartEnvironmentsPage,
+  quickstartEnvironmentPageLimit,
+  findQuickstartSession,
+  createQuickstartSession,
+} from '../api';
 import { environmentInputSchema, validatedDeployment } from './tools';
 import { invalidateBuilderTest, builderTestBinding, type BuilderState, type BuilderTool } from './model';
 
-export async function loadBuilderCatalog(orgUuid: string, workspaceId: string) {
-  const [resources, skills, providers] = await Promise.all([
-    loadQuickstartResources(workspaceId),
-    listCreateAgentSkills(workspaceId),
-    listOrganizationLLMProviders(orgUuid),
+export async function loadBuilderCatalog(orgUuid: string, workspaceId: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const [agents, environmentsPage, skills, providers] = await Promise.all([
+    loadQuickstartAgents(workspaceId, signal),
+    loadQuickstartEnvironmentsPage(workspaceId, {
+      limit: quickstartEnvironmentPageLimit,
+      includeArchived: false,
+      signal,
+    }),
+    listCreateAgentSkills(workspaceId, signal),
+    listOrganizationLLMProviders(orgUuid, signal),
   ]);
-  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, resources.agents);
+  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, agents, signal);
   const metadata = capabilities.length ? await loadMcpDirectoryServers().catch(() => []) : [];
+  signal?.throwIfAborted();
   const directory = builderCapabilityDirectory(capabilities, metadata);
-  return { ...resources, capabilities, directory, skills, providers };
+  return {
+    agents,
+    environments: environmentsPage.environments,
+    environmentsNextPage: environmentsPage.nextPage,
+    environmentsHasMore: environmentsPage.hasMore,
+    capabilities,
+    directory,
+    skills,
+    providers,
+  };
 }
-export type BuilderCatalog = Awaited<ReturnType<typeof loadBuilderCatalog>>;
+export type BuilderCatalog = Omit<
+  Awaited<ReturnType<typeof loadBuilderCatalog>>,
+  'environmentsNextPage' | 'environmentsHasMore'
+> & {
+  environmentsNextPage?: string | null;
+  environmentsHasMore?: boolean;
+};
 export function builderBackend(model: string, catalog: BuilderCatalog) {
   const qualified = catalog.providers.find((provider) =>
     provider.models.some((item) => model === `${provider.id}/${item.id}` || model === `${provider.slug}/${item.id}`),
@@ -245,7 +274,7 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
   if (operation.kind === 'agent') {
     const resources = state.agent
       ? [await retrieveAgent(state.agent.id, workspaceId)]
-      : (await loadQuickstartResources(workspaceId)).agents;
+      : await loadQuickstartAgents(workspaceId);
     const found = resources.filter((agent) => agent.metadata.quickstart_operation_id === operation.id);
     const saved = requireUniqueResult(found, 'Multiple saved results require review.');
     return { ...invalidateBuilderTest(state, true), ...savedBuilderAgent(saved), operation: null };

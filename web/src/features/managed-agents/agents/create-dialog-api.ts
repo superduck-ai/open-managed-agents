@@ -19,8 +19,8 @@ type SkillsResponse = {
   next_page?: string | null;
 };
 
-export async function listCreateAgentModels(workspaceId: string): Promise<AgentModelOption[]> {
-  const response = (await anthropicApi.models.list({ limit: 1000 }, workspaceId)) as ModelsResponse;
+export async function listCreateAgentModels(workspaceId: string, signal?: AbortSignal): Promise<AgentModelOption[]> {
+  const response = (await anthropicApi.models.list({ limit: 1000 }, workspaceId, signal)) as ModelsResponse;
   return (response.data ?? []).flatMap((model): AgentModelOption[] => {
     if (!model.id) {
       return [];
@@ -36,14 +36,16 @@ export async function listCreateAgentModels(workspaceId: string): Promise<AgentM
   });
 }
 
-export async function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+export async function listCreateAgentSkills(workspaceId: string, signal?: AbortSignal): Promise<AgentSkillOption[]> {
   const rows: AgentSkillOption[] = [];
   let page: string | undefined;
   const seenPages = new Set<string>();
   while (true) {
+    signal?.throwIfAborted();
     const response = (await anthropicBetaApi.skills.list(
       { limit: 100, ...(page ? { page } : {}) },
       workspaceId,
+      signal,
     )) as SkillsResponse;
     for (const skill of response.data ?? []) {
       if (!skill.id) {

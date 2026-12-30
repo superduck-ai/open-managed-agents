@@ -1,8 +1,8 @@
+import { lazy, Suspense } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { Alert, AlertDescription } from '@/shared/ui/alert';
 import { Card, CardContent, CardHeader, CardTitle } from '@/shared/ui/card';
 import { AnalyticsPageRoot, FilterBar, FilterControl } from './analytics-chrome';
-import { RuntimeCostChart } from './RuntimeCostChart';
 import {
   apiErrorStatus,
   isRuntimeCostReport,
@@ -10,9 +10,13 @@ import {
   useRuntimeCost,
   type RuntimeCostReport,
 } from './runtimeCost';
-import { UsageResults } from './UsageResults';
 import { money, monthOptions, reportRange, type UsageReport } from './usage-api';
 import { useUsageReport } from './use-usage-report';
+
+const LazyRuntimeCostChart = lazy(() =>
+  import('./RuntimeCostChart').then((module) => ({ default: module.RuntimeCostChart })),
+);
+const LazyUsageResults = lazy(() => import('./UsageResults').then((module) => ({ default: module.UsageResults })));
 
 export function UsagePage() {
   return <MeteredAnalyticsPage cost={false} />;
@@ -133,13 +137,15 @@ function MeteredAnalyticsBody({
       ) : null}
       {cost ? <RuntimeCostNotice report={runtimeReport} error={runtime.error} /> : null}
       {query.data && !query.isError && !query.isPlaceholderData ? (
-        <UsageResults
-          report={query.data}
-          cost={cost}
-          runtimeValue={cost ? runtimeCardValue(runtimeReport, locale, msg) : undefined}
-          runtimeDollars={runtimeAmount(runtimeReport)}
-          afterSummary={<RuntimeCostChartCard report={runtimeReport} />}
-        />
+        <Suspense fallback={<div className="min-h-72" />}>
+          <LazyUsageResults
+            report={query.data}
+            cost={cost}
+            runtimeValue={cost ? runtimeCardValue(runtimeReport, locale, msg) : undefined}
+            runtimeDollars={runtimeAmount(runtimeReport)}
+            afterSummary={<RuntimeCostChartCard report={runtimeReport} />}
+          />
+        </Suspense>
       ) : null}
     </>
   );
@@ -197,7 +203,9 @@ function RuntimeCostChartCard({ report }: { report: RuntimeCostReport | undefine
         <CardTitle>{msg('analytics.cost.dailyRuntimeCost', 'Daily runtime cost')}</CardTitle>
       </CardHeader>
       <CardContent>
-        <RuntimeCostChart days={days} label={msg('analytics.cost.runtimeCost', 'Runtime cost')} />
+        <Suspense fallback={<div className="h-[360px] w-full" />}>
+          <LazyRuntimeCostChart days={days} label={msg('analytics.cost.runtimeCost', 'Runtime cost')} />
+        </Suspense>
       </CardContent>
     </Card>
   );

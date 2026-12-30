@@ -823,7 +823,19 @@ test('pending writes can be abandoned only after a complete empty lookup, withou
 
 test('an open test can be left intact when explicitly starting a new build', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
-  const api = setup([]);
+  const api = setup([
+    [
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: 'What should this new agent do?' },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    ]
+      .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+      .join(''),
+  ]);
   const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
   state.initialized = true;
   state.sessionID = 'session_open';
@@ -1784,3 +1796,84 @@ test.each(['idle', 'terminated'])(
     expect(api.requests.some((request) => request.method === 'POST' && request.url.includes('/sessions'))).toBe(false);
   },
 );
+
+test('builder entry renders immediately while workspace environments are still pending and aborts on unmount', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  setup([]);
+  const baseFetch = globalThis.fetch;
+  const capturedSignals: Array<{ url: string; signal?: AbortSignal | null }> = [];
+  let resolveEnvironments: ((response: Response) => void) | null = null;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
+      capturedSignals.push({ url, signal: init?.signal });
+      return new Promise<Response>((resolve) => {
+        resolveEnvironments = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const view = renderManagedAgentsPage('quickstart');
+  expect(await screen.findByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  expect(screen.getByRole('textbox', { name: 'Builder message' })).toBeTruthy();
+  expect(screen.queryByText('Loading workspace resources…')).toBeNull();
+  await waitFor(() => expect(capturedSignals).toHaveLength(1));
+  expect(capturedSignals[0]?.url).toContain('limit=50');
+  expect(capturedSignals[0]?.url).toContain('include_archived=false');
+  expect(capturedSignals[0]?.signal?.aborted).toBe(false);
+
+  view.unmount();
+  expect(capturedSignals[0]?.signal?.aborted).toBe(true);
+  resolveEnvironments?.(jsonResponse({ data: [], next_page: null }));
+});
+
+test('builder catalog loads a single bounded active environment page and supports Load more on demand', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  setup([toolStream('pick_environment', {})]);
+  const baseFetch = globalThis.fetch;
+  const environmentRequests: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
+      environmentRequests.push(url);
+      if (url.includes('page=env_page_2')) {
+        return jsonResponse({
+          data: [
+            { id: 'env_second', type: 'environment', name: 'Second Env', archived_at: null, config: { type: 'cloud' } },
+          ],
+          next_page: null,
+        });
+      }
+      return jsonResponse({
+        data: [
+          { id: 'env_first', type: 'environment', name: 'First Env', archived_at: null, config: { type: 'cloud' } },
+        ],
+        next_page: 'env_page_2',
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
+  state.initialized = true;
+  state.agent = { id: 'agent_saved', name: 'Saved Agent', version: 1 };
+  state.savedConfig = state.config;
+  state.step = 'environment';
+  state.gate = { id: 'pick_env', name: 'pick_environment', input: {} };
+  window.sessionStorage.setItem(builderStorageKey('acct_managed_agents_test', 'default'), JSON.stringify(state));
+
+  renderManagedAgentsPage('quickstart');
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+  expect(await screen.findByRole('button', { name: /First Env/ })).toBeTruthy();
+  expect(environmentRequests).toHaveLength(1);
+  expect(environmentRequests[0]).toContain('limit=50');
+  expect(environmentRequests[0]).toContain('include_archived=false');
+  expect(screen.queryByRole('button', { name: /Second Env/ })).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Load more environments' }));
+  expect(await screen.findByRole('button', { name: /Second Env/ })).toBeTruthy();
+  expect(environmentRequests).toHaveLength(2);
+  expect(environmentRequests[1]).toContain('page=env_page_2');
+  expect(screen.queryByRole('button', { name: 'Load more environments' })).toBeNull();
+});

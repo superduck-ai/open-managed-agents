@@ -4,7 +4,6 @@ import { fileURLToPath, URL } from 'node:url';
 import { defineConfig } from 'vite';
 import { harnessPlugin } from './harness-plugin';
 
-// Match restart-server.sh so local SSE proxying works even when Vite is started directly.
 const backendTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:38080';
 
 export default defineConfig({
@@ -12,6 +11,56 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
+    },
+  },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /node_modules\/(react|react-dom|scheduler|react-is)\//,
+              priority: 40,
+            },
+            {
+              name: 'vendor-tanstack',
+              test: /node_modules\/@tanstack\//,
+              priority: 35,
+            },
+            {
+              name: 'vendor-ui',
+              test: /node_modules\/(@base-ui|@floating-ui|@shadcn|lucide-react|sonner|cmdk|react-resizable-panels|clsx|tailwind-merge|class-variance-authority|input-otp|qrcode\.react|boring-avatars)\//,
+              priority: 30,
+            },
+            {
+              name: 'vendor-anthropic',
+              test: /node_modules\/@anthropic-ai\/sdk\//,
+              priority: 30,
+            },
+            {
+              name: 'vendor-zod',
+              test: /node_modules\/zod\//,
+              priority: 30,
+            },
+            {
+              name: 'vendor-intl',
+              test: /node_modules\/(react-intl|@formatjs|intl-messageformat)\//,
+              priority: 30,
+            },
+            {
+              name: 'vendor-markdown',
+              test: /node_modules\/(react-markdown|remark-|micromark|mdast-|hast-|unist-|unified|vfile|property-information|highlight\.js)\//,
+              priority: 25,
+            },
+            {
+              name: 'vendor-utils',
+              test: /node_modules\/(luxon|cron-parser|yaml|diff|anser)\//,
+              priority: 25,
+            },
+          ],
+        },
+      },
     },
   },
   server: {

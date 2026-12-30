@@ -1,5 +1,5 @@
 import { quickstartModelSetupHref } from '../../../shared/workspaces/model-setup-navigation';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { Tabs, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { BuilderPage } from './builder/BuilderPage';
@@ -13,7 +13,10 @@ import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-api';
-import { QuickstartWizardPage } from './QuickstartWizardPage';
+
+const LazyQuickstartWizardPage = lazy(() =>
+  import('./QuickstartWizardPage').then((module) => ({ default: module.QuickstartWizardPage })),
+);
 
 export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();
@@ -21,7 +24,7 @@ export function AgentQuickstartPage() {
   const { account } = useAuth();
   const models = useQuery({
     queryKey: ['agent-quickstart', 'models', account?.uuid, activeWorkspaceId],
-    queryFn: () => listCreateAgentModels(activeWorkspaceId),
+    queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, signal),
     retry: false,
   });
   if (models.isPending) return <section aria-busy="true" className="min-h-96" />;
@@ -120,13 +123,15 @@ function QuickstartModes({
           models={models.map((model) => model.id)}
         />
       ) : (
-        <QuickstartWizardPage
-          key={`${accountId}:${workspaceId}:${navigationKey}`}
-          startHeader={startHeader}
-          workspaceID={workspaceId}
-          accountID={accountId}
-          models={models}
-        />
+        <Suspense fallback={<div className="min-h-96" />}>
+          <LazyQuickstartWizardPage
+            key={`${accountId}:${workspaceId}:${navigationKey}`}
+            startHeader={startHeader}
+            workspaceID={workspaceId}
+            accountID={accountId}
+            models={models}
+          />
+        </Suspense>
       )}
     </div>
   );

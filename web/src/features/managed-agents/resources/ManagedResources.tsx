@@ -3,14 +3,17 @@ import { useI18n } from '../../../shared/i18n';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../../shared/ui/empty';
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { Bot, Brain } from 'lucide-react';
-import { type ReactNode, useEffect, useState } from 'react';
+import { lazy, Suspense, type ReactNode, useEffect, useState } from 'react';
 import { AgentDetailPage, AgentsResourcePage } from '../agents/AgentsResourcePage';
 import { CompactChip, StatusPill } from '../components/common';
-import { SessionDetailPage } from '../sessions/SessionDetailPage';
 import { type ManagedAgentSection, type ManagedEntitySection, type ResourceConfig } from '../types';
 import { currentPathname, managedAgentIdFromPath, managedEntityIdFromPath } from '../utils';
 import { ManagedEntityDetailPage } from './detail';
 import { ManagedEntitiesPage } from './entities';
+
+const LazySessionDetailPage = lazy(() =>
+  import('../sessions/SessionDetailPage').then((module) => ({ default: module.SessionDetailPage })),
+);
 
 export * from './detail';
 export * from './dialogs';
@@ -195,7 +198,11 @@ export function ManagedResourcePage({
     const detailId = managedEntityIdFromPath(entityConfig.section, pathname);
     if (detailId) {
       if (entityConfig.section === 'sessions') {
-        return <SessionDetailPage config={entityConfig} sessionId={detailId} />;
+        return (
+          <Suspense fallback={<div className="min-h-96" />}>
+            <LazySessionDetailPage config={entityConfig} sessionId={detailId} />
+          </Suspense>
+        );
       }
       return <ManagedEntityDetailPage config={entityConfig} entityId={detailId} />;
     }

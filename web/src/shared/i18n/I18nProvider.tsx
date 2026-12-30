@@ -15,16 +15,33 @@ import {
   type Locale,
   type MessageValues,
 } from './context';
-import enMessages from './messages/en.json';
-import zhCnMessages from './messages/zh-CN.json';
-
 const storageKey = 'oma.locale';
 const intlCache = createIntlCache();
 
-const messageCatalogs: Record<Locale, Record<string, string>> = {
-  en: enMessages,
-  'zh-CN': zhCnMessages,
+const catalogLoaders: Record<Locale, () => Promise<{ default: Record<string, string> }>> = {
+  en: () => import('./messages/en.json'),
+  'zh-CN': () => import('./messages/zh-CN.json'),
 };
+
+const loadedCatalogs: Partial<Record<Locale, Record<string, string>>> = {};
+const pendingCatalogs: Partial<Record<Locale, Promise<Record<string, string>>>> = {};
+
+export function registerLocaleCatalog(locale: Locale, messages: Record<string, string>) {
+  loadedCatalogs[locale] = messages;
+}
+
+export function loadLocaleCatalog(locale: Locale): Promise<Record<string, string>> {
+  const existing = loadedCatalogs[locale];
+  if (existing) return Promise.resolve(existing);
+  const inflight = pendingCatalogs[locale];
+  if (inflight) return inflight;
+  const request = catalogLoaders[locale]()
+    .then((module) => (loadedCatalogs[locale] = module.default))
+    .finally(() => {
+      delete pendingCatalogs[locale];
+    });
+  return (pendingCatalogs[locale] = request);
+}
 
 export function initializeLocale() {
   if (typeof window === 'undefined') {
@@ -35,7 +52,8 @@ export function initializeLocale() {
 
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
   const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
-  const messages = messageCatalogs[locale];
+  const [, setCatalogVersion] = useState(0);
+  const messages = loadedCatalogs[locale] ?? {};
   const intl = useMemo(
     () =>
       createIntl(
@@ -51,11 +69,26 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
   );
 
   useEffect(() => {
+    if (loadedCatalogs[locale]) {
+      return;
+    }
+    let active = true;
+    void loadLocaleCatalog(locale).then(() => {
+      if (active) {
+        setCatalogVersion((value) => value + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [locale]);
+
+  useEffect(() => {
     applyLocale(locale);
     try {
       window.localStorage.setItem(storageKey, locale);
     } catch {
-      // Locale still applies for the current session when storage is unavailable.
+      return;
     }
   }, [locale]);
 

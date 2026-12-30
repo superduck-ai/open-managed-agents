@@ -3,12 +3,16 @@ import { listAgents, listManagedEntities } from '../api';
 import type { AgentApiResponse, EnvironmentApiResponse, PageResponse, SessionApiResponse } from '../types';
 import { environmentFormBody, environmentFormValues } from '../environments/model';
 
-export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>) {
+export const quickstartEnvironmentPageLimit = 50;
+
+export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>, signal?: AbortSignal) {
   const items: T[] = [];
   const cursors = new Set<string>();
   let cursor: string | undefined;
   do {
+    signal?.throwIfAborted();
     const page = await load(cursor);
+    signal?.throwIfAborted();
     items.push(...page.data);
     cursor = page.next_page ?? undefined;
     if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
@@ -17,16 +21,55 @@ export async function allPages<T>(load: (page?: string) => Promise<PageResponse<
   return items;
 }
 
-export async function loadQuickstartResources(workspaceID: string) {
+export function loadQuickstartAgents(workspaceID: string, signal?: AbortSignal) {
+  return allPages<AgentApiResponse>(
+    (page) => listAgents(workspaceID, page, { created: 'all', status: 'active' }, 100, signal),
+    signal,
+  );
+}
+
+export async function loadQuickstartEnvironmentsPage(
+  workspaceID: string,
+  options?: {
+    page?: string;
+    limit?: number;
+    includeArchived?: boolean;
+    signal?: AbortSignal;
+  },
+) {
+  options?.signal?.throwIfAborted();
+  const result = await listManagedEntities(
+    'environments',
+    workspaceID,
+    options?.page,
+    { includeArchived: options?.includeArchived ?? false },
+    options?.limit ?? quickstartEnvironmentPageLimit,
+    options?.signal,
+  );
+  return {
+    environments: result.data.filter((item): item is EnvironmentApiResponse => item.type === 'environment'),
+    nextPage: result.next_page ?? null,
+    hasMore: Boolean(result.next_page),
+  };
+}
+
+export async function loadQuickstartResources(workspaceID: string, signal?: AbortSignal) {
   const [agents, environments] = await Promise.all([
-    allPages<AgentApiResponse>((page) => listAgents(workspaceID, page, { created: 'all', status: 'active' }, 100)),
+    loadQuickstartAgents(workspaceID, signal),
     allPages<EnvironmentApiResponse>(async (page) => {
-      const result = await listManagedEntities('environments', workspaceID, page, { includeArchived: true });
+      const result = await listManagedEntities(
+        'environments',
+        workspaceID,
+        page,
+        { includeArchived: true },
+        100,
+        signal,
+      );
       return {
         ...result,
         data: result.data.filter((item): item is EnvironmentApiResponse => item.type === 'environment'),
       };
-    }),
+    }, signal),
   ]);
   return { agents, environments };
 }

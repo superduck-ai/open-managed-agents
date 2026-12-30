@@ -13,13 +13,23 @@ export type BuilderCapability = {
   tools: Array<{ name: string; description?: string }>;
 };
 
-export async function loadBuilderCapabilities(orgUuid: string, workspaceId: string, agents: AgentApiResponse[]) {
+export async function loadBuilderCapabilities(
+  orgUuid: string,
+  workspaceId: string,
+  agents: AgentApiResponse[],
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
   const results = await Promise.all(
     agents
       .filter((agent) => !agent.archived_at && agent.mcp_servers.length)
       .map(async (agent) => {
-        const response = await loadAgentMcpToolCatalogs(orgUuid, workspaceId, agent.id, agent.version).catch(
-          () => null,
+        signal?.throwIfAborted();
+        const response = await loadAgentMcpToolCatalogs(orgUuid, workspaceId, agent.id, agent.version, signal).catch(
+          (cause) => {
+            if (signal?.aborted) throw cause;
+            return null;
+          },
         );
         return agent.mcp_servers.flatMap((value): BuilderCapability[] => {
           const parsed = serverSchema.safeParse(value);

@@ -1,6 +1,5 @@
 import { createContext, useContext } from 'react';
 import { createIntl, createIntlCache, type MessageDescriptor, type PrimitiveType } from 'react-intl';
-import enMessages from './messages/en.json';
 
 export const supportedLocales = ['en', 'zh-CN'] as const;
 export type Locale = (typeof supportedLocales)[number];
@@ -22,7 +21,8 @@ const fallbackIntl = createIntl(
   {
     locale: defaultLocale,
     defaultLocale,
-    messages: enMessages,
+    messages: {},
+    onError: () => undefined,
   },
   createIntlCache(),
 );

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../shared/i18n';
 import { ResourcePageHeader } from '../../shared/ui/resource-page-header';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../shared/ui/tabs';
@@ -13,7 +13,6 @@ import {
 } from './api';
 import { DashboardContext, type DashboardInteractions } from './dashboard/context';
 import { DashboardToolbar, FilterVariable, SessionVariable } from './dashboard/DashboardToolbar';
-import { DashboardView } from './dashboard/DashboardView';
 import { useDashboardQuery } from './dashboard/useDashboardQuery';
 import { InspectDialog } from './dashboard/InspectDialog';
 import { useDashboardShortcuts } from './dashboard/useShortcuts';
@@ -22,6 +21,10 @@ import { problemText } from './time/labels';
 import { TimeControls } from './time/TimeControls';
 import { useDashboardTime } from './useDashboardTime';
 import { useSessionOptions } from './useSessionOptions';
+
+const LazyDashboardView = lazy(() =>
+  import('./dashboard/DashboardView').then((module) => ({ default: module.DashboardView })),
+);
 
 function dashboardFilters(state: DashboardState): DashboardQuery {
   return {
@@ -154,7 +157,11 @@ export function ObservabilityPage({ scope }: { scope: ObservabilityScope }) {
             </TabsList>
             {DASHBOARD_TABS.map(([value]) => (
               <TabsContent key={value} value={value}>
-                {state.tab === value && time.timeWindow && <DashboardView query={query} viewPanel={state.viewPanel} />}
+                {state.tab === value && time.timeWindow && (
+                  <Suspense fallback={<div className="min-h-72" />}>
+                    <LazyDashboardView query={query} viewPanel={state.viewPanel} />
+                  </Suspense>
+                )}
               </TabsContent>
             ))}
           </Tabs>

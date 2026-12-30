@@ -1,12 +1,7 @@
-import { OAuthProvidersPage } from '../features/platform-admin/oauth/OAuthProvidersPage';
+import { lazy, Suspense, type ComponentType } from 'react';
 import { LLMModelsPage } from '../features/llm-providers/LLMModelsPage';
 import { FileDetailsPage } from '../features/dashboard/FileDetailsPage';
-import { SystemSkillsPage } from '../features/platform-admin/skills/SystemSkillsPage';
 import { createRootRoute, createRoute, createRouter, Navigate, redirect } from '@tanstack/react-router';
-import { PlatformAdminLayout } from '../features/platform-admin/PlatformAdminLayout';
-import { SuperAdministratorsPage } from '../features/platform-admin/SuperAdministratorsPage';
-import { OrganizationsPage } from '../features/platform-admin/OrganizationsPage';
-import { OrganizationDetailPage } from '../features/platform-admin/OrganizationDetailPage';
 import { organizationSection, type OrganizationSection } from '../features/platform-admin/organizationNavigation';
 import { InvitationEntryGate } from '../features/organizations/InvitationEntryGate';
 import { InvitationsPage } from '../features/organizations/InvitationsPage';
@@ -33,8 +28,46 @@ import { McpTunnelDetailPage } from '../features/mcp-tunnels/McpTunnelDetailPage
 import { OrganizationSettingsPage } from '../features/settings/OrganizationSettingsPage';
 import { WorkspaceApiKeysPage } from '../features/settings/WorkspaceApiKeysPage';
 import { WorkspaceWebhooksPage } from '../features/settings/WorkspaceWebhooksPage';
-import { WorkbenchPage } from '../features/workbench/WorkbenchPage';
 import { normalizeReturnTo } from '../shared/auth/redirects';
+
+function lazyRouteComponent(load: () => Promise<{ default: ComponentType }>) {
+  const Component = lazy(load);
+  return function LazyRouteView() {
+    return (
+      <Suspense fallback={<div className="min-h-96" />}>
+        <Component />
+      </Suspense>
+    );
+  };
+}
+
+const WorkbenchRoutePage = lazyRouteComponent(() =>
+  import('../features/workbench/WorkbenchPage').then((module) => ({ default: module.WorkbenchPage })),
+);
+const PlatformAdminLayoutRoute = lazyRouteComponent(() =>
+  import('../features/platform-admin/PlatformAdminLayout').then((module) => ({ default: module.PlatformAdminLayout })),
+);
+const OrganizationsRoutePage = lazyRouteComponent(() =>
+  import('../features/platform-admin/OrganizationsPage').then((module) => ({ default: module.OrganizationsPage })),
+);
+const SuperAdministratorsRoutePage = lazyRouteComponent(() =>
+  import('../features/platform-admin/SuperAdministratorsPage').then((module) => ({
+    default: module.SuperAdministratorsPage,
+  })),
+);
+const SystemSkillsRoutePage = lazyRouteComponent(() =>
+  import('../features/platform-admin/skills/SystemSkillsPage').then((module) => ({ default: module.SystemSkillsPage })),
+);
+const OAuthProvidersRoutePage = lazyRouteComponent(() =>
+  import('../features/platform-admin/oauth/OAuthProvidersPage').then((module) => ({
+    default: module.OAuthProvidersPage,
+  })),
+);
+const OrganizationDetailRoutePage = lazyRouteComponent(() =>
+  import('../features/platform-admin/OrganizationDetailPage').then((module) => ({
+    default: module.OrganizationDetailPage,
+  })),
+);
 
 const rootRoute = createRootRoute({
   component: InvitationEntryGate,
@@ -52,17 +85,17 @@ const invitationsRoute = createRoute({
 const platformAdminRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'platform-admin',
-  component: PlatformAdminLayout,
+  component: PlatformAdminLayoutRoute,
 });
 const platformOrganizationsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: '/',
-  component: OrganizationsPage,
+  component: OrganizationsRoutePage,
 });
 const platformAdministratorsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: 'administrators',
-  component: SuperAdministratorsPage,
+  component: SuperAdministratorsRoutePage,
 });
 const platformSkillsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
@@ -70,12 +103,12 @@ const platformSkillsRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { skill?: string } => ({
     skill: typeof search.skill === 'string' ? search.skill : undefined,
   }),
-  component: SystemSkillsPage,
+  component: SystemSkillsRoutePage,
 });
 const platformOAuthRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: 'oauth',
-  component: OAuthProvidersPage,
+  component: OAuthProvidersRoutePage,
 });
 const platformOrganizationDetailRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
@@ -83,7 +116,7 @@ const platformOrganizationDetailRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { view?: OrganizationSection } => ({
     view: organizationSection(search.view),
   }),
-  component: OrganizationDetailPage,
+  component: OrganizationDetailRoutePage,
 });
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -121,13 +154,13 @@ const dashboardAliasRoute = createRoute({
 const workbenchRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'workbench',
-  component: WorkbenchPage,
+  component: WorkbenchRoutePage,
 });
 
 const workbenchPromptRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'workbench/$promptId',
-  component: WorkbenchPage,
+  component: WorkbenchRoutePage,
 });
 
 const playgroundRoute = createRoute({

@@ -41,11 +41,21 @@ export function BuilderPage({
   const zh = locale === 'zh-CN';
   const builder = useBuilder({ accountId, workspaceId, orgUuid, models });
   const [active, setActive] = useState(false);
-  if (builder.catalog.isPending)
+  if (!active)
     return (
-      <p role="status" className="mx-auto py-12 text-sm text-muted-foreground">
-        {zh ? '正在加载工作区资源…' : 'Loading workspace resources…'}
-      </p>
+      <>
+        {builder.catalog.isError && (
+          <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
+            </div>
+            <Button variant="outline" onClick={() => void builder.catalog.refetch()}>
+              {zh ? '重试' : 'Retry'}
+            </Button>
+          </div>
+        )}
+        <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />
+      </>
     );
   if (builder.catalog.isError)
     return (
@@ -54,7 +64,6 @@ export function BuilderPage({
         <Button onClick={() => void builder.catalog.refetch()}>{zh ? '重试' : 'Retry'}</Button>
       </div>
     );
-  if (!active) return <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />;
   return (
     <BuilderWorkspace
       builder={builder}

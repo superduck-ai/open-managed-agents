@@ -164,7 +164,7 @@ func applyConsoleWorkspaceMemberChange(w http.ResponseWriter, r *http.Request, s
 		writeConsoleWorkspaceMemberError(w, err)
 		return
 	}
-	if _, err := workspaceaccess.ChangeMember(r.Context(), memberStore, principal, workspace.UUID, target.ExternalID, role, operation); err != nil {
+	if _, err := workspaceaccess.ChangeMemberByWorkspaceUUID(r.Context(), memberStore, principal, workspace.UUID, target.ExternalID, role, operation); err != nil {
 		writeConsoleWorkspaceMemberError(w, err)
 		return
 	}

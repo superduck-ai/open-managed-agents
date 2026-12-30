@@ -731,6 +731,22 @@ func (s *fakeWorkbenchAccessStore) GetAdminWorkspace(_ context.Context, orgUUID,
 	}, nil
 }
 
+func (s *fakeWorkbenchAccessStore) GetAdminWorkspaceByUUID(_ context.Context, orgUUID, workspaceUUID string) (db.AdminWorkspace, error) {
+	for _, workspace := range s.customWorkspaces {
+		if workspace.UUID == workspaceUUID {
+			return db.AdminWorkspace{
+				UUID:             workspace.UUID,
+				ExternalID:       workspace.ExternalID,
+				OrganizationUUID: orgUUID,
+				Name:             workspace.Name,
+				IsDefault:        workspace.IsDefault,
+				ArchivedAt:       workspace.ArchivedAt,
+			}, nil
+		}
+	}
+	return db.AdminWorkspace{}, db.ErrNotFound
+}
+
 func (s *fakeWorkbenchAccessStore) GetAdminWorkspaceMember(_ context.Context, orgUUID, workspaceUUID, userUUID string) (db.AdminWorkspaceMember, error) {
 	role, ok := s.allowedWorkspaces[workspaceUUID]
 	if !ok || userUUID != s.user.UUID {

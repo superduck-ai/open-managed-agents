@@ -27,7 +27,7 @@ func (s *Server) authenticateService(r *http.Request) (auth.Principal, *httpapi.
 			return auth.Principal{}, apiErr
 		}
 	}
-	workspace, err := s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID)
+	workspace, err := s.db.GetAdminWorkspaceByUUID(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID)
 	if errors.Is(err, db.ErrNotFound) || workspace.ArchivedAt != nil {
 		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
 	}
@@ -190,7 +190,7 @@ func (s *Server) authenticateFilestoreToken(r *http.Request, rawToken string) (f
 		scope.WorkspaceCMEKEnabled != claims.WorkspaceCMEKEnabled {
 		return filestoreapi.Principal{}, invalidFilestoreBearerToken()
 	}
-	workspace, workspaceErr := s.db.GetAdminWorkspace(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID)
+	workspace, workspaceErr := s.db.GetAdminWorkspaceByUUID(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID)
 	if workspaceErr != nil || workspace.ArchivedAt != nil {
 		return filestoreapi.Principal{}, invalidFilestoreBearerToken()
 	}

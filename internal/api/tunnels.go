@@ -39,7 +39,7 @@ func (s *Server) resolveTunnelConsoleScope(w http.ResponseWriter, r *http.Reques
 		return tunnels.ConsoleScope{}, false
 	}
 	principal, _ := auth.PrincipalFromContext(r.Context()) // The Console resolver already requires a principal.
-	principal, accessErr := s.resolvePlatformWorkspace(r, principal, scope.WorkspaceUUID)
+	principal, accessErr := s.resolvePlatformWorkspaceByUUID(r, principal, scope.WorkspaceUUID)
 	if accessErr != nil {
 		httpapi.WriteError(w, r, accessErr)
 		return tunnels.ConsoleScope{}, false

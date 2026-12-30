@@ -338,6 +338,21 @@ func (s *consoleAPIKeyScopeStore) GetAdminWorkspace(_ context.Context, orgUUID, 
 	}
 	return db.AdminWorkspace{}, db.ErrNotFound
 }
+func (s *consoleAPIKeyScopeStore) GetAdminWorkspaceByUUID(_ context.Context, orgUUID, workspaceUUID string) (db.AdminWorkspace, error) {
+	s.workspaceGetCalls++
+	for _, workspace := range s.workspaces {
+		if workspace.UUID == workspaceUUID {
+			return db.AdminWorkspace{
+				UUID:             workspace.UUID,
+				ExternalID:       workspace.ExternalID,
+				OrganizationUUID: orgUUID,
+				IsDefault:        workspace.IsDefault,
+				ArchivedAt:       workspace.ArchivedAt,
+			}, nil
+		}
+	}
+	return db.AdminWorkspace{}, db.ErrNotFound
+}
 func (s *consoleAPIKeyScopeStore) GetAdminWorkspaceMember(context.Context, string, string, string) (db.AdminWorkspaceMember, error) {
 	return db.AdminWorkspaceMember{}, db.ErrNotFound
 }

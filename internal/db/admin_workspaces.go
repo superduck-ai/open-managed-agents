@@ -64,6 +64,11 @@ func (d *DB) GetAdminWorkspace(ctx context.Context, organizationUUID, externalID
 	return workspace, mapNoRows(err)
 }
 
+func (d *DB) GetAdminWorkspaceByUUID(ctx context.Context, organizationUUID, workspaceUUID string) (AdminWorkspace, error) {
+	workspace, err := NewAdminWorkspaceMapper(d.mapperDB).FindByUUID(ctx, organizationUUID, workspaceUUID)
+	return workspace, mapNoRows(err)
+}
+
 func findAdminWorkspaceByIdentifier(ctx context.Context, executor yourbatis.Executor, organizationUUID, identifier string) (AdminWorkspace, error) {
 	mapper := NewAdminWorkspaceMapper(executor)
 	if identifier == "default" {

@@ -10,13 +10,29 @@ import (
 type WorkspaceMemberTx struct{ executor yourbatis.Executor }
 
 func (d *DB) WithWorkspaceMemberTx(ctx context.Context, organizationUUID, actorID, targetID, workspaceID string, fn func(*WorkspaceMemberTx) error) error {
+	return d.withWorkspaceMemberTx(ctx, organizationUUID, actorID, targetID, workspaceID, false, fn)
+}
+
+func (d *DB) WithWorkspaceMemberTxByUUID(ctx context.Context, organizationUUID, actorID, targetID, workspaceUUID string, fn func(*WorkspaceMemberTx) error) error {
+	return d.withWorkspaceMemberTx(ctx, organizationUUID, actorID, targetID, workspaceUUID, true, fn)
+}
+
+func (d *DB) withWorkspaceMemberTx(ctx context.Context, organizationUUID, actorID, targetID, workspaceRef string, byUUID bool, fn func(*WorkspaceMemberTx) error) error {
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		tx := &WorkspaceMemberTx{executor: executor}
 		locks := NewWorkspaceAccessMapper(executor)
 		if _, err := locks.LockUsers(ctx, organizationUUID, actorID, targetID); err != nil {
 			return err
 		}
-		workspace, err := tx.GetAdminWorkspace(ctx, organizationUUID, workspaceID)
+		var (
+			workspace AdminWorkspace
+			err       error
+		)
+		if byUUID {
+			workspace, err = tx.GetAdminWorkspaceByUUID(ctx, organizationUUID, workspaceRef)
+		} else {
+			workspace, err = tx.GetAdminWorkspace(ctx, organizationUUID, workspaceRef)
+		}
 		if err != nil {
 			return err
 		}
@@ -33,6 +49,10 @@ func (tx *WorkspaceMemberTx) GetAdminUser(ctx context.Context, orgUUID, userID s
 }
 func (tx *WorkspaceMemberTx) GetAdminWorkspace(ctx context.Context, orgUUID, workspaceID string) (AdminWorkspace, error) {
 	value, err := findAdminWorkspaceByIdentifier(ctx, tx.executor, orgUUID, workspaceID)
+	return value, mapNoRows(err)
+}
+func (tx *WorkspaceMemberTx) GetAdminWorkspaceByUUID(ctx context.Context, orgUUID, workspaceUUID string) (AdminWorkspace, error) {
+	value, err := NewAdminWorkspaceMapper(tx.executor).FindByUUID(ctx, orgUUID, workspaceUUID)
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceUUID, userUUID string) (AdminWorkspaceMember, error) {

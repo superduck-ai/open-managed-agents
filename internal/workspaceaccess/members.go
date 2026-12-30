@@ -11,9 +11,29 @@ import (
 )
 
 func ChangeMember(ctx context.Context, database *db.DB, principal auth.Principal, workspaceID, userID, role, operation string) (db.AdminWorkspaceMember, error) {
+	return changeMember(ctx, database, principal, workspaceID, false, userID, role, operation)
+}
+
+func ChangeMemberByWorkspaceUUID(ctx context.Context, database *db.DB, principal auth.Principal, workspaceUUID, userID, role, operation string) (db.AdminWorkspaceMember, error) {
+	return changeMember(ctx, database, principal, workspaceUUID, true, userID, role, operation)
+}
+
+func changeMember(ctx context.Context, database *db.DB, principal auth.Principal, workspaceRef string, byUUID bool, userID, role, operation string) (db.AdminWorkspaceMember, error) {
 	var result db.AdminWorkspaceMember
-	err := database.WithWorkspaceMemberTx(ctx, principal.OrganizationUUID, principal.UserExternalID, userID, workspaceID, func(tx *db.WorkspaceMemberTx) error {
-		workspace, err := tx.GetAdminWorkspace(ctx, principal.OrganizationUUID, workspaceID)
+	runTx := database.WithWorkspaceMemberTx
+	if byUUID {
+		runTx = database.WithWorkspaceMemberTxByUUID
+	}
+	err := runTx(ctx, principal.OrganizationUUID, principal.UserExternalID, userID, workspaceRef, func(tx *db.WorkspaceMemberTx) error {
+		var (
+			workspace db.AdminWorkspace
+			err       error
+		)
+		if byUUID {
+			workspace, err = tx.GetAdminWorkspaceByUUID(ctx, principal.OrganizationUUID, workspaceRef)
+		} else {
+			workspace, err = tx.GetAdminWorkspace(ctx, principal.OrganizationUUID, workspaceRef)
+		}
 		if err != nil {
 			return err
 		}

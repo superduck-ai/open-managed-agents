@@ -23,6 +23,9 @@ func (s *platformWorkspaceStore) GetAdminUser(context.Context, string, string) (
 func (s *platformWorkspaceStore) GetAdminWorkspace(context.Context, string, string) (db.AdminWorkspace, error) {
 	return s.workspace, s.err
 }
+func (s *platformWorkspaceStore) GetAdminWorkspaceByUUID(context.Context, string, string) (db.AdminWorkspace, error) {
+	return s.workspace, s.err
+}
 func (s *platformWorkspaceStore) GetAdminWorkspaceMember(context.Context, string, string, string) (db.AdminWorkspaceMember, error) {
 	s.memberCalls++
 	return db.AdminWorkspaceMember{}, db.ErrNotFound

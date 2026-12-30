@@ -715,6 +715,15 @@ func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Princi
 		workspaceID = "default"
 	}
 	workspace, access, err := s.workspaceAccess.ResolvePrincipal(r.Context(), principal, workspaceID)
+	return s.applyResolvedPlatformWorkspace(r, principal, workspace, access, err)
+}
+
+func (s *Server) resolvePlatformWorkspaceByUUID(r *http.Request, principal auth.Principal, workspaceUUID string) (auth.Principal, *httpapi.Error) {
+	workspace, access, err := s.workspaceAccess.ResolvePrincipalByUUID(r.Context(), principal, workspaceUUID)
+	return s.applyResolvedPlatformWorkspace(r, principal, workspace, access, err)
+}
+
+func (s *Server) applyResolvedPlatformWorkspace(r *http.Request, principal auth.Principal, workspace db.AdminWorkspace, access auth.WorkspaceAccess, err error) (auth.Principal, *httpapi.Error) {
 	if err != nil {
 		if errors.Is(err, workspaceaccess.ErrDenied) {
 			return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")

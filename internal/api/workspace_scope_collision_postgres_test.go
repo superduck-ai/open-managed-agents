@@ -361,6 +361,12 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 				if okCreate.Code != http.StatusOK {
 					t.Fatalf("authorized A workbench POST status = %d, body = %s", okCreate.Code, okCreate.Body.String())
 				}
+				if rec := callWB(http.MethodGet, "/api/organizations/"+wbOrgUUID+"/workbench/prompts/"+promptA.PromptUUID, ""); rec.Code != http.StatusOK {
+					t.Fatalf("authorized promptA GET status = %d, want 200: %s", rec.Code, rec.Body.String())
+				}
+				if rec := callWB(http.MethodGet, "/api/organizations/"+wbOrgUUID+"/workbench/prompts/"+promptB.PromptUUID, ""); rec.Code != http.StatusForbidden {
+					t.Fatalf("unauthorized promptB GET status = %d, want 403: %s", rec.Code, rec.Body.String())
+				}
 				bPrompts, err := database.ListWorkbenchPrompts(ctx, wbOrgUUID, wbBUUID)
 				if err != nil {
 					t.Fatal(err)
@@ -448,5 +454,127 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 				}
 			}
 		}
+
+		t.Run("reverse collision: unambiguous wrkspc_A never re-triggers collision via A uuid", func(t *testing.T) {
+			if err := database.CreateDevIdentity(ctx, db.DevIdentity{
+				OrganizationUUID: orgUUID,
+				OrganizationName: "Collision Test Org",
+				User: db.AdminUser{
+					ExternalID: "user_target_a",
+					Role:       "user",
+					Name:       "Target A",
+					Email:      "target-a@example.org",
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			targetA, err := database.GetAdminUser(ctx, orgUUID, "user_target_a")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			memberRouter := chi.NewRouter()
+			memberRouter.Route("/organizations/{orgUuid}", func(r chi.Router) {
+				platformapi.RegisterConsoleWorkspaceMemberRoutes(r, database)
+			})
+			postReq := httptest.NewRequest(
+				http.MethodPost,
+				"/organizations/"+orgUUID+"/workspaces/wrkspc_A/members",
+				strings.NewReader(`{"user_id":"user_target_a","workspace_role":"workspace_user"}`),
+			)
+			postRec := httptest.NewRecorder()
+			memberRouter.ServeHTTP(postRec, postReq.WithContext(auth.WithPrincipal(ctx, adminPrincipal)))
+			if postRec.Code != http.StatusOK && postRec.Code != http.StatusCreated {
+				t.Fatalf("POST member to wrkspc_A status = %d, want 200/201: %s", postRec.Code, postRec.Body.String())
+			}
+			if _, err := database.GetAdminWorkspaceMember(ctx, orgUUID, workspaceAUUID, targetA.UUID); err != nil {
+				t.Fatalf("member missing in workspace A: %v", err)
+			}
+			if _, err := database.GetAdminWorkspaceMember(ctx, orgUUID, workspaceBUUID, targetA.UUID); err == nil {
+				t.Fatal("member unexpectedly written to workspace B")
+			}
+
+			adminHandler := admin.NewHandler(config.Config{}, database, slog.Default())
+			callAdmin := func(path string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				rec := httptest.NewRecorder()
+				adminHandler.ServeHTTP(rec, req.WithContext(auth.WithPrincipal(ctx, adminPrincipal)))
+				return rec
+			}
+			listMembersRec := callAdmin("/workspaces/wrkspc_A/members")
+			if listMembersRec.Code != http.StatusOK || !strings.Contains(listMembersRec.Body.String(), "user_target_a") {
+				t.Fatalf("GET /workspaces/wrkspc_A/members status = %d body = %s", listMembersRec.Code, listMembersRec.Body.String())
+			}
+			getMemberRec := callAdmin("/workspaces/wrkspc_A/members/user_target_a")
+			if getMemberRec.Code != http.StatusOK || !strings.Contains(getMemberRec.Body.String(), "workspace_user") {
+				t.Fatalf("GET /workspaces/wrkspc_A/members/user_target_a status = %d body = %s", getMemberRec.Code, getMemberRec.Body.String())
+			}
+
+			scopeRouter := chi.NewRouter()
+			scopeRouter.Route("/api/console/organizations/{orgUuid}/workspaces/{workspaceId}", func(r chi.Router) {
+				r.With(server.consoleWorkspaceScope).Get("/check", func(w http.ResponseWriter, r *http.Request) {
+					resolved, _ := auth.PrincipalFromContext(r.Context())
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(resolved.WorkspaceUUID))
+				})
+			})
+			scopeReq := httptest.NewRequest(http.MethodGet, "/api/console/organizations/"+orgUUID+"/workspaces/wrkspc_A/check", nil)
+			scopeReq.Header.Set("X-Workspace-ID", workspaceBUUID)
+			headerBPrincipal, apiErr := server.resolvePlatformWorkspaceScope(scopeReq, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+			if apiErr != nil {
+				t.Fatalf("resolvePlatformWorkspaceScope(header=B) error = %+v", apiErr)
+			}
+			scopeRec := httptest.NewRecorder()
+			scopeRouter.ServeHTTP(scopeRec, scopeReq.WithContext(auth.WithPrincipal(ctx, headerBPrincipal)))
+			if scopeRec.Code != http.StatusOK || scopeRec.Body.String() != workspaceAUUID {
+				t.Fatalf("consoleWorkspaceScope(wrkspc_A) = (%d, %q), want (200, %q)", scopeRec.Code, scopeRec.Body.String(), workspaceAUUID)
+			}
+
+			resolveHeaderA := func(t *testing.T, req *http.Request) auth.Principal {
+				t.Helper()
+				req.Header.Set("X-Workspace-ID", "wrkspc_A")
+				resolved, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+				if apiErr != nil || resolved.WorkspaceUUID != workspaceAUUID {
+					t.Fatalf("resolvePlatformWorkspaceScope(header=wrkspc_A) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceAUUID)
+				}
+				return resolved
+			}
+
+			for _, ref := range []string{"", "default"} {
+				req := httptest.NewRequest(http.MethodGet, "/api/organizations/"+orgUUID+"/env-oauth/providers", nil)
+				resolved := resolveHeaderA(t, req)
+				rec := httptest.NewRecorder()
+				workspace, ok := server.resolveEnvOAuthWorkspace(rec, req.WithContext(ctx), resolved, ref)
+				if !ok || workspace.UUID != workspaceAUUID {
+					t.Fatalf("resolveEnvOAuthWorkspace(header=wrkspc_A, ref=%q) = (%+v, %t, status=%d), want WorkspaceUUID %s", ref, workspace, ok, rec.Code, workspaceAUUID)
+				}
+			}
+
+			reverseCases := []struct {
+				name    string
+				vaultID string
+				want    int
+			}{
+				{name: "A-only archived vault hits conflict from header wrkspc_A", vaultID: vaultA.ExternalID, want: http.StatusConflict},
+				{name: "B-only archived vault is missed from header wrkspc_A", vaultID: vaultB.ExternalID, want: http.StatusNotFound},
+			}
+			for _, tc := range reverseCases {
+				for _, route := range []string{"mcp", "env-oauth"} {
+					body := `{"workspace_id":"default","vault_id":"` + tc.vaultID + `","redirect_url":"https://example.org/oauth/vault/env-success",`
+					if route == "mcp" {
+						body += `"mcp_server_url":"https://example.org/mcp"}`
+					} else {
+						body += `"provider_id":"example","secret_name":"EXAMPLE","networking":{"type":"unrestricted"}}`
+					}
+					req := httptest.NewRequest(http.MethodPost, "/api/organizations/"+orgUUID+"/"+route+"/vault-auth/start", strings.NewReader(body))
+					resolved := resolveHeaderA(t, req)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req.WithContext(auth.WithPrincipal(ctx, resolved)))
+					if rec.Code != tc.want {
+						t.Fatalf("%s route=%s status=%d, want %d: %s", tc.name, route, rec.Code, tc.want, rec.Body.String())
+					}
+				}
+			}
+		})
 	})
 }

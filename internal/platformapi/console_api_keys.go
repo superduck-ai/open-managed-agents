@@ -575,17 +575,9 @@ func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference
 		return WorkspaceScope{}, false
 	}
 	if principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID {
-		return principalWorkspaceScope(principal), true
+		return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: workspaceReference}, true
 	}
 	return WorkspaceScope{}, false
-}
-
-func principalWorkspaceScope(principal auth.Principal) WorkspaceScope {
-	displayID := principal.WorkspaceExternalID
-	if displayID == "" {
-		displayID = principal.WorkspaceUUID
-	}
-	return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: displayID}
 }
 
 func isUUIDWorkspaceReference(value string) bool {

@@ -17,7 +17,7 @@ func (s *Server) consoleWorkspaceScope(next http.Handler) http.Handler {
 		principal, _ := auth.PrincipalFromContext(r.Context())
 		if principal.OrganizationUUID != scope.OrganizationUUID || principal.WorkspaceUUID != scope.WorkspaceUUID || !principal.WorkspaceAccess.UseResources() {
 			var err *httpapi.Error
-			principal, err = s.resolvePlatformWorkspace(r, principal, scope.WorkspaceUUID)
+			principal, err = s.resolvePlatformWorkspaceByUUID(r, principal, scope.WorkspaceUUID)
 			if err != nil {
 				httpapi.WriteError(w, r, err)
 				return

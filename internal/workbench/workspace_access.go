@@ -42,6 +42,7 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 			hasTarget = true
 			promptID = workbenchDefaultPromptID
 		}
+		resolvedByRecordUUID := false
 		if promptID != "" && h.store != nil {
 			record, err := h.store.GetWorkbenchPrompt(r.Context(), workbenchOrgUUID(r), promptID)
 			if err != nil && !errors.Is(err, ErrNotFound) {
@@ -50,11 +51,21 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 			}
 			if record != nil {
 				workspaceID = record.WorkspaceUUID
+				resolvedByRecordUUID = true
 			}
 		}
 		workspace, access := targetWorkspace, targetAccess
 		if !hasTarget || workspaceID != targetWorkspace.UUID {
-			resolvedWorkspace, resolvedAccess, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
+			var (
+				resolvedWorkspace db.AdminWorkspace
+				resolvedAccess    auth.WorkspaceAccess
+				err               error
+			)
+			if resolvedByRecordUUID {
+				resolvedWorkspace, resolvedAccess, err = resolver.ResolvePrincipalByUUID(r.Context(), principal, workspaceID)
+			} else {
+				resolvedWorkspace, resolvedAccess, err = resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
+			}
 			if err != nil {
 				writeWorkbenchWorkspaceError(w, r, err)
 				return

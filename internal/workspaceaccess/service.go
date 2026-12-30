@@ -11,6 +11,7 @@ import (
 type Store interface {
 	GetAdminUser(context.Context, string, string) (db.AdminUser, error)
 	GetAdminWorkspace(context.Context, string, string) (db.AdminWorkspace, error)
+	GetAdminWorkspaceByUUID(context.Context, string, string) (db.AdminWorkspace, error)
 	GetAdminWorkspaceMember(context.Context, string, string, string) (db.AdminWorkspaceMember, error)
 }
 
@@ -32,6 +33,17 @@ func (s *Service) Resolve(ctx context.Context, organizationUUID, userID, workspa
 	}
 	access, err := s.resolveAccessForUserWorkspace(ctx, organizationUUID, user, workspace)
 	return workspace, access, err
+}
+
+func (s *Service) ResolveWorkspace(ctx context.Context, organizationUUID, userID string, workspace db.AdminWorkspace) (auth.WorkspaceAccess, error) {
+	user, err := s.store.GetAdminUser(ctx, organizationUUID, userID)
+	if err != nil {
+		return auth.WorkspaceAccess{}, accessError(err)
+	}
+	if user.OrganizationUUID != organizationUUID {
+		return auth.WorkspaceAccess{}, ErrDenied
+	}
+	return s.resolveAccessForUserWorkspace(ctx, organizationUUID, user, workspace)
 }
 
 func (s *Service) resolveAccessForUserWorkspace(ctx context.Context, organizationUUID string, user db.AdminUser, workspace db.AdminWorkspace) (auth.WorkspaceAccess, error) {
@@ -90,6 +102,15 @@ func (s *Service) ResolvePrincipal(ctx context.Context, principal auth.Principal
 	workspace, err := s.store.GetAdminWorkspace(ctx, principal.OrganizationUUID, workspaceID)
 	if err != nil {
 		return workspace, auth.WorkspaceAccess{}, accessError(err)
+	}
+	access, err := s.ResolvePrincipalWorkspace(ctx, principal, workspace)
+	return workspace, access, err
+}
+
+func (s *Service) ResolvePrincipalByUUID(ctx context.Context, principal auth.Principal, workspaceUUID string) (db.AdminWorkspace, auth.WorkspaceAccess, error) {
+	workspace, err := s.store.GetAdminWorkspaceByUUID(ctx, principal.OrganizationUUID, workspaceUUID)
+	if err != nil {
+		return db.AdminWorkspace{}, auth.WorkspaceAccess{}, accessError(err)
 	}
 	access, err := s.ResolvePrincipalWorkspace(ctx, principal, workspace)
 	return workspace, access, err

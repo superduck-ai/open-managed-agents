@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { afterEach, expect, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { resetTestDom } from '../../test/setup';
@@ -164,11 +165,8 @@ test('resource rows show their kind instead of the workspace name', async () => 
   }
 });
 
-test('search results keep fixed rows and a single non-wrapping keyboard selection', async () => {
-  resetTestDom('https://oma.duck.ai/dashboard');
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  clients.push(client);
-  render(
+function renderConsoleSearch(client: QueryClient, extra?: ReactNode) {
+  return render(
     <I18nProvider initialLocale="en">
       <QueryClientProvider client={client}>
         <WorkspaceContext.Provider
@@ -185,10 +183,18 @@ test('search results keep fixed rows and a single non-wrapping keyboard selectio
           }}
         >
           <ConsoleSearch currentPath="/dashboard" onNavigate={() => {}} />
+          {extra}
         </WorkspaceContext.Provider>
       </QueryClientProvider>
     </I18nProvider>,
   );
+}
+
+test('search results keep fixed rows and a single non-wrapping keyboard selection', async () => {
+  resetTestDom('https://oma.duck.ai/dashboard');
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  renderConsoleSearch(client);
   fireEvent.click(screen.getByRole('button', { name: /Search console/ }));
   const options = await screen.findAllByRole('option');
   expect(options.length).toBeGreaterThan(1);
@@ -238,34 +244,18 @@ function dispatchKeyDown(target: EventTarget, init: KeyboardEventInit) {
 }
 
 function renderSearchWithEditors(client: QueryClient) {
-  return render(
-    <I18nProvider initialLocale="en">
-      <QueryClientProvider client={client}>
-        <WorkspaceContext.Provider
-          value={{
-            orgUuid: 'org',
-            activeWorkspaceId: 'default',
-            activeWorkspace: defaultWorkspace,
-            workspaces: [defaultWorkspace],
-            isLoading: false,
-            error: null,
-            selectWorkspace: () => {},
-            createWorkspace: async () => defaultWorkspace,
-            refreshWorkspaces: async () => {},
-          }}
-        >
-          <ConsoleSearch currentPath="/dashboard" onNavigate={() => {}} />
-          <input aria-label="Text input" />
-          <textarea aria-label="Text area" />
-        </WorkspaceContext.Provider>
-      </QueryClientProvider>
-    </I18nProvider>,
+  return renderConsoleSearch(
+    client,
+    <>
+      <input aria-label="Text input" />
+      <textarea aria-label="Text area" />
+    </>,
   );
 }
 
 test('macOS ignores Ctrl+K, extra modifiers, and IME composition while toggling with Command+K and closing on Escape', async () => {
   await withMockNavigator({ userAgentData: { platform: 'macOS' }, platform: 'MacIntel' }, async () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
+    resetTestDom('/dashboard');
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     clients.push(client);
     renderSearchWithEditors(client);
@@ -297,17 +287,39 @@ test('macOS ignores Ctrl+K, extra modifiers, and IME composition while toggling 
     expect(openEvent.defaultPrevented).toBe(true);
     expect(await screen.findByRole('dialog')).toBeTruthy();
 
+    const options = await screen.findAllByRole('option');
+    expect(options.length).toBeGreaterThan(1);
+    const searchInput = screen.getByPlaceholderText(/Search console/);
+    const selected = () => document.querySelector('[data-selected="true"]');
+    dispatchKeyDown(searchInput, { key: 'Home' });
+    dispatchKeyDown(searchInput, { key: 'ArrowDown' });
+    expect(selected()).toBe(options[1]);
+
     const ctrlOnWindowWhileOpen = dispatchKeyDown(window, { key: 'k', ctrlKey: true });
     expect(ctrlOnWindowWhileOpen.defaultPrevented).toBe(false);
     expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(selected()).toBe(options[1]);
 
-    const searchInput = screen.getByPlaceholderText(/Search console/);
-    dispatchKeyDown(searchInput, { key: 'k', ctrlKey: true });
-    expect(screen.getByRole('dialog')).toBeTruthy();
+    for (const ignoredInInput of [
+      { key: 'k', ctrlKey: true },
+      { key: 'k', ctrlKey: true, metaKey: true },
+      { key: 'k', ctrlKey: true, altKey: true },
+    ]) {
+      const event = dispatchKeyDown(searchInput, ignoredInInput);
+      expect(event.defaultPrevented).toBe(false);
+      expect(screen.getByRole('dialog')).toBeTruthy();
+      expect(selected()).toBe(options[1]);
+    }
 
-    const repeatEvent = dispatchKeyDown(window, { key: 'k', metaKey: true, repeat: true });
+    dispatchKeyDown(searchInput, { key: 'ArrowUp' });
+    expect(selected()).toBe(options[0]);
+    dispatchKeyDown(searchInput, { key: 'ArrowDown' });
+    expect(selected()).toBe(options[1]);
+
+    const repeatEvent = dispatchKeyDown(searchInput, { key: 'k', metaKey: true, repeat: true });
     expect(repeatEvent.defaultPrevented).toBe(true);
     expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(selected()).toBe(options[1]);
 
     const closeEvent = dispatchKeyDown(window, { key: 'k', metaKey: true });
     expect(closeEvent.defaultPrevented).toBe(true);
@@ -322,7 +334,7 @@ test('macOS ignores Ctrl+K, extra modifiers, and IME composition while toggling 
 
 test('non-macOS ignores Meta+K, extra modifiers, and IME composition while toggling with Ctrl+K', async () => {
   await withMockNavigator({ userAgentData: { platform: 'Windows' }, platform: 'Win32' }, async () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
+    resetTestDom('/dashboard');
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     clients.push(client);
     renderSearchWithEditors(client);
@@ -346,18 +358,25 @@ test('non-macOS ignores Meta+K, extra modifiers, and IME composition while toggl
     expect(openEvent.defaultPrevented).toBe(true);
     expect(await screen.findByRole('dialog')).toBeTruthy();
 
-    const metaInsideModal = dispatchKeyDown(screen.getByPlaceholderText(/Search console/), {
-      key: 'k',
-      metaKey: true,
-    });
+    const options = await screen.findAllByRole('option');
+    expect(options.length).toBeGreaterThan(1);
+    const searchInput = screen.getByPlaceholderText(/Search console/);
+    const selected = () => document.querySelector('[data-selected="true"]');
+    dispatchKeyDown(searchInput, { key: 'Home' });
+    dispatchKeyDown(searchInput, { key: 'ArrowDown' });
+    expect(selected()).toBe(options[1]);
+
+    const metaInsideModal = dispatchKeyDown(searchInput, { key: 'k', metaKey: true });
     expect(metaInsideModal.defaultPrevented).toBe(false);
     expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(selected()).toBe(options[1]);
 
-    const repeatEvent = dispatchKeyDown(window, { key: 'k', ctrlKey: true, repeat: true });
+    const repeatEvent = dispatchKeyDown(searchInput, { key: 'k', ctrlKey: true, repeat: true });
     expect(repeatEvent.defaultPrevented).toBe(true);
     expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(selected()).toBe(options[1]);
 
-    const closeEvent = dispatchKeyDown(window, { key: 'k', ctrlKey: true });
+    const closeEvent = dispatchKeyDown(searchInput, { key: 'k', ctrlKey: true });
     expect(closeEvent.defaultPrevented).toBe(true);
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });

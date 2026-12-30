@@ -154,6 +154,7 @@ function SearchContents({
       <Command
         shouldFilter={false}
         loop={false}
+        vimBindings={false}
         disablePointerSelection={keyboard}
         onKeyDownCapture={(event) => {
           if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) setKeyboard(true);

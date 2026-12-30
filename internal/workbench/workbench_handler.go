@@ -9,6 +9,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -43,23 +44,25 @@ type workbenchWorkspaceLister interface {
 }
 
 type workbenchHandler struct {
-	store      workbenchPersistenceStore
-	workspaces workbenchWorkspaceLister
-	database   *db.DB
-	secrets    *secrets.Service
-	client     *http.Client
-	logger     *slog.Logger
+	store           workbenchPersistenceStore
+	workspaces      workbenchWorkspaceLister
+	workspaceAccess workspaceaccess.Store
+	database        *db.DB
+	secrets         *secrets.Service
+	client          *http.Client
+	logger          *slog.Logger
 }
 
 func newWorkbenchHandler(store OrganizationStore, secretService *secrets.Service, logger *slog.Logger) *workbenchHandler {
 	database, _ := store.(*db.DB)
 	return &workbenchHandler{
-		store:      workbenchPersistenceFromStore(store),
-		workspaces: workbenchWorkspaceListerFromStore(store),
-		database:   database,
-		secrets:    secretService,
-		client:     llmproviders.NewHTTPClient(0),
-		logger:     logging.LoggerOrDefault(logger),
+		store:           workbenchPersistenceFromStore(store),
+		workspaces:      workbenchWorkspaceListerFromStore(store),
+		workspaceAccess: workbenchWorkspaceAccessFromStore(store),
+		database:        database,
+		secrets:         secretService,
+		client:          llmproviders.NewHTTPClient(0),
+		logger:          logging.LoggerOrDefault(logger),
 	}
 }
 
@@ -109,4 +112,9 @@ func workbenchPersistenceFromStore(store OrganizationStore) workbenchPersistence
 func workbenchWorkspaceListerFromStore(store OrganizationStore) workbenchWorkspaceLister {
 	lister, _ := store.(workbenchWorkspaceLister)
 	return lister
+}
+
+func workbenchWorkspaceAccessFromStore(store OrganizationStore) workspaceaccess.Store {
+	accessStore, _ := store.(workspaceaccess.Store)
+	return accessStore
 }

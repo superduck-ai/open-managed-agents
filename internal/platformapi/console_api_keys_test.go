@@ -75,7 +75,7 @@ func TestResolveSingleConsoleWorkspaceScopeShortCircuitsResolvedMiddlewarePrinci
 			IsDefault:  true,
 		}},
 	}
-	for _, ref := range []string{"workspace_test", workspaceUUID, "default"} {
+	for _, ref := range []string{"workspace_test"} {
 		t.Run("matches "+ref, func(t *testing.T) {
 			store.workspaceGetCalls, store.workspaceListCalls, store.apiKeyListCalls = 0, 0, 0
 			request := consoleWorkspaceAPIKeyTestRequest(ref)
@@ -97,6 +97,28 @@ func TestResolveSingleConsoleWorkspaceScopeShortCircuitsResolvedMiddlewarePrinci
 			}
 			if store.apiKeyListCalls != 1 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
 				t.Fatalf("API key query scope = %#v after %d calls, want %q", store.workspaceUUID, store.apiKeyListCalls, workspaceUUID)
+			}
+		})
+	}
+	for _, ref := range []string{workspaceUUID, "default"} {
+		t.Run("revalidates ambiguous candidate "+ref, func(t *testing.T) {
+			store.workspaceGetCalls, store.workspaceListCalls, store.apiKeyListCalls = 0, 0, 0
+			request := consoleWorkspaceAPIKeyTestRequest(ref)
+			request = request.WithContext(auth.WithPrincipal(request.Context(), auth.Principal{
+				OrganizationUUID:    orgUUID,
+				WorkspaceUUID:       workspaceUUID,
+				WorkspaceExternalID: "workspace_test",
+				WorkspaceIsDefault:  true,
+				UserExternalID:      "actor",
+				WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user"},
+			}))
+			recorder := httptest.NewRecorder()
+			handleListConsoleWorkspaceAPIKeys(store, testLogger()).ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+			}
+			if store.workspaceGetCalls != 1 || store.workspaceListCalls != 0 {
+				t.Fatalf("workspace calls = (get %d, list %d), want (1, 0)", store.workspaceGetCalls, store.workspaceListCalls)
 			}
 		})
 	}
@@ -520,21 +542,33 @@ func TestFormatConsoleAPIKeyOmitsMissingCreatorProfile(t *testing.T) {
 	}
 }
 
-func TestMatchedPrincipalWorkspaceScopeSkipsUUIDShapedExternalID(t *testing.T) {
+func TestMatchedPrincipalWorkspaceScopeSkipsUUIDAndDefaultReferences(t *testing.T) {
 	workspaceAUUID := "02000000-0000-4000-8000-000000000002"
 	workspaceBUUID := "03000000-0000-4000-8000-000000000003"
 	principal := auth.Principal{
 		OrganizationUUID:    "01000000-0000-4000-8000-000000000001",
 		WorkspaceUUID:       workspaceBUUID,
 		WorkspaceExternalID: workspaceAUUID,
+		WorkspaceIsDefault:  true,
 		WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
 	}
-	if _, matched := matchedPrincipalWorkspaceScope(principal, workspaceAUUID); matched {
-		t.Fatal("matchedPrincipalWorkspaceScope unexpectedly shortcutted UUID-shaped external_id differing from WorkspaceUUID")
+	for _, ref := range []string{workspaceAUUID, workspaceBUUID, "default"} {
+		if _, matched := matchedPrincipalWorkspaceScope(principal, ref); matched {
+			t.Fatalf("matchedPrincipalWorkspaceScope(%q) unexpectedly short-circuited", ref)
+		}
 	}
-	scope, matched := matchedPrincipalWorkspaceScope(principal, workspaceBUUID)
-	if !matched || scope.UUID != workspaceBUUID {
-		t.Fatalf("matchedPrincipalWorkspaceScope(WorkspaceUUID) = (%+v, %t), want UUID %s", scope, matched, workspaceBUUID)
+	plainPrincipal := auth.Principal{
+		OrganizationUUID:    "01000000-0000-4000-8000-000000000001",
+		WorkspaceUUID:       workspaceAUUID,
+		WorkspaceExternalID: "wrkspc_a",
+		WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
+	}
+	if _, matched := matchedPrincipalWorkspaceScope(plainPrincipal, workspaceAUUID); matched {
+		t.Fatal("matchedPrincipalWorkspaceScope unexpectedly short-circuited WorkspaceUUID when header used wrkspc_a")
+	}
+	scope, matched := matchedPrincipalWorkspaceScope(plainPrincipal, "wrkspc_a")
+	if !matched || scope.UUID != workspaceAUUID || scope.DisplayID != "wrkspc_a" {
+		t.Fatalf("matchedPrincipalWorkspaceScope(wrkspc_a) = (%+v, %t), want UUID %s", scope, matched, workspaceAUUID)
 	}
 }
 

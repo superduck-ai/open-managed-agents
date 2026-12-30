@@ -124,11 +124,13 @@ func (s *Server) resolvePlatformAdministrator(r *http.Request, session platforms
 		s.logger.ErrorContext(r.Context(), "authorize platform organization request", "actor_account_uuid", session.UserUUID, "error_code", "authorization_unavailable")
 		return auth.Principal{}, false, platformAuthorizationUnavailable()
 	}
+	var workspaceScope db.PlatformAdminWorkspaceScope
 	if targetWorkspace != "" {
-		organizationUUID, err = s.db.GetWorkspaceOrganization(r.Context(), targetWorkspace)
+		workspaceScope, err = s.db.GetWorkspaceOrganization(r.Context(), targetWorkspace)
 		if errors.Is(err, db.ErrNotFound) {
 			return auth.Principal{}, false, platformWorkspaceNotFound()
 		}
+		organizationUUID = workspaceScope.OrganizationUUID
 	} else {
 		organization, lookupErr := s.db.GetPlatformOrganization(r.Context(), organizationUUID)
 		err = lookupErr
@@ -149,6 +151,9 @@ func (s *Server) resolvePlatformAdministrator(r *http.Request, session platforms
 	principal.UserUUID = ""
 	principal.UserExternalID = ""
 	principal.OrganizationUUID = organizationUUID
+	principal.WorkspaceUUID = workspaceScope.WorkspaceUUID
+	principal.WorkspaceExternalID = workspaceScope.ExternalID
+	principal.WorkspaceIsDefault = workspaceScope.IsDefault
 	principal.OrganizationAccessSource = auth.OrganizationAccessPlatformAdmin
 	principal.WorkspaceAccess = auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: string(auth.OrganizationAccessPlatformAdmin)}
 	return principal, true, nil
@@ -168,7 +173,7 @@ func (s *Server) workspaceBootstrapPrincipal(r *http.Request, session platformse
 	if !granted {
 		return auth.Principal{}, platformOrganizationDenied()
 	}
-	return s.resolvePlatformWorkspace(r, principal, workspaceID)
+	return principal, nil
 }
 
 func (s *Server) servePlatformPrincipal(w http.ResponseWriter, r *http.Request, next http.Handler, principal auth.Principal) {

@@ -206,6 +206,69 @@ func TestPlatformAdminOrganizationAccessPostgres(t *testing.T) {
 		}
 		request(t, "GET", path, operator, "", "", 404)
 	})
+	t.Run("按工作区初始化在同组织 UUID 与 external_id 碰撞时绑定精确目标工作区", func(t *testing.T) {
+		collidingAUUID := uuid.NewV4().String()
+		collidingBUUID := uuid.NewV4().String()
+		if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
+			UUID: collidingAUUID, ExternalID: "wrkspc_sa_collide_a", OrganizationUUID: foreign.UUID,
+			Name: "SA Collide A", CreatedAt: time.Now(), DataResidency: []byte("{}"), Tags: []byte("{}"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
+			UUID: collidingBUUID, ExternalID: collidingAUUID, OrganizationUUID: foreign.UUID,
+			Name: "SA Collide B", CreatedAt: time.Now(), DataResidency: []byte("{}"), Tags: []byte("{}"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		session, err := store.Get(t.Context(), operator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := "/api/bootstrap?target_workspace_id=" + collidingAUUID
+		assertBootstrapBindsB := func(t *testing.T) {
+			t.Helper()
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.AddCookie(&http.Cookie{Name: "sessionKey", Value: operator})
+			principal, apiErr := server.workspaceBootstrapPrincipal(r, session, collidingAUUID)
+			if apiErr != nil {
+				t.Fatalf("workspaceBootstrapPrincipal error = %+v", apiErr)
+			}
+			if principal.OrganizationUUID != foreign.UUID || principal.WorkspaceUUID != collidingBUUID || principal.WorkspaceExternalID != collidingAUUID {
+				t.Fatalf("workspaceBootstrapPrincipal bound (%s, %s, %s), want (%s, %s, %s)",
+					principal.OrganizationUUID, principal.WorkspaceUUID, principal.WorkspaceExternalID,
+					foreign.UUID, collidingBUUID, collidingAUUID)
+			}
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200: %s", path, w.Code, w.Body.String())
+			}
+			var result struct {
+				Access struct {
+					Source       string `json:"source"`
+					Organization struct {
+						UUID string `json:"uuid"`
+					} `json:"organization"`
+				} `json:"organization_access"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Access.Organization.UUID != foreign.UUID || result.Access.Source != "platform_admin" {
+				t.Fatalf("bootstrap response = (%+v, %v)", result, err)
+			}
+		}
+
+		assertBootstrapBindsB(t)
+
+		if _, err := database.ArchiveAdminWorkspace(t.Context(), foreign.UUID, "wrkspc_sa_collide_a"); err != nil {
+			t.Fatal(err)
+		}
+		assertBootstrapBindsB(t)
+
+		if _, err := database.ArchiveAdminWorkspace(t.Context(), foreign.UUID, collidingAUUID); err != nil {
+			t.Fatal(err)
+		}
+		request(t, "GET", path, operator, "", "", 404)
+	})
 	t.Run("普通账号拒绝且超管实时授权目标组织", func(t *testing.T) {
 		request(t, "GET", "/v1/agents?beta=true", outsider, foreign.UUID, "default", 403)
 		request(t, "GET", "/v1/agents?beta=true&organization_uuid="+foreign.UUID, operator, "", "default", 403)

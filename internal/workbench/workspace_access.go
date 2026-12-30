@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
 
@@ -25,15 +26,23 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 		if workspaceID == "" {
 			workspaceID = "default"
 		}
-		resolver := workspaceaccess.New(h.database)
+		resolver := workspaceaccess.New(h.workspaceAccess)
+		var (
+			targetWorkspace db.AdminWorkspace
+			targetAccess    auth.WorkspaceAccess
+			hasTarget       bool
+		)
 		if promptID == "" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompts") {
-			if _, _, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID); err != nil {
+			var err error
+			targetWorkspace, targetAccess, err = resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
+			if err != nil {
 				writeWorkbenchWorkspaceError(w, r, err)
 				return
 			}
+			hasTarget = true
 			promptID = workbenchDefaultPromptID
 		}
-		if promptID != "" {
+		if promptID != "" && h.store != nil {
 			record, err := h.store.GetWorkbenchPrompt(r.Context(), workbenchOrgUUID(r), promptID)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				writeWorkbenchWorkspaceError(w, r, err)
@@ -43,13 +52,21 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 				workspaceID = record.WorkspaceUUID
 			}
 		}
-		workspace, access, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
-		if err != nil {
-			writeWorkbenchWorkspaceError(w, r, err)
-			return
+		workspace, access := targetWorkspace, targetAccess
+		if !hasTarget || workspaceID != targetWorkspace.UUID {
+			resolvedWorkspace, resolvedAccess, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
+			if err != nil {
+				writeWorkbenchWorkspaceError(w, r, err)
+				return
+			}
+			if !hasTarget {
+				workspace = resolvedWorkspace
+				access = resolvedAccess
+			}
 		}
 		principal.WorkspaceUUID = workspace.UUID
 		principal.WorkspaceExternalID = workspace.ExternalID
+		principal.WorkspaceIsDefault = workspace.IsDefault
 		principal.WorkspaceAccess = access
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})

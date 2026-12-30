@@ -571,16 +571,10 @@ func resolveSingleConsoleWorkspaceScope(
 }
 
 func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference string) (WorkspaceScope, bool) {
-	if workspaceReference == defaultConsoleWorkspaceID {
-		if principal.WorkspaceIsDefault {
-			return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: defaultConsoleWorkspaceID}, true
-		}
+	if workspaceReference == "" || workspaceReference == defaultConsoleWorkspaceID || isUUIDWorkspaceReference(workspaceReference) {
 		return WorkspaceScope{}, false
 	}
-	if workspaceReference == principal.WorkspaceUUID {
-		return principalWorkspaceScope(principal), true
-	}
-	if principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID && !isUUIDWorkspaceReference(workspaceReference) {
+	if principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID {
 		return principalWorkspaceScope(principal), true
 	}
 	return WorkspaceScope{}, false

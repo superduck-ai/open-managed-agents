@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql/driver"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -160,6 +161,32 @@ func TestFindBootstrapUserByIdentifierFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("uuid-shaped collision between ByUUID and ByExternalID fails closed", func(t *testing.T) {
+		collidingID := "33333333-3333-4333-8333-333333333333"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(collidingID, "user_a")}},
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("44444444-4444-4444-8444-444444444444", collidingID)}},
+		)
+		_, err := findBootstrapUserByIdentifier(context.Background(), executor, collidingID)
+		if !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("findBootstrapUserByIdentifier() error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+	})
+
+	t.Run("uuid-shaped same row match succeeds", func(t *testing.T) {
+		sameID := "33333333-3333-4333-8333-333333333333"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(sameID, sameID)}},
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(sameID, sameID)}},
+		)
+		row, err := findBootstrapUserByIdentifier(context.Background(), executor, sameID)
+		if err != nil || row.UUID != sameID {
+			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
+		}
+	})
+
 	t.Run("derived user_ id falls back from ByExternalID to ByDerivedID", func(t *testing.T) {
 		actualUUID := "22222222-2222-4222-8222-222222222222"
 		derivedID := "user_222222222222422282222222"
@@ -176,6 +203,45 @@ func TestFindBootstrapUserByIdentifierFallback(t *testing.T) {
 			"ConsoleUserMapper.FindBootstrapUserByExternalID",
 			"ConsoleUserMapper.FindBootstrapUserByDerivedID",
 		}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("derived user_ id collision between ByExternalID and ByDerivedID fails closed", func(t *testing.T) {
+		derivedID := "user_222222222222422282222222"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("11111111-1111-4111-8111-111111111111", derivedID)}},
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("22222222-2222-4222-8222-222222222222", "user_other")}},
+		)
+		_, err := findBootstrapUserByIdentifier(context.Background(), executor, derivedID)
+		if !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("findBootstrapUserByIdentifier() error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+	})
+
+	t.Run("derived user_ id same row match succeeds", func(t *testing.T) {
+		actualUUID := "22222222-2222-4222-8222-222222222222"
+		derivedID := "user_222222222222422282222222"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, derivedID)}},
+			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, derivedID)}},
+		)
+		row, err := findBootstrapUserByIdentifier(context.Background(), executor, derivedID)
+		if err != nil || row.UUID != actualUUID {
+			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
+		}
+	})
+
+	t.Run("non-derived user_ prefix uses single ByExternalID lookup", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(t, mapperTestResponse{columns: columns})
+		_, err := findBootstrapUserByIdentifier(context.Background(), executor, "user_default")
+		if err == nil {
+			t.Fatal("expected error for missing user")
+		}
+		wantStatements := []string{"ConsoleUserMapper.FindBootstrapUserByExternalID"}
 		if !reflect.DeepEqual(executor.statements, wantStatements) {
 			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
 		}

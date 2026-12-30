@@ -2,9 +2,7 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
@@ -48,17 +46,42 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 func findBootstrapUserByIdentifier(ctx context.Context, executor yourbatis.Executor, identifier string) (bootstrapUserRow, error) {
 	mapper := NewConsoleUserMapper(executor)
 	if userUUID := tryParseDBUUIDIdentifierString(identifier); userUUID != "" {
-		row, err := mapper.FindBootstrapUserByUUID(ctx, userUUID)
-		if !errors.Is(err, sql.ErrNoRows) {
-			return row, err
+		primary, primaryErr := mapper.FindBootstrapUserByUUID(ctx, userUUID)
+		return mergeUniqueLookup(
+			primary,
+			primaryErr,
+			func() (bootstrapUserRow, error) {
+				return mapper.FindBootstrapUserByExternalID(ctx, identifier)
+			},
+			func(a, b bootstrapUserRow) bool { return a.UUID == b.UUID },
+		)
+	}
+	primary, primaryErr := mapper.FindBootstrapUserByExternalID(ctx, identifier)
+	if !isDerivedBootstrapUserID(identifier) {
+		return primary, primaryErr
+	}
+	return mergeUniqueLookup(
+		primary,
+		primaryErr,
+		func() (bootstrapUserRow, error) {
+			return mapper.FindBootstrapUserByDerivedID(ctx, identifier)
+		},
+		func(a, b bootstrapUserRow) bool { return a.UUID == b.UUID },
+	)
+}
+
+func isDerivedBootstrapUserID(identifier string) bool {
+	const prefix = "user_"
+	if len(identifier) != len(prefix)+24 || !strings.HasPrefix(identifier, prefix) {
+		return false
+	}
+	for i := len(prefix); i < len(identifier); i++ {
+		ch := identifier[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
 		}
-		return mapper.FindBootstrapUserByExternalID(ctx, identifier)
 	}
-	row, err := mapper.FindBootstrapUserByExternalID(ctx, identifier)
-	if !errors.Is(err, sql.ErrNoRows) || !strings.HasPrefix(identifier, "user_") {
-		return row, err
-	}
-	return mapper.FindBootstrapUserByDerivedID(ctx, identifier)
+	return true
 }
 
 func (d *DB) GetPlatformOrganization(ctx context.Context, orgUUID string) (*platform.OrganizationRecord, error) {

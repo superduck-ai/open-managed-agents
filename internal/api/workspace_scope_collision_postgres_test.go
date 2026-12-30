@@ -4,19 +4,23 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/admin"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/open-managed-agents/internal/platformapi"
+	"github.com/superduck-ai/open-managed-agents/internal/workbench"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
 
@@ -119,11 +123,11 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		return scope, ok, rec.Code
 	}
 
-	t.Run("console path with A uuid selects A regardless of X-Workspace-ID header", func(t *testing.T) {
-		for _, header := range []string{workspaceCUUID, workspaceBUUID} {
+	t.Run("console path with colliding A uuid fails closed across all X-Workspace-ID headers including wrkspc_A", func(t *testing.T) {
+		for _, header := range []string{workspaceCUUID, workspaceBUUID, "wrkspc_A"} {
 			scope, ok, code := resolveConsoleScope(t, workspaceAUUID, header)
-			if !ok || scope.WorkspaceUUID != workspaceAUUID {
-				t.Fatalf("path=%s header=%s got (ok=%t, status=%d, workspace=%s), want (true, %s)", workspaceAUUID, header, ok, code, scope.WorkspaceUUID, workspaceAUUID)
+			if ok || code != http.StatusInternalServerError {
+				t.Fatalf("path=%s header=%s got (ok=%t, status=%d, workspace=%s), want (false, 500)", workspaceAUUID, header, ok, code, scope.WorkspaceUUID)
 			}
 		}
 	})
@@ -137,7 +141,7 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("reserved console path default preserves 403 when is_default workspace is archived", func(t *testing.T) {
+	t.Run("reserved console path default fails closed when both archived is_default and external_id default exist", func(t *testing.T) {
 		defaultUUID := "05000000-0000-4000-8000-000000000005"
 		if _, err := database.CreateAdminWorkspace(ctx, db.AdminWorkspace{
 			UUID: defaultUUID, ExternalID: "wrkspc_default_archived", OrganizationUUID: orgUUID,
@@ -149,8 +153,222 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		scope, ok, code := resolveConsoleScope(t, "default", workspaceBUUID)
-		if ok || code != http.StatusForbidden {
-			t.Fatalf("path=default archived got (ok=%t, status=%d, workspace=%s), want (false, 403)", ok, code, scope.WorkspaceUUID)
+		if ok || code != http.StatusInternalServerError {
+			t.Fatalf("path=default collision got (ok=%t, status=%d, workspace=%s), want (false, 500)", ok, code, scope.WorkspaceUUID)
+		}
+	})
+
+	t.Run("reserved console path default preserves 403 when only archived is_default workspace exists", func(t *testing.T) {
+		cleanOrgUUID := "08000000-0000-4000-8000-000000000008"
+		cleanDefaultUUID := "09000000-0000-4000-8000-000000000009"
+		cleanActiveUUID := "0a000000-0000-4000-8000-00000000000a"
+		if err := database.CreateDevIdentity(ctx, db.DevIdentity{
+			OrganizationUUID: cleanOrgUUID,
+			OrganizationName: "Clean Default Org",
+			User:             db.AdminUser{ExternalID: "user_clean_admin", Role: "admin", Name: "Clean Admin", Email: "clean@example.org"},
+			Workspaces: []db.AdminWorkspace{
+				{UUID: cleanDefaultUUID, ExternalID: "wrkspc_clean_default", OrganizationUUID: cleanOrgUUID, Name: "Clean Default", IsDefault: true, CreatedAt: now, DataResidency: []byte(`{}`), Tags: []byte(`{}`)},
+				{UUID: cleanActiveUUID, ExternalID: "wrkspc_clean_active", OrganizationUUID: cleanOrgUUID, Name: "Clean Active", CreatedAt: now, DataResidency: []byte(`{}`), Tags: []byte(`{}`)},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.ArchiveAdminWorkspace(ctx, cleanOrgUUID, "wrkspc_clean_default"); err != nil {
+			t.Fatal(err)
+		}
+		server := Server{logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
+		req := httptest.NewRequest(http.MethodGet, "/api/console/organizations/"+cleanOrgUUID+"/workspaces/default/api_keys", nil)
+		req.Header.Set("X-Workspace-ID", cleanActiveUUID)
+		resolvedPrincipal, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: cleanOrgUUID, UserExternalID: "user_clean_admin"})
+		if apiErr != nil {
+			t.Fatalf("resolvePlatformWorkspaceScope error = %+v", apiErr)
+		}
+		routeCtx := chi.NewRouteContext()
+		routeCtx.URLParams.Add("orgUuid", cleanOrgUUID)
+		routeCtx.URLParams.Add("workspaceId", "default")
+		req = req.WithContext(auth.WithPrincipal(context.WithValue(ctx, chi.RouteCtxKey, routeCtx), resolvedPrincipal))
+		rec := httptest.NewRecorder()
+		scope, ok := platformapi.ResolveConsoleWorkspaceRequest(rec, req, database)
+		if ok || rec.Code != http.StatusForbidden {
+			t.Fatalf("clean archived default got (ok=%t, status=%d, workspace=%s), want (false, 403)", ok, rec.Code, scope.WorkspaceUUID)
+		}
+	})
+
+	t.Run("Admin API /v1/organizations/workspaces fails closed on collision and round-trips non-colliding UUID external_id", func(t *testing.T) {
+		adminHandler := admin.NewHandler(config.Config{}, database, slog.Default())
+		callAdmin := func(method, path, body string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			adminHandler.ServeHTTP(rec, req.WithContext(auth.WithPrincipal(ctx, adminPrincipal)))
+			return rec
+		}
+
+		listRec := callAdmin(http.MethodGet, "/workspaces", "")
+		if listRec.Code != http.StatusOK {
+			t.Fatalf("GET /workspaces status = %d, body = %s", listRec.Code, listRec.Body.String())
+		}
+		var listBody struct {
+			Data []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(listRec.Body.Bytes(), &listBody); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		var foundPublicB bool
+		for _, item := range listBody.Data {
+			if item.ID == workspaceAUUID && item.Name == "B" {
+				foundPublicB = true
+			}
+		}
+		if !foundPublicB {
+			t.Fatalf("expected B with public id %s in list: %+v", workspaceAUUID, listBody.Data)
+		}
+
+		if rec := callAdmin(http.MethodGet, "/workspaces/"+workspaceAUUID, ""); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("GET colliding workspace id status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+		if rec := callAdmin(http.MethodPost, "/workspaces/"+workspaceAUUID, `{"name":"Hijacked A"}`); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST colliding workspace id status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+		if rec := callAdmin(http.MethodPost, "/workspaces/"+workspaceAUUID+"/archive", `{}`); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("POST archive colliding workspace id status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+
+		afterA, err := database.GetAdminWorkspace(ctx, orgUUID, "wrkspc_A")
+		if err != nil {
+			t.Fatalf("GetAdminWorkspace(wrkspc_A) error = %v", err)
+		}
+		if afterA.Name != "A" || afterA.ArchivedAt != nil {
+			t.Fatalf("workspace A was unexpectedly mutated or archived: %+v", afterA)
+		}
+
+		nonCollidingUUID := uuid.NewV4().String()
+		nonCollidingExtID := uuid.NewV4().String()
+		if _, err := database.CreateAdminWorkspace(ctx, db.AdminWorkspace{
+			UUID: nonCollidingUUID, ExternalID: nonCollidingExtID, OrganizationUUID: orgUUID,
+			Name: "NonColliding D", CreatedAt: now, DataResidency: []byte(`{}`), Tags: []byte(`{}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if rec := callAdmin(http.MethodGet, "/workspaces/"+nonCollidingExtID, ""); rec.Code != http.StatusOK {
+			t.Fatalf("GET non-colliding UUID external_id status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if rec := callAdmin(http.MethodPost, "/workspaces/"+nonCollidingExtID, `{"name":"Renamed D"}`); rec.Code != http.StatusOK {
+			t.Fatalf("POST non-colliding UUID external_id status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if rec := callAdmin(http.MethodPost, "/workspaces/"+nonCollidingExtID+"/archive", `{}`); rec.Code != http.StatusOK {
+			t.Fatalf("POST archive non-colliding UUID external_id status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		afterD, err := database.GetAdminWorkspace(ctx, orgUUID, nonCollidingUUID)
+		if err != nil || afterD.Name != "Renamed D" || afterD.ArchivedAt == nil {
+			t.Fatalf("non-colliding workspace D after update+archive = (%+v, %v)", afterD, err)
+		}
+	})
+
+	t.Run("Workbench cross-workspace collision prevents unauthorized read/write/restore in B for both sort orders", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			nameA string
+			nameB string
+		}{
+			{name: "B sorts before A", nameA: "ZZZ_Workspace_A", nameB: "AAA_Workspace_B"},
+			{name: "A sorts before B", nameA: "AAA_Workspace_A", nameB: "ZZZ_Workspace_B"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wbOrgUUID := uuid.NewV4().String()
+				wbAUUID := uuid.NewV4().String()
+				wbBUUID := uuid.NewV4().String()
+				if err := database.CreateDevIdentity(ctx, db.DevIdentity{
+					OrganizationUUID: wbOrgUUID,
+					OrganizationName: "Workbench " + tc.name,
+					User:             db.AdminUser{ExternalID: "wb_admin_" + wbOrgUUID, Role: "admin", Name: "WB Admin", Email: "wb-admin-" + wbOrgUUID + "@example.org"},
+					Workspaces: []db.AdminWorkspace{
+						{UUID: wbAUUID, ExternalID: "wrkspc_wb_a_" + wbOrgUUID, OrganizationUUID: wbOrgUUID, Name: tc.nameA, CreatedAt: now, DataResidency: []byte(`{}`), Tags: []byte(`{}`)},
+						{UUID: wbBUUID, ExternalID: wbAUUID, OrganizationUUID: wbOrgUUID, Name: tc.nameB, CreatedAt: now, DataResidency: []byte(`{}`), Tags: []byte(`{}`)},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := database.CreateDevIdentity(ctx, db.DevIdentity{
+					OrganizationUUID: wbOrgUUID,
+					OrganizationName: "Workbench " + tc.name,
+					User:             db.AdminUser{ExternalID: "wb_user_a_" + wbOrgUUID, Role: "user", Name: "WB User A", Email: "wb-user-" + wbOrgUUID + "@example.org"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				wbUser, err := database.GetAdminUser(ctx, wbOrgUUID, "wb_user_a_"+wbOrgUUID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := database.EnsureAdminWorkspaceMember(ctx, wbOrgUUID, wbAUUID, "wrkspc_wb_a_"+wbOrgUUID, wbUser.UUID, wbUser.ExternalID, "workspace_user"); err != nil {
+					t.Fatal(err)
+				}
+				promptA, err := database.UpsertWorkbenchPrompt(ctx, platform.WorkbenchPromptRecord{
+					OrgUUID: wbOrgUUID, PromptUUID: "prompt_a_" + wbOrgUUID, WorkspaceUUID: wbAUUID, WorkspaceDisplayID: "wrkspc_wb_a_" + wbOrgUUID, Name: "Prompt A",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				promptB, err := database.UpsertWorkbenchPrompt(ctx, platform.WorkbenchPromptRecord{
+					OrgUUID: wbOrgUUID, PromptUUID: "prompt_b_" + wbOrgUUID, WorkspaceUUID: wbBUUID, WorkspaceDisplayID: wbAUUID, Name: "Secret Prompt B",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				router := chi.NewRouter()
+				router.Route("/api/organizations/{orgUuid}", func(r chi.Router) {
+					workbench.RegisterOrgWorkbenchRoutes(r, database, nil, slog.Default(), nil)
+				})
+
+				userPrincipal := auth.Principal{
+					OrganizationUUID: wbOrgUUID,
+					UserUUID:         wbUser.UUID,
+					UserExternalID:   wbUser.ExternalID,
+				}
+				callWB := func(method, path, body string) *httptest.ResponseRecorder {
+					req := httptest.NewRequest(method, path, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req.WithContext(auth.WithPrincipal(ctx, userPrincipal)))
+					return rec
+				}
+
+				if rec := callWB(http.MethodGet, "/api/organizations/"+wbOrgUUID+"/workspaces/"+wbAUUID+"/prompts", ""); rec.Code != http.StatusInternalServerError {
+					t.Fatalf("colliding workbench GET status = %d, want 500: %s", rec.Code, rec.Body.String())
+				}
+				if rec := callWB(http.MethodPost, "/api/organizations/"+wbOrgUUID+"/workspaces/"+wbAUUID+"/prompts", `{"name":"Hijacked B"}`); rec.Code != http.StatusInternalServerError {
+					t.Fatalf("colliding workbench POST status = %d, want 500: %s", rec.Code, rec.Body.String())
+				}
+				if rec := callWB(http.MethodGet, "/api/organizations/"+wbOrgUUID+"/workspaces/"+wbBUUID+"/prompts", ""); rec.Code != http.StatusForbidden {
+					t.Fatalf("unauthorized B workbench GET status = %d, want 403: %s", rec.Code, rec.Body.String())
+				}
+				if rec := callWB(http.MethodPost, "/api/organizations/"+wbOrgUUID+"/workspaces/"+wbBUUID+"/prompts", `{"name":"Unauthorized B"}`); rec.Code != http.StatusForbidden {
+					t.Fatalf("unauthorized B workbench POST status = %d, want 403: %s", rec.Code, rec.Body.String())
+				}
+
+				okList := callWB(http.MethodGet, "/api/organizations/"+wbOrgUUID+"/workspaces/wrkspc_wb_a_"+wbOrgUUID+"/prompts", "")
+				if okList.Code != http.StatusOK {
+					t.Fatalf("authorized A workbench GET status = %d, body = %s", okList.Code, okList.Body.String())
+				}
+				if strings.Contains(okList.Body.String(), promptB.PromptUUID) || !strings.Contains(okList.Body.String(), promptA.PromptUUID) {
+					t.Fatalf("unexpected A workbench listing: %s", okList.Body.String())
+				}
+				okCreate := callWB(http.MethodPost, "/api/organizations/"+wbOrgUUID+"/workspaces/wrkspc_wb_a_"+wbOrgUUID+"/prompts", `{"name":"Created In A"}`)
+				if okCreate.Code != http.StatusOK {
+					t.Fatalf("authorized A workbench POST status = %d, body = %s", okCreate.Code, okCreate.Body.String())
+				}
+				bPrompts, err := database.ListWorkbenchPrompts(ctx, wbOrgUUID, wbBUUID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(bPrompts) != 1 || bPrompts[0].PromptUUID != promptB.PromptUUID || bPrompts[0].Name != "Secret Prompt B" {
+					t.Fatalf("workspace B prompts unexpectedly changed: %+v", bPrompts)
+				}
+			})
 		}
 	})
 

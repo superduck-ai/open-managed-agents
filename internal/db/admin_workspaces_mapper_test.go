@@ -193,6 +193,40 @@ func TestFindAdminWorkspaceByIdentifierFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("uuid-shaped collision between FindByUUID and FindByExternalID fails closed", func(t *testing.T) {
+		rowA := adminWorkspaceMapperTestRow("wrkspc_a", createdAt)
+		rowA[0] = uuidExternalID
+		rowB := adminWorkspaceMapperTestRow(uuidExternalID, createdAt)
+		rowB[0] = "44444444-4444-4444-8444-444444444444"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowA}},
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowB}},
+		)
+		_, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, uuidExternalID)
+		if !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("findAdminWorkspaceByIdentifier() error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindByUUID", "AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("uuid-shaped match on single row succeeds when both lookups return same UUID", func(t *testing.T) {
+		rowSame := adminWorkspaceMapperTestRow(uuidExternalID, createdAt)
+		rowSame[0] = uuidExternalID
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowSame}},
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowSame}},
+		)
+		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, uuidExternalID)
+		if err != nil || workspace.UUID != uuidExternalID {
+			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
+		}
+	})
+
 	t.Run("default falls back to FindByExternalID when no is_default row exists", func(t *testing.T) {
 		executor := newMapperSequenceExecutor(
 			t,
@@ -212,19 +246,41 @@ func TestFindAdminWorkspaceByIdentifierFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("default hot path stops after FindDefault hit", func(t *testing.T) {
+	t.Run("default resolves is_default row when no distinct external_id default row exists", func(t *testing.T) {
 		executor := newMapperSequenceExecutor(
 			t,
 			mapperTestResponse{
 				columns: adminWorkspaceMapperTestColumns(),
 				rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_default", createdAt)},
 			},
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns()},
 		)
 		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, "default")
 		if err != nil || workspace.ExternalID != "wrkspc_default" {
 			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
 		}
-		wantStatements := []string{"AdminWorkspaceMapper.FindDefault"}
+		wantStatements := []string{"AdminWorkspaceMapper.FindDefault", "AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("default collision between is_default and external_id default fails closed", func(t *testing.T) {
+		rowDefault := adminWorkspaceMapperTestRow("wrkspc_default", createdAt)
+		rowDefault[0] = "22222222-2222-4222-8222-222222222222"
+		rowDefault[4] = true
+		rowNamed := adminWorkspaceMapperTestRow("default", createdAt)
+		rowNamed[0] = "55555555-5555-4555-8555-555555555555"
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowDefault}},
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns(), rows: [][]driver.Value{rowNamed}},
+		)
+		_, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, "default")
+		if !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("findAdminWorkspaceByIdentifier(default) error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindDefault", "AdminWorkspaceMapper.FindByExternalID"}
 		if !reflect.DeepEqual(executor.statements, wantStatements) {
 			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
 		}

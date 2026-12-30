@@ -1904,6 +1904,11 @@ func workbenchOrgUUID(r *http.Request) string {
 }
 
 func (h *workbenchHandler) resolveWorkspaceScope(r *http.Request, reference string) (WorkspaceScope, error) {
+	if principal, ok := auth.PrincipalFromContext(r.Context()); ok &&
+		principal.WorkspaceUUID != "" &&
+		(principal.OrganizationUUID == "" || principal.OrganizationUUID == workbenchOrgUUID(r)) {
+		return principalWorkbenchWorkspaceScope(principal, reference), nil
+	}
 	if h.workspaces == nil {
 		return WorkspaceScope{}, ErrNotFound
 	}
@@ -1912,6 +1917,19 @@ func (h *workbenchHandler) resolveWorkspaceScope(r *http.Request, reference stri
 		return WorkspaceScope{}, err
 	}
 	return ResolveWorkspaceScope(reference, workspaces)
+}
+
+func principalWorkbenchWorkspaceScope(principal auth.Principal, reference string) WorkspaceScope {
+	displayID := principal.WorkspaceExternalID
+	if reference == DefaultWorkspaceDisplayID && principal.WorkspaceIsDefault {
+		displayID = DefaultWorkspaceDisplayID
+	} else if displayID == "" {
+		displayID = principal.WorkspaceUUID
+	}
+	return WorkspaceScope{
+		UUID:      principal.WorkspaceUUID,
+		DisplayID: displayID,
+	}
 }
 
 func (h *workbenchHandler) storedPromptRecord(r *http.Request, promptID string) (*WorkbenchPromptRecord, bool) {

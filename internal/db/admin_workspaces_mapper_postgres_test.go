@@ -389,7 +389,45 @@ func TestGetAdminWorkspaceIdentifierCompatibilityPostgreSQL(t *testing.T) {
 		}
 	})
 
-	t.Run("default prefers is_default workspace when both is_default and external_id default exist", func(t *testing.T) {
+	t.Run("UUID collision between A uuid and B external_id fails closed", func(t *testing.T) {
+		collidingAUUID := uuid.NewV4().String()
+		collidingBUUID := uuid.NewV4().String()
+		if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+			UUID: collidingAUUID, ExternalID: "wrkspc_collide_a", OrganizationUUID: orgWithDefault,
+			Name: "Colliding A", CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+			UUID: collidingBUUID, ExternalID: collidingAUUID, OrganizationUUID: orgWithDefault,
+			Name: "Colliding B", CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.GetAdminWorkspace(ctx, orgWithDefault, collidingAUUID); !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("GetAdminWorkspace(colliding uuid) error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+		gotBByUUID, err := store.GetAdminWorkspace(ctx, orgWithDefault, collidingBUUID)
+		if err != nil || gotBByUUID.UUID != collidingBUUID || gotBByUUID.ExternalID != collidingAUUID {
+			t.Fatalf("GetAdminWorkspace(non-colliding B uuid) = (%+v, %v)", gotBByUUID, err)
+		}
+	})
+
+	t.Run("default resolves is_default workspace when no colliding external_id default exists", func(t *testing.T) {
+		realDefaultUUID := uuid.NewV4().String()
+		if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+			UUID: realDefaultUUID, ExternalID: "wrkspc_only_default", OrganizationUUID: orgWithDefault,
+			Name: "Only Default", IsDefault: true, CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.GetAdminWorkspace(ctx, orgWithDefault, "default")
+		if err != nil || got.UUID != realDefaultUUID || !got.IsDefault {
+			t.Fatalf("GetAdminWorkspace(default) = (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("default fails closed when both is_default and distinct external_id default exist", func(t *testing.T) {
 		realDefaultUUID := uuid.NewV4().String()
 		if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
 			UUID: realDefaultUUID, ExternalID: "wrkspc_real_default", OrganizationUUID: orgWithoutDefault,
@@ -397,13 +435,75 @@ func TestGetAdminWorkspaceIdentifierCompatibilityPostgreSQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		got, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, "default")
-		if err != nil || got.UUID != realDefaultUUID || !got.IsDefault {
-			t.Fatalf("GetAdminWorkspace(default with is_default) = (%+v, %v)", got, err)
+		if _, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, "default"); !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("GetAdminWorkspace(default collision) error = %v, want yourbatis.ErrTooManyRows", err)
 		}
 		gotNonDefault, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, nonDefaultNamedDefaultUUID)
 		if err != nil || gotNonDefault.UUID != nonDefaultNamedDefaultUUID || gotNonDefault.ExternalID != "default" {
 			t.Fatalf("GetAdminWorkspace(non-default uuid) = (%+v, %v)", gotNonDefault, err)
+		}
+	})
+}
+
+func TestGetBootstrapUserIdentifierCollisionPostgreSQL(t *testing.T) {
+	databaseURL := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, databaseURL)
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
+
+	orgUUID := uuid.NewV4().String()
+	execMapperFixtureSQL(t, ctx, store.mapperDB, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Bootstrap User Collision Org')`, orgUUID)
+
+	userAUUID := "11111111-1111-4111-8111-111111111111"
+	userBUUID := "22222222-2222-4222-8222-222222222222"
+	userCUUID := "33333333-3333-4333-8333-333333333333"
+	userDUUID := "44444444-4444-4444-8444-444444444444"
+	derivedD := "user_444444444444444484444444"
+	uniqueUUIDExternalID := "55555555-5555-4555-8555-555555555555"
+	userEUUID := "66666666-6666-4666-8666-666666666666"
+
+	execMapperFixtureSQL(
+		t,
+		ctx,
+		store.mapperDB,
+		`INSERT INTO users (uuid, external_id, organization_uuid, email, name, role) VALUES
+			($1, 'user_a_plain', $7, 'a@example.org', 'User A', 'user'),
+			($2, $1, $7, 'b@example.org', 'User B', 'user'),
+			($3, $8, $7, 'c@example.org', 'User C', 'user'),
+			($4, 'user_d_plain', $7, 'd@example.org', 'User D', 'user'),
+			($5, $6, $7, 'e@example.org', 'User E', 'user')`,
+		userAUUID, userBUUID, userCUUID, userDUUID, userEUUID, uniqueUUIDExternalID, orgUUID, derivedD,
+	)
+
+	t.Run("UUID collision between user uuid and another user external_id fails closed", func(t *testing.T) {
+		if _, err := store.GetBootstrapUser(ctx, userAUUID); !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("GetBootstrapUser(colliding uuid) error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+	})
+
+	t.Run("derived user_ id collision between external_id and another user uuid fails closed", func(t *testing.T) {
+		if _, err := store.GetBootstrapUser(ctx, derivedD); !errors.Is(err, yourbatis.ErrTooManyRows) {
+			t.Fatalf("GetBootstrapUser(colliding derived id) error = %v, want yourbatis.ErrTooManyRows", err)
+		}
+	})
+
+	t.Run("non-colliding UUID, UUID-shaped external_id, and plain external_id resolve cleanly", func(t *testing.T) {
+		gotB, err := store.GetBootstrapUser(ctx, userBUUID)
+		if err != nil || gotB.UUID != userBUUID {
+			t.Fatalf("GetBootstrapUser(userBUUID) = (%+v, %v)", gotB, err)
+		}
+		gotE, err := store.GetBootstrapUser(ctx, uniqueUUIDExternalID)
+		if err != nil || gotE.UUID != userEUUID {
+			t.Fatalf("GetBootstrapUser(uniqueUUIDExternalID) = (%+v, %v)", gotE, err)
+		}
+		gotA, err := store.GetBootstrapUser(ctx, "user_a_plain")
+		if err != nil || gotA.UUID != userAUUID {
+			t.Fatalf("GetBootstrapUser(user_a_plain) = (%+v, %v)", gotA, err)
 		}
 	})
 }

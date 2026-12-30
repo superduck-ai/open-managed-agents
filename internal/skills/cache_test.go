@@ -91,3 +91,48 @@ func TestBuiltinSkillsCacheHitExpireInvalidateAndConcurrency(t *testing.T) {
 		t.Fatalf("slice(5,2) = (%+v, %v)", page, hasMore)
 	}
 }
+
+func TestBuiltinSkillsCacheInvalidationDuringInflightLoad(t *testing.T) {
+	loadStarted := make(chan struct{})
+	releaseStaleLoad := make(chan struct{})
+	var loads atomic.Int32
+
+	cache := newBuiltinSkillsCache(func(context.Context) ([]db.SystemSkill, error) {
+		call := loads.Add(1)
+		if call == 1 {
+			close(loadStarted)
+			<-releaseStaleLoad
+			return []db.SystemSkill{
+				{ExternalID: "skill_kept", DisplayTitle: "Kept"},
+				{ExternalID: "skill_unlisted", DisplayTitle: "Unlisted"},
+			}, nil
+		}
+		return []db.SystemSkill{
+			{ExternalID: "skill_kept", DisplayTitle: "Kept"},
+		}, nil
+	})
+
+	staleDone := make(chan error, 1)
+	go func() {
+		_, err := cache.list(t.Context())
+		staleDone <- err
+	}()
+
+	<-loadStarted
+	cache.invalidate()
+	close(releaseStaleLoad)
+	if err := <-staleDone; err != nil {
+		t.Fatalf("in-flight load error: %v", err)
+	}
+
+	fresh, err := cache.list(t.Context())
+	if err != nil {
+		t.Fatalf("post-invalidation load error: %v", err)
+	}
+	if loads.Load() != 2 {
+		t.Fatalf("expected 2 loads after in-flight invalidation, got %d", loads.Load())
+	}
+	if len(fresh) != 1 || fresh[0].ExternalID != "skill_kept" {
+		t.Fatalf("unexpected post-invalidation items: %+v", fresh)
+	}
+}

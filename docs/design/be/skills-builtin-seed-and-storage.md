@@ -70,7 +70,7 @@ flowchart LR
 
 未指定 `source` 的合并分页按逻辑序列 `builtin catalog -> workspace custom skills` 处理，`next_page` cursor 覆盖这个合并序列的 offset。即使当前页刚好在 builtin 尾部结束，只要后面仍存在 custom skill，旧版响应必须返回 `has_more=true`，两套契约均须返回下一页 cursor，避免 custom 资源被隐藏。
 
-Builtin retrieve、versions 和 content/download 都从 DB metadata 定位 S3-compatible archive；服务不再读取 `assets` 目录。
+`/v1/skills` 列表路径使用 60 秒 TTL 的进程内只读缓存保存已上架且存在默认版本的 `builtin_skills` 目录，避免每次列表请求重复查询内置技能总数与分页；平台管理写接口提交成功后在当前实例立即失效缓存，并通过失效代次阻止并发冷加载回写过期快照，多实例场景下存在最长 60 秒的列表最终一致性窗口。Builtin retrieve、versions 和 content/download 仍直接从 DB metadata 定位 S3-compatible archive；服务不再读取 `assets` 目录。
 
 ## 正式 Skills 与旧版兼容
 

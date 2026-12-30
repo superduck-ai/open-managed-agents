@@ -23,6 +23,7 @@ type builtinSkillsCache struct {
 	items     []db.SystemSkill
 	expiresAt time.Time
 	loaded    bool
+	gen       uint64
 }
 
 func newBuiltinSkillsCache(load listedSystemSkillsLoader) *builtinSkillsCache {
@@ -41,6 +42,7 @@ func (c *builtinSkillsCache) list(ctx context.Context) ([]db.SystemSkill, error)
 		c.mu.RUnlock()
 		return items, nil
 	}
+	startGen := c.gen
 	c.mu.RUnlock()
 
 	loaded, err := c.load(ctx)
@@ -51,15 +53,18 @@ func (c *builtinSkillsCache) list(ctx context.Context) ([]db.SystemSkill, error)
 	copy(snapshot, loaded)
 
 	c.mu.Lock()
-	c.items = snapshot
-	c.expiresAt = c.now().Add(c.ttl)
-	c.loaded = true
+	if c.gen == startGen {
+		c.items = snapshot
+		c.expiresAt = c.now().Add(c.ttl)
+		c.loaded = true
+	}
 	c.mu.Unlock()
 	return snapshot, nil
 }
 
 func (c *builtinSkillsCache) invalidate() {
 	c.mu.Lock()
+	c.gen++
 	c.items = nil
 	c.expiresAt = time.Time{}
 	c.loaded = false

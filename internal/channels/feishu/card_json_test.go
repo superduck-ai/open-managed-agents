@@ -103,7 +103,11 @@ func TestNativeCardLimits(t *testing.T) {
 		`{"tag":"collapsible_panel","elements":[` + repeated(chart, 6) + `]}`, repeated(`{"tag":"hr"}`, 191),
 	} {
 		r := nativeReply(wrap(elements))
-		if got, ok := RenderWithMeta(r); ok || !hasMarkdown(got, wrap(elements)) {
+		got, ok := RenderWithMeta(r)
+		if ok || len(got) > maxCardBytes {
+			t.Fatalf("unexpected card %.100s", elements)
+		}
+		if len(wrap(elements)) <= maxCardBytes-2048 && !hasMarkdown(got, wrap(elements)) {
 			t.Fatalf("unexpected card %.100s", elements)
 		}
 	}
@@ -156,6 +160,8 @@ func TestNativeCardPatch(t *testing.T) {
 					t.Error(err)
 				}
 				switch {
+				case r.Method == "POST" && r.URL.Path == "/open-apis/cardkit/v1/cards":
+					_, _ = w.Write([]byte(`{"code":99991672,"msg":"no cardkit permission"}`))
 				case r.Method == "POST" && r.URL.Path == "/open-apis/im/v1/messages/om_input/reply" && body.Thread && body.Type == "interactive":
 					replies++
 					_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_test"}}`))

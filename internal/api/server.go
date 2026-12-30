@@ -288,6 +288,9 @@ func NewServer(deps ServerDeps) *Server {
 	channelService.WithOAuthProviders(envOAuthProviders, vaultInjector.PrepareEnvOAuthCredential, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	codeSessionService.WithEnvOAuthProviderPolicy(channelService.AllowedEnvOAuthProviders)
+	if runner, ok := deps.SandboxProvisioner.(*environments.Runner); ok {
+		runner.WithPendingEnvOAuth(channelService.PendingEnvOAuthCandidates)
+	}
 	if deps.SandboxLifecycle != nil {
 		s.sessions.WithSandboxReclaimer(deps.SandboxLifecycle)
 	}

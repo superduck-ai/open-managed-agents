@@ -6,9 +6,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
 type OAuthContext struct {
@@ -78,6 +80,77 @@ func (s *Service) AllowedEnvOAuthProviders(ctx context.Context, code db.CodeSess
 		return codesessions.EnvOAuthAccess{}, err
 	}
 	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
+}
+
+func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Session) ([]vaults.EnvOAuthProviderSnapshot, error) {
+	if s.oauthProviders == nil || session.ArchivedAt != nil || session.Status == "terminated" || len(session.Metadata) == 0 {
+		return nil, nil
+	}
+	var metadata toolOAuthMetadata
+	if err := json.Unmarshal(session.Metadata, &metadata); err != nil {
+		return nil, nil
+	}
+	if metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
+		return nil, nil
+	}
+	channel, err := s.store.GetChannelRecordByID(ctx, session.OrganizationUUID, session.WorkspaceUUID, metadata.ChannelID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !activePairingChannel(channel) || channel.DeletedAt != nil || channel.BindingStatus != "bound" ||
+		!allowsPersonalOAuth(channel, metadata.ChatType, metadata.ChatID, metadata.ActorID, metadata.ScopeKey) {
+		return nil, nil
+	}
+	matched, err := s.sessionMatchesChannelBinding(ctx, session, channel.ExternalID, metadata.ScopeKey)
+	if err != nil || !matched {
+		return nil, err
+	}
+	mounts := parseChannelMounts(channel.Mounts)
+	if len(mounts.PersonalOAuthProviders) == 0 {
+		return nil, nil
+	}
+	candidates := make([]vaults.EnvOAuthProviderSnapshot, 0, len(mounts.PersonalOAuthProviders))
+	for _, item := range mounts.PersonalOAuthProviders {
+		provider, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, item.Provider)
+		if err != nil || !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
+			continue
+		}
+		candidates = append(candidates, provider)
+	}
+	return candidates, nil
+}
+
+const firstBindingFallbackWindow = 30 * time.Second
+
+func eligibleForFirstBindingFallback(session db.Session) bool {
+	if session.ArchivedAt != nil || session.DeletedAt != nil || (session.Status != "" && session.Status != "idle") {
+		return false
+	}
+	return session.CreatedAt.IsZero() || time.Since(session.CreatedAt) <= firstBindingFallbackWindow
+}
+
+func (s *Service) sessionMatchesChannelBinding(ctx context.Context, session db.Session, channelExternalID, scopeKey string) (bool, error) {
+	boundSession, err := s.store.GetChannelSessionBinding(ctx, channelExternalID, scopeKey)
+	if err == nil {
+		return boundSession == session.ExternalID, nil
+	}
+	if !errors.Is(err, db.ErrNotFound) {
+		return false, err
+	}
+	if !eligibleForFirstBindingFallback(session) {
+		return false, nil
+	}
+	identity, err := s.store.FindSessionIdentity(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return identity.ChannelExternalID == channelExternalID && identity.ScopeKey == scopeKey, nil
 }
 
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {

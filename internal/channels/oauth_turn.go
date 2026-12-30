@@ -6,17 +6,19 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 )
 
 const continueCLIMessage = "飞书个人授权已完成。请根据上一轮用户的原始要求，继续执行因等待授权而尚未执行的飞书 CLI 操作。不要重放整段脚本，不要重复已执行或结果不明的操作。"
 
 func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, request codesessions.OAuthRequest) error {
-	if request.SecretName != "LARKSUITE_CLI_USER_ACCESS_TOKEN" || request.TargetHost != "open.feishu.cn" || !s.AllowsToolOAuth(ctx, code) {
+	if !s.AllowsToolOAuth(ctx, code) {
 		return errOAuthProviderNotAllowed
 	}
 	_, meta, err := s.toolOAuthSession(ctx, code)
@@ -30,6 +32,9 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	if !allowTurnProvider(record, request.Provider) {
 		return errOAuthProviderNotAllowed
 	}
+	if err := s.validateTurnProviderRequest(ctx, request); err != nil {
+		return err
+	}
 	scope := channelInputScope(record)
 	origin, err := s.store.ChannelOAuthOrigin(ctx, scope, meta.ScopeKey, code.SessionExternalID)
 	if err != nil {
@@ -39,18 +44,23 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	if err != nil {
 		return err
 	}
-	if request.Reason == contracts.OAuthReauthorizationRequired && meta.VaultID != "" {
-		credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, []string{meta.VaultID})
-		if err != nil {
-			return err
-		}
-		credential, err := matchingEnvCredential(credentials, request.SecretName, request.Provider)
-		if err != nil {
-			return err
-		}
-		if credential != nil {
-			msg.OAuthTurn.CredentialID = credential.ExternalID
-			msg.OAuthTurn.CredentialVersion = credential.SecretVersion
+	if request.Reason == contracts.OAuthReauthorizationRequired {
+		if request.FailedCredentialID != "" {
+			msg.OAuthTurn.CredentialID = request.FailedCredentialID
+			msg.OAuthTurn.CredentialVersion = request.FailedCredentialVersion
+		} else if meta.VaultID != "" {
+			credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, []string{meta.VaultID})
+			if err != nil {
+				return err
+			}
+			credential, err := matchingEnvCredential(credentials, request.SecretName, request.Provider)
+			if err != nil {
+				return err
+			}
+			if credential != nil {
+				msg.OAuthTurn.CredentialID = credential.ExternalID
+				msg.OAuthTurn.CredentialVersion = credential.SecretVersion
+			}
 		}
 	}
 	data, err := json.Marshal(msg)
@@ -60,12 +70,46 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	return s.store.EnqueueChannelOAuthTurn(ctx, scope, db.ChannelInput{MessageID: msg.MessageID, ScopeKey: origin.ScopeKey, Payload: string(data)})
 }
 
+func (s *Service) validateTurnProviderRequest(ctx context.Context, request codesessions.OAuthRequest) error {
+	if s.oauthProviders == nil {
+		if request.SecretName == "LARKSUITE_CLI_USER_ACCESS_TOKEN" && request.TargetHost == "open.feishu.cn" {
+			return nil
+		}
+		return errOAuthProviderNotAllowed
+	}
+	provider, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, request.Provider)
+	if err != nil || !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" || provider.DefaultSecretName != request.SecretName {
+		return errOAuthProviderNotAllowed
+	}
+	if provider.NetworkingType != "unrestricted" {
+		host, port, err := net.SplitHostPort(request.TargetHost)
+		if err != nil {
+			host = request.TargetHost
+			port = "443"
+		} else if port == "" {
+			port = "443"
+		}
+		allowed, err := networkpolicy.AllowsHost(provider.DefaultAllowedHosts, host, port)
+		if err != nil || !allowed {
+			return errOAuthProviderNotAllowed
+		}
+	}
+	return nil
+}
+
 func activePairingChannel(record db.ChannelRecord) bool {
 	return record.Enabled && !record.EntryClosed && record.Mode == "pairing" && record.ExecutionMode != nil && *record.ExecutionMode == "pairing"
 }
 
 func allowTurnProvider(record db.ChannelRecord, provider string) bool {
 	return activePairingChannel(record) && slices.ContainsFunc(parseChannelMounts(record.Mounts).PersonalOAuthProviders, func(p personalOAuthProvider) bool { return p.Provider == provider })
+}
+
+func oauthTurnContinueMessage(providerName string) string {
+	if providerName == "" || providerName == "飞书" {
+		return continueCLIMessage
+	}
+	return fmt.Sprintf("%s个人授权已完成。请根据上一轮用户的原始要求，继续执行因等待授权而尚未执行的 CLI 操作。不要重放整段脚本，不要重复已执行或结果不明的操作。", providerName)
 }
 
 func newOAuthTurn(origin db.ChannelInput, meta toolOAuthMetadata, request codesessions.OAuthRequest) (channelMessage, error) {
@@ -79,7 +123,7 @@ func newOAuthTurn(origin db.ChannelInput, meta toolOAuthMetadata, request codese
 	id := fmt.Sprintf("oauth:%x", sha256.Sum256([]byte(origin.UUID+"\x00"+request.Provider)))
 	return channelMessage{
 		MessageID: id, MessageIDs: []string{id}, ChatID: source.ChatID, ChatType: source.ChatType, UserID: source.UserID,
-		RootID: source.RootID, ThreadID: source.ThreadID, Content: continueCLIMessage, PairingID: id, PairingProvider: request.Provider,
+		RootID: source.RootID, ThreadID: source.ThreadID, Content: oauthTurnContinueMessage(request.ProviderName), PairingID: id, PairingProvider: request.Provider,
 		OAuthTurn: &contracts.OAuthTurn{SessionID: origin.SessionExternalID, OriginID: origin.UUID, ReplyTo: origin.MessageID, Reason: request.Reason},
 	}, nil
 }
@@ -136,7 +180,7 @@ func (s *Service) oauthTurnTarget(ctx context.Context, record db.ChannelRecord, 
 	if err != nil {
 		return OAuthTarget{}, err
 	}
-	if !envOAuthProviderReady(p, "LARKSUITE_CLI_USER_ACCESS_TOKEN") || p.ProviderKey != msg.PairingProvider {
+	if p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) || p.ProviderKey != msg.PairingProvider {
 		return OAuthTarget{}, errOAuthProviderNotAllowed
 	}
 	return OAuthTarget{Scope: scope, Vault: vault, Continuation: c, Request: codesessions.OAuthRequest{NextTurn: true, Kind: "env_oauth", Provider: p.ProviderKey, ProviderName: p.Name, SecretName: p.DefaultSecretName}}, nil

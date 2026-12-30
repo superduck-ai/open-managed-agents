@@ -44,6 +44,7 @@ type channelReplyTask struct {
 	normalEnd         bool
 	runner            *replyRunner
 	delivery          *db.ChannelReplyDelivery
+	resumed           bool
 	terminal          bool
 	deliveryRenewedAt time.Time
 }

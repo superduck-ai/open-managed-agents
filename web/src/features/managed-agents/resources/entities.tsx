@@ -258,7 +258,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const [deploymentAgentOptions, setDeploymentAgentOptions] = useState<EntityOption[]>([]);
   const [createdFilter, setCreatedFilter] = useState<AgentDetailCreatedFilter>('all_time');
   const [deploymentAgentFilter, setDeploymentAgentFilter] = useState('');
-  const [deploymentStatusFilter, setDeploymentStatusFilter] = useState<DeploymentStatusFilter>('all');
+  const [deploymentStatusFilter, setDeploymentStatusFilter] = useState<DeploymentStatusFilter>('active');
   const [genericStatusFilter, setGenericStatusFilter] = useState<AgentStatusFilter>(
     defaultGenericStatusFilter(config.section),
   );
@@ -387,7 +387,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const deploymentStatusValueLabel = managedFilterValueLabel(
     deploymentStatusFilterOptions,
     deploymentStatusFilter,
-    msg('common.all', 'All'),
+    msg('common.active', 'Active'),
   );
   const genericStatusValueLabel = managedFilterValueLabel(
     genericStatusFilterOptions,
@@ -410,7 +410,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setPreviewSession(null);
     setDeploymentAgentOptions([]);
     setDeploymentAgentFilter('');
-    setDeploymentStatusFilter('all');
+    setDeploymentStatusFilter('active');
     setGenericStatusFilter(defaultGenericStatusFilter(config.section));
     setOpenFilterMenu(null);
     setSessionAgentFilter('');
@@ -511,6 +511,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
         return;
       }
 
+      pageRevision.current += 1;
       setLoading(true);
       setLoadError(null);
       try {
@@ -889,11 +890,48 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     return false;
   };
 
+  const reloadCurrentEntityPage = async (removedEntityId: string, expectedGeneration: number) => {
+    if (listRequestGeneration.current !== expectedGeneration) {
+      return;
+    }
+    setEntities((current) => current.filter((item) => item.id !== removedEntityId));
+    const refillGeneration = ++listRequestGeneration.current;
+    try {
+      const refilled = await refillAfterDroppedRow({
+        section: config.section,
+        orgUuid,
+        workspaceId: activeWorkspaceId,
+        cursor: entityPageCursor,
+        history: entityPageHistory,
+        filters: managedEntityListFilters,
+      });
+      if (refillGeneration !== listRequestGeneration.current) {
+        return;
+      }
+      setEntities(refilled.page.data ?? []);
+      setEntityPageState({
+        orgUuid,
+        workspaceId: activeWorkspaceId,
+        section: config.section,
+        cursor: refilled.cursor,
+        history: refilled.history,
+        nextPage: refilled.page.next_page ?? null,
+        totalCount: resourceListTotalCount(refilled.page.total_count),
+      });
+    } catch (error) {
+      if (refillGeneration !== listRequestGeneration.current) {
+        return;
+      }
+      setLoadError(errorMessage(error));
+    }
+  };
+
   const handleConfirm = async () => {
     if (!confirmState) {
       return;
     }
     const { action, entity } = confirmState;
+    const requestGeneration = listRequestGeneration.current;
     const actionKey = `${action}:${entity.id}`;
     setBusyAction(actionKey);
     setMutationError(null);
@@ -915,36 +953,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       toast.success(managedToastMessage(config.section, action === 'archive' ? 'archived' : 'deleted', msg));
       setConfirmState(null);
       if (entityMutationDropsListRow(action, config.section, managedEntityListFilters, deploymentStatusFilter)) {
-        setEntities((current) => current.filter((item) => item.id !== entity.id));
-        const refillGeneration = ++listRequestGeneration.current;
-        try {
-          const refilled = await refillAfterDroppedRow({
-            section: config.section,
-            orgUuid,
-            workspaceId: activeWorkspaceId,
-            cursor: entityPageCursor,
-            history: entityPageHistory,
-            filters: managedEntityListFilters,
-          });
-          if (refillGeneration !== listRequestGeneration.current) {
-            return;
-          }
-          setEntities(refilled.page.data ?? []);
-          setEntityPageState({
-            orgUuid,
-            workspaceId: activeWorkspaceId,
-            section: config.section,
-            cursor: refilled.cursor,
-            history: refilled.history,
-            nextPage: refilled.page.next_page ?? null,
-            totalCount: resourceListTotalCount(refilled.page.total_count),
-          });
-        } catch (error) {
-          if (refillGeneration !== listRequestGeneration.current) {
-            return;
-          }
-          setLoadError(errorMessage(error));
-        }
+        await reloadCurrentEntityPage(entity.id, requestGeneration);
       } else if (action === 'archive' && config.section === 'deployments') {
         const archivedAt = new Date().toISOString();
         setEntities((current) =>
@@ -961,7 +970,9 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   };
 
   const handleDeploymentAction = async (action: 'run' | 'pause' | 'unpause', entity: ManagedEntityApiResponse) => {
-    setBusyAction(`${action}:${entity.id}`);
+    const requestGeneration = listRequestGeneration.current;
+    const actionKey = `${action}:${entity.id}`;
+    setBusyAction(actionKey);
     setMutationError(null);
     try {
       if (action === 'run') {
@@ -972,7 +983,14 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
           action === 'pause'
             ? await pauseDeployment(entity.id, activeWorkspaceId)
             : await unpauseDeployment(entity.id, activeWorkspaceId);
-        setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        const dropsRow =
+          (action === 'pause' && deploymentStatusFilter === 'active') ||
+          (action === 'unpause' && deploymentStatusFilter === 'paused');
+        if (dropsRow) {
+          await reloadCurrentEntityPage(entity.id, requestGeneration);
+        } else if (listRequestGeneration.current === requestGeneration) {
+          setEntities((current) => current.map((item) => (item.id === updated.id ? updated : item)));
+        }
         toast.success(
           action === 'pause'
             ? msg('managedAgents.deployments.toastPaused', 'Deployment paused')
@@ -982,7 +1000,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     } catch (error) {
       setMutationError(errorMessage(error));
     } finally {
-      setBusyAction(null);
+      setBusyAction(clearBusyAction(actionKey));
     }
   };
 

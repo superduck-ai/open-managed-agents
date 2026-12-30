@@ -275,20 +275,71 @@ func testWorker(t *testing.T, store *fakeRuntimeStore, baseURL string) (*channel
 			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"token","expire":7200}`))
 			return
 		}
-		if r.Method != http.MethodPatch {
-			t.Errorf("未预期的卡片请求 %s %s", r.Method, r.URL.Path)
-		}
-		var body struct {
-			Content string `json:"content"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
-			_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/open-apis/cardkit/v1/cards":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"card_id":"card_test"}}`))
 			return
+		case r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages":
+			var body struct {
+				ReceiveID string `json:"receive_id"`
+				Content   string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			res, err := fake.Send(r.Context(), &channeltypes.SendInput{ChatID: body.ReceiveID, Card: body.Content})
+			if err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"send failed"}`))
+				return
+			}
+			if !strings.Contains(body.Content, `"type":"card"`) {
+				_ = (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content)
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"` + res.MessageID + `"}}`))
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/open-apis/cardkit/v1/cards/") && strings.HasSuffix(r.URL.Path, "/content"):
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/open-apis/cardkit/v1/cards/"):
+			var body struct {
+				Card struct {
+					Data string `json:"data"`
+				} `json:"card"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Card.Data); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		case r.Method == http.MethodPatch:
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		default:
+			t.Errorf("未预期的卡片请求 %s %s", r.Method, r.URL.Path)
+			_, _ = w.Write([]byte(`{"code":0}`))
 		}
-		_, _ = w.Write([]byte(`{"code":0}`))
 	}))
 	t.Cleanup(cardServer.Close)
 	worker.adapter = &feishuChannel{Config: adapterConfig(worker, "secret"), Client: lark.NewClient("cli_test", "secret", lark.WithOpenBaseUrl(cardServer.URL)), Channel: fake, Incoming: newFeishuInputPipelines(channeltypes.DefaultBatchConfig())}

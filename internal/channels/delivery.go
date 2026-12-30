@@ -11,9 +11,10 @@ import (
 )
 
 type durableReplyStream struct {
-	worker *channelWorker
-	task   *channelReplyTask
-	stream channelReplyStream
+	worker        *channelWorker
+	task          *channelReplyTask
+	stream        channelReplyStream
+	finalAccepted bool
 }
 
 func (s *durableReplyStream) Receipt() string { return s.stream.Receipt() }
@@ -21,20 +22,64 @@ func (s *durableReplyStream) Update(ctx context.Context, reply contracts.Reply) 
 	if err := s.worker.renewReplyDelivery(ctx, s.task); err != nil {
 		return err
 	}
-	return s.stream.Update(ctx, reply)
+	if err := s.stream.Update(ctx, reply); err != nil {
+		return err
+	}
+	if reply.Ended {
+		s.finalAccepted = true
+	}
+	s.worker.persistCardState(ctx, s.task, s.stream)
+	return nil
+}
+
+func loadArtifactDelivery(raw string) (channelArtifactDelivery, error) {
+	var artifacts channelArtifactDelivery
+	if raw == "" {
+		return artifacts, nil
+	}
+	err := json.Unmarshal([]byte(raw), &artifacts)
+	return artifacts, err
+}
+
+func (w *channelWorker) persistCardState(ctx context.Context, task *channelReplyTask, stream channelReplyStream) {
+	if task == nil || task.delivery == nil {
+		return
+	}
+	stateful, ok := stream.(contracts.StatefulReplyStream)
+	if !ok {
+		return
+	}
+	state := stateful.StreamState()
+	if state.CardID == "" {
+		return
+	}
+	artifacts, err := loadArtifactDelivery(task.delivery.ArtifactDelivery)
+	if err != nil {
+		return
+	}
+	if artifacts.CardState != nil && *artifacts.CardState == state {
+		return
+	}
+	artifacts.CardState = &state
+	_ = w.saveArtifactDelivery(ctx, task, &artifacts)
 }
 func (s *durableReplyStream) Close(ctx context.Context) error {
 	if err := s.stream.Close(ctx); err != nil {
 		return err
 	}
 	if s.task.terminal {
-		var artifacts channelArtifactDelivery
-		if s.task.delivery.ArtifactDelivery != "" {
-			if err := json.Unmarshal([]byte(s.task.delivery.ArtifactDelivery), &artifacts); err != nil {
-				return err
-			}
+		artifacts, err := loadArtifactDelivery(s.task.delivery.ArtifactDelivery)
+		if err != nil {
+			return err
+		}
+		if s.task.normalEnd && !s.finalAccepted {
+			return nil
 		}
 		if s.task.normalEnd && artifacts.Baseline != nil {
+			if !artifacts.CardCompleted {
+				artifacts.CardCompleted = true
+				return s.worker.saveArtifactDelivery(ctx, s.task, &artifacts)
+			}
 			return nil
 		}
 		return s.worker.supervisor.store.CompleteChannelReplyDelivery(ctx, s.worker.deliveryScope(), s.task.inputEventID, s.worker.deliveryOwner)
@@ -103,7 +148,8 @@ func (w *channelWorker) openReply(ctx context.Context, task *channelReplyTask, m
 	task.delivery = &claimed
 	var stream channelReplyStream
 	if claimed.State == "sent" {
-		stream = w.adapter.ResumeReply(claimed.ReplyMessageID)
+		task.resumed = true
+		stream = w.resumeStream(claimed)
 	} else {
 		stream, err = w.adapter.OpenReply(ctx, msg)
 		if err != nil {
@@ -116,12 +162,22 @@ func (w *channelWorker) openReply(ctx context.Context, task *channelReplyTask, m
 			return nil, err
 		}
 		task.delivery.ReplyMessageID = stream.Receipt()
+		w.persistCardState(ctx, task, stream)
 	}
 	if err := w.completeInput(ctx, msg); err != nil {
 		return nil, err
 	}
 	task.deliveryRenewedAt = time.Now()
 	return &durableReplyStream{worker: w, task: task, stream: stream}, nil
+}
+
+func (w *channelWorker) resumeStream(row db.ChannelReplyDelivery) channelReplyStream {
+	if resumer, ok := w.adapter.(contracts.StatefulReplyResumer); ok {
+		if artifacts, err := loadArtifactDelivery(row.ArtifactDelivery); err == nil && artifacts.CardState != nil && artifacts.CardState.CardID != "" {
+			return resumer.ResumeReplyWithState(row.ReplyMessageID, *artifacts.CardState)
+		}
+	}
+	return w.adapter.ResumeReply(row.ReplyMessageID)
 }
 
 func (w *channelWorker) prepareReplyDelivery(ctx context.Context, task *channelReplyTask, msg *channelMessage) (db.ChannelReplyDelivery, error) {
@@ -184,6 +240,9 @@ func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 		if err != nil {
 			return
 		}
+		if w.resumeArtifactsOnly(task, msg, key) {
+			return
+		}
 		if err := w.streamReply(task.ctx, task, msg, key); err != nil && task.ctx.Err() == nil {
 			w.supervisor.logger.WarnContext(task.ctx, "restore channel reply", "channel_id", w.record.ExternalID, "session_id", task.sessionID, "error", err)
 			return
@@ -192,4 +251,25 @@ func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 			w.sendArtifacts(task.ctx, task, msg, key)
 		}
 	}()
+}
+
+func (w *channelWorker) resumeArtifactsOnly(task *channelReplyTask, msg *channelMessage, apiKey string) bool {
+	if task.delivery == nil {
+		return false
+	}
+	if artifacts, err := loadArtifactDelivery(task.delivery.ArtifactDelivery); err != nil || !artifacts.CardCompleted {
+		return false
+	}
+	claimed, ok, err := w.supervisor.store.ClaimChannelReplyDelivery(task.ctx, w.deliveryScope(), task.inputEventID, w.deliveryOwner)
+	if err != nil || !ok {
+		return true
+	}
+	task.delivery = &claimed
+	task.deliveryRenewedAt = time.Now()
+	task.terminal = true
+	task.normalEnd = true
+	if w.sessionBound(task.ctx, task) {
+		w.sendArtifacts(task.ctx, task, msg, apiKey)
+	}
+	return true
 }

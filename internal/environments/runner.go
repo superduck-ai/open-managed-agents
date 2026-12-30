@@ -78,6 +78,8 @@ type RunnerDependencies struct {
 	UpstreamProxyCACertificatePEM []byte
 }
 
+type PendingEnvOAuthResolver func(context.Context, db.Session) ([]vaults.EnvOAuthProviderSnapshot, error)
+
 type Runner struct {
 	db                 *db.DB
 	provider           e2bruntime.Provider
@@ -88,6 +90,12 @@ type Runner struct {
 	managerArtifacts   *managerArtifactSource
 	logger             *slog.Logger
 	upstreamProxyCAPEM []byte
+	pendingEnvOAuth    PendingEnvOAuthResolver
+}
+
+func (r *Runner) WithPendingEnvOAuth(resolver PendingEnvOAuthResolver) *Runner {
+	r.pendingEnvOAuth = resolver
+	return r
 }
 
 type managedAgentLaunchPreparation struct {
@@ -766,7 +774,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	if err != nil {
 		return nil, err
 	}
-	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session)
+	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session, env.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +796,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	}, nil
 }
 
-func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session) (map[string]string, error) {
+func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session, envConfig json.RawMessage) (map[string]string, error) {
 	if len(session.VaultIDs) == 0 {
 		return nil, nil
 	}
@@ -807,7 +815,35 @@ func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session d
 	if err != nil {
 		return nil, err
 	}
+	if r.cfg.CodeSession.UpstreamProxyMITMEnabled && r.pendingEnvOAuth != nil {
+		candidates, err := r.pendingEnvOAuth(ctx, session)
+		if err != nil {
+			r.logger.WarnContext(ctx, "resolve pending env oauth placeholders failed",
+				"session_id", session.ExternalID,
+				"error", err,
+			)
+		} else {
+			if configuredVars, cfgErr := environmentVariablesFromConfig(envConfig); cfgErr == nil {
+				candidates = filterPendingEnvOAuthByConfiguredEnv(candidates, configuredVars)
+			}
+			placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
+		}
+	}
 	return placeholders, nil
+}
+
+func filterPendingEnvOAuthByConfiguredEnv(candidates []vaults.EnvOAuthProviderSnapshot, configured map[string]string) []vaults.EnvOAuthProviderSnapshot {
+	if len(candidates) == 0 || len(configured) == 0 {
+		return candidates
+	}
+	filtered := make([]vaults.EnvOAuthProviderSnapshot, 0, len(candidates))
+	for _, candidate := range candidates {
+		if value, exists := configured[candidate.DefaultSecretName]; exists && value != "" {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	return filtered
 }
 
 func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun, env db.Environment, work db.EnvironmentWork, preparation managedAgentLaunchPreparation, existing *managedAgentRuntimeLaunch, sandboxUUID string) (managedAgentRuntimeLaunch, error) {

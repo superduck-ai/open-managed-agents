@@ -141,6 +141,7 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
     }
 
     event.preventDefault();
+    warmRoute();
     void onNavigate(href);
   };
 
@@ -175,12 +176,19 @@ export function ConsoleLayout() {
   const location = useLocation();
   const { activeWorkspaceId } = useWorkspace();
   const scoped = settingScope(location.pathname) === 'workspace';
+  const navigationTokenRef = useRef(0);
   useEffect(() => scheduleIdleSidebarPrefetch(), []);
   const handleNavigate = useCallback(
     (href: string) => {
-      startTransition(() => {
-        void navigate({ href });
-      });
+      const token = ++navigationTokenRef.current;
+      const pending = preloadRouteForHref(href);
+      const commit = () => {
+        if (token !== navigationTokenRef.current) return;
+        startTransition(() => {
+          void navigate({ href });
+        });
+      };
+      return pending ? pending.then(commit) : commit();
     },
     [navigate],
   );

@@ -1,13 +1,24 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { useMemo, useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router';
 import { resetTestDom, setTestViewport } from '../../test/setup';
 import type { AuthAccount } from '../../shared/auth/api';
+import { AuthContext } from '../../shared/auth/context';
 import { I18nProvider, type Locale } from '../../shared/i18n';
 import { defaultWorkspace, type CreateWorkspaceInput, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
+import { lazyRoute } from '../lazy-route';
+import { managedSectionLoaders, routeModuleLoaders } from '../route-preload';
 
 const testingLibrary = await import('@testing-library/react');
-const { ConsoleShell } = await import('./ConsoleLayout');
+const { ConsoleLayout, ConsoleShell } = await import('./ConsoleLayout');
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
@@ -801,4 +812,98 @@ test.each([
   const container = screen.getByText('Quickstart route content').parentElement;
   expect(container?.classList.contains('console-quickstart-content')).toBe(true);
   expect(container?.parentElement?.classList.contains('console-quickstart-inset')).toBe(true);
+});
+
+test('plain click on ShellLink to an unresolved lazy route keeps previous view rendered without Loading page flash while modifier clicks preserve native browser behavior', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/dashboard');
+  let resolveQuickstart!: (module: { AgentQuickstartPage: () => JSX.Element }) => void;
+  const managedSpy = spyOn(routeModuleLoaders, 'managedAgents').mockResolvedValue({
+    ManagedAgentsPage: () => null,
+  } as never);
+  const quickstartSpy = spyOn(managedSectionLoaders, 'quickstart').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        resolveQuickstart = resolve as unknown as typeof resolveQuickstart;
+      }),
+  );
+  const LazyQuickstart = lazyRoute(managedSectionLoaders.quickstart, (module) => module.AgentQuickstartPage);
+
+  const root = createRootRoute({ component: ConsoleLayout });
+  const dashboardRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/workspaces/$workspaceId/dashboard',
+    component: () => <h1>Dashboard Active</h1>,
+  });
+  const quickstartRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/workspaces/$workspaceId/agent-quickstart',
+    component: LazyQuickstart,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([dashboardRoute, quickstartRoute]),
+    history: createMemoryHistory({ initialEntries: ['/workspaces/default/dashboard'] }),
+  });
+
+  const scrollDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'scrollTo');
+  Object.defineProperty(globalThis, 'scrollTo', { value: () => undefined, configurable: true });
+  try {
+    await router.load();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithWorkspaces(
+      <QueryClientProvider client={queryClient}>
+        <AuthContext.Provider
+          value={{
+            account: testAccount(),
+            status: 'authenticated',
+            csrfToken: 'csrf',
+            refresh: async () => undefined,
+            logout: async () => undefined,
+          }}
+        >
+          <RouterProvider router={router} />
+        </AuthContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Dashboard Active' })).toBeTruthy();
+    const quickstartLink = screen.getByRole('link', { name: 'Quickstart' });
+
+    const metaClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, metaKey: true, button: 0 });
+    quickstartLink.dispatchEvent(metaClick);
+    expect(metaClick.defaultPrevented).toBe(false);
+
+    const ctrlClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, button: 0 });
+    quickstartLink.dispatchEvent(ctrlClick);
+    expect(ctrlClick.defaultPrevented).toBe(false);
+
+    const middleClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 1 });
+    quickstartLink.dispatchEvent(middleClick);
+    expect(middleClick.defaultPrevented).toBe(false);
+
+    expect(router.state.location.pathname).toBe('/workspaces/default/dashboard');
+
+    const plainClick = new window.MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => {
+      quickstartLink.dispatchEvent(plainClick);
+    });
+    expect(plainClick.defaultPrevented).toBe(true);
+    expect(screen.getByRole('heading', { name: 'Dashboard Active' })).toBeTruthy();
+    expect(screen.queryByText('Loading page…')).toBeNull();
+
+    await act(async () => {
+      resolveQuickstart({
+        AgentQuickstartPage: function InstantQuickstart() {
+          return <h1>Quickstart Loaded</h1>;
+        },
+      });
+    });
+
+    expect(await screen.findByRole('heading', { name: 'Quickstart Loaded' })).toBeTruthy();
+    expect(screen.queryByText('Loading page…')).toBeNull();
+  } finally {
+    if (scrollDescriptor) Object.defineProperty(globalThis, 'scrollTo', scrollDescriptor);
+    else Reflect.deleteProperty(globalThis, 'scrollTo');
+    managedSpy.mockRestore();
+    quickstartSpy.mockRestore();
+  }
 });

@@ -1,5 +1,5 @@
 import type { RouteDataPrefetchContext } from './route-data-prefetch';
-import { loadCachedModule } from './lazy-route';
+import { getResolvedModule, loadCachedModule } from './lazy-route';
 
 export const routeModuleLoaders = {
   login: () => import('../features/auth/LoginPage'),
@@ -50,30 +50,32 @@ type LoaderKey = keyof typeof routeModuleLoaders;
 type ManagedSectionKey = keyof typeof managedSectionLoaders;
 type DashboardSectionKey = keyof typeof dashboardSectionLoaders;
 
-const prefetchedKeys = new Set<string>();
-
-function preloadByKey(cacheKey: string, loader: () => Promise<unknown>) {
-  if (prefetchedKeys.has(cacheKey)) {
-    return;
+function preloadLoader(loader: () => Promise<unknown>): Promise<void> | undefined {
+  if (getResolvedModule(loader) !== undefined) {
+    return undefined;
   }
-  prefetchedKeys.add(cacheKey);
-  void loadCachedModule(loader).catch(() => {
-    prefetchedKeys.delete(cacheKey);
-  });
+  return loadCachedModule(loader)
+    .then(() => undefined)
+    .catch(() => undefined);
 }
 
 function triggerPreload(
   key: LoaderKey,
   managedSections: readonly ManagedSectionKey[] = [],
   dashboardSections: readonly DashboardSectionKey[] = [],
-) {
-  preloadByKey(`route:${key}`, routeModuleLoaders[key]);
+): Promise<void> | undefined {
+  const pending: Promise<void>[] = [];
+  const push = (promise: Promise<void> | undefined) => {
+    if (promise) pending.push(promise);
+  };
+  push(preloadLoader(routeModuleLoaders[key]));
   for (const section of managedSections) {
-    preloadByKey(`managed:${section}`, managedSectionLoaders[section]);
+    push(preloadLoader(managedSectionLoaders[section]));
   }
   for (const section of dashboardSections) {
-    preloadByKey(`dashboard:${section}`, dashboardSectionLoaders[section]);
+    push(preloadLoader(dashboardSectionLoaders[section]));
   }
+  return pending.length ? Promise.all(pending).then(() => undefined) : undefined;
 }
 
 function normalizedPathname(href: string): string {
@@ -140,24 +142,24 @@ const sectionPreloadRules: Array<{
   { pattern: /^\/platform-admin(?:\/|$)/, key: 'platformAdminLayout' },
 ];
 
-export function preloadRouteForHref(href: string) {
+export function preloadRouteForHref(href: string): Promise<void> | undefined {
   if (!href || /^(?:https?:\/\/|mailto:|tel:|#)/i.test(href)) {
-    return;
+    return undefined;
   }
   const path = normalizedPathname(href);
   for (const rule of sectionPreloadRules) {
     if (rule.pattern.test(path)) {
-      triggerPreload(rule.key, rule.managed, rule.dashboard);
-      return;
+      return triggerPreload(rule.key, rule.managed, rule.dashboard);
     }
   }
+  return undefined;
 }
 
-const CORE_SIDEBAR_PREFETCH_HREFS = ['/sessions', '/agents', '/deployments', '/environments', '/quickstart'] as const;
+const CORE_SIDEBAR_PREFETCH_HREFS = ['/quickstart', '/sessions', '/agents', '/deployments', '/environments'] as const;
 const DATA_PREFETCH_PATH_PATTERN =
   /^(?:\/workspaces\/[^/]+)?\/(?:dashboard|sessions|agents|deployments|environments|agent-quickstart|quickstart)?$/;
-const DEFAULT_IDLE_SETTLE_DELAY_MS = 2500;
-const DEFAULT_IDLE_STAGGER_DELAY_MS = 400;
+const DEFAULT_IDLE_SETTLE_DELAY_MS = 1000;
+const DEFAULT_IDLE_STAGGER_DELAY_MS = 300;
 const DEFAULT_IDLE_TIMEOUT_MS = 1500;
 
 const loadRouteDataPrefetch = () => import('./route-data-prefetch');
@@ -284,6 +286,4 @@ export function scheduleIdleSidebarPrefetch(options?: number | IdleSidebarPrefet
   };
 }
 
-export function resetRoutePreloadCacheForTest() {
-  prefetchedKeys.clear();
-}
+export function resetRoutePreloadCacheForTest() {}

@@ -123,10 +123,13 @@ describe('route chunk preloading on hover, focus, and idle', () => {
         waitForLoad: true,
       });
       await new Promise((resolve) => setTimeout(resolve, 30));
-      expect(entitiesSpy).toHaveBeenCalledTimes(1);
+      expect(quickstartSpy).toHaveBeenCalledTimes(1);
+      expect(entitiesSpy).not.toHaveBeenCalled();
       expect(agentsListSpy).not.toHaveBeenCalled();
       expect(environmentsSpy).not.toHaveBeenCalled();
-      expect(quickstartSpy).not.toHaveBeenCalled();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(entitiesSpy).toHaveBeenCalledTimes(1);
+      expect(agentsListSpy).not.toHaveBeenCalled();
       cancelMidStagger();
       await new Promise((resolve) => setTimeout(resolve, 80));
       expect(agentsListSpy).not.toHaveBeenCalled();

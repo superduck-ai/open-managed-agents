@@ -2,6 +2,7 @@ import { useContext, useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Search, FileText, Folder, ArrowRight, Building2, CornerDownLeft, X } from 'lucide-react';
 import { AuthContext } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
+import { isApplePlatform, matchesPrimaryModifierShortcut } from '../../shared/lib/platform';
 import { useWorkspace } from '../../shared/workspaces/context';
 import { workspaceSwitchPath } from '../../shared/workspaces/presentation';
 import { useScopeConfirmation } from '../organizations/useScopeConfirmation';
@@ -33,16 +34,18 @@ export function ConsoleSearch({
   const [history, setHistory] = useState<{ scope: string; records: SearchRecord[] }>({ scope, records: [] });
   if (history.scope !== scope) setHistory({ scope, records: [] });
   const trigger = useRef<HTMLButtonElement>(null);
+  const applePlatform = isApplePlatform();
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
+      if (!matchesPrimaryModifierShortcut(event, 'k', applePlatform)) return;
+      event.preventDefault();
+      if (!event.repeat) {
         setOpen((value) => !value);
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, []);
+  }, [applePlatform]);
   return (
     <>
       <Button
@@ -55,7 +58,7 @@ export function ConsoleSearch({
       >
         <Search className="size-4" />
         <span>{searchTitle}</span>
-        <kbd className="ml-auto hidden text-xs sm:inline">{navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'} K</kbd>
+        <kbd className="ml-auto hidden text-xs sm:inline">{applePlatform ? '⌘' : 'Ctrl'} K</kbd>
       </Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent

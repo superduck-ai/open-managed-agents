@@ -132,7 +132,7 @@ func TestAdministrationMemberChangesPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 		org = updated
-		if _, err := database.GetAdminWorkspaceMember(ctx, org.UUID, workspace.ExternalID, member.ExternalID); !errors.Is(err, db.ErrNotFound) {
+		if _, err := database.GetAdminWorkspaceMember(ctx, org.UUID, workspace.UUID, original); !errors.Is(err, db.ErrNotFound) {
 			t.Fatalf("显式工作区关系未清理：%v", err)
 		}
 		if _, err := database.GetAdminWorkspace(ctx, org.UUID, workspace.ExternalID); err != nil {

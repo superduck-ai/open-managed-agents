@@ -35,8 +35,8 @@ func (tx *WorkspaceMemberTx) GetAdminWorkspace(ctx context.Context, orgUUID, wor
 	value, err := NewAdminWorkspaceMapper(tx.executor).FindByIdentifier(ctx, orgUUID, workspaceID, tryParseDBUUIDIdentifierString(workspaceID))
 	return value, mapNoRows(err)
 }
-func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceID, userID string) (AdminWorkspaceMember, error) {
-	value, err := NewAdminWorkspaceMemberMapper(tx.executor).FindByUserExternalID(ctx, orgUUID, workspaceID, userID)
+func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceUUID, userUUID string) (AdminWorkspaceMember, error) {
+	value, err := NewAdminWorkspaceMemberMapper(tx.executor).FindByWorkspaceAndUserUUID(ctx, orgUUID, workspaceUUID, userUUID)
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) InsertMember(ctx context.Context, member AdminWorkspaceMember) (AdminWorkspaceMember, error) {

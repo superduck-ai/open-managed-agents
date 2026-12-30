@@ -63,8 +63,9 @@ func TestConsoleMemberMapperBuilders(t *testing.T) {
 			bound:             buildConsoleUserMapperFindBootstrapUser(yourbatis.DialectPostgres, identifier.UserID, userUUID),
 			wantID:            "ConsoleUserMapper.FindBootstrapUser",
 			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"userExternalID", "userExternalID", "userUUID"},
-			wantSQLFragments:  []string{"u.external_id = $1", "OR u.uuid = $3"},
+			wantArgumentNames: []string{"userUUID"},
+			wantSQLFragments:  []string{"WHERE u.uuid = $1"},
+			wantSQLAbsent:     []string{"u.external_id =", "OR 'user_'"},
 		},
 		{
 			statement:         consoleUserMapperListBootstrapOrganizationsStatement,
@@ -106,6 +107,11 @@ func TestConsoleMemberMapperOptionalUUIDBindings(t *testing.T) {
 				t.Fatalf("generated SQL binds an empty UUID: %q", bound.SQL)
 			}
 		})
+	}
+
+	findUserFallback := buildConsoleUserMapperFindBootstrapUser(yourbatis.DialectPostgres, identifier.UserID, "")
+	if strings.Contains(findUserFallback.SQL, "u.uuid =") || !reflect.DeepEqual(findUserFallback.Values(), []any{identifier.UserID, identifier.UserID}) {
+		t.Fatalf("bootstrap user fallback bindings = (%q, %#v)", findUserFallback.SQL, findUserFallback.Values())
 	}
 
 	bound := buildConsoleUserMapperListBootstrapOrganizations(yourbatis.DialectPostgres, identifier.UserID, "", "")

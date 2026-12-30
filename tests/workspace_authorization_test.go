@@ -123,7 +123,7 @@ func TestWorkspaceAuthorizationInheritance(t *testing.T) {
 		if err := app.db.Seed(ctx, app.cfg.Bootstrap); err != nil {
 			t.Fatal(err)
 		}
-		retained, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, defaultWorkspace.ExternalID, userID)
+		retained, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, defaultWorkspace.UUID, user.UUID)
 		if err != nil || retained != member {
 			t.Fatalf("历史成员改变: %+v, %v", retained, err)
 		}
@@ -293,7 +293,15 @@ func TestWorkspaceMemberMutationObservesCommittedRevocation(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("成员变更事务未结束")
 	}
-	if _, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, workspace.ID, targetID); !errors.Is(err, db.ErrNotFound) {
+	targetWorkspace, err := app.db.GetAdminWorkspace(ctx, refs.OrganizationUUID, workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetUser, err := app.db.GetAdminUser(ctx, refs.OrganizationUUID, targetID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, targetWorkspace.UUID, targetUser.UUID); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("拒绝变更产生了授权: %v", err)
 	}
 }

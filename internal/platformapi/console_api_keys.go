@@ -501,23 +501,15 @@ func consoleWorkspaceScopeFromRequest(
 		internalError(w, "failed to load workspaces")
 		return WorkspaceScope{}, false
 	}
+	if accessStore, ok := lister.(workspaceaccess.Store); ok {
+		return resolveSingleConsoleWorkspaceScope(w, r, accessStore, orgUUID, workspaceReference)
+	}
 	workspaces, err := lister.ListConsoleWorkspaces(r.Context(), orgUUID, true)
 	if err != nil {
 		internalError(w, "failed to load workspaces")
 		return WorkspaceScope{}, false
 	}
-	scope, err := ResolveWorkspaceScope(workspaceReference, workspaces)
-	if err == nil {
-		accessStore, ok := lister.(workspaceaccess.Store)
-		principal, authenticated := auth.PrincipalFromContext(r.Context())
-		if !ok || !authenticated {
-			workspaceAccessDenied(w)
-			return WorkspaceScope{}, false
-		}
-		_, access, accessErr := workspaceaccess.New(accessStore).ResolvePrincipal(r.Context(), principal, scope.UUID)
-		if accessErr == nil && access.UseResources() {
-			return scope, true
-		}
+	if _, err := ResolveWorkspaceScope(workspaceReference, workspaces); err == nil {
 		workspaceAccessDenied(w)
 		return WorkspaceScope{}, false
 	}
@@ -530,6 +522,64 @@ func consoleWorkspaceScopeFromRequest(
 		}
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
+	return WorkspaceScope{}, false
+}
+
+func resolveSingleConsoleWorkspaceScope(
+	w http.ResponseWriter,
+	r *http.Request,
+	accessStore workspaceaccess.Store,
+	orgUUID string,
+	workspaceReference string,
+) (WorkspaceScope, bool) {
+	principal, authenticated := auth.PrincipalFromContext(r.Context())
+	if authenticated && principal.OrganizationUUID == orgUUID && principal.WorkspaceUUID != "" && principal.WorkspaceAccess.UseResources() {
+		if scope, matched := matchedPrincipalWorkspaceScope(principal, workspaceReference); matched {
+			return scope, true
+		}
+	}
+	workspace, err := accessStore.GetAdminWorkspace(r.Context(), orgUUID, workspaceReference)
+	if errors.Is(err, db.ErrNotFound) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
+		return WorkspaceScope{}, false
+	}
+	if err != nil {
+		internalError(w, "failed to load workspaces")
+		return WorkspaceScope{}, false
+	}
+	if workspace.OrganizationUUID != orgUUID || workspace.ArchivedAt != nil || !authenticated {
+		workspaceAccessDenied(w)
+		return WorkspaceScope{}, false
+	}
+	access, accessErr := workspaceaccess.New(accessStore).ResolvePrincipalWorkspace(r.Context(), principal, workspace)
+	if accessErr != nil || !access.UseResources() {
+		workspaceAccessDenied(w)
+		return WorkspaceScope{}, false
+	}
+	displayID := workspace.ExternalID
+	if workspaceReference == defaultConsoleWorkspaceID {
+		displayID = defaultConsoleWorkspaceID
+	} else if displayID == "" {
+		displayID = workspace.UUID
+	}
+	return WorkspaceScope{UUID: workspace.UUID, DisplayID: displayID}, true
+}
+
+func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference string) (WorkspaceScope, bool) {
+	if workspaceReference == defaultConsoleWorkspaceID {
+		if principal.WorkspaceIsDefault {
+			return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: defaultConsoleWorkspaceID}, true
+		}
+		return WorkspaceScope{}, false
+	}
+	if workspaceReference == principal.WorkspaceUUID ||
+		(principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID) {
+		displayID := principal.WorkspaceExternalID
+		if displayID == "" {
+			displayID = principal.WorkspaceUUID
+		}
+		return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: displayID}, true
+	}
 	return WorkspaceScope{}, false
 }
 

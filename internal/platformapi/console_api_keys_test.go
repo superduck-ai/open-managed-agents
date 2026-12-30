@@ -52,12 +52,88 @@ func TestListConsoleWorkspaceAPIKeysResolvesExternalIDOnceAtBoundary(t *testing.
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
-	if store.workspaceListCalls != 1 {
-		t.Fatalf("workspace list calls = %d, want 1", store.workspaceListCalls)
+	if store.workspaceListCalls != 0 {
+		t.Fatalf("workspace list calls = %d, want 0", store.workspaceListCalls)
+	}
+	if store.workspaceGetCalls != 1 {
+		t.Fatalf("workspace get calls = %d, want 1", store.workspaceGetCalls)
 	}
 	if store.apiKeyListCalls != 1 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
 		t.Fatalf("API key query scope = %#v after %d calls, want %q", store.workspaceUUID, store.apiKeyListCalls, workspaceUUID)
 	}
+}
+
+func TestResolveSingleConsoleWorkspaceScopeShortCircuitsResolvedMiddlewarePrincipal(t *testing.T) {
+	const (
+		orgUUID       = "00000000-0000-4000-8000-000000000002"
+		workspaceUUID = "00000000-0000-4000-8000-000000000001"
+	)
+	store := &consoleAPIKeyScopeStore{
+		workspaces: []ConsoleWorkspace{{
+			UUID:       workspaceUUID,
+			ExternalID: "workspace_test",
+			IsDefault:  true,
+		}},
+	}
+	for _, ref := range []string{"workspace_test", workspaceUUID, "default"} {
+		t.Run("matches "+ref, func(t *testing.T) {
+			store.workspaceGetCalls, store.workspaceListCalls, store.apiKeyListCalls = 0, 0, 0
+			request := consoleWorkspaceAPIKeyTestRequest(ref)
+			request = request.WithContext(auth.WithPrincipal(request.Context(), auth.Principal{
+				OrganizationUUID:    orgUUID,
+				WorkspaceUUID:       workspaceUUID,
+				WorkspaceExternalID: "workspace_test",
+				WorkspaceIsDefault:  true,
+				UserExternalID:      "actor",
+				WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user"},
+			}))
+			recorder := httptest.NewRecorder()
+			handleListConsoleWorkspaceAPIKeys(store, testLogger()).ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
+			}
+			if store.workspaceGetCalls != 0 || store.workspaceListCalls != 0 {
+				t.Fatalf("workspace calls = (get %d, list %d), want (0, 0)", store.workspaceGetCalls, store.workspaceListCalls)
+			}
+			if store.apiKeyListCalls != 1 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
+				t.Fatalf("API key query scope = %#v after %d calls, want %q", store.workspaceUUID, store.apiKeyListCalls, workspaceUUID)
+			}
+		})
+	}
+	t.Run("does not short-circuit default ref when middleware resolved non-default workspace", func(t *testing.T) {
+		defaultUUID := "00000000-0000-4000-8000-000000000099"
+		multiStore := &consoleAPIKeyScopeStore{
+			workspaces: []ConsoleWorkspace{
+				{UUID: defaultUUID, ExternalID: "wrkspc_default", IsDefault: true},
+				{UUID: workspaceUUID, ExternalID: "workspace_test", IsDefault: false},
+			},
+		}
+		request := consoleWorkspaceAPIKeyTestRequest("default")
+		request = request.WithContext(auth.WithPrincipal(request.Context(), auth.Principal{
+			OrganizationUUID:    orgUUID,
+			WorkspaceUUID:       workspaceUUID,
+			WorkspaceExternalID: "workspace_test",
+			WorkspaceIsDefault:  false,
+			UserExternalID:      "actor",
+			WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
+		}))
+		recorder := httptest.NewRecorder()
+		handleListConsoleWorkspaceAPIKeys(multiStore, testLogger()).ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK || multiStore.workspaceGetCalls != 1 || multiStore.workspaceUUID == nil || *multiStore.workspaceUUID != defaultUUID {
+			t.Fatalf("status=%d gets=%d scope=%v", recorder.Code, multiStore.workspaceGetCalls, multiStore.workspaceUUID)
+		}
+	})
+	t.Run("rejects archived workspace with forbidden", func(t *testing.T) {
+		archivedAt := time.Date(2026, 2, 3, 7, 12, 0, 0, time.UTC)
+		archivedStore := &consoleAPIKeyScopeStore{
+			workspaces: []ConsoleWorkspace{{UUID: workspaceUUID, ExternalID: "workspace_archived", ArchivedAt: &archivedAt}},
+		}
+		recorder := httptest.NewRecorder()
+		handleListConsoleWorkspaceAPIKeys(archivedStore, testLogger()).ServeHTTP(recorder, consoleWorkspaceAPIKeyTestRequest("workspace_archived"))
+		if recorder.Code != http.StatusForbidden || archivedStore.apiKeyListCalls != 0 {
+			t.Fatalf("status=%d apiKeyListCalls=%d", recorder.Code, archivedStore.apiKeyListCalls)
+		}
+	})
 }
 
 func TestCreateConsoleWorkspaceAPIKeyUsesPrincipalUserUUID(t *testing.T) {
@@ -102,6 +178,7 @@ func TestCreateConsoleWorkspaceAPIKeyUsesPrincipalUserUUID(t *testing.T) {
 type consoleAPIKeyScopeStore struct {
 	workspaces         []ConsoleWorkspace
 	workspaceListCalls int
+	workspaceGetCalls  int
 	apiKeyListCalls    int
 	workspaceUUID      *string
 	createInput        *CreateConsoleAPIKeyInput
@@ -224,9 +301,17 @@ func (s *consoleAPIKeyScopeStore) GetAdminUser(_ context.Context, orgUUID, userI
 	return db.AdminUser{UUID: "00000000-0000-4000-8000-000000000003", ExternalID: userID, OrganizationUUID: orgUUID, Role: "admin"}, nil
 }
 func (s *consoleAPIKeyScopeStore) GetAdminWorkspace(_ context.Context, orgUUID, workspaceID string) (db.AdminWorkspace, error) {
+	s.workspaceGetCalls++
 	for _, workspace := range s.workspaces {
-		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID {
-			return db.AdminWorkspace{UUID: workspace.UUID, ExternalID: workspace.ExternalID, OrganizationUUID: orgUUID, IsDefault: workspace.IsDefault}, nil
+		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID ||
+			(workspaceID == defaultConsoleWorkspaceID && workspace.IsDefault) {
+			return db.AdminWorkspace{
+				UUID:             workspace.UUID,
+				ExternalID:       workspace.ExternalID,
+				OrganizationUUID: orgUUID,
+				IsDefault:        workspace.IsDefault,
+				ArchivedAt:       workspace.ArchivedAt,
+			}, nil
 		}
 	}
 	return db.AdminWorkspace{}, db.ErrNotFound

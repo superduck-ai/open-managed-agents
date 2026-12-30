@@ -70,15 +70,18 @@ func LoadCatalog(ctx context.Context, database *db.DB, organizationUUID string) 
 	if database == nil {
 		return Catalog{}, ErrNotConfigured
 	}
-	providers, err := database.ListLLMProviders(ctx, organizationUUID)
+	providers, err := database.ListLLMProviderCatalog(ctx, organizationUUID)
 	if err != nil {
 		return Catalog{}, err
 	}
-	catalog := Catalog{providers: providers}
 	if len(providers) == 0 {
 		return Catalog{}, ErrNotConfigured
 	}
-	return catalog, nil
+	return Catalog{providers: providers}, nil
+}
+
+func (c Catalog) Providers() []db.LLMProvider {
+	return c.providers
 }
 
 func (c Catalog) ModelIDs() []string {
@@ -124,14 +127,17 @@ func Resolve(
 	secretService *secrets.Service,
 	organizationUUID, modelID string,
 ) (Upstream, error) {
-	if secretService == nil {
+	if secretService == nil || database == nil {
 		return Upstream{}, ErrNotConfigured
 	}
-	catalog, err := LoadCatalog(ctx, database, organizationUUID)
+	providers, err := database.ListLLMProviders(ctx, organizationUUID)
 	if err != nil {
 		return Upstream{}, err
 	}
-	selected, err := catalog.Lookup(modelID)
+	if len(providers) == 0 {
+		return Upstream{}, ErrNotConfigured
+	}
+	selected, err := Catalog{providers: providers}.Lookup(modelID)
 	if err != nil {
 		return Upstream{}, err
 	}

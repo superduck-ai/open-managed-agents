@@ -3,6 +3,7 @@ package models
 import (
 	"cmp"
 
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
@@ -23,30 +24,39 @@ type modelResponse struct {
 
 func modelResponses(catalog llmproviders.Catalog, capabilities *modelcaps.Store) []modelResponse {
 	snapshot := capabilities.Snapshot()
-	modelIDs := catalog.ModelIDs()
-	models := make([]modelResponse, 0, len(modelIDs))
-	for _, modelID := range modelIDs {
-		selected, _ := catalog.Lookup(modelID)
-		models = append(models, newModelResponse(selected, snapshot))
+	providers := catalog.Providers()
+	total := 0
+	for _, provider := range providers {
+		total += len(provider.Models)
+	}
+	models := make([]modelResponse, 0, total)
+	for _, provider := range providers {
+		for _, model := range provider.Models {
+			models = append(models, buildModelResponse(provider.Slug, provider.APIBackend, model, snapshot))
+		}
 	}
 	return models
 }
 
 func newModelResponse(selected llmproviders.CatalogModel, capabilities modelcaps.Snapshot) modelResponse {
-	modelID := selected.QualifiedModelID()
-	name := modelID
-	for _, model := range selected.Provider.Models {
-		if model.ID == selected.UpstreamModelID {
-			name = cmp.Or(model.Name, modelID)
+	model := db.LLMModel{ID: selected.UpstreamModelID}
+	for _, candidate := range selected.Provider.Models {
+		if candidate.ID == selected.UpstreamModelID {
+			model = candidate
 			break
 		}
 	}
+	return buildModelResponse(selected.Provider.Slug, selected.Provider.APIBackend, model, capabilities)
+}
+
+func buildModelResponse(providerSlug, apiBackend string, model db.LLMModel, capabilities modelcaps.Snapshot) modelResponse {
+	modelID := llmproviders.QualifiedModelID(providerSlug, model.ID)
 	return modelResponse{
 		Type:        "model",
 		ID:          modelID,
-		DisplayName: name,
+		DisplayName: cmp.Or(model.Name, modelID),
 		CreatedAt:   unknownModelCreatedAt,
-		APIBackend:  selected.Provider.APIBackend,
-		OMAEffort:   llmproviders.ResolveModelEffortFromSnapshot(selected.UpstreamModelID, selected.Provider.APIBackend, capabilities),
+		APIBackend:  apiBackend,
+		OMAEffort:   llmproviders.ResolveModelEffortFromSnapshot(model.ID, apiBackend, capabilities),
 	}
 }

@@ -260,9 +260,17 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list sessions: %w", err))
 	}
+	sessionUUIDs := make([]string, len(records))
+	for i, record := range records {
+		sessionUUIDs[i] = record.UUID
+	}
+	resourcesBySession, err := h.db.ListSessionResourcesBySessionUUIDs(r.Context(), principal.WorkspaceUUID, sessionUUIDs)
+	if err != nil {
+		return internalError("Could not list sessions", fmt.Errorf("list session resources: %w", err))
+	}
 	data := make([]sessionResponse, 0, len(records))
 	for _, record := range records {
-		response, err := h.responseFromSession(r, record, false)
+		response, err := h.responseFromSessionWithResources(r, record, resourcesBySession[record.UUID], false)
 		if err != nil {
 			return internalError("Could not list sessions", fmt.Errorf("load session %q response: %w", record.ExternalID, err))
 		}

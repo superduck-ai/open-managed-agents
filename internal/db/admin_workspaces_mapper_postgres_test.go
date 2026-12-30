@@ -97,14 +97,14 @@ func TestAdminWorkspaceMappersPostgreSQL(t *testing.T) {
 		if !errors.Is(archiveErr, sql.ErrNoRows) {
 			t.Fatalf("ArchiveByExternalID() error = %v, want sql.ErrNoRows", archiveErr)
 		}
-		_, memberFindErr := memberMapper.FindByUserExternalID(
+		_, memberFindErr := memberMapper.FindByWorkspaceAndUserUUID(
 			ctx,
 			organizationUUID.String(),
-			"wrkspc_missing",
-			"user_missing",
+			uuid.NewV4().String(),
+			uuid.NewV4().String(),
 		)
 		if !errors.Is(memberFindErr, sql.ErrNoRows) {
-			t.Fatalf("FindByUserExternalID() error = %v, want sql.ErrNoRows", memberFindErr)
+			t.Fatalf("FindByWorkspaceAndUserUUID() error = %v, want sql.ErrNoRows", memberFindErr)
 		}
 		_, deleteErr := memberMapper.SoftDeleteByUserExternalID(
 			ctx,
@@ -308,14 +308,14 @@ func TestAdminWorkspaceMappersPostgreSQL(t *testing.T) {
 		if deleteErr != nil || deleted.UserExternalID != "user_mapper_a" {
 			t.Fatalf("SoftDeleteByUserExternalID() = (%+v, %v)", deleted, deleteErr)
 		}
-		_, findErr := memberMapper.FindByUserExternalID(
+		_, findErr := memberMapper.FindByWorkspaceAndUserUUID(
 			ctx,
 			organizationUUID.String(),
-			"wrkspc_mapper_a",
-			"user_mapper_a",
+			deleted.WorkspaceUUID,
+			deleted.UserUUID,
 		)
 		if !errors.Is(findErr, sql.ErrNoRows) {
-			t.Fatalf("FindByUserExternalID() after delete error = %v, want sql.ErrNoRows", findErr)
+			t.Fatalf("FindByWorkspaceAndUserUUID() after delete error = %v, want sql.ErrNoRows", findErr)
 		}
 		active, listErr := memberMapper.ListPage(
 			ctx,

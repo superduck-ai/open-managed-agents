@@ -76,27 +76,31 @@ func TestAdminWorkspaceMemberMapperInsert(t *testing.T) {
 	})
 }
 
-func TestAdminWorkspaceMemberMapperFindByUserExternalID(t *testing.T) {
+func TestAdminWorkspaceMemberMapperFindByWorkspaceAndUserUUID(t *testing.T) {
 	organizationUUID := "11111111-1111-4111-8111-111111111111"
-	wantValues := []any{organizationUUID, "wrkspc_mapper", "user_mapper"}
+	workspaceUUID := "22222222-2222-4222-8222-222222222222"
+	userUUID := "33333333-3333-4333-8333-333333333333"
+	wantValues := []any{organizationUUID, workspaceUUID, userUUID}
 
 	t.Run("not found", func(t *testing.T) {
 		executor := newMapperTestExecutor(t, mapperTestResponse{columns: adminWorkspaceMemberMapperTestColumns()})
-		member, err := NewAdminWorkspaceMemberMapper(executor).FindByUserExternalID(
+		member, err := NewAdminWorkspaceMemberMapper(executor).FindByWorkspaceAndUserUUID(
 			context.Background(),
 			organizationUUID,
-			"wrkspc_mapper",
-			"user_mapper",
+			workspaceUUID,
+			userUUID,
 		)
 		if !errors.Is(err, sql.ErrNoRows) || member.UUID != "" {
-			t.Fatalf("FindByUserExternalID() = (%+v, %v), want zero and sql.ErrNoRows", member, err)
+			t.Fatalf("FindByWorkspaceAndUserUUID() = (%+v, %v), want zero and sql.ErrNoRows", member, err)
 		}
 		assertMapperTestExecution(
 			t,
 			executor,
-			"AdminWorkspaceMemberMapper.FindByUserExternalID",
+			"AdminWorkspaceMemberMapper.FindByWorkspaceAndUserUUID",
 			yourbatis.StatementSelect,
 			wantValues,
+			"workspace_uuid = $2",
+			"user_uuid = $3",
 			"deleted_at IS NULL",
 		)
 	})
@@ -107,14 +111,14 @@ func TestAdminWorkspaceMemberMapperFindByUserExternalID(t *testing.T) {
 			columns: adminWorkspaceMemberMapperTestColumns(),
 			rows:    [][]driver.Value{adminWorkspaceMemberMapperTestRow("user_mapper", createdAt)},
 		})
-		member, err := NewAdminWorkspaceMemberMapper(executor).FindByUserExternalID(
+		member, err := NewAdminWorkspaceMemberMapper(executor).FindByWorkspaceAndUserUUID(
 			context.Background(),
 			organizationUUID,
-			"wrkspc_mapper",
-			"user_mapper",
+			workspaceUUID,
+			userUUID,
 		)
 		if err != nil || member.UserExternalID != "user_mapper" {
-			t.Fatalf("FindByUserExternalID() = (%+v, %v)", member, err)
+			t.Fatalf("FindByWorkspaceAndUserUUID() = (%+v, %v)", member, err)
 		}
 	})
 }

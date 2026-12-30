@@ -86,13 +86,15 @@
             true AS age_is_verified,
             u.added_at AS created_at
         FROM users u
-        WHERE (
-            u.external_id = #{userExternalID}
-            OR 'user_' || LEFT(REPLACE(CAST(u.uuid AS text), '-', ''), 24) = #{userExternalID}
-            <if test="userUUID != ''">
-                OR u.uuid = #{userUUID}
-            </if>
-        )
+        <choose>
+            <when test="userUUID != ''">
+                WHERE u.uuid = #{userUUID}
+            </when>
+            <otherwise>
+                WHERE u.external_id = #{userExternalID}
+                OR 'user_' || LEFT(REPLACE(CAST(u.uuid AS text), '-', ''), 24) = #{userExternalID}
+            </otherwise>
+        </choose>
         ORDER BY u.added_at ASC, u.uuid ASC
         LIMIT 1
     </select>

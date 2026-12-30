@@ -85,7 +85,7 @@ func devMembershipParams(organizationUUID string, workspace AdminWorkspace, user
 // EnsureAdminWorkspaceMember inserts an active membership when none exists.
 func (d *DB) EnsureAdminWorkspaceMember(ctx context.Context, organizationUUID, workspaceUUID, workspaceExternalID, userUUID, userExternalID, role string) error {
 	mapper := NewAdminWorkspaceMemberMapper(d.mapperDB)
-	_, err := mapper.FindByUserExternalID(ctx, organizationUUID, workspaceExternalID, userExternalID)
+	_, err := mapper.FindByWorkspaceAndUserUUID(ctx, organizationUUID, workspaceUUID, userUUID)
 	if err == nil {
 		return nil
 	}

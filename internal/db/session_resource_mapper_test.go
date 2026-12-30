@@ -133,6 +133,24 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "list public resources by session UUIDs",
+			contract: mapperBuilderContract{
+				statement:         sessionResourceMapperListBySessionUUIDsStatement,
+				bound:             buildSessionResourceMapperListBySessionUUIDs(yourbatis.DialectPostgres, "workspace-uuid", []string{"session-1", "session-2"}, 500),
+				wantID:            "SessionResourceMapper.ListBySessionUUIDs",
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "sessionUUID", "maxOutputResources"},
+				wantSQLFragments: []string{
+					"PARTITION BY resource.session_uuid",
+					"resource.session_uuid IN ( $2 , $3 )",
+					"resource.resource_type IN ('file', 'github_repository', 'memory_store')",
+					"resource.output_rank <= $4",
+					"ORDER BY resource.session_uuid, resource.created_at DESC, resource.uuid DESC",
+				},
+				wantSQLAbsent: []string{"resource.payload", "payload IS NOT NULL"},
+			},
+		},
+		{
 			name: "update only GitHub Repository secret",
 			contract: mapperBuilderContract{
 				statement:                  sessionResourceMapperUpdateGitHubRepositorySecretStatement,
@@ -493,6 +511,10 @@ func TestSessionResourceMapperPropagatesExecutionErrors(t *testing.T) {
 		}}},
 		{name: "list memory mounts", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.ListMemoryMountsByFilesystem", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewSessionResourceMapper(executor).ListMemoryMountsByFilesystem(ctx, "workspace", "filesystem")
+			return err
+		}}},
+		{name: "list by session uuids", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.ListBySessionUUIDs", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+			_, err := NewSessionResourceMapper(executor).ListBySessionUUIDs(ctx, "workspace", []string{"session-1"}, 500)
 			return err
 		}}},
 	}

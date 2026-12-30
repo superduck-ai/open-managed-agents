@@ -151,6 +151,37 @@
         ORDER BY resource.created_at DESC, resource.uuid DESC
     </select>
 
+    <select id="ListBySessionUUIDs" resultType="sessionResourceRow">
+        SELECT <include refid="publicSessionResourceOuterColumns"/>
+        FROM (
+            SELECT <include refid="publicSessionResourceColumns"/>,
+                row_number() OVER (
+                    PARTITION BY resource.session_uuid, (
+                        resource.resource_type = 'file'
+                        AND resource.file_ownership = 'owned'
+                        AND left(resource.path, char_length('/outputs/')) = '/outputs/'
+                    )
+                    ORDER BY resource.created_at DESC, resource.uuid DESC
+                ) AS output_rank
+            FROM session_resources resource
+            LEFT JOIN files file
+            ON file.uuid = resource.file_uuid
+            AND file.workspace_uuid = resource.workspace_uuid
+            LEFT JOIN memory_stores memory_store
+            ON memory_store.uuid = resource.memory_store_uuid
+            AND memory_store.workspace_uuid = resource.workspace_uuid
+            WHERE resource.workspace_uuid = #{workspaceUUID}
+            AND resource.session_uuid IN
+            <foreach collection="sessionUUIDs" item="sessionUUID" open="(" separator="," close=")">#{sessionUUID}</foreach>
+            AND resource.deleted_at IS NULL
+            AND resource.resource_type IN ('file', 'github_repository', 'memory_store')
+            <include refid="publicSessionResourcePredicate"/>
+        ) resource
+        WHERE resource.file_ownership IS DISTINCT FROM 'owned'
+        OR resource.output_rank &lt;= #{maxOutputResources}
+        ORDER BY resource.session_uuid, resource.created_at DESC, resource.uuid DESC
+    </select>
+
     <update id="UpdateGitHubRepositorySecret" result="returning" resultType="sessionResourceRow">
         UPDATE session_resources
         SET secret_payload = CAST(#{params.SecretPayload,sensitive=true} AS jsonb),

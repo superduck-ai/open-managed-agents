@@ -62,7 +62,7 @@ func TestDevIdentityPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		workspace := input.Workspaces[1]
-		if _, err := NewAdminWorkspaceMemberMapper(store.mapperDB).FindByUserExternalID(ctx, input.OrganizationUUID, workspace.ExternalID, user.ExternalID); err != nil {
+		if _, err := NewAdminWorkspaceMemberMapper(store.mapperDB).FindByWorkspaceAndUserUUID(ctx, input.OrganizationUUID, workspace.UUID, user.UUID); err != nil {
 			t.Fatalf("secondary membership missing: %v", err)
 		}
 		workspace = input.Workspaces[0]

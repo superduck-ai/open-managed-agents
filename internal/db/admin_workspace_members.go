@@ -44,9 +44,9 @@ func (d *DB) CreateAdminWorkspaceMember(ctx context.Context, member AdminWorkspa
 	return created, err
 }
 
-func (d *DB) GetAdminWorkspaceMember(ctx context.Context, organizationUUID, workspaceExternalID, userExternalID string) (AdminWorkspaceMember, error) {
+func (d *DB) GetAdminWorkspaceMember(ctx context.Context, organizationUUID, workspaceUUID, userUUID string) (AdminWorkspaceMember, error) {
 	mapper := NewAdminWorkspaceMemberMapper(d.mapperDB)
-	member, err := mapper.FindByUserExternalID(ctx, organizationUUID, workspaceExternalID, userExternalID)
+	member, err := mapper.FindByWorkspaceAndUserUUID(ctx, organizationUUID, workspaceUUID, userUUID)
 	return member, mapNoRows(err)
 }
 

@@ -155,9 +155,13 @@ func splitConnectAuthority(authority string) (host, port string) {
 func absoluteMITMRequestURL(connectAuthority string, req *http.Request) *url.URL {
 	path := "/"
 	rawPath := ""
+	opaque := ""
 	rawQuery := ""
 	if req != nil && req.URL != nil {
-		if req.URL.Path != "" {
+		opaque = req.URL.Opaque
+		if opaque != "" {
+			path = req.URL.Path
+		} else if req.URL.Path != "" {
 			path = req.URL.Path
 		}
 		rawPath = req.URL.RawPath
@@ -166,6 +170,7 @@ func absoluteMITMRequestURL(connectAuthority string, req *http.Request) *url.URL
 	return &url.URL{
 		Scheme:   "https",
 		Host:     connectAuthority,
+		Opaque:   opaque,
 		Path:     path,
 		RawPath:  rawPath,
 		RawQuery: rawQuery,

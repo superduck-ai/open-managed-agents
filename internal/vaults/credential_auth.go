@@ -828,7 +828,13 @@ func validateMCPServerURL(value string) error {
 	if err == nil && parsed.User != nil {
 		return mcpServerURLUserinfoNotAllowed()
 	}
-	return validateHTTPURL(value, "auth.mcp_server_url")
+	if err := validateHTTPURL(value, "auth.mcp_server_url"); err != nil {
+		return err
+	}
+	if _, ok := safeCredentialURLPath(parsed); !ok {
+		return errors.New("auth.mcp_server_url must not contain dot segments, encoded slashes, backslashes, consecutive slashes, or control characters")
+	}
+	return nil
 }
 
 func validateHTTPURL(value, name string) error {

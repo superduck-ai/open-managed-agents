@@ -11,12 +11,14 @@ import (
 
 const gitSmartHTTPBasicUsername = "oauth2"
 
-// gitSmartHTTPRepositoryPath preserves escaped paths to prevent encoded endpoints from falling back to Vault.
 func gitSmartHTTPRepositoryPath(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return ""
 	}
-	path := strings.TrimRight(req.URL.EscapedPath(), "/")
+	path, ok := safeCredentialURLPath(req.URL)
+	if !ok {
+		return ""
+	}
 	if req.Method == http.MethodPost {
 		for _, suffix := range []string{"/git-upload-pack", "/git-receive-pack"} {
 			if repo, ok := strings.CutSuffix(path, suffix); ok {

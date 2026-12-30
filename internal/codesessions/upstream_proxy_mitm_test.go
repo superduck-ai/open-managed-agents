@@ -459,6 +459,74 @@ func dialTestUpstreamProxyWebSocket(t *testing.T, serverURL string) *websocket.C
 	return connection
 }
 
+func TestUpstreamProxyHTTPRequestMatchesTargetRejectsMalformedURIs(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		req  *http.Request
+		want bool
+	}{
+		{
+			name: "origin form matching host",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Path: "/mcp/ok"},
+			},
+			want: true,
+		},
+		{
+			name: "absolute form matching https host",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Scheme: "https", Host: "mcp.example.com", Path: "/mcp/ok"},
+			},
+			want: true,
+		},
+		{
+			name: "absolute form with userinfo rejected",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Scheme: "https", User: url.User("other.example.com"), Host: "mcp.example.com", Path: "/mcp/ok"},
+			},
+			want: false,
+		},
+		{
+			name: "opaque uri rejected",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Scheme: "https", Opaque: "evil/path"},
+			},
+			want: false,
+		},
+		{
+			name: "scheme without host rejected",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Scheme: "https", Path: "/mcp/ok"},
+			},
+			want: false,
+		},
+		{
+			name: "host without scheme rejected",
+			req: &http.Request{
+				Host: "mcp.example.com",
+				URL:  &url.URL{Host: "mcp.example.com", Path: "/mcp/ok"},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := upstreamProxyHTTPRequestMatchesTarget(tc.req, "mcp.example.com"); got != tc.want {
+				t.Fatalf("upstreamProxyHTTPRequestMatchesTarget() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func serveTestMITMUpstream(connection net.Conn, requests chan<- *http.Request) {
 	defer connection.Close()
 	request, err := http.ReadRequest(bufio.NewReader(connection))

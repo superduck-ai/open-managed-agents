@@ -274,8 +274,12 @@ func upstreamProxyHTTPRequestMatchesTarget(request *http.Request, targetHost str
 	if canonicalUpstreamProxyHTTPHost(request.Host) != targetHost {
 		return false
 	}
-	// TLS 隧道内通常使用 origin-form（URL.Scheme/Host 为空）；若客户端发送 absolute-form，
-	// 只接受 https 且仍要求 URL host 与 CONNECT 目标相同，避免借已授权隧道转发明文语义或跨域请求。
+	if request.URL.User != nil || request.URL.Opaque != "" {
+		return false
+	}
+	if (request.URL.Scheme != "") != (request.URL.Host != "") {
+		return false
+	}
 	if request.URL.Scheme != "" && !strings.EqualFold(request.URL.Scheme, "https") {
 		return false
 	}

@@ -6,12 +6,13 @@ import { environmentFormBody, environmentFormValues } from '../environments/mode
 const BUILDER_AGENTS_PAGE_LIMIT = 100;
 const BUILDER_ENVIRONMENTS_PAGE_LIMIT = 50;
 const QUICKSTART_MAX_SCAN_PAGES = 10;
+const QUICKSTART_RECOVERY_MAX_PAGES = 100;
 const QUICKSTART_SCAN_PAGE_LIMIT = 100;
 
-export async function allPages<T>(
+export async function allPagesWithMeta<T>(
   load: (page?: string) => Promise<PageResponse<T>>,
   options?: { signal?: AbortSignal; maxPages?: number },
-) {
+): Promise<{ items: T[]; hasMore: boolean; nextPage: string | null }> {
   const items: T[] = [];
   const cursors = new Set<string>();
   const maxPages = options?.maxPages ?? Number.POSITIVE_INFINITY;
@@ -26,7 +27,15 @@ export async function allPages<T>(
     if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
     if (cursor) cursors.add(cursor);
   } while (cursor && pageCount < maxPages);
-  return items;
+  return { items, hasMore: Boolean(cursor), nextPage: cursor ?? null };
+}
+
+export async function allPages<T>(
+  load: (page?: string) => Promise<PageResponse<T>>,
+  options?: { signal?: AbortSignal; maxPages?: number },
+) {
+  const result = await allPagesWithMeta(load, options);
+  return result.items;
 }
 
 export async function loadBuilderAgentsPage(workspaceID: string, signal?: AbortSignal) {
@@ -40,30 +49,44 @@ export async function loadBuilderAgentsPage(workspaceID: string, signal?: AbortS
   return page.data;
 }
 
-export async function loadBuilderWorkspaceResources(workspaceID: string, signal?: AbortSignal) {
-  const [agents, environmentsPage] = await Promise.all([
-    loadBuilderAgentsPage(workspaceID, signal),
-    listManagedEntities(
-      'environments',
-      workspaceID,
-      undefined,
-      { includeArchived: false, limit: BUILDER_ENVIRONMENTS_PAGE_LIMIT },
-      signal,
-    ),
-  ]);
+export async function loadBuilderEnvironmentsPage(workspaceID: string, page?: string, signal?: AbortSignal) {
+  const environmentsPage = await listManagedEntities(
+    'environments',
+    workspaceID,
+    page,
+    { includeArchived: false, limit: BUILDER_ENVIRONMENTS_PAGE_LIMIT },
+    signal,
+  );
   const environments = environmentsPage.data.filter(
     (item): item is EnvironmentApiResponse => item.type === 'environment',
   );
-  return { agents, environments };
+  return {
+    environments,
+    nextPage: environmentsPage.next_page ?? null,
+    hasMore: Boolean(environmentsPage.next_page),
+  };
+}
+
+export async function loadBuilderWorkspaceResources(workspaceID: string, signal?: AbortSignal) {
+  const [agents, environmentsPage] = await Promise.all([
+    loadBuilderAgentsPage(workspaceID, signal),
+    loadBuilderEnvironmentsPage(workspaceID, undefined, signal),
+  ]);
+  return {
+    agents,
+    environments: environmentsPage.environments,
+    environmentsNextPage: environmentsPage.nextPage,
+    hasMoreEnvironments: environmentsPage.hasMore,
+  };
 }
 
 export async function loadQuickstartResources(workspaceID: string, signal?: AbortSignal) {
-  const [agents, environments] = await Promise.all([
-    allPages<AgentApiResponse>(
+  const [agentsResult, environmentsResult] = await Promise.all([
+    allPagesWithMeta<AgentApiResponse>(
       (page) => listAgents(workspaceID, page, { created: 'all', status: 'active' }, QUICKSTART_SCAN_PAGE_LIMIT, signal),
       { signal, maxPages: QUICKSTART_MAX_SCAN_PAGES },
     ),
-    allPages<EnvironmentApiResponse>(
+    allPagesWithMeta<EnvironmentApiResponse>(
       async (page) => {
         const result = await listManagedEntities(
           'environments',
@@ -80,7 +103,50 @@ export async function loadQuickstartResources(workspaceID: string, signal?: Abor
       { signal, maxPages: QUICKSTART_MAX_SCAN_PAGES },
     ),
   ]);
-  return { agents, environments };
+  return {
+    agents: agentsResult.items,
+    environments: environmentsResult.items,
+    agentsTruncated: agentsResult.hasMore,
+    environmentsTruncated: environmentsResult.hasMore,
+  };
+}
+
+export async function findQuickstartOperationResources(
+  kind: 'agent' | 'environment',
+  operationID: string,
+  workspaceID: string,
+  signal?: AbortSignal,
+): Promise<{ matches: Array<AgentApiResponse | EnvironmentApiResponse>; truncated: boolean }> {
+  if (kind === 'agent') {
+    const result = await allPagesWithMeta<AgentApiResponse>(
+      (page) => listAgents(workspaceID, page, { created: 'all', status: 'active' }, QUICKSTART_SCAN_PAGE_LIMIT, signal),
+      { signal, maxPages: QUICKSTART_RECOVERY_MAX_PAGES },
+    );
+    return {
+      matches: result.items.filter((item) => item.metadata?.quickstart_operation_id === operationID),
+      truncated: result.hasMore,
+    };
+  }
+  const result = await allPagesWithMeta<EnvironmentApiResponse>(
+    async (page) => {
+      const response = await listManagedEntities(
+        'environments',
+        workspaceID,
+        page,
+        { includeArchived: true, limit: QUICKSTART_SCAN_PAGE_LIMIT },
+        signal,
+      );
+      return {
+        ...response,
+        data: response.data.filter((item): item is EnvironmentApiResponse => item.type === 'environment'),
+      };
+    },
+    { signal, maxPages: QUICKSTART_RECOVERY_MAX_PAGES },
+  );
+  return {
+    matches: result.items.filter((item) => item.metadata?.quickstart_operation_id === operationID),
+    truncated: result.hasMore,
+  };
 }
 
 export function quickstartEnvironmentBody(name: string) {

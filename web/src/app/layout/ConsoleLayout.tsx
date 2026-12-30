@@ -9,7 +9,7 @@ import { currentOrganizationName, isSettingsPath, settingScope } from '../../sha
 import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
 import { navigateSpa } from '../../shared/navigation/spa-navigation';
 import { RouteOutletBoundary } from '../lazy-route';
-import { prefetchRouteDataForHref, preloadRouteForHref, scheduleIdleSidebarPrefetch } from '../route-preload';
+import { preloadRouteForHref, scheduleIdleSidebarPrefetch, warmRouteForHref } from '../route-preload';
 import { QueryClientContext } from '@tanstack/react-query';
 import { SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigationHelpers';
 import { useSettingsHistory } from './use-settings-navigation';
@@ -23,7 +23,7 @@ import { PlatformAdminMenuItem } from '../../features/platform-admin/PlatformAdm
 import { useScopeConfirmation } from '../../features/organizations/useScopeConfirmation';
 import { useOrganizations } from '../../shared/organizations/context';
 import { Building2, ChevronDown, Globe2, LogOut, Plus, Settings } from 'lucide-react';
-import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
+import { Outlet, useLocation, useNavigate, useRouter } from '@tanstack/react-router';
 import {
   lazy,
   startTransition,
@@ -122,17 +122,11 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
   const auth = useContext(AuthContext);
   const { activeWorkspaceId, orgUuid } = useWorkspace();
 
-  const warmRoute = () => {
-    preloadRouteForHref(href);
-    if (queryClient) {
-      prefetchRouteDataForHref(href, {
-        queryClient,
-        account: auth?.account,
-        orgUuid,
-        workspaceId: activeWorkspaceId,
-      });
-    }
-  };
+  const warmRoute = () =>
+    warmRouteForHref(
+      href,
+      queryClient ? { queryClient, account: auth?.account, orgUuid, workspaceId: activeWorkspaceId } : undefined,
+    );
 
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(event);
@@ -170,27 +164,57 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
   );
 });
 
+const PRELOAD_NAVIGATION_TIMEOUT_MS = 250;
+
 export function ConsoleLayout() {
   const { account, logout } = useAuth();
   const navigate = useNavigate();
+  const router = useRouter();
   const location = useLocation();
-  const { activeWorkspaceId } = useWorkspace();
+  const { activeWorkspaceId, orgUuid } = useWorkspace();
   const scoped = settingScope(location.pathname) === 'workspace';
   const navigationTokenRef = useRef(0);
+  const pendingTimerRef = useRef<number | undefined>(undefined);
+  const invalidatePendingNavigation = useCallback(() => {
+    navigationTokenRef.current += 1;
+    if (pendingTimerRef.current !== undefined) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = undefined;
+    }
+  }, []);
   useEffect(() => scheduleIdleSidebarPrefetch(), []);
+  useEffect(
+    () => router.subscribe('onBeforeNavigate', invalidatePendingNavigation),
+    [router, invalidatePendingNavigation],
+  );
+  useEffect(() => {
+    invalidatePendingNavigation();
+    return invalidatePendingNavigation;
+  }, [location.href, orgUuid, activeWorkspaceId, invalidatePendingNavigation]);
   const handleNavigate = useCallback(
     (href: string) => {
+      invalidatePendingNavigation();
       const token = ++navigationTokenRef.current;
       const pending = preloadRouteForHref(href);
-      const commit = () => {
+      const commit = (useTransition: boolean) => {
         if (token !== navigationTokenRef.current) return;
-        startTransition(() => {
-          void navigate({ href });
-        });
+        invalidatePendingNavigation();
+        if (useTransition) {
+          startTransition(() => {
+            void navigate({ href });
+          });
+          return;
+        }
+        void navigate({ href });
       };
-      return pending ? pending.then(commit) : commit();
+      if (!pending) {
+        commit(true);
+        return;
+      }
+      pendingTimerRef.current = window.setTimeout(() => commit(false), PRELOAD_NAVIGATION_TIMEOUT_MS);
+      return pending.finally(() => commit(true));
     },
-    [navigate],
+    [invalidatePendingNavigation, navigate],
   );
 
   const handleLogout = async () => {

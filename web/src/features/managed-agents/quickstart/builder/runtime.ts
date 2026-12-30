@@ -10,6 +10,7 @@ export {
   reloadBuilderAgent,
   savedBuilderOperationResult,
 } from './mutations';
+export { loadBuilderEnvironmentsPage } from '../api';
 export {
   BuilderCredentialReadError,
   BuilderOperationNotFoundError,

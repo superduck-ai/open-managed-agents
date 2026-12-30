@@ -8,7 +8,7 @@ import { WorkspaceSettingsRedirect } from '../features/settings/WorkspaceSetting
 import { channelSessionsReturnTo } from '../features/managed-agents/sessions/sessionReturn';
 import { LegacyLLMSettingsRedirect, LegacySettingsRedirect } from './layout/LegacySettingsRedirect';
 import { normalizeReturnTo } from '../shared/auth/redirects';
-import { lazyRoute } from './lazy-route';
+import { lazyRoute, RouteSuspenseFallback } from './lazy-route';
 import { routeModuleLoaders } from './route-preload';
 
 const OAuthProvidersPage = lazyRoute(routeModuleLoaders.platformOAuth, (m) => m.OAuthProvidersPage);
@@ -871,7 +871,7 @@ const routeTree = rootRoute.addChildren([
   ]),
 ]);
 
-export const router = createRouter({ routeTree });
+export const router = createRouter({ routeTree, defaultPendingComponent: RouteSuspenseFallback });
 
 declare module '@tanstack/react-router' {
   interface Register {

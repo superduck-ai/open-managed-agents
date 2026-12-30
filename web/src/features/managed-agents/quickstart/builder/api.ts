@@ -28,11 +28,18 @@ import type {
   VaultCredentialApiResponse,
   DeploymentApiResponse,
 } from '../../types';
-import { allPages, loadBuilderWorkspaceResources, findQuickstartSession, createQuickstartSession } from '../api';
+import {
+  allPages,
+  allPagesWithMeta,
+  loadBuilderWorkspaceResources,
+  findQuickstartSession,
+  createQuickstartSession,
+} from '../api';
 import { environmentInputSchema, validatedDeployment } from './tools';
 import { invalidateBuilderTest, builderTestBinding, type BuilderState, type BuilderTool } from './model';
 
 const BUILDER_MAX_SCAN_PAGES = 10;
+const BUILDER_RECOVERY_MAX_PAGES = 100;
 
 export async function loadBuilderCatalog(orgUuid: string, workspaceId: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
@@ -267,9 +274,13 @@ const resourceIdentity = z
   })
   .passthrough();
 export class BuilderOperationNotFoundError extends Error {}
-function requireUniqueResult<T>(results: T[], message: string): T {
-  if (!results.length)
+function requireUniqueResult<T>(results: T[], message: string, truncated = false): T {
+  if (!results.length) {
+    if (truncated) {
+      throw new Error('Unable to scan all workspace resources. Retry before abandoning.');
+    }
     throw new BuilderOperationNotFoundError('No saved result found yet. Check again before retrying.');
+  }
   if (results.length !== 1) throw new Error(message);
   return results[0];
 }
@@ -277,14 +288,14 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
   const operation = state.operation;
   if (!operation) throw new Error('There is no pending operation.');
   if (operation.kind === 'agent') {
-    const resources = state.agent
-      ? [await retrieveAgent(state.agent.id, workspaceId)]
-      : await allPages<AgentApiResponse>(
+    const scan = state.agent
+      ? { items: [await retrieveAgent(state.agent.id, workspaceId)], hasMore: false }
+      : await allPagesWithMeta<AgentApiResponse>(
           (page) => listAgents(workspaceId, page, { created: 'all', status: 'active' }, 100, signal),
-          { signal, maxPages: BUILDER_MAX_SCAN_PAGES },
+          { signal, maxPages: BUILDER_RECOVERY_MAX_PAGES },
         );
-    const found = resources.filter((agent) => agent.metadata.quickstart_operation_id === operation.id);
-    const saved = requireUniqueResult(found, 'Multiple saved results require review.');
+    const found = scan.items.filter((agent) => agent.metadata.quickstart_operation_id === operation.id);
+    const saved = requireUniqueResult(found, 'Multiple saved results require review.', scan.hasMore);
     return { ...invalidateBuilderTest(state, true), ...savedBuilderAgent(saved), operation: null };
   }
   if (operation.kind === 'session') {
@@ -302,14 +313,18 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
   }
   const section =
     operation.kind === 'vault' ? 'credential-vaults' : operation.kind === 'deployment' ? 'deployments' : 'environments';
-  const resources = await allPages(
+  const scan = await allPagesWithMeta(
     (page) => listManagedEntities(section, workspaceId, page, { includeArchived: true, limit: 100 }, signal),
-    { signal, maxPages: BUILDER_MAX_SCAN_PAGES },
+    { signal, maxPages: BUILDER_RECOVERY_MAX_PAGES },
   );
-  const matches = resources
+  const matches = scan.items
     .map((item) => resourceIdentity.parse(item))
     .filter((item) => item.metadata?.quickstart_operation_id === operation.id);
-  const saved = requireUniqueResult(matches, 'No unique saved result found yet. Check again before retrying.');
+  const saved = requireUniqueResult(
+    matches,
+    'No unique saved result found yet. Check again before retrying.',
+    scan.hasMore,
+  );
   const reference = { id: saved.id, name: saved.name ?? saved.display_name ?? saved.id };
   if (operation.kind === 'environment')
     return { ...invalidateBuilderTest(state), environment: reference, operation: null };

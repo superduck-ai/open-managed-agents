@@ -118,10 +118,10 @@ export function anthropicRequestHeaders(context: AnthropicRequestContext = {}): 
   return headers;
 }
 
-function requestOptions(workspaceId?: string, signal?: AbortSignal) {
+function requestOptions(workspaceId?: string, signal?: AbortSignal, organizationUuid?: string) {
   return {
-    headers: anthropicRequestHeaders({ workspaceId }),
-    ...(signal ? { signal: AbortSignal.any([signal, getScopeSignal()]) } : {}),
+    headers: anthropicRequestHeaders({ organizationUuid, workspaceId }),
+    signal: signal ? AbortSignal.any([signal, getScopeSignal()]) : getScopeSignal(),
   };
 }
 
@@ -153,9 +153,14 @@ function finiteCount(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-async function sdkCall<T>(operation: () => Promise<T>): Promise<T> {
+async function sdkCall<T>(operation: () => Promise<T>, requestContext?: AnthropicRequestContext): Promise<T> {
   const signal = getScopeSignal();
-  const context = getConsoleRequestContext();
+  const activeContext = getConsoleRequestContext();
+  const context = {
+    ...activeContext,
+    ...(requestContext?.organizationUuid !== undefined ? { organizationUuid: requestContext.organizationUuid } : {}),
+    ...(requestContext?.workspaceId !== undefined ? { workspaceId: requestContext.workspaceId } : {}),
+  };
   try {
     const result = await operation();
     signal.throwIfAborted();
@@ -202,8 +207,8 @@ function sdkParams(params: Record<string, unknown>) {
   return params as never;
 }
 
-async function sdkPage<T>(operation: () => Promise<unknown>) {
-  return toPlainPage<T>((await sdkCall(operation)) as PageLike<T>);
+async function sdkPage<T>(operation: () => Promise<unknown>, requestContext?: AnthropicRequestContext) {
+  return toPlainPage<T>((await sdkCall(operation, requestContext)) as PageLike<T>);
 }
 
 export const anthropicBetaApi = {
@@ -383,8 +388,11 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.agents.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkPage<T>(() => getAnthropicClient().beta.agents.list(params, requestOptions(workspaceId, signal)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal, organizationUuid?: string) {
+      return sdkPage<T>(
+        () => getAnthropicClient().beta.agents.list(params, requestOptions(workspaceId, signal, organizationUuid)),
+        { organizationUuid, workspaceId },
+      );
     },
     retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string) {
       return sdkCall(() =>
@@ -488,8 +496,12 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkPage<T>(() => getAnthropicClient().beta.environments.list(params, requestOptions(workspaceId, signal)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal, organizationUuid?: string) {
+      return sdkPage<T>(
+        () =>
+          getAnthropicClient().beta.environments.list(params, requestOptions(workspaceId, signal, organizationUuid)),
+        { organizationUuid, workspaceId },
+      );
     },
     retrieve<T>(environmentId: string, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(() =>
@@ -567,8 +579,11 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.deployments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkPage<T>(() => getAnthropicClient().beta.deployments.list(params, requestOptions(workspaceId, signal)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal, organizationUuid?: string) {
+      return sdkPage<T>(
+        () => getAnthropicClient().beta.deployments.list(params, requestOptions(workspaceId, signal, organizationUuid)),
+        { organizationUuid, workspaceId },
+      );
     },
     retrieve<T>(deploymentId: string, workspaceId?: string) {
       return sdkCall(() =>

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
-import { setConsoleRequestContext } from '../shared/api/client';
+import { cancelScopeRequests, getScopeSignal, setConsoleRequestContext } from '../shared/api/client';
 import { prefetchRouteDataForHref, resetRoutePreloadCacheForTest } from './route-preload';
 import { prefetchRouteData } from './route-data-prefetch';
 import {
@@ -210,6 +210,55 @@ describe('sidebar hover and focus route data prefetch', () => {
       } else {
         Reflect.deleteProperty(navigator, 'connection');
       }
+      globalThis.fetch = baseFetch;
+    }
+  });
+
+  test('aborts stale Agents prefetch when switching org and workspace before dynamic import resolves so zero cross-org requests are sent', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/ws_a/dashboard');
+    setConsoleRequestContext({ organizationUuid: 'org_a', workspaceId: 'ws_a' });
+    const capturedScopeSignal = getScopeSignal();
+    const sentRequests: Array<{ url: string; org: string | null; workspace: string | null }> = [];
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      sentRequests.push({
+        url: String(input instanceof Request ? input.url : input),
+        org: headers.get('x-organization-uuid'),
+        workspace: headers.get('x-workspace-id'),
+      });
+      return jsonResponse({ data: [], has_more: false, next_page: null });
+    }) as typeof fetch;
+
+    try {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const pendingPrefetch = prefetchRouteData('/workspaces/ws_a/agents', {
+        queryClient,
+        account: { uuid: 'acct_test', email_address: 'test@example.com' },
+        orgUuid: 'org_a',
+        workspaceId: 'ws_a',
+        scopeSignal: capturedScopeSignal,
+      });
+
+      cancelScopeRequests();
+      setConsoleRequestContext({ organizationUuid: 'org_b', workspaceId: 'ws_b' });
+
+      await pendingPrefetch;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(sentRequests).toHaveLength(0);
+
+      const activeSignal = getScopeSignal();
+      await prefetchRouteData('/workspaces/ws_b/agent-quickstart', {
+        queryClient,
+        account: { uuid: 'acct_test', email_address: 'test@example.com' },
+        orgUuid: 'org_b',
+        workspaceId: 'ws_b',
+        scopeSignal: activeSignal,
+      });
+      expect(sentRequests).toHaveLength(1);
+      expect(sentRequests[0].org).toBe('org_b');
+      expect(sentRequests[0].workspace).toBe('ws_b');
+    } finally {
       globalThis.fetch = baseFetch;
     }
   });

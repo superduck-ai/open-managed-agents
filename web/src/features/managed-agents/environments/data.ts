@@ -41,21 +41,34 @@ export function useEnvironments(workspaceId: string, page: PageCursor, search = 
   });
 }
 
-export function prefetchEnvironmentsList(queryClient: QueryClient, workspaceId: string) {
+export function prefetchEnvironmentsList(
+  queryClient: QueryClient,
+  workspaceId: string,
+  organizationUuid?: string,
+  scopeSignal?: AbortSignal,
+  isScopeActive?: () => boolean,
+) {
   if (!workspaceId) return Promise.resolve();
-  const scopePrefix = [...environmentQueryKey(workspaceId), 'list'] as const;
+  const resolvedOrgUuid = organizationUuid ?? getConsoleRequestContext().organizationUuid;
+  const scopePrefix = ['environments', resolvedOrgUuid, workspaceId, 'list'] as const;
   return queryClient.prefetchQuery<AnthropicPageResponse<EnvironmentApiResponse>>({
     queryKey: [...scopePrefix, { page: null, search: '', status: 'all' }],
-    queryFn: ({ signal }) =>
-      anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+    queryFn: ({ signal }) => {
+      if (scopeSignal?.aborted || (isScopeActive && !isScopeActive())) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const requestSignal = scopeSignal ? AbortSignal.any([signal, scopeSignal]) : signal;
+      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(
         {
           limit: consoleResourceListLimit,
           include_archived: true,
           status: 'all',
         },
         workspaceId,
-        signal,
-      ),
+        requestSignal,
+        resolvedOrgUuid,
+      );
+    },
     staleTime: MANAGED_LIST_STALE_TIME_MS,
   });
 }

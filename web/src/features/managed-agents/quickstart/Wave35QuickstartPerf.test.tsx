@@ -2,7 +2,10 @@ import { afterEach, expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { loadCachedModule } from '../../../app/lazy-route';
 import { managedSectionLoaders } from '../../../app/route-preload';
+import { blankAgentTemplate, createDialogAgentConfig } from '../agentConfig';
 import { listCreateAgentSkills } from '../agents/create-dialog-api';
+import { recoverBuilderOperation } from './builder/api';
+import { builderStorageKey, newBuilderState } from './builder/model';
 import {
   fireEvent,
   jsonResponse,
@@ -256,4 +259,283 @@ test('EnvironmentsPage serves cached rows instantaneously on revisit and aborts 
   await waitFor(() => expect(Boolean(capturedSignal)).toBe(true));
   third.unmount();
   expect(capturedSignal?.aborted).toBe(true);
+});
+
+test('clicking Stop while provider catalog is pending aborts and sends zero model stream requests after provider resolves', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  let streamRequests = 0;
+  mockAgentsApi([], {
+    quickstartStream: () => {
+      streamRequests += 1;
+      return `data: ${JSON.stringify({ type: 'message_stop' })}\n\n`;
+    },
+  });
+  const baseFetch = globalThis.fetch;
+  let releaseProviders!: () => void;
+  const providersPending = new Promise<void>((resolve) => {
+    releaseProviders = resolve;
+  });
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
+      await providersPending;
+      return jsonResponse([
+        {
+          id: 'provider',
+          slug: 'provider',
+          api_backend: 'messages',
+          models: [{ id: 'claude-sonnet-4-6' }],
+        },
+      ]);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  renderManagedAgentsPage('quickstart');
+  const textbox = await screen.findByRole('textbox', { name: 'Builder message' });
+  fireEvent.change(textbox, { target: { value: 'Summarize daily tickets' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }));
+
+  const stopButton = await screen.findByRole('button', { name: 'Stop' });
+  fireEvent.click(stopButton);
+
+  releaseProviders();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  expect(streamRequests).toBe(0);
+});
+
+test('unmounting during template save starts zero post-unmount catalog reads when save completes', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  let releaseSave!: () => void;
+  const savePending = new Promise<void>((resolve) => {
+    releaseSave = resolve;
+  });
+  let postUnmountCatalogReads = 0;
+  let unmounted = false;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'POST' && /\/v1\/agents\?/.test(url)) {
+      await savePending;
+      return jsonResponse({
+        id: 'agent_saved_after_unmount',
+        type: 'agent',
+        name: 'Saved Template Agent',
+        version: 1,
+        description: 'desc',
+        model: 'claude-sonnet-4-6',
+        system: 'Be helpful.',
+        mcp_servers: [],
+        tools: [],
+        skills: [],
+        metadata: {},
+        created_at: '2026-12-30T00:00:00Z',
+        updated_at: '2026-12-30T00:00:00Z',
+        archived_at: null,
+      });
+    }
+    if (
+      unmounted &&
+      method === 'GET' &&
+      (url.startsWith('/v1/environments?') ||
+        url.startsWith('/v1/agents?') ||
+        url.startsWith('/v1/skills?') ||
+        url.includes('/llm_providers'))
+    ) {
+      postUnmountCatalogReads += 1;
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  const view = renderManagedAgentsPage('quickstart');
+  const templatesContainer = await screen.findByLabelText('Quickstart templates');
+  const templateButton = templatesContainer.querySelector('button')!;
+  fireEvent.click(templateButton);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  unmounted = true;
+  view.unmount();
+  releaseSave();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  expect(postUnmountCatalogReads).toBe(0);
+});
+
+test('recoverBuilderOperation finds a page-11 saved agent and manual quickstart resolves a page-11 saved agent by ID', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  const targetAgent = {
+    id: 'agent_page_11',
+    type: 'agent',
+    name: 'Page 11 Agent',
+    version: 1,
+    description: 'Deep page agent',
+    model: 'claude-sonnet-4-6',
+    system: 'Be helpful.',
+    mcp_servers: [],
+    tools: [],
+    skills: [],
+    metadata: { quickstart_operation_id: 'op_page_11' },
+    created_at: '2026-12-30T00:00:00Z',
+    updated_at: '2026-12-30T00:00:00Z',
+    archived_at: null,
+  };
+
+  let directAgentLookups = 0;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/agents/agent_page_11')) {
+      directAgentLookups += 1;
+      return jsonResponse(targetAgent);
+    }
+    if (method === 'GET' && url.startsWith('/v1/agents?')) {
+      const parsed = new URL(url, 'https://oma.duck.ai');
+      const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+      if (pageNum < 11) {
+        return jsonResponse({
+          data: [
+            {
+              ...targetAgent,
+              id: `agent_page_${pageNum}`,
+              name: `Agent ${pageNum}`,
+              metadata: {},
+            },
+          ],
+          next_page: String(pageNum + 1),
+        });
+      }
+      return jsonResponse({ data: [targetAgent], next_page: null });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const baseState = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
+  const recovered = await recoverBuilderOperation(
+    { ...baseState, operation: { id: 'op_page_11', kind: 'agent', toolId: 'tool_1' } },
+    'default',
+  );
+  expect(recovered.agent?.id).toBe('agent_page_11');
+  expect(recovered.operation).toBeNull();
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const storageKey = 'oma-quickstart-v1:acct_managed_agents_test:default';
+  queryClient.setQueryData([storageKey], {
+    version: 1,
+    step: 2,
+    scenarioID: 'hello',
+    agentID: 'agent_page_11',
+    environmentID: '',
+    environmentName: 'Default',
+    sessionID: '',
+    sessionBinding: '',
+    unconfirmedMessage: '',
+    pending: null,
+    drafts: {
+      hello: {
+        name: 'Page 11 Agent',
+        description: 'Deep page agent',
+        modelID: 'claude-sonnet-4-6',
+        system: 'Be helpful.',
+      },
+    },
+  });
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  renderManagedAgentsPage('quickstart', 'en', { queryClient });
+  await waitFor(() => expect(directAgentLookups).toBeGreaterThanOrEqual(1));
+  expect(screen.queryByText(/could not be restored/i)).toBeNull();
+});
+
+test('builder environment picker keeps initial load to 1 page of 50 and loads page 2 environments on demand', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  let envPagesFetched = 0;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/environments?')) {
+      envPagesFetched += 1;
+      const parsed = new URL(url, 'https://oma.duck.ai');
+      const page = parsed.searchParams.get('page');
+      if (!page) {
+        return jsonResponse({
+          data: [
+            {
+              id: 'env_1',
+              type: 'environment',
+              name: 'Env Page 1',
+              archived_at: null,
+              config: { type: 'cloud' },
+            },
+          ],
+          next_page: 'env_page_2',
+        });
+      }
+      return jsonResponse({
+        data: [
+          {
+            id: 'env_51',
+            type: 'environment',
+            name: 'Env Page 2 Item 51',
+            archived_at: null,
+            config: { type: 'cloud' },
+          },
+        ],
+        next_page: null,
+      });
+    }
+    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
+      return jsonResponse([
+        {
+          id: 'provider',
+          slug: 'provider',
+          api_backend: 'messages',
+          models: [{ id: 'claude-sonnet-4-6' }],
+        },
+      ]);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const storageKey = builderStorageKey('acct_managed_agents_test', 'default');
+  const gateTool = { id: 'tool_pick_env', name: 'pick_environment', input: {} };
+  const initialState = newBuilderState(
+    createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'),
+  );
+  window.sessionStorage.setItem(
+    storageKey,
+    JSON.stringify({
+      ...initialState,
+      initialized: true,
+      agent: { id: 'agent_1', name: 'Saved Agent', version: 1 },
+      savedConfig: initialState.config,
+      gate: gateTool,
+      queue: [gateTool],
+      messages: [{ role: 'assistant', content: [{ type: 'tool_use', ...gateTool }] }],
+    }),
+  );
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  renderManagedAgentsPage('quickstart');
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+
+  expect(await screen.findByRole('button', { name: /Env Page 1/ })).toBeTruthy();
+  expect(envPagesFetched).toBe(1);
+  const loadMoreButton = await screen.findByRole('button', { name: 'Load more environments' });
+  fireEvent.click(loadMoreButton);
+
+  expect(await screen.findByRole('button', { name: /Env Page 2 Item 51/ })).toBeTruthy();
+  expect(envPagesFetched).toBe(2);
+  expect(screen.queryByRole('button', { name: 'Load more environments' })).toBeNull();
 });

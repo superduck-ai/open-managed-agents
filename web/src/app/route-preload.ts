@@ -1,3 +1,4 @@
+import { getConsoleRequestContext, getScopeSignal } from '../shared/api/client';
 import type { RouteDataPrefetchContext } from './route-data-prefetch';
 import { getResolvedModule, loadCachedModule } from './lazy-route';
 
@@ -84,72 +85,51 @@ function normalizedPathname(href: string): string {
   return withoutQuery.replace(/\/+$/, '') || '/';
 }
 
-const sectionPreloadRules: Array<{
-  pattern: RegExp;
-  key: LoaderKey;
-  managed?: readonly ManagedSectionKey[];
-  dashboard?: readonly DashboardSectionKey[];
-}> = [
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/(?:dashboard)?$/, key: 'dashboard', dashboard: ['home'] },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/files(?:\/|$)/, key: 'dashboard', dashboard: ['files'] },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/skills(?:\/|$)/, key: 'dashboard', dashboard: ['skills'] },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/batches(?:\/|$)/, key: 'dashboard', dashboard: ['batches'] },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/(?:agent-quickstart|quickstart)(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['quickstart'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/agents(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['managedResources', 'agentsList'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/sessions(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['managedResources', 'entities'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/deployments(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['managedResources', 'entities'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/environments(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['environments'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/(?:vaults|credential-vaults|memory-stores)(?:\/|$)/,
-    key: 'managedAgents',
-    managed: ['managedResources', 'entities'],
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/observability(?:\/|$)/,
-    key: 'managedAgents',
-  },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/evaluations(?:\/|$)/, key: 'evaluations' },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/channels(?:\/|$)/, key: 'channels' },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/identities(?:\/|$)/, key: 'identities' },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/mcp-servers(?:\/|$)/, key: 'mcpServers' },
-  { pattern: /^\/settings\/workspaces\/[^/]+\/mcp-tunnels(?:\/|$)/, key: 'mcpTunnels' },
-  { pattern: /^\/settings\/workspaces\/[^/]+\/keys(?:\/|$)/, key: 'workspaceApiKeys' },
-  { pattern: /^\/settings\/workspaces\/[^/]+\/webhooks(?:\/|$)/, key: 'workspaceWebhooks' },
-  { pattern: /^\/settings\/llm(?:\/|$)/, key: 'llmModels' },
-  { pattern: /^\/settings(?:\/|$)/, key: 'organizationSettings' },
-  { pattern: /^(?:\/workspaces\/[^/]+)?\/(?:usage|caching|rate-limits|cost|logs)(?:\/|$)/, key: 'analytics' },
-  { pattern: /^\/workbench(?:\/|$)/, key: 'workbench' },
-  { pattern: /^\/platform-admin(?:\/|$)/, key: 'platformAdminLayout' },
+function routePathWithoutWorkspace(path: string): string {
+  return path.replace(/^\/workspaces\/[^/]+(?=\/|$)/, '') || '/';
+}
+
+type SectionPreloadRule = readonly [
+  RegExp,
+  LoaderKey,
+  (readonly ManagedSectionKey[])?,
+  (readonly DashboardSectionKey[])?,
+];
+
+const entitiesSections: readonly ManagedSectionKey[] = ['managedResources', 'entities'];
+
+const sectionPreloadRules: readonly SectionPreloadRule[] = [
+  [/^\/(?:dashboard)?$/, 'dashboard', undefined, ['home']],
+  [/^\/files(?:\/|$)/, 'dashboard', undefined, ['files']],
+  [/^\/skills(?:\/|$)/, 'dashboard', undefined, ['skills']],
+  [/^\/batches(?:\/|$)/, 'dashboard', undefined, ['batches']],
+  [/^\/(?:agent-quickstart|quickstart)(?:\/|$)/, 'managedAgents', ['quickstart']],
+  [/^\/agents(?:\/|$)/, 'managedAgents', ['managedResources', 'agentsList']],
+  [/^\/(?:sessions|deployments|vaults|credential-vaults|memory-stores)(?:\/|$)/, 'managedAgents', entitiesSections],
+  [/^\/environments(?:\/|$)/, 'managedAgents', ['environments']],
+  [/^\/observability(?:\/|$)/, 'managedAgents'],
+  [/^\/evaluations(?:\/|$)/, 'evaluations'],
+  [/^\/channels(?:\/|$)/, 'channels'],
+  [/^\/identities(?:\/|$)/, 'identities'],
+  [/^\/mcp-servers(?:\/|$)/, 'mcpServers'],
+  [/^\/settings\/workspaces\/[^/]+\/mcp-tunnels(?:\/|$)/, 'mcpTunnels'],
+  [/^\/settings\/workspaces\/[^/]+\/keys(?:\/|$)/, 'workspaceApiKeys'],
+  [/^\/settings\/workspaces\/[^/]+\/webhooks(?:\/|$)/, 'workspaceWebhooks'],
+  [/^\/settings\/llm(?:\/|$)/, 'llmModels'],
+  [/^\/settings(?:\/|$)/, 'organizationSettings'],
+  [/^\/(?:usage|caching|rate-limits|cost|logs)(?:\/|$)/, 'analytics'],
+  [/^\/workbench(?:\/|$)/, 'workbench'],
+  [/^\/platform-admin(?:\/|$)/, 'platformAdminLayout'],
 ];
 
 export function preloadRouteForHref(href: string): Promise<void> | undefined {
   if (!href || /^(?:https?:\/\/|mailto:|tel:|#)/i.test(href)) {
     return undefined;
   }
-  const path = normalizedPathname(href);
-  for (const rule of sectionPreloadRules) {
-    if (rule.pattern.test(path)) {
-      return triggerPreload(rule.key, rule.managed, rule.dashboard);
+  const path = routePathWithoutWorkspace(normalizedPathname(href));
+  for (const [pattern, key, managed, dashboard] of sectionPreloadRules) {
+    if (pattern.test(path)) {
+      return triggerPreload(key, managed, dashboard);
     }
   }
   return undefined;
@@ -157,7 +137,7 @@ export function preloadRouteForHref(href: string): Promise<void> | undefined {
 
 const CORE_SIDEBAR_PREFETCH_HREFS = ['/quickstart', '/sessions', '/agents', '/deployments', '/environments'] as const;
 const DATA_PREFETCH_PATH_PATTERN =
-  /^(?:\/workspaces\/[^/]+)?\/(?:dashboard|sessions|agents|deployments|environments|agent-quickstart|quickstart)?$/;
+  /^\/(?:dashboard|sessions|agents|deployments|environments|agent-quickstart|quickstart)?$/;
 const DEFAULT_IDLE_SETTLE_DELAY_MS = 1000;
 const DEFAULT_IDLE_STAGGER_DELAY_MS = 300;
 const DEFAULT_IDLE_TIMEOUT_MS = 1500;
@@ -184,12 +164,30 @@ export function prefetchRouteDataForHref(href: string, context?: RouteDataPrefet
     return;
   }
   const path = normalizedPathname(href);
-  if (!DATA_PREFETCH_PATH_PATTERN.test(path)) {
+  if (!DATA_PREFETCH_PATH_PATTERN.test(routePathWithoutWorkspace(path))) {
     return;
   }
+  const scopeSignal = context.scopeSignal ?? getScopeSignal();
+  const activeContext = getConsoleRequestContext();
+  const capturedContext: RouteDataPrefetchContext = {
+    ...context,
+    scopeSignal,
+    orgUuid: context.orgUuid ?? activeContext.organizationUuid,
+    workspaceId: context.workspaceId ?? activeContext.workspaceId,
+  };
   void loadCachedModule(loadRouteDataPrefetch)
-    .then((module) => module.prefetchRouteData(path, context))
+    .then((module) => {
+      if (scopeSignal.aborted || scopeSignal !== getScopeSignal()) {
+        return;
+      }
+      return module.prefetchRouteData(path, capturedContext);
+    })
     .catch(() => undefined);
+}
+
+export function warmRouteForHref(href: string, context?: RouteDataPrefetchContext) {
+  preloadRouteForHref(href);
+  prefetchRouteDataForHref(href, context);
 }
 
 export function prefetchCoreSidebarRoutes() {

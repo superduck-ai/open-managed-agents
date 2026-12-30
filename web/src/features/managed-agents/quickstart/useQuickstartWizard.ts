@@ -1,12 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import type { Locale } from '../../../shared/i18n';
 import type { AgentModelOption } from '../agents/create-dialog-model';
-import { createAgent } from '../api';
+import { createAgent, retrieveAgent } from '../api';
 import type { AgentApiResponse, EnvironmentApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { quickstartCopy } from './copy';
 import {
+  findQuickstartOperationResources,
   findQuickstartSession,
   loadQuickstartResources,
   saveQuickstartEnvironment,
@@ -112,44 +114,103 @@ export function useQuickstartWizard(
     }));
   }, [modelID, update]);
 
+  const addResource = useCallback(
+    (item: AgentApiResponse | EnvironmentApiResponse) => {
+      client.setQueryData<Awaited<ReturnType<typeof loadQuickstartResources>>>(resourceKey, (value) => {
+        if (!value) return value;
+        return item.type === 'agent'
+          ? { ...value, agents: [...value.agents.filter((agent) => agent.id !== item.id), item] }
+          : {
+              ...value,
+              environments: [...value.environments.filter((environment) => environment.id !== item.id), item],
+            };
+      });
+    },
+    [client, resourceKey],
+  );
+
   useEffect(() => {
-    if (!resources.data) return;
+    const data = resources.data;
+    if (!data) return;
     if (!current.current.environmentID) {
-      const active = resources.data.environments.filter((item) => !item.archived_at);
+      const active = data.environments.filter((item) => !item.archived_at);
       const preferred = active.find((item) => item.name === 'Default') ?? (active.length === 1 ? active[0] : undefined);
       if (preferred) update((value) => ({ ...value, environmentID: preferred.id }));
     }
-    if (
-      current.current.agentID &&
-      current.current.agentID !== 'new' &&
-      !resources.data.agents.some((item) => item.id === current.current.agentID)
-    ) {
+    const savedAgentId = current.current.agentID;
+    const savedEnvironmentId = current.current.environmentID;
+    const missingAgent =
+      Boolean(savedAgentId && savedAgentId !== 'new') && !data.agents.some((item) => item.id === savedAgentId);
+    const missingEnvironment =
+      Boolean(savedEnvironmentId && savedEnvironmentId !== 'new') &&
+      !data.environments.some((item) => item.id === savedEnvironmentId && !item.archived_at);
+
+    if (missingAgent && !data.agentsTruncated) {
       update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
       setError(text.restoreFailed);
     }
-    if (
-      current.current.environmentID !== 'new' &&
-      current.current.environmentID &&
-      !resources.data.environments.some((item) => item.id === current.current.environmentID && !item.archived_at)
-    ) {
+    if (missingEnvironment && !data.environmentsTruncated) {
       update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
       setError(text.restoreFailed);
     }
-  }, [resources.data, text.restoreFailed, update]);
+
+    const needDirectAgentLookup = missingAgent && data.agentsTruncated;
+    const needDirectEnvLookup = missingEnvironment && data.environmentsTruncated;
+    if (!needDirectAgentLookup && !needDirectEnvLookup) return;
+
+    const lookupController = new AbortController();
+    let active = true;
+    if (needDirectAgentLookup) {
+      void retrieveAgent(savedAgentId, workspaceID)
+        .then((found) => {
+          if (!active || lookupController.signal.aborted) return;
+          if (!found.archived_at) {
+            addResource(found);
+          } else {
+            update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
+            setError(text.restoreFailed);
+          }
+        })
+        .catch((cause) => {
+          if (!active || lookupController.signal.aborted) return;
+          const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
+          if (status === 404) {
+            update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
+            setError(text.restoreFailed);
+          }
+        });
+    }
+    if (needDirectEnvLookup) {
+      void anthropicBetaApi.environments
+        .retrieve<EnvironmentApiResponse>(savedEnvironmentId, workspaceID, lookupController.signal)
+        .then((found) => {
+          if (!active || lookupController.signal.aborted) return;
+          if (!found.archived_at) {
+            addResource(found);
+          } else {
+            update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
+            setError(text.restoreFailed);
+          }
+        })
+        .catch((cause) => {
+          if (!active || lookupController.signal.aborted) return;
+          const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
+          if (status === 404) {
+            update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
+            setError(text.restoreFailed);
+          }
+        });
+    }
+    return () => {
+      active = false;
+      lookupController.abort();
+    };
+  }, [addResource, resources.data, text.restoreFailed, update, workspaceID]);
 
   const defaultAgent = progress.step === 1 && !progress.agentID ? candidates[0] : undefined;
   useEffect(() => {
     if (defaultAgent && !busy && !progress.pending) update((value) => ({ ...value, agentID: defaultAgent.id }));
   }, [defaultAgent, busy, progress.pending, update]);
-
-  const addResource = (item: AgentApiResponse | EnvironmentApiResponse) => {
-    client.setQueryData<Awaited<ReturnType<typeof loadQuickstartResources>>>(resourceKey, (value) => {
-      if (!value) return value;
-      return item.type === 'agent'
-        ? { ...value, agents: [...value.agents.filter((agent) => agent.id !== item.id), item] }
-        : { ...value, environments: [...value.environments.filter((environment) => environment.id !== item.id), item] };
-    });
-  };
   const begin = () => {
     if (lock.current) return false;
     lock.current = true;
@@ -218,16 +279,22 @@ export function useQuickstartWizard(
     if (!pending || !begin()) return;
     setUnmatchedOperationID('');
     try {
-      const loaded = await loadQuickstartResources(workspaceID);
-      client.setQueryData(resourceKey, loaded);
-      const results =
-        pending.kind === 'session'
-          ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID)
-          : (pending.kind === 'agent' ? loaded.agents : loaded.environments).filter(
-              (item) => item.metadata?.quickstart_operation_id === pending.id,
-            );
+      let results: Array<{ id: string }> = [];
+      let truncated = false;
+      if (pending.kind === 'session') {
+        const loaded = await loadQuickstartResources(workspaceID);
+        client.setQueryData(resourceKey, loaded);
+        results = await findQuickstartSession(pending.id, workspaceID, current.current.agentID);
+      } else {
+        const scan = await findQuickstartOperationResources(pending.kind, pending.id, workspaceID);
+        results = scan.matches;
+        truncated = scan.truncated;
+        if (scan.matches.length === 1) {
+          addResource(scan.matches[0]);
+        }
+      }
       if (results.length !== 1) {
-        if (!results.length) setUnmatchedOperationID(pending.id);
+        if (!results.length && !truncated) setUnmatchedOperationID(pending.id);
         setError(results.length ? text.duplicate : text.notFound);
         return;
       }

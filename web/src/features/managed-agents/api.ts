@@ -100,6 +100,7 @@ export function listAgents(
   filters: AgentListFilters = defaultAgentFilters,
   limit = agentsListLimit,
   signal?: AbortSignal,
+  organizationUuid?: string,
 ) {
   const params: Record<string, string | number | boolean> = {
     limit,
@@ -112,7 +113,12 @@ export function listAgents(
   if (page) {
     params.page = page;
   }
-  return anthropicBetaApi.agents.list<AgentApiResponse>(params, workspaceId, signal) as Promise<AgentPageResponse>;
+  return anthropicBetaApi.agents.list<AgentApiResponse>(
+    params,
+    workspaceId,
+    signal,
+    organizationUuid,
+  ) as Promise<AgentPageResponse>;
 }
 
 export function searchAgentsByNamePage(
@@ -401,6 +407,7 @@ export function listManagedEntities(
   page?: PageCursor,
   filters?: ManagedEntityListFilters,
   signal?: AbortSignal,
+  organizationUuid?: string,
 ) {
   const params = managedEntityListParams(section, page, filters);
   switch (section) {
@@ -409,13 +416,19 @@ export function listManagedEntities(
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'deployments':
-      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(params, workspaceId, signal) as Promise<
-        PageResponse<ManagedEntityApiResponse>
-      >;
+      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(
+        params,
+        workspaceId,
+        signal,
+        organizationUuid,
+      ) as Promise<PageResponse<ManagedEntityApiResponse>>;
     case 'environments':
-      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(params, workspaceId, signal) as Promise<
-        PageResponse<ManagedEntityApiResponse>
-      >;
+      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+        params,
+        workspaceId,
+        signal,
+        organizationUuid,
+      ) as Promise<PageResponse<ManagedEntityApiResponse>>;
     case 'credential-vaults':
       return anthropicBetaApi.vaults.list<VaultApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>

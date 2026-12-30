@@ -12,6 +12,7 @@ export async function listCreateAgentModels(
   workspaceId: string,
   timeoutMs = MODEL_LIST_TIMEOUT_MS,
   signal?: AbortSignal,
+  organizationUuid?: string,
 ): Promise<AgentModelOption[]> {
   const headers: Record<string, string> = {
     'anthropic-version': '2023-06-01',
@@ -24,6 +25,14 @@ export async function listCreateAgentModels(
   const response = await consoleApi<ModelsResponse>('/v1/models?limit=1000', {
     headers,
     signal: requestSignal,
+    ...(organizationUuid !== undefined || workspaceId
+      ? {
+          context: {
+            ...(organizationUuid !== undefined ? { organizationUuid } : {}),
+            ...(workspaceId ? { workspaceId } : {}),
+          },
+        }
+      : {}),
   });
   return (response.data ?? []).flatMap((model): AgentModelOption[] => {
     if (!model.id) {

@@ -14,7 +14,7 @@ import {
 } from '../../shared/ui/dropdown-menu';
 import { AccessDenied } from '../../shared/ui/access-denied';
 import { isActivePath, isPlainNavigationClick, navigationHref } from '../../shared/navigation/navigation-paths';
-import { prefetchRouteDataForHref, preloadRouteForHref } from '../route-preload';
+import { warmRouteForHref } from '../route-preload';
 import {
   canAccessSettings,
   currentOrganizationName,
@@ -36,17 +36,11 @@ export function CompactNavigationGroup({
   const { activeWorkspaceId, orgUuid } = useWorkspace();
   const queryClient = useContext(QueryClientContext);
   const auth = useContext(AuthContext);
-  const warmHref = (href: string) => {
-    preloadRouteForHref(href);
-    if (queryClient) {
-      prefetchRouteDataForHref(href, {
-        queryClient,
-        account: auth?.account,
-        orgUuid,
-        workspaceId: activeWorkspaceId,
-      });
-    }
-  };
+  const warmHref = (href: string) =>
+    warmRouteForHref(
+      href,
+      queryClient ? { queryClient, account: auth?.account, orgUuid, workspaceId: activeWorkspaceId } : undefined,
+    );
   return (
     <SidebarMenuItem>
       <DropdownMenu>

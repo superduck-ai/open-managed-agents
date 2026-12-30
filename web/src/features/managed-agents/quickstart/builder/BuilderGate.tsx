@@ -142,6 +142,22 @@ function EnvironmentGate({ builder }: GateProps) {
             </span>
           </Button>
         ))}
+      {builder.hasMoreEnvironments && (
+        <Button
+          variant="outline"
+          className="w-full"
+          disabled={builder.busy || builder.loadingMoreEnvironments}
+          onClick={() => void builder.loadMoreEnvironments()}
+        >
+          {builder.loadingMoreEnvironments
+            ? zh
+              ? '正在加载更多环境…'
+              : 'Loading more environments…'
+            : zh
+              ? '加载更多环境'
+              : 'Load more environments'}
+        </Button>
+      )}
       <Button
         variant="secondary"
         disabled={builder.busy}

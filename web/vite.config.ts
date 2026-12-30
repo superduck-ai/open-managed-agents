@@ -32,7 +32,7 @@ export default defineConfig({
             {
               name: 'entry-ui',
               priority: 25,
-              test: /[\\/](node_modules[\\/](@floating-ui|@base-ui[\\/]react[\\/]esm[\\/](utils|internals|floating-ui-react|merge-props|use-render|direction-provider|csp-provider|menu|tooltip|collapsible|separator)|@base-ui[\\/]utils|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]search\.m?js)[\\/]?|src[\\/]shared[\\/](api[\\/]client\.ts|i18n[\\/](index|context|formatters|I18nProvider)\.tsx?$|lib[\\/]|navigation[\\/]|icons[\\/]product-icons\.tsx$|ui[\\/](button|skeleton|tooltip|dropdown-menu|collapsible|empty|optional-lazy-boundary|separator|sidebar)\.tsx$))/,
+              test: /[\\/](node_modules[\\/](@floating-ui|@base-ui[\\/]react[\\/]esm[\\/](utils|internals|floating-ui-react|merge-props|use-render|direction-provider|csp-provider|menu|tooltip|collapsible|separator)|@base-ui[\\/]utils|lucide-react[\\/]dist[\\/]esm[\\/]icons[\\/]search\.m?js)[\\/]?|src[\\/](app[\\/](?:lazy-route|route-preload)\.tsx?$|shared[\\/](api[\\/]client\.ts|i18n[\\/](index|context|formatters|I18nProvider)\.tsx?$|lib[\\/]|navigation[\\/](?!placeholder-icons\.ts$)|icons[\\/]product-icons\.tsx$|ui[\\/](button|skeleton|tooltip|dropdown-menu|collapsible|empty|optional-lazy-boundary|separator|sidebar)\.tsx$)))/,
             },
             {
               name: 'ui-shared',

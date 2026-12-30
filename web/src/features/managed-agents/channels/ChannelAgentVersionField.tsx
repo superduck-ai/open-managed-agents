@@ -23,17 +23,27 @@ export function ChannelAgentVersionField({
   const versions = useQuery({
     queryKey: ['channel-agent-versions', workspaceId, agentId],
     enabled: Boolean(agentId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const values: number[] = [];
+      const seenCursors = new Set<string>();
       let cursor: string | undefined;
+      let pageCount = 0;
       do {
+        signal.throwIfAborted();
         const page = (await anthropicBetaApi.agents.versions.list<AgentPageResponse['data'][number]>(
           agentId,
           { limit: 100, ...(cursor ? { page: cursor } : {}) },
           workspaceId,
+          signal,
         )) as AgentPageResponse;
         values.push(...page.data.map((agent) => agent.version));
-        cursor = page.next_page ?? undefined;
+        pageCount += 1;
+        const nextCursor = page.next_page ?? undefined;
+        if (!nextCursor || pageCount >= 10 || seenCursors.has(nextCursor)) {
+          break;
+        }
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
       } while (cursor);
       return values;
     },

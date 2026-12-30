@@ -57,13 +57,18 @@ export function listWorkspaceMCPServers(
   });
 }
 
+const MAX_WORKSPACE_MCP_SERVER_PAGES = 20;
+
 export async function listAllWorkspaceMCPServers(orgUuid: string, workspaceId: string, signal?: AbortSignal) {
   const data: WorkspaceMCPServer[] = [];
   let page: string | undefined;
+  let pageCount = 0;
   const seenPages = new Set<string>();
-  while (true) {
+  while (pageCount < MAX_WORKSPACE_MCP_SERVER_PAGES) {
+    signal?.throwIfAborted();
     const response = await listWorkspaceMCPServers(orgUuid, workspaceId, { page, signal });
     data.push(...response.data);
+    pageCount += 1;
     const nextPage = response.next_page || undefined;
     if (!nextPage) {
       return { data, next_page: null };
@@ -74,6 +79,7 @@ export async function listAllWorkspaceMCPServers(orgUuid: string, workspaceId: s
     seenPages.add(nextPage);
     page = nextPage;
   }
+  return { data, next_page: null };
 }
 
 export function getWorkspaceMCPServer(orgUuid: string, workspaceId: string, serverId: string) {

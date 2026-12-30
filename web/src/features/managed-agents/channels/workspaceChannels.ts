@@ -28,19 +28,30 @@ type WorkspaceChannelResponse = {
 };
 
 const agentPageLimit = 100;
+const maxWorkspaceAgentPages = 10;
 
-export async function listAllWorkspaceAgents(workspaceId: string): Promise<AgentApiResponse[]> {
+export async function listAllWorkspaceAgents(workspaceId: string, signal?: AbortSignal): Promise<AgentApiResponse[]> {
   const agents: AgentApiResponse[] = [];
+  const seenPages = new Set<string>();
   let page: PageCursor = null;
+  let pageCount = 0;
   do {
+    signal?.throwIfAborted();
     const response = await listAgents(
       workspaceId,
       page ?? undefined,
       { status: 'active', created: 'all' },
       agentPageLimit,
+      signal,
     );
     agents.push(...(response.data ?? []));
-    page = response.next_page ?? null;
+    pageCount += 1;
+    const nextPage = response.next_page ?? null;
+    if (!nextPage || pageCount >= maxWorkspaceAgentPages || seenPages.has(nextPage)) {
+      break;
+    }
+    seenPages.add(nextPage);
+    page = nextPage;
   } while (page);
   return agents;
 }

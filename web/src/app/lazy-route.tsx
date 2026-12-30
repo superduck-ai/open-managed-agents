@@ -1,7 +1,9 @@
 import {
   Component,
   Suspense,
+  createContext,
   lazy,
+  useContext,
   useEffect,
   type ComponentType,
   type ErrorInfo,
@@ -191,22 +193,76 @@ function RouteDepartureMarker() {
   return null;
 }
 
+const resolvedModules = new WeakMap<() => Promise<unknown>, unknown>();
+const pendingModules = new WeakMap<() => Promise<unknown>, Promise<unknown>>();
+const HasRouteSuspenseContext = createContext(false);
+
+export function loadCachedModule<TModule>(loader: () => Promise<TModule>): Promise<TModule> {
+  if (resolvedModules.has(loader)) {
+    return Promise.resolve(resolvedModules.get(loader) as TModule);
+  }
+  const existing = pendingModules.get(loader);
+  if (existing) {
+    return existing as Promise<TModule>;
+  }
+  const promise = loader()
+    .then((module) => {
+      resolvedModules.set(loader, module);
+      pendingModules.delete(loader);
+      return module;
+    })
+    .catch((error) => {
+      pendingModules.delete(loader);
+      throw error;
+    });
+  pendingModules.set(loader, promise);
+  return promise;
+}
+
+export function getResolvedModule<TModule>(loader: () => Promise<TModule>): TModule | undefined {
+  return resolvedModules.get(loader) as TModule | undefined;
+}
+
+export function RouteOutletBoundary({ children }: { children: ReactNode }) {
+  return (
+    <RouteChunkErrorBoundary>
+      <HasRouteSuspenseContext.Provider value={true}>
+        <Suspense fallback={<RouteSuspenseFallback />}>{children}</Suspense>
+      </HasRouteSuspenseContext.Provider>
+    </RouteChunkErrorBoundary>
+  );
+}
+
 export function lazyRoute<TProps extends object, TModule>(
   loader: () => Promise<TModule>,
   pick: (module: TModule) => ComponentType<TProps>,
 ): (props: TProps) => ReactElement {
   const LazyComponent = lazy(async () => {
-    const module = await loader();
+    const module = await loadCachedModule(loader);
     return { default: pick(module) };
   });
 
   return function LazyRouteView(props: TProps): ReactElement {
+    const hasParentSuspense = useContext(HasRouteSuspenseContext);
+    const resolvedModule = getResolvedModule(loader);
+    if (resolvedModule) {
+      const ResolvedComponent = pick(resolvedModule);
+      return (
+        <RouteChunkErrorBoundary>
+          <RouteDepartureMarker />
+          <ResolvedComponent {...props} />
+        </RouteChunkErrorBoundary>
+      );
+    }
+    const content = (
+      <>
+        <RouteDepartureMarker />
+        <LazyComponent {...props} />
+      </>
+    );
     return (
       <RouteChunkErrorBoundary>
-        <Suspense fallback={<RouteSuspenseFallback />}>
-          <RouteDepartureMarker />
-          <LazyComponent {...props} />
-        </Suspense>
+        {hasParentSuspense ? content : <Suspense fallback={<RouteSuspenseFallback />}>{content}</Suspense>}
       </RouteChunkErrorBoundary>
     );
   };

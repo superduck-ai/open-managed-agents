@@ -12,7 +12,14 @@ import { listOrganizationLLMProviders } from '../../../llm-providers/api';
 import { listCreateAgentSkills } from '../../agents/create-dialog-api';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { buildAgentUpdateInput } from '../../agentConfig';
-import { createAgent, updateAgentDetail, retrieveAgent, listManagedEntities, listVaultCredentials } from '../../api';
+import {
+  createAgent,
+  listAgents,
+  updateAgentDetail,
+  retrieveAgent,
+  listManagedEntities,
+  listVaultCredentials,
+} from '../../api';
 import type {
   AgentApiResponse,
   CreateAgentInput,
@@ -21,17 +28,22 @@ import type {
   VaultCredentialApiResponse,
   DeploymentApiResponse,
 } from '../../types';
-import { allPages, loadQuickstartResources, findQuickstartSession, createQuickstartSession } from '../api';
+import { allPages, loadBuilderWorkspaceResources, findQuickstartSession, createQuickstartSession } from '../api';
 import { environmentInputSchema, validatedDeployment } from './tools';
 import { invalidateBuilderTest, builderTestBinding, type BuilderState, type BuilderTool } from './model';
 
-export async function loadBuilderCatalog(orgUuid: string, workspaceId: string) {
+const BUILDER_MAX_SCAN_PAGES = 10;
+
+export async function loadBuilderCatalog(orgUuid: string, workspaceId: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const [resources, skills, providers] = await Promise.all([
-    loadQuickstartResources(workspaceId),
-    listCreateAgentSkills(workspaceId),
-    listOrganizationLLMProviders(orgUuid),
+    loadBuilderWorkspaceResources(workspaceId, signal),
+    listCreateAgentSkills(workspaceId, signal),
+    listOrganizationLLMProviders(orgUuid, signal),
   ]);
-  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, resources.agents);
+  signal?.throwIfAborted();
+  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, resources.agents, signal);
+  signal?.throwIfAborted();
   const metadata = capabilities.length ? await loadMcpDirectoryServers().catch(() => []) : [];
   const directory = builderCapabilityDirectory(capabilities, metadata);
   return { ...resources, capabilities, directory, skills, providers };
@@ -57,18 +69,28 @@ export function credentialCovers(credential: VaultCredentialApiResponse, url: st
   const auth = credentialAuthSchema.safeParse(credential.auth);
   return !credential.archived_at && auth.success && auth.data.mcp_server_url === url;
 }
-export async function loadBuilderVaults(workspaceId: string, servers: Array<{ name: string; url: string }>) {
+export async function loadBuilderVaults(
+  workspaceId: string,
+  servers: Array<{ name: string; url: string }>,
+  signal?: AbortSignal,
+) {
   try {
-    const vaults = await allPages<VaultApiResponse>(async (page) => {
-      const response = await listManagedEntities('credential-vaults', workspaceId, page);
-      return {
-        ...response,
-        data: response.data.filter((item): item is VaultApiResponse => item.type === 'vault' && !item.archived_at),
-      };
-    });
+    const vaults = await allPages<VaultApiResponse>(
+      async (page) => {
+        const response = await listManagedEntities('credential-vaults', workspaceId, page, { limit: 100 }, signal);
+        return {
+          ...response,
+          data: response.data.filter((item): item is VaultApiResponse => item.type === 'vault' && !item.archived_at),
+        };
+      },
+      { signal, maxPages: BUILDER_MAX_SCAN_PAGES },
+    );
     return await Promise.all(
       vaults.map(async (vault) => {
-        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page));
+        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), {
+          signal,
+          maxPages: BUILDER_MAX_SCAN_PAGES,
+        });
         return {
           id: vault.id,
           name: vault.display_name,
@@ -79,16 +101,27 @@ export async function loadBuilderVaults(workspaceId: string, servers: Array<{ na
       }),
     );
   } catch (cause) {
+    if (signal?.aborted) throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
-export async function missingBuilderCredentials(state: BuilderState, catalog: BuilderCatalog, workspaceId: string) {
+export async function missingBuilderCredentials(
+  state: BuilderState,
+  catalog: BuilderCatalog,
+  workspaceId: string,
+  signal?: AbortSignal,
+) {
   const servers = authenticationServers(state.savedConfig ?? state.config, catalog);
   if (!servers.length) return [];
   try {
     const credentials = (
       await Promise.all(
-        state.vaults.map((vault) => allPages((page) => listVaultCredentials(vault.id, workspaceId, page))),
+        state.vaults.map((vault) =>
+          allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), {
+            signal,
+            maxPages: BUILDER_MAX_SCAN_PAGES,
+          }),
+        ),
       )
     ).flat();
     return servers.filter(
@@ -97,6 +130,7 @@ export async function missingBuilderCredentials(state: BuilderState, catalog: Bu
         !credentials.some((credential) => credentialCovers(credential, server.url)),
     );
   } catch (cause) {
+    if (signal?.aborted) throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
@@ -239,19 +273,22 @@ function requireUniqueResult<T>(results: T[], message: string): T {
   if (results.length !== 1) throw new Error(message);
   return results[0];
 }
-export async function recoverBuilderOperation(state: BuilderState, workspaceId: string) {
+export async function recoverBuilderOperation(state: BuilderState, workspaceId: string, signal?: AbortSignal) {
   const operation = state.operation;
   if (!operation) throw new Error('There is no pending operation.');
   if (operation.kind === 'agent') {
     const resources = state.agent
       ? [await retrieveAgent(state.agent.id, workspaceId)]
-      : (await loadQuickstartResources(workspaceId)).agents;
+      : await allPages<AgentApiResponse>(
+          (page) => listAgents(workspaceId, page, { created: 'all', status: 'active' }, 100, signal),
+          { signal, maxPages: BUILDER_MAX_SCAN_PAGES },
+        );
     const found = resources.filter((agent) => agent.metadata.quickstart_operation_id === operation.id);
     const saved = requireUniqueResult(found, 'Multiple saved results require review.');
     return { ...invalidateBuilderTest(state, true), ...savedBuilderAgent(saved), operation: null };
   }
   if (operation.kind === 'session') {
-    const found = await findQuickstartSession(operation.id, workspaceId, state.agent?.id ?? '');
+    const found = await findQuickstartSession(operation.id, workspaceId, state.agent?.id ?? '', signal);
     const session = requireUniqueResult(found, 'No unique saved session found yet. Check again before retrying.');
     return {
       ...state,
@@ -265,8 +302,9 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
   }
   const section =
     operation.kind === 'vault' ? 'credential-vaults' : operation.kind === 'deployment' ? 'deployments' : 'environments';
-  const resources = await allPages((page) =>
-    listManagedEntities(section, workspaceId, page, { includeArchived: true }),
+  const resources = await allPages(
+    (page) => listManagedEntities(section, workspaceId, page, { includeArchived: true, limit: 100 }, signal),
+    { signal, maxPages: BUILDER_MAX_SCAN_PAGES },
   );
   const matches = resources
     .map((item) => resourceIdentity.parse(item))

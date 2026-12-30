@@ -1,7 +1,8 @@
 import type { AuthAccount } from '../../shared/auth/api';
 import type { I18nContextValue } from '../../shared/i18n/context';
 import type { Workspace } from '../../shared/workspaces/api';
-import { consoleNavigation, placeholderIcons, type IconComponent } from '../../shared/navigation/navigation';
+import { consoleNavigation, type IconComponent } from '../../shared/navigation/navigation';
+import { placeholderIcons } from '../../shared/navigation/placeholder-icons';
 import { productIcons } from '../../shared/icons/product-icons';
 import { localizedWorkspaceName } from '../../shared/workspaces/display-name';
 import { visibleSettingsGroups } from '../../shared/navigation/settings-navigation';

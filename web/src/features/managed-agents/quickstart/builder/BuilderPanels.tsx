@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowUpRight, Maximize2, Minimize2, X } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';
 import { ButtonLink } from '../../../../shared/ui/button';
+import { Skeleton } from '../../../../shared/ui/skeleton';
 import './builder-panels.css';
 import { EnvironmentSummary } from '../../environments/preview';
 import { useEnvironment } from '../../environments/data';
 import { ManagedErrorAlert } from '../../components/common';
 import { Button } from '../../../../shared/ui/button';
 import { errorMessage } from '../../utils';
-import { BuilderAgentPanel } from './BuilderAgentPanel';
 import type { Builder } from './useBuilder';
 
 import { BuilderPanelContext, type BuilderPanel } from './panelContext';
 import { BuilderInspector } from './BuilderInspector';
+
+const LazyBuilderAgentPanel = lazy(() =>
+  import('./BuilderAgentPanel').then((module) => ({ default: module.BuilderAgentPanel })),
+);
 
 export function BuilderPanels({
   builder,
@@ -275,10 +279,12 @@ function PanelBody({
     <>
       {panel?.kind === 'overview' && <BuilderInspector builder={builder} workspaceId={workspaceId} />}
       {panel?.kind === 'agent' && (
-        <BuilderAgentPanel
-          key={`${builder.state.gate?.id ?? 'saved'}:${builder.state.agent?.version ?? 0}`}
-          builder={builder}
-        />
+        <Suspense fallback={<Skeleton className="min-h-64 flex-1 rounded-lg" />}>
+          <LazyBuilderAgentPanel
+            key={`${builder.state.gate?.id ?? 'saved'}:${builder.state.agent?.version ?? 0}`}
+            builder={builder}
+          />
+        </Suspense>
       )}
       {panel?.kind === 'environment' && (
         <BuilderEnvironmentPanel id={panel.id} name={panel.name} workspaceId={workspaceId} />

@@ -1,4 +1,3 @@
-import { optimizeBuilderPrompt } from './optimizePrompt';
 import { requiredEnvironmentPackages } from './environmentRequirements';
 import {
   quickstartChatReplyToolResult,
@@ -6,22 +5,11 @@ import {
   type QuickstartToolExecutionResult,
 } from '../chatModel';
 import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useI18n } from '../../../../shared/i18n';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
 import type { CreateAgentInput } from '../../types';
 import { errorMessage } from '../../utils';
-import {
-  BuilderOperationNotFoundError,
-  BuilderCredentialReadError,
-  authenticationServers,
-  loadBuilderVaults,
-  builderBackend,
-  loadBuilderCatalog,
-  recoverBuilderOperation,
-  selectBuilderEnvironment,
-  missingBuilderCredentials,
-} from './api';
 import {
   builderStorageKey,
   loadBuilderState,
@@ -34,17 +22,30 @@ import {
   type BuilderState,
   type BuilderTool,
 } from './model';
-import { builderSystem } from './prompt';
-import { builderTools } from './tools';
-import { prepareBuilderTool, type BuilderVaultOption } from './dispatch';
-import { streamBuilderTurn } from './protocol';
-import {
-  BuilderVersionConflictError,
-  operationKind,
-  prepareBuilderMutation,
-  reloadBuilderAgent,
-  savedBuilderOperationResult,
-} from './mutations';
+import type { BuilderVaultOption } from './dispatch';
+
+type BuilderRuntime = typeof import('./runtime');
+
+let builderRuntimePromise: Promise<BuilderRuntime> | null = null;
+let resolvedBuilderRuntime: BuilderRuntime | null = null;
+
+export function loadBuilderRuntime(): Promise<BuilderRuntime> {
+  if (resolvedBuilderRuntime) {
+    return Promise.resolve(resolvedBuilderRuntime);
+  }
+  if (!builderRuntimePromise) {
+    builderRuntimePromise = import('./runtime')
+      .then((module) => {
+        resolvedBuilderRuntime = module;
+        return module;
+      })
+      .catch((error) => {
+        builderRuntimePromise = null;
+        throw error;
+      });
+  }
+  return builderRuntimePromise;
+}
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
 export function useBuilder(input: BuilderInput) {
@@ -69,11 +70,32 @@ export function useBuilder(input: BuilderInput) {
   const [vaultsLoading, setVaultsLoading] = useState(false);
   const [vaultsError, setVaultsError] = useState('');
   const testEvents = useRef('');
+  const queryClient = useQueryClient();
+  const catalogKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
   const catalog = useQuery({
-    queryKey: ['builder-catalog', input.accountId, input.workspaceId],
-    queryFn: () => loadBuilderCatalog(input.orgUuid, input.workspaceId),
+    queryKey: catalogKey,
+    queryFn: async ({ signal }) => {
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+      return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, signal);
+    },
+    staleTime: 30_000,
     retry: false,
   });
+  const catalogDataRef = useRef(catalog.data);
+  catalogDataRef.current = catalog.data;
+  async function ensureCatalog() {
+    if (catalogDataRef.current) return catalogDataRef.current;
+    const loaded = await queryClient.fetchQuery({
+      queryKey: catalogKey,
+      queryFn: async ({ signal }) => {
+        const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+        return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, signal);
+      },
+      staleTime: 30_000,
+    });
+    catalogDataRef.current = loaded;
+    return loaded;
+  }
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -83,25 +105,31 @@ export function useBuilder(input: BuilderInput) {
   }, []);
   useEffect(() => {
     if (!catalog.data || !['pick_vault', 'select_vault'].includes(state.gate?.name ?? '')) return;
+    const vaultController = new AbortController();
     let active = true;
     setVaultsLoading(true);
     setVaultsError('');
-    const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data);
-    void loadBuilderVaults(input.workspaceId, servers)
+    void loadBuilderRuntime()
+      .then((runtime) => {
+        if (!active || vaultController.signal.aborted) return null;
+        const servers = runtime.authenticationServers(state.savedConfig ?? state.config, catalog.data!);
+        return runtime.loadBuilderVaults(input.workspaceId, servers, vaultController.signal);
+      })
       .then((options) => {
-        if (active) {
+        if (active && options) {
           setVaults(options);
           setVaultsLoading(false);
         }
       })
       .catch((cause) => {
-        if (active) {
+        if (active && !vaultController.signal.aborted) {
           setVaultsError(errorMessage(cause));
           setVaultsLoading(false);
         }
       });
     return () => {
       active = false;
+      vaultController.abort();
     };
   }, [state.gate?.id, catalog.data, input.workspaceId, vaultRevision]);
   function update(change: (value: BuilderState) => BuilderState) {
@@ -131,12 +159,13 @@ export function useBuilder(input: BuilderInput) {
     }
   }
   async function executeQuickstartTool(call: BuilderTool): Promise<QuickstartToolExecutionResult | null> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
+    const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+    const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
     try {
-      const prepared = await prepareBuilderTool({
+      const prepared = await runtime.prepareBuilderTool({
         state: current.current,
         tool: call,
-        catalog: catalog.data,
+        catalog: loadedCatalog,
         models: input.models,
         workspaceId: input.workspaceId,
       });
@@ -148,54 +177,60 @@ export function useBuilder(input: BuilderInput) {
         content: typeof prepared.result === 'string' ? prepared.result : JSON.stringify(prepared.result ?? null),
       };
     } catch (cause) {
-      if (cause instanceof BuilderCredentialReadError) {
+      if (cause instanceof runtime.BuilderCredentialReadError) {
         update((value) => ({ ...value, gate: call, readError: errorMessage(cause) }));
         return null;
       }
       return { content: errorMessage(cause), isError: true };
     }
   }
+  async function fetchNextTurn(runtime: BuilderRuntime, loadedCatalog: Awaited<ReturnType<typeof ensureCatalog>>) {
+    controller.current?.abort();
+    const turnController = new AbortController();
+    controller.current = turnController;
+    const value = current.current;
+    const baseMessages = quickstartTurnMessages(value.messages, {
+      step: value.step,
+      wantsSchedule: value.wantsSchedule,
+      config: value.config,
+      modelID: input.models[0],
+      locale,
+    });
+    const turn = await runtime.streamBuilderTurn({
+      ...input,
+      model: input.models[0],
+      backend: runtime.builderBackend(input.models[0], loadedCatalog),
+      system: runtime.builderSystem(
+        value,
+        locale,
+        input.models,
+        loadedCatalog.skills,
+        value.sessionID && !value.testClosed ? testEvents.current : '',
+        loadedCatalog.agents,
+        loadedCatalog.capabilities,
+      ),
+      tools: runtime.builderTools(input.models),
+      messages: baseMessages,
+      signal: turnController.signal,
+      onText: (text) => {
+        if (mounted.current && !turnController.signal.aborted) setPartial(text);
+      },
+    });
+    if (!mounted.current || turnController.signal.aborted) return null;
+    update((prev) => ({ ...prev, messages: [...prev.messages, turn.message], queue: turn.tools }));
+    setPartial('');
+    return turn.tools;
+  }
   async function startQuickstartTurn(round = 0): Promise<void> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
+    const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+    const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
     if (!mounted.current || current.current.operation || current.current.gate) return;
     if (round >= 16) throw new Error('The builder paused after several steps. Continue to resume.');
     let toolCalls = current.current.queue;
     if (!toolCalls.length) {
-      controller.current?.abort();
-      const turnController = new AbortController();
-      controller.current = turnController;
-      const value = current.current;
-      const baseMessages = quickstartTurnMessages(value.messages, {
-        step: value.step,
-        wantsSchedule: value.wantsSchedule,
-        config: value.config,
-        modelID: input.models[0],
-        locale,
-      });
-      const turn = await streamBuilderTurn({
-        ...input,
-        model: input.models[0],
-        backend: builderBackend(input.models[0], catalog.data),
-        system: builderSystem(
-          value,
-          locale,
-          input.models,
-          catalog.data.skills,
-          value.sessionID && !value.testClosed ? testEvents.current : '',
-          catalog.data.agents,
-          catalog.data.capabilities,
-        ),
-        tools: builderTools(input.models),
-        messages: baseMessages,
-        signal: turnController.signal,
-        onText: (text) => {
-          if (mounted.current && !turnController.signal.aborted) setPartial(text);
-        },
-      });
-      if (!mounted.current || turnController.signal.aborted) return;
-      update((value) => ({ ...value, messages: [...value.messages, turn.message], queue: turn.tools }));
-      setPartial('');
-      toolCalls = turn.tools;
+      const nextCalls = await fetchNextTurn(runtime, loadedCatalog);
+      if (!nextCalls) return;
+      toolCalls = nextCalls;
     }
     let hasAwaitingTool = false;
     for (const call of toolCalls) {
@@ -244,10 +279,11 @@ export function useBuilder(input: BuilderInput) {
     );
   }
   async function write(tool: BuilderTool) {
-    const operation = { id: crypto.randomUUID(), kind: operationKind(tool), toolId: tool.id };
+    const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+    const operation = { id: crypto.randomUUID(), kind: runtime.operationKind(tool), toolId: tool.id };
     const action = controller.current;
     try {
-      const sendMutation = await prepareBuilderMutation(
+      const sendMutation = await runtime.prepareBuilderMutation(
         current.current,
         tool,
         operation.id,
@@ -257,7 +293,8 @@ export function useBuilder(input: BuilderInput) {
       if (!isCurrentWrite(action, tool)) return;
       update((value) => ({ ...value, operation }));
       const patch = await sendMutation();
-      if (patch.config && catalog.data && !authenticationServers(patch.config, catalog.data).length) {
+      const loadedCatalog = catalogDataRef.current;
+      if (patch.config && loadedCatalog && !runtime.authenticationServers(patch.config, loadedCatalog).length) {
         patch.vaults = [];
         patch.skippedServers = [];
       }
@@ -265,15 +302,18 @@ export function useBuilder(input: BuilderInput) {
       update((value) =>
         toolResult({ ...value, ...patch, operation: null }, tool, {
           saved: true,
-          ...savedBuilderOperationResult(operation.kind, { ...value, ...patch }),
+          ...runtime.savedBuilderOperationResult(operation.kind, { ...value, ...patch }),
         }),
       );
     } catch (cause) {
       if (!mounted.current) return;
       const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
-      if ((cause instanceof BuilderVersionConflictError || status === 409) && tool.name === 'build_agent_config') {
+      if (
+        (cause instanceof runtime.BuilderVersionConflictError || status === 409) &&
+        tool.name === 'build_agent_config'
+      ) {
         update((value) => ({ ...value, operation: null }));
-        const patch = await reloadBuilderAgent(current.current, input.workspaceId);
+        const patch = await runtime.reloadBuilderAgent(current.current, input.workspaceId);
         update((value) =>
           toolResult(
             { ...value, ...patch, operation: null },
@@ -290,12 +330,14 @@ export function useBuilder(input: BuilderInput) {
     let applied = false;
     await run(async () => {
       const value = current.current;
-      if (value.agent || value.operation || value.gate?.name !== 'build_agent_config' || !catalog.data) return;
+      if (value.agent || value.operation || value.gate?.name !== 'build_agent_config') return;
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+      const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
       const tool = { ...value.gate, input: config };
-      const prepared = await prepareBuilderTool({
+      const prepared = await runtime.prepareBuilderTool({
         state: value,
         tool,
-        catalog: catalog.data,
+        catalog: loadedCatalog,
         models: input.models,
         workspaceId: input.workspaceId,
       });
@@ -323,11 +365,12 @@ export function useBuilder(input: BuilderInput) {
     run(async () => {
       const tool = current.current.gate;
       if (!tool || current.current.operation || draftEditing) return;
-      if (!catalog.data) throw new Error('Load the workspace catalog before saving.');
-      const prepared = await prepareBuilderTool({
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+      const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
+      const prepared = await runtime.prepareBuilderTool({
         state: current.current,
         tool,
-        catalog: catalog.data,
+        catalog: loadedCatalog,
         models: input.models,
         workspaceId: input.workspaceId,
       });
@@ -366,10 +409,11 @@ export function useBuilder(input: BuilderInput) {
     });
   const recover = () =>
     run(async () => {
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
       const tool = current.current.queue.find((item) => item.id === current.current.operation?.toolId);
       setUnmatchedOperationId('');
-      const recovered = await recoverBuilderOperation(current.current, input.workspaceId).catch((cause) => {
-        if (mounted.current && cause instanceof BuilderOperationNotFoundError)
+      const recovered = await runtime.recoverBuilderOperation(current.current, input.workspaceId).catch((cause) => {
+        if (mounted.current && cause instanceof runtime.BuilderOperationNotFoundError)
           setUnmatchedOperationId(current.current.operation?.id ?? '');
         throw cause;
       });
@@ -382,7 +426,7 @@ export function useBuilder(input: BuilderInput) {
         tool
           ? toolResult(restored, tool, {
               recovered: true,
-              ...savedBuilderOperationResult(operationKind(tool), restored),
+              ...runtime.savedBuilderOperationResult(runtime.operationKind(tool), restored),
             })
           : restored,
       );
@@ -393,7 +437,8 @@ export function useBuilder(input: BuilderInput) {
     run(async () => {
       const tool = current.current.gate;
       if (!tool) return;
-      const environment = await selectBuilderEnvironment(
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+      const environment = await runtime.selectBuilderEnvironment(
         id,
         input.workspaceId,
         requiredEnvironmentPackages(current.current.savedConfig ?? current.current.config),
@@ -406,16 +451,17 @@ export function useBuilder(input: BuilderInput) {
     });
   const credentialDone = () =>
     run(async () => {
-      if (!catalog.data) return;
+      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+      const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
       const tool = current.current.gate;
       if (!tool) return;
-      const server = authenticationServers(current.current.savedConfig ?? current.current.config, catalog.data).find(
-        (item) => item.name === tool.input.mcp_server_name,
-      );
+      const server = runtime
+        .authenticationServers(current.current.savedConfig ?? current.current.config, loadedCatalog)
+        .find((item) => item.name === tool.input.mcp_server_name);
       if (!server) throw new Error('This service is no longer configured.');
-      const missing = await missingBuilderCredentials(
+      const missing = await runtime.missingBuilderCredentials(
         { ...current.current, skippedServers: current.current.skippedServers.filter((url) => url !== server.url) },
-        catalog.data,
+        loadedCatalog,
         input.workspaceId,
       );
       if (!server || missing.some((item) => item.url === server.url))
@@ -481,12 +527,12 @@ export function useBuilder(input: BuilderInput) {
       }),
     update,
     optimizePrompt: async (text: string, signal: AbortSignal) => {
-      const available = await catalog.refetch();
+      const [runtime, available] = await Promise.all([loadBuilderRuntime(), catalog.refetch()]);
       if (!available.data || available.error)
         throw new Error(
           locale === 'zh-CN' ? '无法读取工作区能力，请重试。' : 'Unable to load workspace capabilities. Retry.',
         );
-      return optimizeBuilderPrompt({ ...input, model: input.models[0], catalog: available.data, text, signal });
+      return runtime.optimizeBuilderPrompt({ ...input, model: input.models[0], catalog: available.data, text, signal });
     },
     reply: sendChatReply,
     resolve,

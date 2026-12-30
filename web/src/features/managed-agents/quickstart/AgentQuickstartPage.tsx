@@ -1,5 +1,5 @@
 import { quickstartModelSetupHref } from '../../../shared/workspaces/model-setup-navigation';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { Tabs, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { BuilderPage } from './builder/BuilderPage';
@@ -14,7 +14,15 @@ import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-models';
-import { QuickstartWizardPage } from './QuickstartWizardPage';
+
+const loadQuickstartWizardPage = () => import('./QuickstartWizardPage');
+const LazyQuickstartWizardPage = lazy(() =>
+  loadQuickstartWizardPage().then((module) => ({ default: module.QuickstartWizardPage })),
+);
+
+function prefetchQuickstartWizardPage() {
+  void loadQuickstartWizardPage().catch(() => undefined);
+}
 
 export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();
@@ -22,7 +30,8 @@ export function AgentQuickstartPage() {
   const { account } = useAuth();
   const models = useQuery({
     queryKey: ['agent-quickstart', 'models', account?.uuid, activeWorkspaceId],
-    queryFn: () => listCreateAgentModels(activeWorkspaceId),
+    queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal),
+    staleTime: 30_000,
     retry: false,
   });
   if (models.isPending) return <section aria-busy="true" className="min-h-96" />;
@@ -93,7 +102,13 @@ function QuickstartModes({
         <TabsTrigger className="px-4" value="chat">
           {locale === 'zh-CN' ? '对话构建' : 'Build with chat'}
         </TabsTrigger>
-        <TabsTrigger className="px-4" value="api">
+        <TabsTrigger
+          className="px-4"
+          value="api"
+          onMouseEnter={prefetchQuickstartWizardPage}
+          onFocus={prefetchQuickstartWizardPage}
+          onPointerDown={prefetchQuickstartWizardPage}
+        >
           {locale === 'zh-CN' ? '手动配置' : 'Manual setup'}
         </TabsTrigger>
       </TabsList>
@@ -119,13 +134,15 @@ function QuickstartModes({
           models={models.map((model) => model.id)}
         />
       ) : (
-        <QuickstartWizardPage
-          key={`${accountId}:${workspaceId}:${navigationKey}`}
-          startHeader={startHeader}
-          workspaceID={workspaceId}
-          accountID={accountId}
-          models={models}
-        />
+        <Suspense fallback={<section aria-busy="true" className="min-h-96" />}>
+          <LazyQuickstartWizardPage
+            key={`${accountId}:${workspaceId}:${navigationKey}`}
+            startHeader={startHeader}
+            workspaceID={workspaceId}
+            accountID={accountId}
+            models={models}
+          />
+        </Suspense>
       )}
     </div>
   );

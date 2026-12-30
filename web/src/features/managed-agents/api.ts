@@ -15,7 +15,6 @@ import { sessionFileResourcePayload } from './sessions/file-resource-form';
 import { managedResourcesBody } from './resources/git-resource';
 import { budgetCreateBody, budgetUpdateBody } from './resources/budget';
 import { sessionEditBody } from './sessions/sessionEdit';
-import { sessionEventType } from './sessions/sessionTraceModel';
 import {
   type AgentApiResponse,
   type AgentCreatedFilter,
@@ -60,6 +59,10 @@ import {
 } from './types';
 import { isContentSha256, toRecord } from './utils';
 
+function sessionEventType(event: QuickstartSessionEvent) {
+  return typeof event.type === 'string' && event.type ? event.type : 'event';
+}
+
 export function workspaceHeaders(workspaceId: string) {
   return workspaceId ? { 'x-workspace-id': workspaceId } : undefined;
 }
@@ -96,6 +99,7 @@ export function listAgents(
   page?: PageCursor,
   filters: AgentListFilters = defaultAgentFilters,
   limit = agentsListLimit,
+  signal?: AbortSignal,
 ) {
   const params: Record<string, string | number | boolean> = {
     limit,
@@ -108,7 +112,7 @@ export function listAgents(
   if (page) {
     params.page = page;
   }
-  return anthropicBetaApi.agents.list<AgentApiResponse>(params, workspaceId) as Promise<AgentPageResponse>;
+  return anthropicBetaApi.agents.list<AgentApiResponse>(params, workspaceId, signal) as Promise<AgentPageResponse>;
 }
 
 export function searchAgentsByNamePage(
@@ -309,11 +313,12 @@ export function listConsoleSessions(
   workspaceId: string,
   page?: PageCursor,
   filters?: ManagedEntityListFilters,
+  signal?: AbortSignal,
 ) {
   const context = getConsoleRequestContext();
   const resolvedOrgUuid = orgUuid || context.organizationUuid || '';
   const params = new URLSearchParams({
-    limit: String(managedEntityListLimit),
+    limit: String(filters?.limit ?? managedEntityListLimit),
     include_archived: String(filters?.includeArchived ?? false),
     sort_by: filters?.sortBy ?? 'updated_at',
   });
@@ -335,17 +340,43 @@ export function listConsoleSessions(
       organizationUuid: resolvedOrgUuid || undefined,
       workspaceId: workspaceId || undefined,
     },
+    signal,
   });
 }
 
-export function listManagedEntities(
+function applySectionListFilters(
   section: ManagedEntitySection,
-  workspaceId: string,
-  page?: PageCursor,
+  params: Record<string, unknown>,
   filters?: ManagedEntityListFilters,
 ) {
+  if (section === 'sessions') {
+    if (filters?.agentId) {
+      params.agent_id = filters.agentId;
+    }
+    if (filters?.deploymentId) {
+      params.deployment_id = filters.deploymentId;
+    }
+    if (filters?.statuses?.length) {
+      params.statuses = filters.statuses;
+    }
+    return;
+  }
+  if (section === 'deployments') {
+    if (filters?.agentId) {
+      params.agent_id = filters.agentId;
+    }
+    if (filters?.status === 'all') {
+      params.include_archived = true;
+    } else if (filters?.status) {
+      delete params.include_archived;
+      params.status = filters.status;
+    }
+  }
+}
+
+function managedEntityListParams(section: ManagedEntitySection, page?: PageCursor, filters?: ManagedEntityListFilters) {
   const params: Record<string, unknown> = {
-    limit: managedEntityListLimit,
+    limit: filters?.limit ?? managedEntityListLimit,
     include_archived: filters?.includeArchived ?? false,
   };
   if (page) {
@@ -360,47 +391,37 @@ export function listManagedEntities(
       params['created_at[lte]'] = createdRange.lte;
     }
   }
-  if (section === 'sessions') {
-    if (filters?.agentId) {
-      params.agent_id = filters.agentId;
-    }
-    if (filters?.deploymentId) {
-      params.deployment_id = filters.deploymentId;
-    }
-    if (filters?.statuses?.length) {
-      params.statuses = filters.statuses;
-    }
-  }
-  if (section === 'deployments') {
-    if (filters?.agentId) {
-      params.agent_id = filters.agentId;
-    }
-    if (filters?.status === 'all') {
-      params.include_archived = true;
-    } else if (filters?.status) {
-      delete params.include_archived;
-      params.status = filters.status;
-    }
-  }
+  applySectionListFilters(section, params, filters);
+  return params;
+}
+
+export function listManagedEntities(
+  section: ManagedEntitySection,
+  workspaceId: string,
+  page?: PageCursor,
+  filters?: ManagedEntityListFilters,
+  signal?: AbortSignal,
+) {
+  const params = managedEntityListParams(section, page, filters);
   switch (section) {
     case 'sessions':
-      return anthropicBetaApi.sessions.list<SessionApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.sessions.list<SessionApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'deployments':
-      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'environments':
-      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'credential-vaults':
-      return anthropicBetaApi.vaults.list<VaultApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.vaults.list<VaultApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'memory-stores':
-      return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
   }
@@ -862,11 +883,20 @@ export function retrieveSessionDetailSession(
   );
 }
 
-export function listSessionThreads(sessionId: string, workspaceId: string, page?: PageCursor, limit = 50) {
+const MAX_SESSION_THREAD_PAGES = 20;
+
+export function listSessionThreads(
+  sessionId: string,
+  workspaceId: string,
+  page?: PageCursor,
+  limit = 50,
+  signal?: AbortSignal,
+) {
   return anthropicBetaApi.sessions.threads.list<SessionThreadApiResponse>(
     sessionId,
     page ? { limit, page } : { limit },
     workspaceId,
+    signal,
   ) as Promise<PageResponse<SessionThreadApiResponse>>;
 }
 
@@ -874,16 +904,32 @@ export async function listAllSessionThreads(
   sessionId: string,
   workspaceId: string,
   options?: SessionDetailSingleFlightOptions,
+  signal?: AbortSignal,
 ) {
   return sessionDetailSingleFlight(
     `threads:${workspaceId}:${sessionId}`,
     async () => {
       const data: SessionThreadApiResponse[] = [];
+      const seenPages = new Set<string>();
       let page: PageCursor = null;
+      let pageCount = 0;
       do {
-        const response = await listSessionThreads(sessionId, workspaceId, page, SESSION_DETAIL_EVENT_PAGE_LIMIT);
+        signal?.throwIfAborted();
+        const response = await listSessionThreads(
+          sessionId,
+          workspaceId,
+          page,
+          SESSION_DETAIL_EVENT_PAGE_LIMIT,
+          signal,
+        );
         data.push(...(response.data ?? []));
-        page = response.next_page ?? null;
+        pageCount += 1;
+        const nextPage = response.next_page ?? null;
+        if (!nextPage || pageCount >= MAX_SESSION_THREAD_PAGES || seenPages.has(nextPage)) {
+          break;
+        }
+        seenPages.add(nextPage);
+        page = nextPage;
       } while (page);
       return { data, next_page: null } satisfies PageResponse<SessionThreadApiResponse>;
     },
@@ -1940,11 +1986,12 @@ export async function quickstartStreamError(response: Response) {
   return new Error(response.statusText || `Request failed with status ${response.status}`);
 }
 
-export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string) {
+export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string, signal?: AbortSignal) {
   return anthropicBetaApi.vaults.credentials.list<VaultCredentialApiResponse>(
     vaultId,
     { limit: 50, include_archived: false, ...(page ? { page } : {}) },
     workspaceId,
+    signal,
   ) as Promise<PageResponse<VaultCredentialApiResponse>>;
 }
 

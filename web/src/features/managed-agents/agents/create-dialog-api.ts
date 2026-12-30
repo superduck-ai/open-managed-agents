@@ -17,15 +17,21 @@ type SkillsResponse = {
 
 export { listCreateAgentModels };
 
-export async function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+const MAX_CREATE_AGENT_SKILL_PAGES = 10;
+
+export async function listCreateAgentSkills(workspaceId: string, signal?: AbortSignal): Promise<AgentSkillOption[]> {
   const rows: AgentSkillOption[] = [];
   let page: string | undefined;
+  let pageCount = 0;
   const seenPages = new Set<string>();
-  while (true) {
+  while (pageCount < MAX_CREATE_AGENT_SKILL_PAGES) {
+    signal?.throwIfAborted();
     const response = (await anthropicBetaApi.skills.list(
       { limit: 100, ...(page ? { page } : {}) },
       workspaceId,
+      signal,
     )) as SkillsResponse;
+    pageCount += 1;
     for (const skill of response.data ?? []) {
       if (!skill.id) {
         continue;

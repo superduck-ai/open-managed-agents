@@ -57,7 +57,7 @@ import {
 } from '../api';
 import { ManagedDetailBreadcrumb } from '../components/breadcrumbs';
 import { ResourceNotFound, useResourceMissingCopy } from '../components/resource-not-found';
-import { CopyButton } from '../components/CodeBlocks';
+import { CopyButton } from '../../../shared/ui/copy-button';
 import {
   ConfirmAgentsArchiveDialog,
   ManagedRetryErrorAlert,

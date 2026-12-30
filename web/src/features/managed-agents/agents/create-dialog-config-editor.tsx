@@ -1,7 +1,7 @@
 import { useI18n } from '../../../shared/i18n';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { AgentConfigEditor } from '../components/AgentConfigEditor';
-import { CopyButton } from '../components/CodeBlocks';
+import { CopyButton } from '../../../shared/ui/copy-button';
 import { type CodeFormat } from '../types';
 
 export function CreateDialogConfigEditor({

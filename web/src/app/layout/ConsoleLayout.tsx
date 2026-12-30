@@ -8,7 +8,8 @@ import {
 import { currentOrganizationName, isSettingsPath, settingScope } from '../../shared/navigation/settings-navigation';
 import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
 import { navigateSpa } from '../../shared/navigation/spa-navigation';
-import { preloadRouteForHref } from '../route-preload';
+import { RouteOutletBoundary } from '../lazy-route';
+import { preloadRouteForHref, scheduleIdleSidebarPrefetch } from '../route-preload';
 import { SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigationHelpers';
 import { useSettingsHistory } from './use-settings-navigation';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
@@ -24,6 +25,7 @@ import { Building2, ChevronDown, Globe2, LogOut, Plus, Settings } from 'lucide-r
 import { Outlet, useLocation, useNavigate } from '@tanstack/react-router';
 import {
   lazy,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
@@ -112,7 +114,7 @@ const LazyCreateWorkspaceDialog = lazy(() =>
 const interactiveMotionClass = 'transition-colors duration-150 ease-out motion-reduce:transition-none';
 
 const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLink(
-  { href, onNavigate, onClick, onMouseEnter, onFocus, target, children, ...props },
+  { href, onNavigate, onClick, onMouseEnter, onFocus, onPointerDown, target, children, ...props },
   ref,
 ) {
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -140,6 +142,10 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
         onFocus?.(event);
         preloadRouteForHref(href);
       }}
+      onPointerDown={(event) => {
+        onPointerDown?.(event);
+        preloadRouteForHref(href);
+      }}
     >
       {children}
     </a>
@@ -152,9 +158,12 @@ export function ConsoleLayout() {
   const location = useLocation();
   const { activeWorkspaceId } = useWorkspace();
   const scoped = settingScope(location.pathname) === 'workspace';
+  useEffect(() => scheduleIdleSidebarPrefetch(), []);
   const handleNavigate = useCallback(
-    async (href: string) => {
-      await navigate({ href });
+    (href: string) => {
+      startTransition(() => {
+        void navigate({ href });
+      });
     },
     [navigate],
   );
@@ -166,7 +175,9 @@ export function ConsoleLayout() {
 
   return (
     <ConsoleShell account={account} currentPath={location.pathname} onLogout={handleLogout} onNavigate={handleNavigate}>
-      <Outlet key={scoped ? activeWorkspaceId : undefined} />
+      <RouteOutletBoundary>
+        <Outlet key={scoped ? activeWorkspaceId : undefined} />
+      </RouteOutletBoundary>
     </ConsoleShell>
   );
 }

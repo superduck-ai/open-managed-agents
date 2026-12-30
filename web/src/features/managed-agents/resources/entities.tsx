@@ -32,7 +32,8 @@ import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { useWorkspace } from '../../../shared/workspaces/context';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, Bot, Copy, Pencil, Play, Plus, X } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { OptionalLazyBoundary } from '../../../shared/ui/optional-lazy-boundary';
 import { agentDetailStatusValues } from '../agents/model';
 import {
   archiveManagedEntity,
@@ -92,12 +93,10 @@ import {
   navigateToInternalHref,
 } from '../utils';
 import { DeploymentEmptyState } from './deployment-list';
-import { SessionQuickView } from '../sessions/SessionQuickView';
 import { SessionListContent } from '../sessions/SessionListContent';
 import { SessionListHeader } from '../sessions/SessionListHeader';
 import { useSessionIdSearch } from '../sessions/useSessionIdSearch';
 import { useSessionListTitleRefresh } from '../sessions/useSessionListTitleRefresh';
-import { ManagedEntityDialog } from './dialogs';
 import { useManagedEntityCells } from './environment-list';
 import { managedEntityErrorMessage } from './environment-model';
 import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entityStatusLabel } from './model';
@@ -116,6 +115,13 @@ import {
 } from '../query-keys';
 
 const emptyManagedEntities: ManagedEntityApiResponse[] = [];
+
+const LazySessionQuickView = lazy(() =>
+  import('../sessions/SessionQuickView').then((module) => ({ default: module.SessionQuickView })),
+);
+const LazyManagedEntityDialog = lazy(() =>
+  import('./dialogs').then((module) => ({ default: module.ManagedEntityDialog })),
+);
 
 type ManagedFilterMenu = 'agent' | 'created' | 'deployment' | 'status';
 type DeploymentStatusFilter = NonNullable<ManagedEntityListFilters['status']>;
@@ -171,11 +177,12 @@ function fetchManagedEntityListPage(
   workspaceId: string,
   pageCursor: PageCursor,
   filters?: ManagedEntityListFilters,
+  signal?: AbortSignal,
 ): Promise<PageResponse<ManagedEntityApiResponse>> {
   if (section === 'sessions') {
-    return listConsoleSessions(orgUuid, workspaceId, pageCursor, filters);
+    return listConsoleSessions(orgUuid, workspaceId, pageCursor, filters, signal);
   }
-  return listManagedEntities(section, workspaceId, pageCursor, filters);
+  return listManagedEntities(section, workspaceId, pageCursor, filters, signal);
 }
 
 function defaultGenericStatusFilter(section: ManagedEntitySection): AgentStatusFilter {
@@ -527,23 +534,24 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       retirePendingRefill(true);
     };
   }, [retirePendingRefill]);
-  const listQuery = useQuery({
+  const listQuery = useQuery<PageResponse<ManagedEntityApiResponse>>({
     queryKey: listQueryKey,
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       fetchManagedEntityListPage(
         config.section,
         orgUuid,
         activeWorkspaceId,
         entityPageCursor,
         managedEntityListFilters,
+        signal,
       ),
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
-    placeholderData: keepScopedPreviousData(filterScopePrefix),
+    placeholderData: keepScopedPreviousData<PageResponse<ManagedEntityApiResponse>>(filterScopePrefix),
   });
   const agentsLookupQuery = useQuery({
     queryKey: managedAgentsLookupQueryKey(orgUuid, activeWorkspaceId),
-    queryFn: () => listAgents(activeWorkspaceId),
+    queryFn: ({ signal }) => listAgents(activeWorkspaceId, undefined, undefined, undefined, signal),
     enabled: shouldFetchAgentsLookup(config.section),
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
@@ -1467,47 +1475,53 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
       </div>
 
       {previewSession?.workspaceId === activeWorkspaceId ? (
-        <SessionQuickView
-          key={`${activeWorkspaceId}:${previewSession.session.id}`}
-          session={previewSession.session}
-          workspaceId={activeWorkspaceId}
-          onClose={() => setPreviewSession(null)}
-        />
+        <OptionalLazyBoundary>
+          <LazySessionQuickView
+            key={`${activeWorkspaceId}:${previewSession.session.id}`}
+            session={previewSession.session}
+            workspaceId={activeWorkspaceId}
+            onClose={() => setPreviewSession(null)}
+          />
+        </OptionalLazyBoundary>
       ) : null}
 
       {dialogState ? (
-        <ManagedEntityDialog
-          key={dialogState.entity ? `${dialogState.mode}:${dialogState.entity.id}` : dialogState.mode}
-          section={config.section}
-          title={
-            dialogState.mode === 'create'
-              ? createLabel ||
-                msg('managedAgents.common.createEntity', 'Create {label}', {
-                  label: entityKindLabel(config.section, msg),
-                })
-              : msg('managedAgents.common.editEntity', 'Edit {label}', { label: entityKindLabel(config.section, msg) })
-          }
-          entity={dialogState.entity}
-          returnFocus={() => (dialogState.mode === 'create' ? createTriggerRef.current : true)}
-          workspaceId={activeWorkspaceId}
-          onClose={() => setDialogState(null)}
-          onSubmit={async (values) => {
-            const editedKey = displayedQueryKey;
-            const submittedDialog = dialogState;
-            const outcome = await handleSubmitEntity(values, dialogState.entity, () =>
-              setDialogState((current) => (current === submittedDialog ? null : current)),
-            );
-            if (outcome === 'reload-reset') {
-              reload(true);
-            } else if (
-              outcome === 'reload-current' &&
-              isShowingQueryKey(editedKey) &&
-              JSON.stringify(activeListQueryKeyRef.current) === JSON.stringify(editedKey)
-            ) {
-              reload(false);
+        <OptionalLazyBoundary>
+          <LazyManagedEntityDialog
+            key={dialogState.entity ? `${dialogState.mode}:${dialogState.entity.id}` : dialogState.mode}
+            section={config.section}
+            title={
+              dialogState.mode === 'create'
+                ? createLabel ||
+                  msg('managedAgents.common.createEntity', 'Create {label}', {
+                    label: entityKindLabel(config.section, msg),
+                  })
+                : msg('managedAgents.common.editEntity', 'Edit {label}', {
+                    label: entityKindLabel(config.section, msg),
+                  })
             }
-          }}
-        />
+            entity={dialogState.entity}
+            returnFocus={() => (dialogState.mode === 'create' ? createTriggerRef.current : true)}
+            workspaceId={activeWorkspaceId}
+            onClose={() => setDialogState(null)}
+            onSubmit={async (values) => {
+              const editedKey = displayedQueryKey;
+              const submittedDialog = dialogState;
+              const outcome = await handleSubmitEntity(values, dialogState.entity, () =>
+                setDialogState((current) => (current === submittedDialog ? null : current)),
+              );
+              if (outcome === 'reload-reset') {
+                reload(true);
+              } else if (
+                outcome === 'reload-current' &&
+                isShowingQueryKey(editedKey) &&
+                JSON.stringify(activeListQueryKeyRef.current) === JSON.stringify(editedKey)
+              ) {
+                reload(false);
+              }
+            }}
+          />
+        </OptionalLazyBoundary>
       ) : null}
 
       {confirmState ? (

@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Brain } from 'lucide-react';
 import { lazyRoute } from '../../app/lazy-route';
+import { managedSectionLoaders } from '../../app/route-preload';
 import { useI18n } from '../../shared/i18n';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../shared/ui/empty';
 import { ResourcePageHeader } from '../../shared/ui/resource-page-header';
@@ -9,14 +10,8 @@ import { isAgentCreateLocation } from './agents/creation-route';
 import { type ManagedAgentSection } from './types';
 import { currentPathname, managedWorkspaceIdFromPath } from './utils';
 
-const LazyEnvironmentsPage = lazyRoute(
-  () => import('./environments/EnvironmentsPage'),
-  (m) => m.EnvironmentsPage,
-);
-const LazyAgentQuickstartPage = lazyRoute(
-  () => import('./quickstart/AgentQuickstartPage'),
-  (m) => m.AgentQuickstartPage,
-);
+const LazyEnvironmentsPage = lazyRoute(managedSectionLoaders.environments, (m) => m.EnvironmentsPage);
+const LazyAgentQuickstartPage = lazyRoute(managedSectionLoaders.quickstart, (m) => m.AgentQuickstartPage);
 const LazyObservabilityPage = lazyRoute(
   () => import('../observability/ObservabilityPage'),
   (m) => m.ObservabilityPage,
@@ -26,7 +21,7 @@ const LazyAgentCreatePage = lazyRoute(
   (m) => m.AgentCreatePage,
 );
 const LazyManagedResourceSection = lazyRoute(
-  () => import('./resources/ManagedResources'),
+  managedSectionLoaders.managedResources,
   (m) => m.ManagedResourceSectionPage,
 );
 

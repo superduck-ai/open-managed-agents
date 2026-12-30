@@ -1,5 +1,6 @@
 import type { ComponentType } from 'react';
 import { lazyRoute } from '../../app/lazy-route';
+import { dashboardSectionLoaders } from '../../app/route-preload';
 import {
   ClaudeCodeSettingsPage,
   ClaudeCodeUsagePage,
@@ -14,20 +15,11 @@ type DashboardPageProps = {
   section?: string;
 };
 
-const LazyDashboardHome = lazyRoute(
-  () => import('./home'),
-  (m) => m.DashboardHome,
-);
-const LazyBatchesPage = lazyRoute(
-  () => import('./batches'),
-  (m) => m.BatchesPage,
-);
-const LazyFilesPage = lazyRoute(
-  () => import('./files'),
-  (m) => m.FilesPage,
-);
+const LazyDashboardHome = lazyRoute(dashboardSectionLoaders.home, (m) => m.DashboardHome);
+const LazyBatchesPage = lazyRoute(dashboardSectionLoaders.batches, (m) => m.BatchesPage);
+const LazyFilesPage = lazyRoute(dashboardSectionLoaders.files, (m) => m.FilesPage);
 const LazySkillsPage = lazyRoute(
-  () => import('../skills/WorkspaceSkillsPage'),
+  dashboardSectionLoaders.skills,
   (m): ComponentType<{ initialCreateOpen?: boolean; initialSkillId?: string }> => m.SkillsPage,
 );
 const LazyWorkspaceApiKeysContent = lazyRoute(

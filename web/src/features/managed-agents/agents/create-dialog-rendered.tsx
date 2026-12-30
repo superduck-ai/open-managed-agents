@@ -77,7 +77,7 @@ export function AgentConfigRenderedEditor({
   const csrfToken = useContext(AuthContext)?.csrfToken;
   const skillsQuery = useQuery({
     queryKey: ['skills', workspaceId, 'agent-config-picker'],
-    queryFn: () => listCreateAgentSkills(workspaceId),
+    queryFn: ({ signal }) => listCreateAgentSkills(workspaceId, signal),
     staleTime: 30_000,
     retry: false,
   });
@@ -89,7 +89,7 @@ export function AgentConfigRenderedEditor({
   });
   const workspaceServersQuery = useQuery({
     queryKey: ['workspace-mcp-servers', orgUuid ?? '', workspaceId, 'agent-picker'],
-    queryFn: () => listAllWorkspaceMCPServers(orgUuid ?? '', workspaceId),
+    queryFn: ({ signal }) => listAllWorkspaceMCPServers(orgUuid ?? '', workspaceId, signal),
     enabled: Boolean(orgUuid && workspaceId),
     staleTime: 30_000,
     retry: false,

@@ -274,7 +274,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Memory one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create memory store' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create memory store' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create memory store' });
     expect(within(dialog).getByLabelText('Name').className).toContain('managed-resource-field');
     expect(within(dialog).getByLabelText('Name').className).toContain('focus-visible:shadow-none');
     expect(within(dialog).getByLabelText('Description').className).toContain('managed-resource-field');

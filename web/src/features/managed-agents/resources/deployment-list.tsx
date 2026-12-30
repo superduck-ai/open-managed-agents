@@ -4,7 +4,7 @@ import { useI18n } from '../../../shared/i18n';
 import { ResourceListState } from '../../../shared/ui/resource-list-state';
 import { type DeploymentApiResponse } from '../types';
 import { objectRecord } from '../utils';
-import { cronToSchedule } from './deployment-schedule';
+import { cronToSchedule } from './deployment-schedule-parse';
 
 export function DeploymentTriggerCell({ deployment }: { deployment: DeploymentApiResponse }) {
   const { msg, locale } = useI18n();

@@ -11,6 +11,7 @@ type ModelsResponse = {
 export async function listCreateAgentModels(
   workspaceId: string,
   timeoutMs = MODEL_LIST_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<AgentModelOption[]> {
   const headers: Record<string, string> = {
     'anthropic-version': '2023-06-01',
@@ -18,9 +19,11 @@ export async function listCreateAgentModels(
   if (workspaceId) {
     headers['X-Workspace-ID'] = workspaceId;
   }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const response = await consoleApi<ModelsResponse>('/v1/models?limit=1000', {
     headers,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: requestSignal,
   });
   return (response.data ?? []).flatMap((model): AgentModelOption[] => {
     if (!model.id) {

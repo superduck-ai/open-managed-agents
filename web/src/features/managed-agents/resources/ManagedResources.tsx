@@ -6,14 +6,12 @@ import { useWorkspace } from '../../../shared/workspaces/context';
 import { Bot, Brain } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { lazyRoute } from '../../../app/lazy-route';
+import { managedSectionLoaders } from '../../../app/route-preload';
 import { CompactChip, StatusPill } from '../components/common';
 import { type ManagedAgentSection, type ManagedEntitySection, type ResourceConfig } from '../types';
 import { currentPathname, managedAgentIdFromPath, managedEntityIdFromPath } from '../utils';
 
-const LazyAgentsResourcePage = lazyRoute(
-  () => import('../agents/AgentsResourcePage'),
-  (m) => m.AgentsResourcePage,
-);
+const LazyAgentsResourcePage = lazyRoute(managedSectionLoaders.agentsList, (m) => m.AgentsResourcePage);
 const LazyAgentDetailPage = lazyRoute(
   () => import('../agents/detail'),
   (m) => m.AgentDetailPage,
@@ -26,10 +24,7 @@ const LazyManagedEntityDetailPage = lazyRoute(
   () => import('./detail'),
   (m) => m.ManagedEntityDetailPage,
 );
-const LazyManagedEntitiesPage = lazyRoute(
-  () => import('./entities'),
-  (m) => m.ManagedEntitiesPage,
-);
+const LazyManagedEntitiesPage = lazyRoute(managedSectionLoaders.entities, (m) => m.ManagedEntitiesPage);
 
 export const deploymentRows: Array<Record<string, ReactNode>> = [
   {

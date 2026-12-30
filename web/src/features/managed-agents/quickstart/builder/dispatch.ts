@@ -1,6 +1,6 @@
 import { assertBuilderCapabilities, builderAgentSummaries } from './capabilities';
 import { retrieveAgent } from '../../api';
-import { loadQuickstartResources } from '../api';
+import { loadBuilderAgentsPage } from '../api';
 import { assertEnvironmentPackages, requiredEnvironmentPackages } from './environmentRequirements';
 import { z } from 'zod';
 import {
@@ -54,7 +54,7 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
     return { gate: true, patch: { config } };
   },
   list_agents: async ({ workspaceId }) => ({
-    result: builderAgentSummaries((await loadQuickstartResources(workspaceId)).agents),
+    result: builderAgentSummaries(await loadBuilderAgentsPage(workspaceId)),
   }),
   read_agent: async ({ tool, workspaceId }) => {
     const agent = await retrieveAgent(String(tool.input.agent_id), workspaceId);

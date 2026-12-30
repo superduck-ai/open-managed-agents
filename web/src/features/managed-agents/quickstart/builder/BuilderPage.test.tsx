@@ -823,7 +823,11 @@ test('pending writes can be abandoned only after a complete empty lookup, withou
 
 test('an open test can be left intact when explicitly starting a new build', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
-  const api = setup([]);
+  const api = setup([
+    toolStream('ask_user_questions', {
+      questions: [{ header: 'Scope', question: 'What should it do?', options: [{ label: 'A' }, { label: 'B' }] }],
+    }),
+  ]);
   const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
   state.initialized = true;
   state.sessionID = 'session_open';

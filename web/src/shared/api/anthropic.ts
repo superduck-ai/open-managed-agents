@@ -118,9 +118,10 @@ export function anthropicRequestHeaders(context: AnthropicRequestContext = {}): 
   return headers;
 }
 
-function requestOptions(workspaceId?: string) {
+function requestOptions(workspaceId?: string, signal?: AbortSignal) {
   return {
     headers: anthropicRequestHeaders({ workspaceId }),
+    ...(signal ? { signal: AbortSignal.any([signal, getScopeSignal()]) } : {}),
   };
 }
 
@@ -270,8 +271,8 @@ export const anthropicBetaApi = {
     create<T>(params: { display_title?: string | null; files?: Uploadable[] | null }, workspaceId?: string) {
       return sdkCall(() => getAnthropicClient().beta.skills.create(params, requestOptions(workspaceId))) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.skills.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.skills.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(skillId: string, workspaceId?: string) {
       return sdkCall(() =>
@@ -382,8 +383,8 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.agents.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.agents.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.agents.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string) {
       return sdkCall(() =>
@@ -401,9 +402,9 @@ export const anthropicBetaApi = {
       ) as Promise<T>;
     },
     versions: {
-      list<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
+      list<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
         return sdkPage<T>(() =>
-          getAnthropicClient().beta.agents.versions.list(agentId, params, requestOptions(workspaceId)),
+          getAnthropicClient().beta.agents.versions.list(agentId, params, requestOptions(workspaceId, signal)),
         );
       },
     },
@@ -414,8 +415,8 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.sessions.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.sessions.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.sessions.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(sessionId: string, workspaceId?: string) {
       return sdkCall(() =>
@@ -474,9 +475,9 @@ export const anthropicBetaApi = {
       },
     },
     threads: {
-      list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
+      list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
         return sdkPage<T>(() =>
-          getAnthropicClient().beta.sessions.threads.list(sessionId, params, requestOptions(workspaceId)),
+          getAnthropicClient().beta.sessions.threads.list(sessionId, params, requestOptions(workspaceId, signal)),
         );
       },
     },
@@ -487,12 +488,12 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.environments.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.environments.list(params, requestOptions(workspaceId, signal)));
     },
-    retrieve<T>(environmentId: string, workspaceId?: string) {
+    retrieve<T>(environmentId: string, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(() =>
-        getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId)),
+        getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId, signal)),
       ) as Promise<T>;
     },
     update<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
@@ -566,8 +567,8 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.deployments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.deployments.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.deployments.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(deploymentId: string, workspaceId?: string) {
       return sdkCall(() =>
@@ -611,8 +612,8 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.vaults.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.vaults.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.vaults.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(vaultId: string, workspaceId?: string) {
       return sdkCall(() =>
@@ -640,9 +641,9 @@ export const anthropicBetaApi = {
           getAnthropicClient().beta.vaults.credentials.create(vaultId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
-      list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
+      list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
         return sdkPage<T>(() =>
-          getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId)),
+          getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId, signal)),
         );
       },
       retrieve<T>(vaultId: string, credentialId: string, workspaceId?: string) {
@@ -689,8 +690,8 @@ export const anthropicBetaApi = {
         getAnthropicClient().beta.memoryStores.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
-    list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.memoryStores.list(params, requestOptions(workspaceId)));
+    list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
+      return sdkPage<T>(() => getAnthropicClient().beta.memoryStores.list(params, requestOptions(workspaceId, signal)));
     },
     retrieve<T>(memoryStoreId: string, workspaceId?: string) {
       return sdkCall(() =>

@@ -1,8 +1,8 @@
 import { type ServerSentEvent } from '../../shared/api/streaming';
-import { useI18n } from '../../shared/i18n';
+import type { useI18n } from '../../shared/i18n';
 import { type ComponentType, type MutableRefObject, type ReactNode, type RefObject } from 'react';
-import { z } from 'zod';
-import { agentEditConfigSchema } from './agentConfig';
+import type { z } from 'zod';
+import type { agentEditConfigSchema } from './agentConfig';
 import { type AgentModelDraft } from './agents/model-effort';
 
 export type AgentModelInput = AgentModelDraft;
@@ -160,6 +160,7 @@ export type ManagedEntityListFilters = {
   created?: AgentDetailCreatedFilter;
   deploymentId?: string;
   includeArchived?: boolean;
+  limit?: number;
   sortBy?: SessionSortBy;
   status?: 'active' | 'paused' | 'all';
   statuses?: string[];

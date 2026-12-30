@@ -1,7 +1,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { consoleResourceListLimit } from '../../../shared/console-list';
+import type { AnthropicPageResponse } from '../../../shared/api/anthropic';
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import { getConsoleRequestContext } from '../../../shared/api/client';
+import { keepScopedPreviousData, MANAGED_LIST_STALE_TIME_MS } from '../query-keys';
 import type { EnvironmentApiResponse, PageCursor } from '../types';
 
 export function environmentQueryKey(workspaceId: string) {
@@ -11,16 +13,17 @@ export function environmentQueryKey(workspaceId: string) {
 export function useEnvironment(workspaceId: string, id?: string) {
   return useQuery({
     queryKey: [...environmentQueryKey(workspaceId), 'detail', id],
-    queryFn: () => anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id!, workspaceId),
+    queryFn: ({ signal }) => anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id!, workspaceId, signal),
     enabled: Boolean(id),
     retry: false,
   });
 }
 
 export function useEnvironments(workspaceId: string, page: PageCursor, search = '', status = 'all') {
-  return useQuery({
-    queryKey: [...environmentQueryKey(workspaceId), 'list', { page, search, status }],
-    queryFn: () =>
+  const scopePrefix = [...environmentQueryKey(workspaceId), 'list'] as const;
+  return useQuery<AnthropicPageResponse<EnvironmentApiResponse>>({
+    queryKey: [...scopePrefix, { page, search, status }],
+    queryFn: ({ signal }) =>
       anthropicBetaApi.environments.list<EnvironmentApiResponse>(
         {
           limit: consoleResourceListLimit,
@@ -30,7 +33,10 @@ export function useEnvironments(workspaceId: string, page: PageCursor, search = 
           ...(page ? { page } : {}),
         },
         workspaceId,
+        signal,
       ),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    placeholderData: keepScopedPreviousData<AnthropicPageResponse<EnvironmentApiResponse>>(scopePrefix),
     retry: false,
   });
 }

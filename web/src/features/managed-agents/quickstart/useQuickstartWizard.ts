@@ -41,7 +41,7 @@ export function useQuickstartWizard(
   const resourceKey = ['quickstart-resources', accountID, workspaceID];
   const resources = useQuery({
     queryKey: resourceKey,
-    queryFn: () => loadQuickstartResources(workspaceID),
+    queryFn: ({ signal }) => loadQuickstartResources(workspaceID, signal),
     retry: false,
   });
   const [progress, setProgress] = useState(() => {

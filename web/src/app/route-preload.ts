@@ -1,3 +1,5 @@
+import { loadCachedModule } from './lazy-route';
+
 export const routeModuleLoaders = {
   login: () => import('../features/auth/LoginPage'),
   invitations: () => import('../features/organizations/InvitationsPage'),
@@ -28,19 +30,48 @@ export const routeModuleLoaders = {
   workspaceWebhooks: () => import('../features/settings/WorkspaceWebhooksPage'),
 } as const;
 
+export const dashboardSectionLoaders = {
+  home: () => import('../features/dashboard/home'),
+  batches: () => import('../features/dashboard/batches'),
+  files: () => import('../features/dashboard/files'),
+  skills: () => import('../features/skills/WorkspaceSkillsPage'),
+} as const;
+
+export const managedSectionLoaders = {
+  environments: () => import('../features/managed-agents/environments/EnvironmentsPage'),
+  quickstart: () => import('../features/managed-agents/quickstart/AgentQuickstartPage'),
+  managedResources: () => import('../features/managed-agents/resources/ManagedResources'),
+  agentsList: () => import('../features/managed-agents/agents/AgentsResourcePage'),
+  entities: () => import('../features/managed-agents/resources/entities'),
+} as const;
+
 type LoaderKey = keyof typeof routeModuleLoaders;
+type ManagedSectionKey = keyof typeof managedSectionLoaders;
+type DashboardSectionKey = keyof typeof dashboardSectionLoaders;
 
 const prefetchedKeys = new Set<string>();
 
-function triggerPreload(key: LoaderKey, extra?: () => Promise<unknown>) {
-  if (!prefetchedKeys.has(key)) {
-    prefetchedKeys.add(key);
-    void routeModuleLoaders[key]().catch(() => {
-      prefetchedKeys.delete(key);
-    });
+function preloadByKey(cacheKey: string, loader: () => Promise<unknown>) {
+  if (prefetchedKeys.has(cacheKey)) {
+    return;
   }
-  if (extra) {
-    void extra().catch(() => undefined);
+  prefetchedKeys.add(cacheKey);
+  void loadCachedModule(loader).catch(() => {
+    prefetchedKeys.delete(cacheKey);
+  });
+}
+
+function triggerPreload(
+  key: LoaderKey,
+  managedSections: readonly ManagedSectionKey[] = [],
+  dashboardSections: readonly DashboardSectionKey[] = [],
+) {
+  preloadByKey(`route:${key}`, routeModuleLoaders[key]);
+  for (const section of managedSections) {
+    preloadByKey(`managed:${section}`, managedSectionLoaders[section]);
+  }
+  for (const section of dashboardSections) {
+    preloadByKey(`dashboard:${section}`, dashboardSectionLoaders[section]);
   }
 }
 
@@ -50,66 +81,49 @@ function normalizedPathname(href: string): string {
   return withoutQuery.replace(/\/+$/, '') || '/';
 }
 
-const sectionPreloadRules: Array<{ pattern: RegExp; key: LoaderKey; extra?: () => Promise<unknown> }> = [
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/(?:dashboard)?$/,
-    key: 'dashboard',
-    extra: () => import('../features/dashboard/home'),
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/files(?:\/|$)/,
-    key: 'dashboard',
-    extra: () => import('../features/dashboard/files'),
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/skills(?:\/|$)/,
-    key: 'dashboard',
-    extra: () => import('../features/skills/WorkspaceSkillsPage'),
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/batches(?:\/|$)/,
-    key: 'dashboard',
-    extra: () => import('../features/dashboard/batches'),
-  },
+const sectionPreloadRules: Array<{
+  pattern: RegExp;
+  key: LoaderKey;
+  managed?: readonly ManagedSectionKey[];
+  dashboard?: readonly DashboardSectionKey[];
+}> = [
+  { pattern: /^(?:\/workspaces\/[^/]+)?\/(?:dashboard)?$/, key: 'dashboard', dashboard: ['home'] },
+  { pattern: /^(?:\/workspaces\/[^/]+)?\/files(?:\/|$)/, key: 'dashboard', dashboard: ['files'] },
+  { pattern: /^(?:\/workspaces\/[^/]+)?\/skills(?:\/|$)/, key: 'dashboard', dashboard: ['skills'] },
+  { pattern: /^(?:\/workspaces\/[^/]+)?\/batches(?:\/|$)/, key: 'dashboard', dashboard: ['batches'] },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/(?:agent-quickstart|quickstart)(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/quickstart/AgentQuickstartPage'),
+    managed: ['quickstart'],
   },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/agents(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/agents/AgentsResourcePage'),
+    managed: ['managedResources', 'agentsList'],
   },
   {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/sessions\/[^/]+$/,
+    pattern: /^(?:\/workspaces\/[^/]+)?\/sessions(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/sessions/SessionDetailPage'),
-  },
-  {
-    pattern: /^(?:\/workspaces\/[^/]+)?\/sessions$/,
-    key: 'managedAgents',
-    extra: () => import('../features/managed-agents/resources/entities'),
+    managed: ['managedResources', 'entities'],
   },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/deployments(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/resources/entities'),
+    managed: ['managedResources', 'entities'],
   },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/environments(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/environments/EnvironmentsPage'),
+    managed: ['environments'],
   },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/(?:vaults|credential-vaults|memory-stores)(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/managed-agents/resources/entities'),
+    managed: ['managedResources', 'entities'],
   },
   {
     pattern: /^(?:\/workspaces\/[^/]+)?\/observability(?:\/|$)/,
     key: 'managedAgents',
-    extra: () => import('../features/observability/ObservabilityPage'),
   },
   { pattern: /^(?:\/workspaces\/[^/]+)?\/evaluations(?:\/|$)/, key: 'evaluations' },
   { pattern: /^(?:\/workspaces\/[^/]+)?\/channels(?:\/|$)/, key: 'channels' },
@@ -132,10 +146,57 @@ export function preloadRouteForHref(href: string) {
   const path = normalizedPathname(href);
   for (const rule of sectionPreloadRules) {
     if (rule.pattern.test(path)) {
-      triggerPreload(rule.key, rule.extra);
+      triggerPreload(rule.key, rule.managed, rule.dashboard);
       return;
     }
   }
+}
+
+const CORE_SIDEBAR_PREFETCH_HREFS = ['/sessions', '/agents', '/deployments', '/environments', '/quickstart'] as const;
+
+type NetworkInfo = { saveData?: boolean; effectiveType?: string };
+
+export function shouldSkipIdlePrefetch(): boolean {
+  if (typeof navigator === 'undefined') return true;
+  const connection = (navigator as Navigator & { connection?: NetworkInfo }).connection;
+  return Boolean(connection?.saveData || connection?.effectiveType === 'slow-2g' || connection?.effectiveType === '2g');
+}
+
+export function prefetchCoreSidebarRoutes() {
+  if (shouldSkipIdlePrefetch()) {
+    return;
+  }
+  for (const href of CORE_SIDEBAR_PREFETCH_HREFS) {
+    preloadRouteForHref(href);
+  }
+}
+
+export function scheduleIdleSidebarPrefetch(delayMs = 300): () => void {
+  if (typeof window === 'undefined' || shouldSkipIdlePrefetch()) {
+    return () => undefined;
+  }
+  let cancelled = false;
+  const run = () => {
+    if (!cancelled) {
+      prefetchCoreSidebarRoutes();
+    }
+  };
+  const win = window as Window & {
+    requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
+    cancelIdleCallback?: (id: number) => void;
+  };
+  if (typeof win.requestIdleCallback === 'function') {
+    const idleId = win.requestIdleCallback(run, { timeout: 1200 });
+    return () => {
+      cancelled = true;
+      win.cancelIdleCallback?.(idleId);
+    };
+  }
+  const timerId = window.setTimeout(run, delayMs);
+  return () => {
+    cancelled = true;
+    window.clearTimeout(timerId);
+  };
 }
 
 export function resetRoutePreloadCacheForTest() {

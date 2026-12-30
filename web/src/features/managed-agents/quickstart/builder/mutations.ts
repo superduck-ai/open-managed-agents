@@ -1,5 +1,5 @@
 import { assertBuilderCapabilities, loadBuilderCapabilities } from './capabilities';
-import { loadQuickstartResources } from '../api';
+import { loadBuilderAgentsPage } from '../api';
 import { requiredEnvironmentPackages } from './environmentRequirements';
 import { retrieveAgent } from '../../api';
 import {
@@ -36,7 +36,7 @@ export async function prepareBuilderMutation(
   if (tool.name === 'build_agent_config') {
     const capabilities =
       state.config.mcp_servers.length && orgUuid
-        ? await loadBuilderCapabilities(orgUuid, workspaceId, (await loadQuickstartResources(workspaceId)).agents)
+        ? await loadBuilderCapabilities(orgUuid, workspaceId, await loadBuilderAgentsPage(workspaceId))
         : [];
     assertBuilderCapabilities(state.config, capabilities);
     if (state.agent) {

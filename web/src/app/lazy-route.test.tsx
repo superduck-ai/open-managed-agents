@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
-import { lazy } from 'react';
+import { lazy, startTransition, useState } from 'react';
 import { resetTestDom } from '../test/setup';
 import { I18nProvider } from '../shared/i18n';
 import { useScopeUnsavedChanges } from '../shared/organizations/unsaved';
@@ -11,7 +11,9 @@ import {
   clearChunkErrorReloadOnDeparture,
   isChunkLoadError,
   lazyRoute,
+  loadCachedModule,
   RouteChunkErrorBoundary,
+  RouteOutletBoundary,
 } from './lazy-route';
 
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
@@ -294,5 +296,69 @@ describe('lazy-route chunk recovery', () => {
     } finally {
       console.error = originalError;
     }
+  });
+
+  test('renders prefetched lazyRoute synchronously without flashing Loading page fallback', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/ws_1/sessions');
+    const loader = mock(async () => ({
+      Page: function PrefetchedSessionsPage() {
+        return <h1>Instant Sessions</h1>;
+      },
+    }));
+    const SessionsRoute = lazyRoute(loader, (module) => module.Page);
+    await loadCachedModule(loader);
+
+    render(<SessionsRoute />);
+    expect(screen.getByRole('heading', { name: 'Instant Sessions' })).toBeTruthy();
+    expect(screen.queryByText('Loading page…')).toBeNull();
+    expect(loader).toHaveBeenCalledTimes(1);
+  });
+
+  test('keeps previous route visible during startTransition inside RouteOutletBoundary while unprefetched chunk loads', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/ws_1/dashboard');
+    let resolveSessions!: (module: { Page: () => JSX.Element }) => void;
+    const SessionsRoute = lazyRoute(
+      () =>
+        new Promise<{ Page: () => JSX.Element }>((resolve) => {
+          resolveSessions = resolve;
+        }),
+      (module) => module.Page,
+    );
+
+    function Harness() {
+      const [page, setPage] = useState<'dashboard' | 'sessions'>('dashboard');
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => {
+              startTransition(() => {
+                setPage('sessions');
+              });
+            }}
+          >
+            Go sessions
+          </button>
+          <RouteOutletBoundary>
+            {page === 'dashboard' ? <h1>Dashboard Visible</h1> : <SessionsRoute />}
+          </RouteOutletBoundary>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    expect(screen.getByRole('heading', { name: 'Dashboard Visible' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Go sessions' }));
+
+    expect(screen.getByRole('heading', { name: 'Dashboard Visible' })).toBeTruthy();
+    expect(screen.queryByText('Loading page…')).toBeNull();
+
+    resolveSessions({
+      Page: function LoadedSessions() {
+        return <h1>Sessions Ready</h1>;
+      },
+    });
+    expect(await screen.findByRole('heading', { name: 'Sessions Ready' })).toBeTruthy();
+    expect(screen.queryByText('Loading page…')).toBeNull();
   });
 });

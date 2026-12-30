@@ -55,8 +55,8 @@ function organizationLLMProviderPath(orgUuid: string) {
   return `/api/console/organizations/${encodeURIComponent(orgUuid)}/llm_providers`;
 }
 
-export function listOrganizationLLMProviders(orgUuid: string) {
-  return consoleApi<LLMProvider[]>(organizationLLMProviderPath(orgUuid));
+export function listOrganizationLLMProviders(orgUuid: string, signal?: AbortSignal) {
+  return consoleApi<LLMProvider[]>(organizationLLMProviderPath(orgUuid), { signal });
 }
 
 export function persistOrganizationLLMProvider(

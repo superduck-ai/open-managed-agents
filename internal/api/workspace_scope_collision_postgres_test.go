@@ -153,4 +153,82 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 			t.Fatalf("path=default archived got (ok=%t, status=%d, workspace=%s), want (false, 403)", ok, code, scope.WorkspaceUUID)
 		}
 	})
+
+	t.Run("OAuth handlers preserve header-selected workspace B when B external_id equals A uuid", func(t *testing.T) {
+		vaultA, err := database.CreateVault(ctx, db.Vault{
+			UUID: "06000000-0000-4000-8000-000000000006", ExternalID: "vault_A_only",
+			OrganizationUUID: orgUUID, WorkspaceUUID: workspaceAUUID, DisplayName: "Vault A",
+			Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.ArchiveVault(ctx, workspaceAUUID, vaultA.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+		vaultB, err := database.CreateVault(ctx, db.Vault{
+			UUID: "07000000-0000-4000-8000-000000000007", ExternalID: "vault_B_only",
+			OrganizationUUID: orgUUID, WorkspaceUUID: workspaceBUUID, DisplayName: "Vault B",
+			Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.ArchiveVault(ctx, workspaceBUUID, vaultB.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+
+		server := Server{db: database, logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
+		router := chi.NewRouter()
+		router.Post("/api/organizations/{orgUuid}/mcp/vault-auth/start", server.handlePlatformMCPVaultAuthStart)
+		router.Post("/api/organizations/{orgUuid}/env-oauth/vault-auth/start", server.handleEnvOAuthVaultAuthStart)
+
+		resolveHeaderB := func(t *testing.T, req *http.Request) auth.Principal {
+			t.Helper()
+			req.Header.Set("X-Workspace-ID", workspaceBUUID)
+			resolved, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+			if apiErr != nil || resolved.WorkspaceUUID != workspaceBUUID {
+				t.Fatalf("resolvePlatformWorkspaceScope(header=B) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceBUUID)
+			}
+			return resolved
+		}
+
+		for _, ref := range []string{"", "default"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/organizations/"+orgUUID+"/env-oauth/providers", nil)
+			resolved := resolveHeaderB(t, req)
+			rec := httptest.NewRecorder()
+			workspace, ok := server.resolveEnvOAuthWorkspace(rec, req.WithContext(ctx), resolved, ref)
+			if !ok || workspace.UUID != workspaceBUUID {
+				t.Fatalf("resolveEnvOAuthWorkspace(ref=%q) = (%+v, %t, status=%d), want WorkspaceUUID %s", ref, workspace, ok, rec.Code, workspaceBUUID)
+			}
+		}
+
+		cases := []struct {
+			name    string
+			vaultID string
+			want    int
+		}{
+			{name: "A-only archived vault is missed from workspace B", vaultID: vaultA.ExternalID, want: http.StatusNotFound},
+			{name: "B-only archived vault hits conflict from workspace B", vaultID: vaultB.ExternalID, want: http.StatusConflict},
+		}
+		for _, tc := range cases {
+			for _, route := range []string{"mcp", "env-oauth"} {
+				for _, ref := range []string{workspaceBUUID, "default"} {
+					body := `{"workspace_id":"` + ref + `","vault_id":"` + tc.vaultID + `","redirect_url":"https://example.org/oauth/vault/env-success",`
+					if route == "mcp" {
+						body += `"mcp_server_url":"https://example.org/mcp"}`
+					} else {
+						body += `"provider_id":"example","secret_name":"EXAMPLE","networking":{"type":"unrestricted"}}`
+					}
+					req := httptest.NewRequest(http.MethodPost, "/api/organizations/"+orgUUID+"/"+route+"/vault-auth/start", strings.NewReader(body))
+					resolved := resolveHeaderB(t, req)
+					rec := httptest.NewRecorder()
+					router.ServeHTTP(rec, req.WithContext(auth.WithPrincipal(ctx, resolved)))
+					if rec.Code != tc.want {
+						t.Fatalf("%s route=%s body_workspace=%s status=%d, want %d: %s", tc.name, route, ref, rec.Code, tc.want, rec.Body.String())
+					}
+				}
+			}
+		}
+	})
 }

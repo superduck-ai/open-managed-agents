@@ -140,7 +140,7 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 
 	workspaceID := req.WorkspaceID
 	if workspaceID == "default" {
-		workspaceID = principal.WorkspaceExternalID
+		workspaceID = principalSelectedWorkspaceID(principal)
 	}
 	workspace, err := s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, workspaceID)
 	if err != nil {

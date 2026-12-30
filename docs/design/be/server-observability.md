@@ -356,15 +356,14 @@ Runner 阶段名固定为：`claim`、`prepare`、`sandbox_record`、`e2b_create
 Manager 制品配置包含 `version` 时，`manager_install` 阶段也包含上传前的版本探测。复用已有版本会记录 Info 事件 `environment manager artifact reused`，字段为 `sandbox_id`、`manager_path`、`manager_version`、`required_manager_version`；不记录原始 stdout。未配置 `version` 时保留原制品安装行为。
 
 `oma.runner.trigger` 取值：`queue`（领取 queued Work）、`stale_recovery`（领取超时的 active/starting
-NATS Work）、`lazy_mcp`（首次工具调用触发沙箱创建或热池领取）。
+NATS Work）、`lazy_mcp`（首次工具调用触发沙箱创建或唤醒）。
 
-沙箱存活归因与热池指标（`internal/environments`）：
+沙箱存活归因与主动暂停指标（`internal/environments`）：
 
 | 名称 | 类型 | 单位 | 属性 | 说明 |
 | --- | --- | --- | --- | --- |
 | `oma.sandbox.lifetime.ms` | Int64Counter | `ms` | `oma.sandbox.phase`=`preparing`、`tool_executing`、`port_serving`、`idle_running`、`paused`、`stopping` | 逐毫秒互斥完备的沙箱存活阶段耗时归因 |
-| `oma.sandbox.pool.acquisitions` | Int64Counter | `{sandbox}` | `oma.outcome`=`created`、`reused` | 多租户沙箱热池冷创建与复用命中计数 |
-| `oma.sandbox.pause.actions` | Int64Counter | `{pause}` | `oma.pause.reason`=`tool_quiescent`、`pool_return` | 工具空闲后触发的主动 Pause 与热池归还计数 |
+| `oma.sandbox.pause.actions` | Int64Counter | `{pause}` | `oma.pause.reason`=`tool_quiescent` | 工具空闲后确认完成的主动 Pause 计数 |
 
 ### 6.4 模型代理（P4）
 

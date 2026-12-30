@@ -461,9 +461,19 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 		{35 * time.Millisecond, "stopped", db.SandboxPhaseTerminal, false},
 	}
 
+	toolCallUUID := uuid.NewString()
 	var totalDelta db.SandboxPhaseDelta
 	for _, step := range steps {
 		time.Sleep(step.wait)
+		if step.phase == db.SandboxPhaseToolExecuting {
+			if _, err := app.pool.Exec(ctx, `INSERT INTO sandbox_tool_calls (uuid, organization_uuid, workspace_uuid, code_session_uuid, sandbox_uuid, external_id, thread_id, worker_epoch, attempt, tool_name, input, state, deadline_at) VALUES ($1, $2, $3, $4, $5, 'tc_attr_1', 'root', 1, 1, 'bash', '{}'::jsonb, 'running', NOW() + interval '5 minutes')`, toolCallUUID, sbx.OrganizationUUID, sbx.WorkspaceUUID, code.UUID, sbx.UUID); err != nil {
+				t.Fatal(err)
+			}
+		} else if step.phase == db.SandboxPhasePortServing {
+			if _, err := app.pool.Exec(ctx, `UPDATE sandbox_tool_calls SET state = 'succeeded', finished_at = NOW() WHERE uuid = $1`, toolCallUUID); err != nil {
+				t.Fatal(err)
+			}
+		}
 		tr := db.SandboxPhaseTransition{
 			OrganizationUUID: sbx.OrganizationUUID,
 			WorkspaceUUID:    sbx.WorkspaceUUID,

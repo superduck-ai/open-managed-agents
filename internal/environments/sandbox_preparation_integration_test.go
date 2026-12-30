@@ -54,6 +54,7 @@ type preparationTestProvider struct {
 	kills      []string
 	killErr    error
 	onCreate   func()
+	onKill     func(context.Context, string) error
 }
 
 func (p *preparationTestProvider) Resolve(db.Environment, *db.EnvironmentWork) (e2bruntime.Resolution, error) {
@@ -99,11 +100,16 @@ func (p *preparationTestProvider) SetTimeout(_ context.Context, id string, ttl t
 func (p *preparationTestProvider) Pause(context.Context, string) error {
 	return nil
 }
-func (p *preparationTestProvider) Kill(_ context.Context, id string) error {
+func (p *preparationTestProvider) Kill(ctx context.Context, id string) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.kills = append(p.kills, id)
-	return p.killErr
+	onKill := p.onKill
+	killErr := p.killErr
+	p.mu.Unlock()
+	if onKill != nil {
+		return onKill(ctx, id)
+	}
+	return killErr
 }
 
 func preparationTestDatabase(t testing.TB) *db.DB {
@@ -437,6 +443,103 @@ func TestFailCreatedSandboxKeepsStoppingWhenKillFailsAndRequeuesRecovery(t *test
 			provider.mu.Unlock()
 			if !slices.Equal(kills, []string{"prov-recovery-1"}) {
 				t.Fatalf("kills = %v, want [prov-recovery-1]", kills)
+			}
+		})
+	}
+}
+
+func TestFailedKillKeepsRecoveryWorkQueuedUntilCleanupThenClaimsFresh(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	insertActiveCodeSessionForWork(t, database, work)
+	record := preparationTestSandbox(t, database, work)
+	provider := &preparationTestProvider{killErr: errors.New("provider unavailable")}
+	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
+
+	runner.failCreatedSandbox(t.Context(), record, &work, "prov-recovery-wait", errors.New("bootstrap failed"))
+
+	if _, err := database.SQLDB().ExecContext(t.Context(), `UPDATE environment_work SET claim_expires_at = NOW() - interval '1 second' WHERE uuid = $1`, work.UUID); err != nil {
+		t.Fatal(err)
+	}
+	claimedBeforeCleanup, err := database.PollNextEnvironmentWork(t.Context(), "runner-pass-2", 5*time.Second)
+	if err != nil {
+		t.Fatalf("PollNextEnvironmentWork before cleanup error = %v", err)
+	}
+	if claimedBeforeCleanup != nil {
+		t.Fatalf("work claimed while failed sandbox still stopping: %+v", claimedBeforeCleanup)
+	}
+	midWork, err := database.GetEnvironmentWork(t.Context(), work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
+	if err != nil || midWork.State != "queued" {
+		t.Fatalf("work state before cleanup = %q err=%v, want queued", midWork.State, err)
+	}
+
+	completed, err := database.CompleteSandboxReclamation(t.Context(), db.SandboxReclaimTarget{
+		OrganizationUUID:  record.OrganizationUUID,
+		WorkspaceUUID:     record.WorkspaceUUID,
+		SandboxUUID:       record.UUID,
+		ProviderSandboxID: "prov-recovery-wait",
+		Reclaiming:        true,
+	})
+	if err != nil || !completed {
+		t.Fatalf("CompleteSandboxReclamation() = (%t, %v), want (true, nil)", completed, err)
+	}
+
+	claimedAfterCleanup, err := database.PollNextEnvironmentWork(t.Context(), "runner-pass-3", 5*time.Second)
+	if err != nil || claimedAfterCleanup == nil || claimedAfterCleanup.UUID != work.UUID {
+		t.Fatalf("PollNextEnvironmentWork after cleanup = (%+v, %v), want work %s", claimedAfterCleanup, err, work.UUID)
+	}
+}
+
+func TestFailCreatedSandboxSlowKillSavesWorkOutcomeAfterOuterCleanupExpiry(t *testing.T) {
+	origCleanup, origKill, origFinish := sandboxCleanupTimeout, sandboxKillTimeout, sandboxFinishCleanupTimeout
+	sandboxCleanupTimeout = 30 * time.Millisecond
+	sandboxKillTimeout = 90 * time.Millisecond
+	sandboxFinishCleanupTimeout = 2 * time.Second
+	t.Cleanup(func() {
+		sandboxCleanupTimeout = origCleanup
+		sandboxKillTimeout = origKill
+		sandboxFinishCleanupTimeout = origFinish
+	})
+
+	for _, tc := range []struct {
+		name      string
+		killDelay time.Duration
+		wantState string
+	}{
+		{name: "slow_kill_succeeds_after_outer_expiry", killDelay: 55 * time.Millisecond, wantState: "failed"},
+		{name: "slow_kill_times_out_after_outer_expiry", killDelay: 250 * time.Millisecond, wantState: "stopping"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			work := preparationTestWork(t, database)
+			insertActiveCodeSessionForWork(t, database, work)
+			record := preparationTestSandbox(t, database, work)
+			provider := &preparationTestProvider{
+				onKill: func(ctx context.Context, _ string) error {
+					timer := time.NewTimer(tc.killDelay)
+					defer timer.Stop()
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-timer.C:
+						return nil
+					}
+				},
+			}
+			runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
+
+			runner.failCreatedSandbox(t.Context(), record, &work, "prov-slow-kill", errors.New("bootstrap failed"))
+
+			var state string
+			if err := database.SQLDB().QueryRowContext(t.Context(), `SELECT state FROM environment_sandboxes WHERE uuid=$1`, record.UUID).Scan(&state); err != nil {
+				t.Fatal(err)
+			}
+			if state != tc.wantState {
+				t.Fatalf("sandbox state = %q, want %q", state, tc.wantState)
+			}
+			updatedWork, err := database.GetEnvironmentWork(t.Context(), work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
+			if err != nil || updatedWork.State != "queued" {
+				t.Fatalf("work state = %q err=%v, want queued", updatedWork.State, err)
 			}
 		})
 	}

@@ -3,7 +3,7 @@
     <sql id="columns">
         uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
         work_uuid, work_external_id, provider, template, provider_sandbox_id, state, stop_reason,
-        metadata, last_error, phase_state, phase_started_at, lease_expires_at,
+        metadata, last_error, phase_state, phase_started_at, lease_expires_at, port_protected_until,
         created_at, updated_at, stopped_at,
         COALESCE(pause_pending_until &gt; clock_timestamp(), FALSE) AS pause_pending
     </sql>
@@ -26,6 +26,16 @@
     <select id="FindByUUID" result="optional" resultType="environmentSandboxMapperRow">
         SELECT <include refid="columns"/> FROM environment_sandboxes
         WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID}
+    </select>
+
+    <select id="HasRunningToolCall" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM sandbox_tool_calls tc
+            WHERE tc.organization_uuid = #{organizationUUID}
+              AND tc.workspace_uuid = #{workspaceUUID}
+              AND tc.sandbox_uuid = #{sandboxUUID}
+              AND tc.state IN ('running', 'cancel_requested')
+        ) AS has_running_tool_call
     </select>
 
     <select id="LockByUUID" result="optional" resultType="environmentSandboxMapperRow">
@@ -143,23 +153,6 @@
                   AND tc.code_session_uuid = #{params.CodeSessionUUID}
                   AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
             )
-            <if test="params.RequireSessionIdle">
-              AND NOT EXISTS (
-                SELECT 1
-                FROM environment_work work
-                JOIN sessions s ON s.uuid = work.session_uuid
-                  AND s.organization_uuid = work.organization_uuid AND s.workspace_uuid = work.workspace_uuid
-                LEFT JOIN code_sessions cs ON cs.uuid = #{params.CodeSessionUUID}
-                  AND cs.organization_uuid = work.organization_uuid AND cs.workspace_uuid = work.workspace_uuid
-                WHERE work.uuid = sandbox.work_uuid
-                  AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
-                  AND s.deleted_at IS NULL AND s.archived_at IS NULL
-                  AND (
-                      s.status IN ('running', 'rescheduling')
-                      OR (cs.uuid IS NOT NULL AND cs.status = 'active' AND cs.deleted_at IS NULL AND cs.worker_status &lt;&gt; 'idle')
-                  )
-              )
-            </if>
         )
         UPDATE environment_sandboxes sbx
         SET state = #{params.NextState}, stop_reason = COALESCE(#{params.StopReason}, sbx.stop_reason),
@@ -209,7 +202,7 @@
                 SELECT 1 FROM sandbox_tool_calls tc
                 WHERE tc.organization_uuid = sandbox.organization_uuid AND tc.workspace_uuid = sandbox.workspace_uuid
                   AND tc.code_session_uuid = #{params.CodeSessionUUID}
-                  AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+                  AND tc.state IN ('running', 'cancel_requested')
             )
         )
         UPDATE environment_sandboxes sbx

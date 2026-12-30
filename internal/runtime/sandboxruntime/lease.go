@@ -21,6 +21,10 @@ type sandboxResumer interface {
 	ResumeSandbox(context.Context, string, time.Duration) error
 }
 
+type runningTimeoutExtender interface {
+	SetRunningTimeout(context.Context, string, time.Duration) error
+}
+
 func RenewLease(ctx context.Context, store LeaseStore, provider TimeoutExtender, sandbox db.EnvironmentSandbox, ttl time.Duration, phase string) (time.Time, error) {
 	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" {
 		return time.Time{}, db.ErrSandboxNotRunning
@@ -65,8 +69,12 @@ func RenewRunningLease(ctx context.Context, store LeaseStore, provider TimeoutEx
 	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" || sandbox.State != "running" || sandbox.PausePending {
 		return time.Time{}, db.ErrSandboxNotRunning
 	}
+	extend := provider.SetTimeout
+	if runningOnly, ok := provider.(runningTimeoutExtender); ok {
+		extend = runningOnly.SetRunningTimeout
+	}
 	started := time.Now()
-	if err := provider.SetTimeout(ctx, *sandbox.ProviderSandboxID, ttl); err != nil {
+	if err := extend(ctx, *sandbox.ProviderSandboxID, ttl); err != nil {
 		return time.Time{}, err
 	}
 	if sandbox.UUID == "" {

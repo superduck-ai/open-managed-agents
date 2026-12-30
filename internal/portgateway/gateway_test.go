@@ -857,3 +857,77 @@ func TestGatewayHTTPStreamRenewsPortProtectionDuringSilentSSEInterval(t *testing
 		t.Fatal("expected SSE response body to be closed")
 	}
 }
+
+type burstBody struct {
+	remaining int
+	waitCtx   bool
+}
+
+func (b *burstBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
+	if b.remaining > 0 {
+		b.remaining--
+		return []byte("chunk"), nil
+	}
+	if b.waitCtx {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, io.EOF
+}
+
+func (b *burstBody) Close() {}
+
+type blockingExtender struct {
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (e *blockingExtender) SetTimeout(context.Context, string, time.Duration) error {
+	if e.calls.Add(1) == 2 {
+		e.once.Do(func() { close(e.entered) })
+		<-e.release
+	}
+	return nil
+}
+
+func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t *testing.T) {
+	h := newHarness(t)
+	h.gateway.sandboxTimeout = 60 * time.Millisecond
+	h.gateway.renewals = newThrottle(20 * time.Millisecond)
+	h.store.target.SandboxUUID = "sbx-uuid-burst"
+	h.store.target.SandboxState = sandboxRunning
+
+	ext := &blockingExtender{entered: make(chan struct{}), release: make(chan struct{})}
+	h.gateway.sandboxes = ext
+	h.router.tunnel = &fakeTunnel{
+		newBody: func() porttunnel.ResponseBody { return &burstBody{remaining: 200, waitCtx: true} },
+	}
+
+	reqCtx, cancel := context.WithCancel(t.Context())
+	req := h.request(http.MethodGet, "").WithContext(reqCtx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		_ = h.serve(req)
+	}()
+
+	select {
+	case <-ext.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for periodic renewal to block")
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ServeHTTP did not exit promptly on request cancellation while renewal was blocked")
+	}
+	if calls := ext.calls.Load(); calls != 2 {
+		t.Fatalf("SetTimeout calls during 200-chunk burst = %d, want 2 (initial + single periodic)", calls)
+	}
+	close(ext.release)
+}

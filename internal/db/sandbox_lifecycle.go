@@ -142,7 +142,7 @@ func (d *DB) BeginSandboxDestruction(ctx context.Context, sandbox EnvironmentSan
 		if !found || row.State != "paused" || !row.PhaseStartedAt.Equal(sandbox.PhaseStartedAt) {
 			return errSkipSandboxReclamation
 		}
-		delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{NextState: "stopping", StopReason: &reason})
+		delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{NextState: "stopping", StopReason: &reason}, false)
 		return err
 	})
 	if errors.Is(err, errSkipSandboxReclamation) {

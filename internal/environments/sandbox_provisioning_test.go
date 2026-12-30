@@ -146,4 +146,30 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 	if err != nil || attempts != 2 || sandbox.UUID != "sbx-ok" || !renewedAt.Equal(wantTime) {
 		t.Fatalf("recovery after single disappearance = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
 	}
+
+	fatalErr := errors.New("provider timeout")
+	attempts = 0
+	_, _, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		return db.EnvironmentSandbox{}, time.Time{}, false, fatalErr
+	})
+	if !errors.Is(err, fatalErr) || attempts != 1 {
+		t.Fatalf("fatal error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
+	}
+
+	attempts = 0
+	sandbox, renewedAt, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		if attempts == 1 {
+			renewErr := db.ErrSandboxNotRunning
+			if errors.Is(renewErr, db.ErrSandboxNotRunning) {
+				return db.EnvironmentSandbox{}, time.Time{}, true, nil
+			}
+			return db.EnvironmentSandbox{}, time.Time{}, false, renewErr
+		}
+		return db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
+	})
+	if err != nil || attempts != 2 || sandbox.UUID != "sbx-replaced" || !renewedAt.Equal(wantTime) {
+		t.Fatalf("pause-race replacement = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
+	}
 }

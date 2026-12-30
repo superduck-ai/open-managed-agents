@@ -1969,3 +1969,81 @@ func TestUnrelatedKillAfterHistoryCapacityDoesNotBlockActiveRenewal(t *testing.T
 		})
 	}
 }
+
+type stubLeaseStore struct {
+	sandbox db.EnvironmentSandbox
+}
+
+func (s *stubLeaseStore) GetEnvironmentSandboxByUUID(context.Context, string, string, string) (db.EnvironmentSandbox, error) {
+	return s.sandbox, nil
+}
+
+func (s *stubLeaseStore) TransitionSandboxPhase(_ context.Context, tr db.SandboxPhaseTransition) (db.SandboxPhaseDelta, error) {
+	if tr.RequireRunning && s.sandbox.State != "running" {
+		return db.SandboxPhaseDelta{}, db.ErrSandboxNotRunning
+	}
+	return db.SandboxPhaseDelta{}, nil
+}
+
+func TestRenewRunningLeaseThroughE2BProviderNeverCallsConnectAfterPause(t *testing.T) {
+	var connects atomic.Int32
+	var timeouts atomic.Int32
+	var paused atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/sandboxes/sbx_pause_race/connect":
+			connects.Add(1)
+			_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_pause_race","envdURL":"http://127.0.0.1:1"}`)
+		case "/sandboxes/sbx_pause_race/pause":
+			paused.Store(true)
+			w.WriteHeader(http.StatusNoContent)
+		case "/sandboxes/sbx_pause_race/timeout":
+			timeouts.Add(1)
+			if paused.Load() {
+				http.Error(w, `{"message":"sandbox is paused"}`, http.StatusConflict)
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: time.Second,
+		SandboxTimeout: 30 * time.Second,
+	})
+	providerID := "sbx_pause_race"
+	runningSandbox := db.EnvironmentSandbox{
+		UUID: "sbx-uuid-race", OrganizationUUID: "org", WorkspaceUUID: "ws",
+		State: "running", ProviderSandboxID: &providerID,
+	}
+	store := &stubLeaseStore{sandbox: runningSandbox}
+
+	if _, err := sandboxruntime.RenewRunningLease(t.Context(), store, provider, runningSandbox, 30*time.Second, db.SandboxPhaseToolExecuting); err != nil {
+		t.Fatalf("running RenewRunningLease() error = %v", err)
+	}
+	if connects.Load() != 0 || timeouts.Load() != 1 {
+		t.Fatalf("before pause connects=%d timeouts=%d, want 0/1", connects.Load(), timeouts.Load())
+	}
+
+	if err := provider.Pause(t.Context(), providerID); err != nil {
+		t.Fatalf("Pause() error = %v", err)
+	}
+	store.sandbox.State = "paused"
+
+	if _, err := sandboxruntime.RenewRunningLease(t.Context(), store, provider, runningSandbox, 30*time.Second, db.SandboxPhaseToolExecuting); err == nil {
+		t.Fatal("expected late RenewRunningLease after Pause to fail")
+	}
+	if connects.Load() != 0 {
+		t.Fatalf("late heartbeat called POST /connect %d times, want 0", connects.Load())
+	}
+	if timeouts.Load() != 2 {
+		t.Fatalf("timeout calls = %d, want 2", timeouts.Load())
+	}
+}

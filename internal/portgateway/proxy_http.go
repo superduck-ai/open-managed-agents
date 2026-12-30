@@ -49,7 +49,7 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved tar
 	_ = extendWriteDeadline(controller, writeTimeout)
 	w.WriteHeader(response.StatusCode)
 	_ = controller.Flush()
-	if err := g.streamBody(r.Context(), w, controller, resolved, response.Body, writeTimeout); err != nil {
+	if err := g.streamBody(r.Context(), w, controller, response.Body, writeTimeout); err != nil {
 		g.logger.InfoContext(r.Context(), "session port response aborted", "session_id", resolved.session.SessionExternalID, "port", resolved.address.Port, "error", err)
 		panic(http.ErrAbortHandler)
 	}
@@ -70,7 +70,7 @@ func (g *Gateway) readRequestBody(w http.ResponseWriter, r *http.Request) ([]byt
 	return body, nil
 }
 
-func (g *Gateway) streamBody(ctx context.Context, w http.ResponseWriter, controller *http.ResponseController, resolved target, body porttunnel.ResponseBody, writeTimeout time.Duration) error {
+func (g *Gateway) streamBody(ctx context.Context, w http.ResponseWriter, controller *http.ResponseController, body porttunnel.ResponseBody, writeTimeout time.Duration) error {
 	for {
 		data, err := body.Next(ctx, g.cfg.ResponseIdleTimeout)
 		if errors.Is(err, io.EOF) {
@@ -88,7 +88,6 @@ func (g *Gateway) streamBody(ctx context.Context, w http.ResponseWriter, control
 		if err := controller.Flush(); err != nil {
 			return err
 		}
-		g.renewIfDue(resolved.session, time.Now())
 	}
 }
 

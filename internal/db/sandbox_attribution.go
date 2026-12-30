@@ -274,10 +274,21 @@ func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, 
 	if row.State == "stopped" || row.State == "failed" {
 		return SandboxPhaseDelta{}, nil
 	}
-	return settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, input)
+	nextState := input.NextState
+	if nextState == "" {
+		nextState = row.State
+	}
+	hasRunningToolCall := false
+	if nextState == "running" && (row.PhaseState == SandboxPhaseToolExecuting || input.NextPhase == SandboxPhaseToolExecuting) {
+		hasRunningToolCall, err = mapper.HasRunningToolCall(ctx, row.OrganizationUUID, row.WorkspaceUUID, row.UUID)
+		if err != nil {
+			return SandboxPhaseDelta{}, err
+		}
+	}
+	return settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, input, hasRunningToolCall)
 }
 
-func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMapper, row environmentSandboxMapperRow, now time.Time, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {
+func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMapper, row environmentSandboxMapperRow, now time.Time, input SandboxPhaseTransition, hasRunningToolCall bool) (SandboxPhaseDelta, error) {
 	if row.PhaseState == SandboxPhaseTerminal {
 		return SandboxPhaseDelta{}, nil
 	}
@@ -294,9 +305,9 @@ func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMappe
 	if now.Before(row.PhaseStartedAt) {
 		now = row.PhaseStartedAt
 	}
-	nextPhase := input.NextPhase
-	if nextPhase == "" {
-		nextPhase = phaseForSandboxState(nextState)
+	requestedPhase := input.NextPhase
+	if requestedPhase == "" {
+		requestedPhase = phaseForSandboxState(nextState)
 	}
 	delta := computePhaseDelta(row.State, row.PhaseState, row.PhaseStartedAt, row.LeaseExpiresAt, now)
 	leaseExpiresAt := row.LeaseExpiresAt
@@ -308,9 +319,10 @@ func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMappe
 		}
 	}
 	portProtectedUntil := input.PortProtectedUntil
-	if nextPhase == SandboxPhasePortServing && portProtectedUntil == nil && leaseExpiresAt != nil {
+	if requestedPhase == SandboxPhasePortServing && portProtectedUntil == nil && leaseExpiresAt != nil {
 		portProtectedUntil = leaseExpiresAt
 	}
+	nextPhase := resolveRunningSandboxPhase(row, nextState, requestedPhase, portProtectedUntil, now, hasRunningToolCall)
 	if nextState == "paused" || nextState == "stopping" || nextState == "stopped" || nextState == "failed" {
 		leaseExpiresAt = nil
 	}
@@ -325,4 +337,23 @@ func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMappe
 		LeaseExpiresAt: leaseExpiresAt, PortProtectedUntil: portProtectedUntil, StoppedAt: stoppedAt, UpdatedAt: now,
 	})
 	return delta, err
+}
+
+func resolveRunningSandboxPhase(row environmentSandboxMapperRow, nextState, requestedPhase string, portProtectedUntil *time.Time, now time.Time, hasRunningToolCall bool) string {
+	if nextState != "running" {
+		return requestedPhase
+	}
+	if hasRunningToolCall {
+		if row.PhaseState == SandboxPhaseToolExecuting || requestedPhase == SandboxPhaseToolExecuting {
+			return SandboxPhaseToolExecuting
+		}
+		return requestedPhase
+	}
+	if requestedPhase != SandboxPhaseToolExecuting {
+		return requestedPhase
+	}
+	if (portProtectedUntil != nil && portProtectedUntil.After(now)) || (row.PortProtectedUntil != nil && row.PortProtectedUntil.After(now)) {
+		return SandboxPhasePortServing
+	}
+	return SandboxPhaseIdleRunning
 }

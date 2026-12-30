@@ -288,6 +288,21 @@ func (g *Gateway) renewPortServingOnce(ctx context.Context, session db.SessionPo
 	}
 }
 
+func (g *Gateway) renewForStream(ctx context.Context, session db.SessionPortTarget, now time.Time) {
+	if session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused {
+		return
+	}
+	if session.SandboxState == sandboxPaused {
+		g.renewals.forget(session.ProviderSandboxID)
+	}
+	if g.renewals.fresh(session.ProviderSandboxID, now) {
+		return
+	}
+	if err := g.renewPortServingOnce(ctx, session); err != nil && !errors.Is(err, sandboxruntime.ErrSandboxNotFound) && ctx.Err() == nil {
+		g.logger.WarnContext(ctx, "renew session port sandbox", "session_id", session.SessionExternalID, "error", err)
+	}
+}
+
 func (g *Gateway) renewIfDue(session db.SessionPortTarget, now time.Time) {
 	if session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused {
 		return

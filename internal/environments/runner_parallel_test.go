@@ -100,6 +100,7 @@ type fastPathRecordingProvider struct {
 func (*fastPathRecordingProvider) SetTimeout(context.Context, string, time.Duration) error {
 	return nil
 }
+func (*fastPathRecordingProvider) Pause(context.Context, string) error { return nil }
 func (*fastPathRecordingProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
 	panic("unexpected Create call")
 }

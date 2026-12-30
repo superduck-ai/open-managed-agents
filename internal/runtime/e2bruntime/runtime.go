@@ -51,6 +51,7 @@ type CommandResult struct {
 
 type Provider interface {
 	SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error
+	Pause(ctx context.Context, sandboxID string) error
 	Create(ctx context.Context, env db.Environment, work *db.EnvironmentWork, resolution Resolution) (Sandbox, error)
 	Kill(ctx context.Context, sandboxID string) error
 	Resolve(env db.Environment, work *db.EnvironmentWork) (Resolution, error)
@@ -253,6 +254,32 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 		return p.resumeSandbox(ctx, sandboxID, timeout, reqStartedAt, epoch, true)
 	}
 	return p.resumeSandbox(ctx, sandboxID, timeout, reqStartedAt, 0, false)
+}
+
+func (p *E2BProvider) SetRunningTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
+	ctx, finish := observeProviderCall(ctx, "set_running_timeout", sandboxID)
+	defer func() { finish(err) }()
+	if strings.TrimSpace(sandboxID) == "" {
+		return errors.New("sandbox id is required")
+	}
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	reqStartedAt := time.Now()
+	if err := e2b.SetTimeout(ctx, sandboxID, durationToPositiveMs(timeout), p.apiOpts()); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		p.handles.evict(sandboxID)
+		return classifySandboxError(err)
+	}
+	if handle, _, cached := p.handles.getWithEpoch(sandboxID, reqStartedAt); cached {
+		p.handles.refresh(sandboxID, handle, p.handleTTL(timeout), reqStartedAt)
+	}
+	return nil
 }
 
 func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {

@@ -350,6 +350,11 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	}
 
 	if record.ExternalID != sandboxID {
+		if record.State == "stopping" && existingLaunch == nil {
+			if _, requeueErr := r.db.RequeueEnvironmentWorkIfRecoverable(ctx, *work, time.Now().UTC().Add(managedAgentRecoveryRetryDelay), false); requeueErr != nil {
+				r.logger.ErrorContext(ctx, "requeue work waiting on stopping sandbox", "work_id", work.ExternalID, "sandbox_id", record.ExternalID, "error", requeueErr)
+			}
+		}
 		return db.EnvironmentSandbox{}, time.Time{}, false, nil
 	}
 
@@ -850,7 +855,7 @@ func (r *Runner) requeueFailedRecoverySandbox(
 
 func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error) bool {
 	cause = errors.Join(cause, context.Cause(ctx))
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxCleanupTimeout)
 	defer cancel()
 	ctx = cleanupCtx
 	pending, found, pendingErr := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
@@ -877,32 +882,50 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 	}
 	message := cause.Error()
 	var providerID *string
+	postKillCtx := ctx
 	if providerSandboxID != "" {
 		providerID = &providerSandboxID
 		killed, killErr := r.stopAndKillSandbox(ctx, record, providerSandboxID, "creation_failed", &message)
+		finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxFinishCleanupTimeout)
+		defer finishCancel()
+		postKillCtx = finishCtx
 		if killErr != nil {
-			if requeued, err := r.db.RequeueEnvironmentWorkIfRecoverable(ctx, *work, time.Now().UTC().Add(managedAgentRecoveryRetryDelay), false); err == nil && requeued {
+			requeued, requeueErr := r.db.RequeueEnvironmentWorkIfRecoverable(postKillCtx, *work, time.Now().UTC().Add(managedAgentRecoveryRetryDelay), false)
+			if requeueErr != nil {
+				r.logger.ErrorContext(postKillCtx, "requeue work after deferred sandbox kill", "work_id", work.ExternalID, "sandbox_id", record.ExternalID, "error", requeueErr)
+			}
+			if requeueErr == nil && requeued {
 				return false
 			}
-			_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+			if _, stopErr := r.db.StopEnvironmentWork(postKillCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true); stopErr != nil {
+				r.logger.ErrorContext(postKillCtx, "stop work after deferred sandbox kill", "work_id", work.ExternalID, "sandbox_id", record.ExternalID, "error", stopErr)
+			}
 			return false
 		}
 		if !killed {
 			return false
 		}
 	}
-	if r.requeueFailedRecoverySandbox(ctx, record, *work, providerSandboxID, cause) {
+	if r.requeueFailedRecoverySandbox(postKillCtx, record, *work, providerSandboxID, cause) {
 		return false
 	}
 	now := time.Now().UTC()
-	_ = r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "failed", providerID, &message, &now)
-	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+	if err := r.db.UpdateEnvironmentSandboxState(postKillCtx, record.WorkspaceUUID, record.ExternalID, "failed", providerID, &message, &now); err != nil {
+		r.logger.ErrorContext(postKillCtx, "mark failed sandbox after kill", "sandbox_id", record.ExternalID, "error", err)
+	}
+	if _, err := r.db.StopEnvironmentWork(postKillCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true); err != nil {
+		r.logger.ErrorContext(postKillCtx, "stop work after failed sandbox kill", "work_id", work.ExternalID, "sandbox_id", record.ExternalID, "error", err)
+	}
 	return false
 }
 
 func (r *Runner) stopCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string) {
 	r.killSandboxOrDeferReclaim(ctx, record, providerSandboxID, "work_stopped", "stopped", nil)
-	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxFinishCleanupTimeout)
+	defer cancel()
+	if _, err := r.db.StopEnvironmentWork(stopCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true); err != nil {
+		r.logger.ErrorContext(stopCtx, "stop work after sandbox stop", "work_id", work.ExternalID, "sandbox_id", record.ExternalID, "error", err)
+	}
 }
 
 func (r *Runner) killSandboxOrDeferReclaim(ctx context.Context, record db.EnvironmentSandbox, providerSandboxID, stopReason, finalState string, message *string) {

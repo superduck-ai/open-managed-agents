@@ -3,6 +3,7 @@ package environments
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +30,7 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, preparationDeadline)
 	ttl := r.sandboxTimeout()
 	leaseStarted := false
-	leaseCtx, stopLease, err := keepSandboxPreparationLeaseWithMode(preparationCtx, ttl, false, func(renewCtx context.Context) error {
+	leaseCtx, stopTicker, stopAll, err := startSandboxPreparationLeaseLoop(preparationCtx, ttl, func(renewCtx context.Context) error {
 		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {
 			return err
 		}
@@ -51,9 +52,10 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 		return nil, nil, nil, err
 	}
 	lastLeaseAt := func() time.Time {
+		stopTicker()
 		return time.Unix(0, lastRenewedNano.Load()).UTC()
 	}
-	return leaseCtx, func() { stopLease(); cancelPreparation() }, lastLeaseAt, nil
+	return leaseCtx, func() { stopAll(); cancelPreparation() }, lastLeaseAt, nil
 }
 
 func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) error {
@@ -82,10 +84,11 @@ func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.Environm
 }
 
 func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), error) {
-	return keepSandboxPreparationLeaseWithMode(ctx, ttl, false, renew)
+	leaseCtx, _, stopAll, err := startSandboxPreparationLeaseLoop(ctx, ttl, renew)
+	return leaseCtx, stopAll, err
 }
 
-func keepSandboxPreparationLeaseWithMode(ctx context.Context, ttl time.Duration, skipInitial bool, renew func(context.Context) error) (context.Context, func(), error) {
+func startSandboxPreparationLeaseLoop(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), func(), error) {
 	interval := max(ttl/3, time.Nanosecond)
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	refresh := func() error {
@@ -96,15 +99,11 @@ func keepSandboxPreparationLeaseWithMode(ctx context.Context, ttl time.Duration,
 		defer finish()
 		return renew(requestCtx)
 	}
-	if !skipInitial {
-		if err := refresh(); err != nil {
-			cancel(err)
-			return nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
-		}
-	} else if err := leaseCtx.Err(); err != nil {
+	if err := refresh(); err != nil {
 		cancel(err)
-		return nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
+		return nil, nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
 	}
+	stopTimer := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -114,6 +113,8 @@ func keepSandboxPreparationLeaseWithMode(ctx context.Context, ttl time.Duration,
 			select {
 			case <-leaseCtx.Done():
 				return
+			case <-stopTimer:
+				return
 			case <-ticker.C:
 				if err := refresh(); err != nil {
 					cancel(fmt.Errorf("renew sandbox preparation lease: %w", err))
@@ -122,7 +123,16 @@ func keepSandboxPreparationLeaseWithMode(ctx context.Context, ttl time.Duration,
 			}
 		}
 	}()
-	return leaseCtx, func() { cancel(nil); <-done }, nil
+	var stopTimerOnce sync.Once
+	stopTicker := func() {
+		stopTimerOnce.Do(func() { close(stopTimer) })
+		<-done
+	}
+	stopAll := func() {
+		cancel(nil)
+		stopTicker()
+	}
+	return leaseCtx, stopTicker, stopAll, nil
 }
 
 func sandboxPreparationBackgroundContext(parent, preparation context.Context) (context.Context, func(bool) error) {

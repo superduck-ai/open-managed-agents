@@ -26,6 +26,7 @@ type environmentSandboxMapperRow struct {
 	PhaseState            string     `db:"phase_state"`
 	PhaseStartedAt        time.Time  `db:"phase_started_at"`
 	LeaseExpiresAt        *time.Time `db:"lease_expires_at"`
+	PortProtectedUntil    *time.Time `db:"port_protected_until"`
 	CreatedAt             time.Time  `db:"created_at"`
 	UpdatedAt             time.Time  `db:"updated_at"`
 	StoppedAt             *time.Time `db:"stopped_at"`
@@ -84,15 +85,14 @@ type environmentSandboxRecoveryParams struct {
 }
 
 type environmentSandboxIdleTransitionParams struct {
-	CodeSessionUUID    *string
-	OrganizationUUID   string
-	WorkspaceUUID      string
-	SandboxUUID        string
-	AllowedStates      []string
-	RequireSessionIdle bool
-	NextState          string
-	NextPhase          string
-	StopReason         *string
+	CodeSessionUUID  *string
+	OrganizationUUID string
+	WorkspaceUUID    string
+	SandboxUUID      string
+	AllowedStates    []string
+	NextState        string
+	NextPhase        string
+	StopReason       *string
 }
 
 type sandboxStateTransitionRow struct {
@@ -111,6 +111,7 @@ func (r sandboxStateTransitionRow) delta() SandboxPhaseDelta {
 type EnvironmentSandboxMapper interface {
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
+	HasRunningToolCall(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error)
 	LockByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	MarkRunningAtomic(ctx context.Context, workspaceUUID, externalID, providerSandboxID, initialPhase string, leaseExpiresAt time.Time) (sandboxStateTransitionRow, error)
 	FinishPause(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string, pauseStartedAt time.Time) (int64, error)

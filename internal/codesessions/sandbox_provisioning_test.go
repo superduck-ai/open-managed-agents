@@ -434,3 +434,141 @@ func TestAfterToolCallSubmitQuiescesOnTerminalValidationFailure(t *testing.T) {
 		t.Fatal("expected QuiesceSessionSandbox to be scheduled on terminal validation failure")
 	}
 }
+
+func TestEnsureSandboxForPendingToolCallWakesExpiredRunningLeaseOnce(t *testing.T) {
+	now := time.Now().UTC()
+	expired := now.Add(-2 * time.Second)
+	fresh := now.Add(25 * time.Second)
+	providerID := "prov_pending_wake"
+	session := db.CodeSession{
+		UUID: "cs-pending-wake", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "cse_pending_wake",
+	}
+	scope := db.SandboxToolCallScope{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", CodeSessionID: "cse_pending_wake"}
+
+	t.Run("expired running lease wakes sandbox once", func(t *testing.T) {
+		provisioner := &trackingSandboxProvisioner{providerID: providerID}
+		handler := &Handler{
+			service: &Service{sandboxProvisioner: provisioner},
+			findResumableSandboxFunc: func(context.Context, string) (db.EnvironmentSandbox, error) {
+				return db.EnvironmentSandbox{
+					UUID: "sbx-expired", State: "running", ProviderSandboxID: &providerID, LeaseExpiresAt: &expired,
+				}, nil
+			},
+		}
+		if err := handler.ensureSandboxForPendingToolCall(t.Context(), scope, &session); err != nil {
+			t.Fatalf("ensureSandboxForPendingToolCall() error = %v", err)
+		}
+		if got := provisioner.ensures.Load(); got != 1 {
+			t.Fatalf("EnsureSessionSandbox calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("unexpired running lease skips wake", func(t *testing.T) {
+		provisioner := &trackingSandboxProvisioner{providerID: providerID}
+		handler := &Handler{
+			service: &Service{sandboxProvisioner: provisioner},
+			findResumableSandboxFunc: func(context.Context, string) (db.EnvironmentSandbox, error) {
+				return db.EnvironmentSandbox{
+					UUID: "sbx-fresh", State: "running", ProviderSandboxID: &providerID, LeaseExpiresAt: &fresh,
+				}, nil
+			},
+		}
+		if err := handler.ensureSandboxForPendingToolCall(t.Context(), scope, &session); err != nil {
+			t.Fatalf("ensureSandboxForPendingToolCall() error = %v", err)
+		}
+		if got := provisioner.ensures.Load(); got != 0 {
+			t.Fatalf("EnsureSessionSandbox calls = %d, want 0", got)
+		}
+	})
+}
+
+func TestMaintenanceRecoveredFinalizationAndExpiredSweepSettleAndQuiesce(t *testing.T) {
+	sandboxUUID := "sbx-maint-1"
+	session := db.CodeSession{
+		UUID: "cs-maint-uuid", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "cse_maint_1",
+		Metadata: json.RawMessage(`{"config":{"worker_transport":"claim"}}`),
+	}
+
+	t.Run("recovered finalization resolves session by code_session_uuid", func(t *testing.T) {
+		provisioner := &quiesceRecordingProvisioner{quiesced: make(chan db.CodeSession, 1)}
+		var settled atomic.Int32
+		finalizer := "memory_version"
+		handler := &Handler{
+			service: &Service{sandboxProvisioner: provisioner},
+			loadScopedCodeSessionByUUIDFunc: func(_ context.Context, org, ws, id string) (db.CodeSession, bool, error) {
+				if org != "org-1" || ws != "ws-1" || id != "cs-maint-uuid" {
+					return db.CodeSession{}, false, nil
+				}
+				return session, true, nil
+			},
+			settleSandboxToolExecutionFunc: func(_ context.Context, org, ws, sbx string) (bool, error) {
+				if org == "org-1" && ws == "ws-1" && sbx == sandboxUUID {
+					settled.Add(1)
+				}
+				return true, nil
+			},
+			finalizeSandboxToolCallFunc: func(_ context.Context, call db.SandboxToolCall, _ []byte) (db.SandboxToolCall, error) {
+				call.State = "succeeded"
+				return call, nil
+			},
+			loadMemoryToolVersion: func(context.Context, db.CodeSession, string, string) (memoryToolVersion, error) {
+				return memoryToolVersion{ID: "ver-2", SessionID: "ses_1", SHA256: "abc"}, nil
+			},
+		}
+		call := db.SandboxToolCall{
+			UUID: "tc-1", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+			CodeSessionUUID: "cs-maint-uuid", SandboxUUID: &sandboxUUID,
+			State: "finalizing", Finalizer: &finalizer,
+			FinalizerState: json.RawMessage(`{"before_id":"ver-1","expected_sha256":"abc","session_id":"ses_1","store_id":"ms_1","memory_path":"note.md"}`),
+		}
+		handler.finalizeToolCall(t.Context(), call, db.SandboxToolCallScope{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1"}, false)
+		if settled.Load() != 1 {
+			t.Fatalf("settled calls = %d, want 1", settled.Load())
+		}
+		select {
+		case got := <-provisioner.quiesced:
+			if got.ExternalID != session.ExternalID {
+				t.Fatalf("quiesced session = %q, want %q", got.ExternalID, session.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected recovered finalization to schedule QuiesceSessionSandbox")
+		}
+	})
+
+	t.Run("expired last call from maintenance sweep settles and quiesces", func(t *testing.T) {
+		provisioner := &quiesceRecordingProvisioner{quiesced: make(chan db.CodeSession, 1)}
+		var settled atomic.Int32
+		handler := &Handler{
+			service: &Service{sandboxProvisioner: provisioner},
+			loadScopedCodeSessionByUUIDFunc: func(_ context.Context, org, ws, id string) (db.CodeSession, bool, error) {
+				if org != "org-1" || ws != "ws-1" || id != "cs-maint-uuid" {
+					return db.CodeSession{}, false, nil
+				}
+				return session, true, nil
+			},
+			settleSandboxToolExecutionFunc: func(_ context.Context, org, ws, sbx string) (bool, error) {
+				if org == "org-1" && ws == "ws-1" && sbx == sandboxUUID {
+					settled.Add(1)
+				}
+				return true, nil
+			},
+		}
+		handler.handleSweptToolCalls(t.Context(), []db.SandboxToolCall{
+			{
+				UUID: "tc-expired", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+				CodeSessionUUID: "cs-maint-uuid", SandboxUUID: &sandboxUUID, State: "expired",
+			},
+		})
+		if settled.Load() != 1 {
+			t.Fatalf("settled calls = %d, want 1", settled.Load())
+		}
+		select {
+		case got := <-provisioner.quiesced:
+			if got.ExternalID != session.ExternalID {
+				t.Fatalf("quiesced session = %q, want %q", got.ExternalID, session.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected swept expired call to schedule QuiesceSessionSandbox")
+		}
+	})
+}

@@ -272,13 +272,27 @@ func TestFinishSandboxPauseBindsPauseTimeAndTenant(t *testing.T) {
 	})
 	codeSessionUUID := "cs-1"
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: environmentSandboxMapperSettleToolExecutionIfIdleStatement,
-		bound: buildEnvironmentSandboxMapperSettleToolExecutionIfIdle(yourbatis.DialectPostgres, environmentSandboxIdleTransitionParams{
-			OrganizationUUID: "org", WorkspaceUUID: "ws", SandboxUUID: "sbx", CodeSessionUUID: &codeSessionUUID,
-		}),
+		statement:         environmentSandboxMapperSettleToolExecutionIfIdleStatement,
+		bound:             buildEnvironmentSandboxMapperSettleToolExecutionIfIdle(yourbatis.DialectPostgres, environmentSandboxIdleTransitionParams{OrganizationUUID: "org", WorkspaceUUID: "ws", SandboxUUID: "sbx", CodeSessionUUID: &codeSessionUUID}),
 		wantID:            "EnvironmentSandboxMapper.SettleToolExecutionIfIdle",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "params.CodeSessionUUID"},
-		wantSQLFragments:  []string{"sbx.state = 'running'", "sbx.phase_state = 'tool_executing'", "tc.code_session_uuid = $4", "port_serving", "idle_running"},
+		wantSQLFragments:  []string{"sbx.state = 'running'", "sbx.phase_state = 'tool_executing'", "tc.code_session_uuid = $4", "tc.state IN ('running', 'cancel_requested')", "port_serving", "idle_running"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         environmentSandboxMapperHasRunningToolCallStatement,
+		bound:             buildEnvironmentSandboxMapperHasRunningToolCall(yourbatis.DialectPostgres, "org", "ws", "sbx"),
+		wantID:            "EnvironmentSandboxMapper.HasRunningToolCall",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
+		wantSQLFragments:  []string{"tc.sandbox_uuid = $3", "tc.state IN ('running', 'cancel_requested')"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         codeSessionMapperFindScopedByUUIDStatement,
+		bound:             buildCodeSessionMapperFindScopedByUUID(yourbatis.DialectPostgres, "org", "ws", "cs-uuid"),
+		wantID:            "CodeSessionMapper.FindScopedByUUID",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionUUID"},
+		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "deleted_at IS NULL"},
 	})
 }

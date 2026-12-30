@@ -127,4 +127,61 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 			t.Fatalf("ListCandidates 结果不符合预期：%+v %v", rows, err)
 		}
 	})
+	t.Run("195 回滚到 191 后重新升级", func(t *testing.T) {
+		const pausedID = "f2000000-0000-0000-0000-000000000099"
+		execMapperFixtureSQL(t, ctx, store, `
+			INSERT INTO environment_sandboxes (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, work_uuid, template, provider_sandbox_id, state, phase_state)
+			VALUES ($1::uuid, 'sbx_paused_rb', $2::uuid, $3::uuid, $4::uuid, 'env_1', $5::uuid, 'tpl-rollback', 'prov_paused_rb', 'paused', 'paused')`,
+			pausedID, orgUUID, wsUUID, envUUID, idleID)
+		if _, err := provider.DownTo(ctx, 191); err != nil {
+			t.Fatal(err)
+		}
+		var downgradedState string
+		if err := database.QueryRowContext(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, pausedID).Scan(&downgradedState); err != nil || downgradedState != "running" {
+			t.Fatalf("回滚到 191 后 paused 沙箱状态 = %q %v, want running", downgradedState, err)
+		}
+		for _, name := range []string{
+			"environment_sandboxes_live_state_v1_idx",
+			"environment_sandboxes_reclaim_scan_idx",
+			"environment_sandboxes_template_live_v1_idx",
+			"sandbox_tool_calls_active_code_session_idx",
+		} {
+			var valid bool
+			if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
+				t.Fatalf("回滚到 191 后旧索引 %s 无效：valid=%t %v", name, valid, err)
+			}
+		}
+		for _, name := range []string{
+			"environment_sandboxes_live_state_v2_idx",
+			"environment_sandboxes_reclaim_scan_v2_idx",
+			"environment_sandboxes_template_live_v2_idx",
+		} {
+			var removed bool
+			if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, name).Scan(&removed); err != nil || !removed {
+				t.Fatalf("回滚到 191 未移除索引 %s：removed=%t %v", name, removed, err)
+			}
+		}
+		if _, err := provider.Up(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{
+			"environment_sandboxes_live_state_v2_idx",
+			"environment_sandboxes_reclaim_scan_v2_idx",
+			"environment_sandboxes_template_live_v2_idx",
+		} {
+			var valid bool
+			var def string
+			if err := database.QueryRowContext(ctx, `SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indexrelid = $1::regclass`, name).Scan(&valid, &def); err != nil || !valid || !strings.Contains(def, "'paused'") {
+				t.Fatalf("重新升级后索引 %s 不符合预期：valid=%t def=%q err=%v", name, valid, def, err)
+			}
+		}
+		var sharedValid bool
+		if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = 'sandbox_tool_calls_active_code_session_idx'::regclass`).Scan(&sharedValid); err != nil || !sharedValid {
+			t.Fatalf("共享活跃调用索引无效：valid=%t %v", sharedValid, err)
+		}
+		var duplicateAbsent bool
+		if err := database.QueryRowContext(ctx, `SELECT to_regclass('sandbox_tool_calls_active_session_v1_idx') IS NULL`).Scan(&duplicateAbsent); err != nil || !duplicateAbsent {
+			t.Fatalf("不应存在重复活跃调用索引：absent=%t %v", duplicateAbsent, err)
+		}
+	})
 }

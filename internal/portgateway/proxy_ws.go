@@ -73,7 +73,7 @@ func (g *Gateway) renewDuring(ctx context.Context, resolved target) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			g.renewIfDue(resolved.session, now)
+			g.renewForStream(ctx, resolved.session, now)
 		}
 	}
 }

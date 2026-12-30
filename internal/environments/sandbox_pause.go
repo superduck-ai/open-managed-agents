@@ -49,12 +49,14 @@ func recordSandboxPauseAction(ctx context.Context, reason string) {
 	sandboxAttributionMetrics.Get().pauseActions.Add(ctx, 1, metric.WithAttributes(attribute.String("oma.pause.reason", reason)))
 }
 
-const (
-	sandboxToolCallReadyFlushTime = 2 * time.Second
-	sandboxKillTimeout            = 15 * time.Second
-)
+const sandboxToolCallReadyFlushTime = 2 * time.Second
 
-var pauseRetryDelays = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+var (
+	sandboxCleanupTimeout       = 10 * time.Second
+	sandboxKillTimeout          = 15 * time.Second
+	sandboxFinishCleanupTimeout = 10 * time.Second
+	pauseRetryDelays            = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+)
 
 func (r *Runner) sandboxTimeout() time.Duration {
 	if r != nil && r.cfg.E2B.SandboxTimeout > 0 {

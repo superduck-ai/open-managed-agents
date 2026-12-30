@@ -426,6 +426,14 @@ func (d *DB) GetScopedCodeSession(ctx context.Context, organizationUUID, workspa
 	return row.session(), true, nil
 }
 
+func (d *DB) GetScopedCodeSessionByUUID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (CodeSession, bool, error) {
+	row, found, err := NewCodeSessionMapper(d.mapperDB).FindScopedByUUID(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
+	if err != nil || !found {
+		return CodeSession{}, found, err
+	}
+	return row.session(), true, nil
+}
+
 func (d *DB) GetCodeSession(ctx context.Context, externalID string) (CodeSession, bool, error) {
 	mapper := NewCodeSessionMapper(d.mapperDB)
 	row, found, err := mapper.FindByExternalID(ctx, externalID)

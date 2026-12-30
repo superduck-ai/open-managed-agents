@@ -189,12 +189,22 @@ func (h *Handler) RunToolCallMaintenance(ctx context.Context) {
 				h.finalizeToolCall(ctx, call, db.SandboxToolCallScope{OrganizationUUID: call.OrganizationUUID, WorkspaceUUID: call.WorkspaceUUID}, false)
 			}
 			changes, err := h.db.SweepSandboxToolCalls(ctx)
-			for _, call := range changes {
-				h.notifyToolCall(call)
-			}
+			h.handleSweptToolCalls(ctx, changes)
 			if err != nil {
 				h.logger.ErrorContext(ctx, "tool call maintenance failed", "error", err)
 			}
+		}
+	}
+}
+
+func (h *Handler) handleSweptToolCalls(ctx context.Context, changes []db.SandboxToolCall) {
+	for _, call := range changes {
+		h.notifyToolCall(call)
+		if toolCallDone(call.State) {
+			h.handleTerminalToolCall(ctx, call, db.SandboxToolCallScope{
+				OrganizationUUID: call.OrganizationUUID,
+				WorkspaceUUID:    call.WorkspaceUUID,
+			})
 		}
 	}
 }

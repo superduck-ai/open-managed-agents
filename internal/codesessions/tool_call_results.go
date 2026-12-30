@@ -54,10 +54,7 @@ func (h *Handler) handleToolCallResult(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		h.notifyToolCall(call)
-		if toolCallDone(call.State) {
-			h.settleSandboxToolExecutionIfIdle(context.WithoutCancel(r.Context()), scope, call.SandboxUUID)
-			h.scheduleSandboxQuiesceIfIdle(context.WithoutCancel(r.Context()), scope)
-		}
+		h.handleTerminalToolCall(context.WithoutCancel(r.Context()), call, scope)
 	}
 	h.finishToolCall(w, r, call, err)
 	if err == nil && call.State == "finalizing" {

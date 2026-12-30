@@ -99,7 +99,7 @@ func TestPreparationLeaseCarryOverUsesLastSuccessfulProviderAnchor(t *testing.T)
 	ttl := 30 * time.Second
 
 	leaseStarted := false
-	_, stop, err := keepSandboxPreparationLeaseWithMode(t.Context(), ttl, false, func(context.Context) error {
+	_, stop, err := keepSandboxPreparationLease(t.Context(), ttl, func(context.Context) error {
 		if !leaseStarted {
 			leaseStarted = true
 			if time.Since(createStartedAt) < ttl/3 {
@@ -110,7 +110,7 @@ func TestPreparationLeaseCarryOverUsesLastSuccessfulProviderAnchor(t *testing.T)
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("keepSandboxPreparationLeaseWithMode() error = %v", err)
+		t.Fatalf("keepSandboxPreparationLease() error = %v", err)
 	}
 	stop()
 
@@ -121,5 +121,59 @@ func TestPreparationLeaseCarryOverUsesLastSuccessfulProviderAnchor(t *testing.T)
 	remaining := carried.Add(ttl).Sub(time.Now().UTC())
 	if remaining > 22*time.Second || remaining < 19*time.Second {
 		t.Fatalf("remaining carried lease = %v, want ~21s", remaining)
+	}
+}
+
+func TestPreparationLeaseHandoffWaitsForInFlightRefreshAndStopsFurtherRefreshes(t *testing.T) {
+	initial := time.Now().UTC().Add(-2 * time.Second)
+	var lastRenewedNano atomic.Int64
+	lastRenewedNano.Store(initial.UnixNano())
+	var calls atomic.Int32
+	refreshEntered := make(chan struct{})
+	releaseRefresh := make(chan struct{})
+	var refreshedAt time.Time
+
+	leaseCtx, stopTicker, stopAll, err := startSandboxPreparationLeaseLoop(t.Context(), 60*time.Millisecond, func(context.Context) error {
+		n := calls.Add(1)
+		if n == 1 {
+			return nil
+		}
+		if n == 2 {
+			refreshedAt = time.Now().UTC()
+			close(refreshEntered)
+			<-releaseRefresh
+			lastRenewedNano.Store(refreshedAt.UnixNano())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("startSandboxPreparationLeaseLoop() error = %v", err)
+	}
+	defer stopAll()
+
+	<-refreshEntered
+	handoffDone := make(chan time.Time, 1)
+	go func() {
+		stopTicker()
+		handoffDone <- time.Unix(0, lastRenewedNano.Load()).UTC()
+	}()
+	select {
+	case got := <-handoffDone:
+		t.Fatalf("handoff returned %v while in-flight refresh was still running", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(releaseRefresh)
+
+	got := <-handoffDone
+	if !got.Equal(refreshedAt) {
+		t.Fatalf("handoff lease timestamp = %v, want in-flight refreshedAt %v", got, refreshedAt)
+	}
+	if leaseCtx.Err() != nil {
+		t.Fatalf("stopTicker unexpectedly cancelled leaseCtx: %v", leaseCtx.Err())
+	}
+	countAtHandoff := calls.Load()
+	time.Sleep(50 * time.Millisecond)
+	if calls.Load() != countAtHandoff {
+		t.Fatalf("refresh calls continued after handoff: before=%d after=%d", countAtHandoff, calls.Load())
 	}
 }

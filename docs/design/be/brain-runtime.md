@@ -223,7 +223,7 @@ DSH 对沙箱 MCP 先尝试 `server/discover` 协商 2026-07-28，旧版服务�
 
 本地协议联调可启动 Rust Manager，将其嵌入式 `/mcp` 地址设为 `OMA_RUST_MCP_URL`，运行 `TestProbeSandboxMCPReadyAgainstRustServer` 和 `TestBrainMCPRustServerInterop`；两项分别覆盖 Go 创建阶段的探测和 Go 网关到真实 Rust 工具的转发。同一地址也用于 DSH 的 `tests/sandbox-contract.test.ts`：它通过 `tools/list` 读取真实 server 的工具 schema，按类型、枚举、必填项和 `additionalProperties` 与 DSH 内置定义逐项比对，防止两份工具契约漂移；未设置 `OMA_RUST_MCP_URL` 时跳过。
 
-配置已弃用 `environment_runner.brain_sandbox_prewarm`（过渡版本接受并记录 Warn 日志后忽略）。Brain 模式在首次工具调用时按需获取沙箱，通过五元组多租户热池（`sandbox_lifecycle.pool_enabled`）与 E2B 连接句柄缓存复用底层实例。Brain Worker 心跳不再续租沙箱；工具调用事件负责节流续租，工具结束后由 `QuiesceSessionSandbox` 原地 Pause（并在会话进入 `idle` 且存在池需求时清洗归池），长空闲与归档清理继续由 `SandboxLifecycle` 负责，详见 [托管沙箱回收](sandbox-lifecycle.md)。
+配置已弃用 `environment_runner.brain_sandbox_prewarm`（过渡版本接受并记录 Warn 日志后忽略）。Brain 模式在首次工具调用时按需创建或唤醒会话独占沙箱，并通过 E2B 连接句柄缓存复用活跃句柄。Brain Worker 心跳不再续租沙箱；工具调用事件负责节流续租，工具结束后由 `QuiesceSessionSandbox` 原地 Pause，后续工具调用或端口访问通过 `RenewLease` 重连恢复；长空闲与归档清理继续由 `SandboxLifecycle` 负责，详见 [托管沙箱回收](sandbox-lifecycle.md)。
 
 ## 事件与执行状态
 

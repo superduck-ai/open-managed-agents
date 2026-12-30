@@ -103,7 +103,7 @@ func TestSettleSandboxPhaseRowTxRequireRunningLease(t *testing.T) {
 				NextState:           "running",
 				NextPhase:           SandboxPhaseToolExecuting,
 				RequireRunningLease: true,
-			})
+			}, true)
 			if err != nil {
 				t.Fatalf("settleSandboxPhaseRowTx() error = %v", err)
 			}
@@ -135,7 +135,7 @@ func TestSettleSandboxPhaseRowTxClampsMonotonicTimestamp(t *testing.T) {
 	delta, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, earlier, SandboxPhaseTransition{
 		NextState: "stopped",
 		NextPhase: SandboxPhaseTerminal,
-	})
+	}, false)
 	if err != nil {
 		t.Fatalf("settleSandboxPhaseRowTx() error = %v", err)
 	}
@@ -174,7 +174,7 @@ func TestSettleSandboxPhaseRowTxPreservesLaterLeaseExpiryAndClearsOnPauseOrStop(
 			NextState:      "running",
 			NextPhase:      SandboxPhaseToolExecuting,
 			LeaseExpiresAt: &earlierLease,
-		}); err != nil {
+		}, true); err != nil {
 			t.Fatalf("settleSandboxPhaseRowTx() error = %v", err)
 		}
 		if mapper.lastParams.LeaseExpiresAt == nil || !mapper.lastParams.LeaseExpiresAt.Equal(laterLease) {
@@ -197,12 +197,81 @@ func TestSettleSandboxPhaseRowTxPreservesLaterLeaseExpiryAndClearsOnPauseOrStop(
 			if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
 				NextState:      nextState,
 				LeaseExpiresAt: &earlierLease,
-			}); err != nil {
+			}, false); err != nil {
 				t.Fatalf("nextState=%s error = %v", nextState, err)
 			}
 			if mapper.lastParams.LeaseExpiresAt != nil {
 				t.Fatalf("nextState=%s lease_expires_at = %v, want nil", nextState, mapper.lastParams.LeaseExpiresAt)
 			}
+		}
+	})
+}
+
+func TestSettleSandboxPhaseRowTxReconcilesToolExecutingWithLiveAttempts(t *testing.T) {
+	started := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	now := started.Add(5 * time.Second)
+	lease := now.Add(30 * time.Second)
+
+	t.Run("unrelated idle renewal preserves tool_executing while live attempt runs", func(t *testing.T) {
+		mapper := &recordingPhaseMapper{}
+		row := environmentSandboxMapperRow{
+			OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", UUID: "sbx-1",
+			State: "running", PhaseState: SandboxPhaseToolExecuting, PhaseStartedAt: started, LeaseExpiresAt: &lease,
+		}
+		if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+			NextState: "running", NextPhase: SandboxPhaseIdleRunning, LeaseExpiresAt: &lease,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		if mapper.lastParams.PhaseState != SandboxPhaseToolExecuting {
+			t.Fatalf("phase_state = %q, want tool_executing", mapper.lastParams.PhaseState)
+		}
+	})
+
+	t.Run("port renewal preserves tool_executing while still updating port protection", func(t *testing.T) {
+		mapper := &recordingPhaseMapper{}
+		row := environmentSandboxMapperRow{
+			OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", UUID: "sbx-1",
+			State: "running", PhaseState: SandboxPhaseToolExecuting, PhaseStartedAt: started, LeaseExpiresAt: &lease,
+		}
+		if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+			NextState: "running", NextPhase: SandboxPhasePortServing, LeaseExpiresAt: &lease,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+		if mapper.lastParams.PhaseState != SandboxPhaseToolExecuting {
+			t.Fatalf("phase_state = %q, want tool_executing", mapper.lastParams.PhaseState)
+		}
+		if mapper.lastParams.PortProtectedUntil == nil || !mapper.lastParams.PortProtectedUntil.Equal(lease) {
+			t.Fatalf("port_protected_until = %v, want %v", mapper.lastParams.PortProtectedUntil, lease)
+		}
+	})
+
+	t.Run("delayed heartbeat cannot restore tool_executing without live attempt", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			portUntil *time.Time
+			wantPhase string
+		}{
+			{name: "falls back to idle_running", portUntil: nil, wantPhase: SandboxPhaseIdleRunning},
+			{name: "falls back to port_serving when port protected", portUntil: &lease, wantPhase: SandboxPhasePortServing},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mapper := &recordingPhaseMapper{}
+				row := environmentSandboxMapperRow{
+					OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", UUID: "sbx-1",
+					State: "running", PhaseState: SandboxPhaseIdleRunning, PhaseStartedAt: started,
+					LeaseExpiresAt: &lease, PortProtectedUntil: tc.portUntil,
+				}
+				if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+					NextState: "running", NextPhase: SandboxPhaseToolExecuting, LeaseExpiresAt: &lease,
+				}, false); err != nil {
+					t.Fatal(err)
+				}
+				if mapper.lastParams.PhaseState != tc.wantPhase {
+					t.Fatalf("phase_state = %q, want %q", mapper.lastParams.PhaseState, tc.wantPhase)
+				}
+			})
 		}
 	})
 }

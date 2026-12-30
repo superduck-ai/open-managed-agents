@@ -74,11 +74,38 @@ func (h *Handler) ensureSessionSandboxWithResult(ctx context.Context, session db
 	return sandbox, nil
 }
 
+func sandboxHasUnexpiredLease(sandbox db.EnvironmentSandbox, now time.Time) bool {
+	return sandbox.State == "running" && sandbox.LeaseExpiresAt != nil && sandbox.LeaseExpiresAt.After(now)
+}
+
+func (h *Handler) findResumableSandbox(ctx context.Context, codeSessionExternalID string) (db.EnvironmentSandbox, error) {
+	if h.findResumableSandboxFunc != nil {
+		return h.findResumableSandboxFunc(ctx, codeSessionExternalID)
+	}
+	if h.db == nil {
+		return db.EnvironmentSandbox{}, db.ErrNotFound
+	}
+	return h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, codeSessionExternalID)
+}
+
+func (h *Handler) loadScopedCodeSessionByUUID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (db.CodeSession, bool, error) {
+	if h.loadScopedCodeSessionByUUIDFunc != nil {
+		return h.loadScopedCodeSessionByUUIDFunc(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
+	}
+	if h.db == nil || codeSessionUUID == "" {
+		return db.CodeSession{}, false, nil
+	}
+	return h.db.GetScopedCodeSessionByUUID(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
+}
+
 func (h *Handler) ensureSandboxForPendingToolCall(ctx context.Context, scope db.SandboxToolCallScope, loaded *db.CodeSession) error {
-	if h.db == nil || h.service.sandboxProvisioner == nil {
+	if h.service == nil || h.service.sandboxProvisioner == nil {
 		return nil
 	}
-	if sbx, err := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, scope.CodeSessionID); err == nil && sbx.State == "running" {
+	if h.db == nil && h.findResumableSandboxFunc == nil {
+		return nil
+	}
+	if sbx, err := h.findResumableSandbox(ctx, scope.CodeSessionID); err == nil && sandboxHasUnexpiredLease(sbx, time.Now()) {
 		return nil
 	}
 	var session db.CodeSession
@@ -138,7 +165,7 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 }
 
 func (h *Handler) settleSandboxToolExecutionIfIdle(ctx context.Context, scope db.SandboxToolCallScope, callSandboxUUID *string) {
-	if h.db == nil {
+	if h.db == nil && h.settleSandboxToolExecutionFunc == nil {
 		return
 	}
 	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -148,7 +175,7 @@ func (h *Handler) settleSandboxToolExecutionIfIdle(ctx context.Context, scope db
 		sandboxUUID = *callSandboxUUID
 	}
 	if sandboxUUID == "" && scope.CodeSessionID != "" {
-		sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(settleCtx, scope.CodeSessionID)
+		sandbox, err := h.findResumableSandbox(settleCtx, scope.CodeSessionID)
 		if err != nil || sandbox.State != "running" {
 			return
 		}
@@ -157,7 +184,35 @@ func (h *Handler) settleSandboxToolExecutionIfIdle(ctx context.Context, scope db
 	if sandboxUUID == "" {
 		return
 	}
+	if h.settleSandboxToolExecutionFunc != nil {
+		_, _ = h.settleSandboxToolExecutionFunc(settleCtx, scope.OrganizationUUID, scope.WorkspaceUUID, sandboxUUID)
+		return
+	}
 	_, _ = h.db.SettleSandboxToolExecutionIfIdle(settleCtx, scope.OrganizationUUID, scope.WorkspaceUUID, sandboxUUID)
+}
+
+func (h *Handler) handleTerminalToolCall(ctx context.Context, call db.SandboxToolCall, scope db.SandboxToolCallScope) {
+	if !toolCallDone(call.State) {
+		return
+	}
+	if scope.OrganizationUUID == "" {
+		scope.OrganizationUUID = call.OrganizationUUID
+	}
+	if scope.WorkspaceUUID == "" {
+		scope.WorkspaceUUID = call.WorkspaceUUID
+	}
+	var loadedSession *db.CodeSession
+	if scope.CodeSessionID == "" && call.CodeSessionUUID != "" {
+		resolveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		session, found, err := h.loadScopedCodeSessionByUUID(resolveCtx, scope.OrganizationUUID, scope.WorkspaceUUID, call.CodeSessionUUID)
+		cancel()
+		if err == nil && found {
+			scope.CodeSessionID = session.ExternalID
+			loadedSession = &session
+		}
+	}
+	h.settleSandboxToolExecutionIfIdle(ctx, scope, call.SandboxUUID)
+	h.scheduleSandboxQuiesceForSession(ctx, scope, loadedSession)
 }
 
 func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) bool {

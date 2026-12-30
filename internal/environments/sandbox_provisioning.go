@@ -155,7 +155,10 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				return sandbox, timeoutAt, false, nil
 			}
 			renewedAt, err := r.renewSessionSandbox(ctx, &sandbox)
-			return sandbox, renewedAt, errors.Is(err, db.ErrSandboxNotRunning), err
+			if errors.Is(err, db.ErrSandboxNotRunning) {
+				return db.EnvironmentSandbox{}, time.Time{}, true, nil
+			}
+			return sandbox, renewedAt, false, err
 		}
 		if sandbox.CreatedAt.Add(sandboxPreparationMaxAge).Before(time.Now()) {
 			providerID := ""

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	vaultsapi "github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
@@ -27,16 +28,12 @@ func (s *Server) resolveEnvOAuthStartProvider(ctx context.Context, req *envOAuth
 			return vaultsapi.EnvOAuthProviderSnapshot{}, err
 		}
 		version = current.SecretVersion
-		if req.CustomProvider == nil || req.CustomProvider.ClientSecret == "" {
-			stored, err := vaultsapi.OpenEnvOAuthCustomProvider(ctx, s.vaultSecrets, current)
-			if err != nil {
-				return vaultsapi.EnvOAuthProviderSnapshot{}, err
-			}
-			if req.CustomProvider == nil {
-				req.CustomProvider = stored
-			} else if req.CustomProvider.ClientSecret == "" && req.CustomProvider.ClientID == stored.ClientID {
-				req.CustomProvider.ClientSecret = stored.ClientSecret
-			}
+		stored, err := vaultsapi.OpenEnvOAuthCustomProvider(ctx, s.vaultSecrets, current)
+		if err != nil {
+			return vaultsapi.EnvOAuthProviderSnapshot{}, err
+		}
+		if err := mergeStoredEnvOAuthCustomProvider(req, stored); err != nil {
+			return vaultsapi.EnvOAuthProviderSnapshot{}, err
 		}
 	}
 	if req.CustomProvider == nil {
@@ -47,4 +44,21 @@ func (s *Server) resolveEnvOAuthStartProvider(ctx context.Context, req *envOAuth
 		return vaultsapi.EnvOAuthProviderSnapshot{}, errors.New("custom OAuth authorization requires client ID and secret")
 	}
 	return vaultsapi.EnvOAuthProviderSnapshot{Enabled: true, Version: version, ProviderKey: vaultsapi.EnvOAuthProviderInline, Name: custom.Name, AuthorizeEndpoint: custom.AuthorizeEndpoint, TokenEndpoint: custom.TokenEndpoint, Scope: custom.Scope, ClientID: custom.ClientID, ClientSecret: custom.ClientSecret, TokenEndpointAuthMethod: cmp.Or(custom.TokenEndpointAuthMethod, "client_secret_post"), TokenEndpointEncoding: "form"}, nil
+}
+
+func mergeStoredEnvOAuthCustomProvider(req *envOAuthVaultAuthStartRequest, stored *vaultsapi.EnvOAuthCustomProvider) error {
+	if req.CustomProvider == nil {
+		req.CustomProvider = stored
+		return nil
+	}
+	if !networkpolicy.SameTargetURL(stored.TokenEndpoint, req.CustomProvider.TokenEndpoint) {
+		return errors.New("custom_provider.token_endpoint is immutable")
+	}
+	if !networkpolicy.SameTargetURL(stored.AuthorizeEndpoint, req.CustomProvider.AuthorizeEndpoint) {
+		return errors.New("custom_provider.authorize_endpoint is immutable")
+	}
+	if req.CustomProvider.ClientSecret == "" && req.CustomProvider.ClientID == stored.ClientID {
+		req.CustomProvider.ClientSecret = stored.ClientSecret
+	}
+	return nil
 }

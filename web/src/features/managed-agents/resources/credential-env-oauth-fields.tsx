@@ -87,6 +87,7 @@ export function EnvOAuthCredentialFields({
         }
         options={selectableOptions}
         canCreate={!secretNameLocked}
+        endpointsLocked={secretNameLocked}
         customProvider={values.envOAuthProviderId === 'custom:inline' && custom ? custom : undefined}
         onChange={(providerId) => {
           if (secretNameLocked || providerId === values.envOAuthProviderId) {

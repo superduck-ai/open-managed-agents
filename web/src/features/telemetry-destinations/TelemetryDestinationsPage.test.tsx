@@ -292,3 +292,18 @@ test('failed state changes and deletions are reported', async () => {
     await screen.findByText('Could not delete the destination: telemetry destination request failed'),
   ).toBeTruthy();
 });
+
+test('editing a destination with stored headers warns that changing endpoint URL clears headers', async () => {
+  mockApi({ ...stored, header_names: ['Authorization'] });
+  renderPage('admin');
+  fireEvent.click(await screen.findByRole('button', { name: 'Edit destination' }));
+  const dialog = await screen.findByRole('dialog');
+  const warning = 'Saving with a new endpoint URL without replacing headers will clear the stored request headers.';
+  expect(within(dialog).queryByText(warning)).toBeNull();
+  fireEvent.change(within(dialog).getByLabelText('OTLP endpoint URL'), {
+    target: { value: 'https://other.example.com' },
+  });
+  expect(within(dialog).getByText(warning)).toBeTruthy();
+  fireEvent.click(within(dialog).getByRole('switch'));
+  expect(within(dialog).queryByText(warning)).toBeNull();
+});

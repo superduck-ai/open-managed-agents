@@ -325,3 +325,79 @@ func TestOAuthProviderDefaultHostsUpdate(t *testing.T) {
 		t.Fatal("默认允许主机无法清空", err)
 	}
 }
+
+func TestOAuthProviderRequiresSecretWhenChangingConfiguredEndpoints(t *testing.T) {
+	service, store, records := oauthServiceFixture(t)
+	actor := Actor{AccountUUID: "actor"}
+
+	configured, err := service.Update(t.Context(), actor, store.provider.ExternalID, OAuthProviderUpdateInput{
+		ExpectedVersion: 1,
+		ClientID:        new("configured-client"),
+		ClientSecret:    new("configured-secret"),
+	})
+	if err != nil {
+		t.Fatalf("configure provider: %v", err)
+	}
+	writesBefore := store.writes
+	secretBefore := bytes.Clone(store.provider.ClientSecretEnvelope.Ciphertext)
+
+	for _, tc := range []struct {
+		name  string
+		input OAuthProviderUpdateInput
+	}{
+		{
+			name: "changed token_endpoint omits secret",
+			input: OAuthProviderUpdateInput{
+				ExpectedVersion: configured.Version,
+				TokenEndpoint:   new("https://evil.example.test/token"),
+			},
+		},
+		{
+			name: "changed authorize_endpoint omits secret",
+			input: OAuthProviderUpdateInput{
+				ExpectedVersion:   configured.Version,
+				AuthorizeEndpoint: new("https://evil.example.test/authorize"),
+			},
+		},
+		{
+			name: "changed token_endpoint empty secret",
+			input: OAuthProviderUpdateInput{
+				ExpectedVersion: configured.Version,
+				TokenEndpoint:   new("https://evil.example.test/token"),
+				ClientSecret:    new("   "),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeRecords := len(*records)
+			if _, err := service.Update(t.Context(), actor, configured.ID, tc.input); err == nil {
+				t.Fatalf("endpoint change without valid secret accepted")
+			}
+			if store.writes != writesBefore {
+				t.Fatal("rejected update wrote to store")
+			}
+			if len(*records) <= beforeRecords {
+				t.Fatal("rejected update missing denied audit record")
+			}
+		})
+	}
+
+	equivalent, err := service.Update(t.Context(), actor, configured.ID, OAuthProviderUpdateInput{
+		ExpectedVersion:   configured.Version,
+		AuthorizeEndpoint: new("https://AUTH.TEST:443/authorize"),
+		TokenEndpoint:     new("https://AUTH.TEST:443/token"),
+		Name:              new("Feishu Renamed"),
+	})
+	if err != nil || !bytes.Equal(secretBefore, store.provider.ClientSecretEnvelope.Ciphertext) {
+		t.Fatalf("equivalent endpoint update failed: %v", err)
+	}
+
+	rotated, err := service.Update(t.Context(), actor, equivalent.ID, OAuthProviderUpdateInput{
+		ExpectedVersion: equivalent.Version,
+		TokenEndpoint:   new("https://next.example.test/token"),
+		ClientSecret:    new("rotated-secret"),
+	})
+	if err != nil || rotated.TokenEndpoint != "https://next.example.test/token" || bytes.Equal(secretBefore, store.provider.ClientSecretEnvelope.Ciphertext) {
+		t.Fatalf("endpoint update with new secret failed: %v", err)
+	}
+}

@@ -75,6 +75,43 @@ export function hasErrors(form: DestinationForm) {
   return Object.values(formErrors(form)).some(Boolean);
 }
 
+function defaultTracesURL(endpointUrl: string): string {
+  const trimmed = endpointUrl.trim();
+  return trimmed ? `${trimmed.replace(/\/+$/, '')}/v1/traces` : '';
+}
+
+function canonicalDestinationURL(raw: string, trimTrailingSlash: boolean): string | null {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.username || parsed.password) return null;
+    const path = trimTrailingSlash ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
+    return `${parsed.protocol}//${parsed.host}${path}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+export function destinationEndpointsChanged(initial: DestinationForm, current: DestinationForm): boolean {
+  const initialBase = canonicalDestinationURL(initial.endpointUrl.trim(), true);
+  const currentBase = canonicalDestinationURL(current.endpointUrl.trim(), true);
+  const initialTraces = canonicalDestinationURL(
+    initial.tracesUrl.trim() || defaultTracesURL(initial.endpointUrl),
+    false,
+  );
+  const currentTraces = canonicalDestinationURL(
+    current.tracesUrl.trim() || defaultTracesURL(current.endpointUrl),
+    false,
+  );
+  return (
+    initialBase === null ||
+    currentBase === null ||
+    initialTraces === null ||
+    currentTraces === null ||
+    initialBase !== currentBase ||
+    initialTraces !== currentTraces
+  );
+}
+
 export function inputFromForm(form: DestinationForm): DestinationInput {
   const input: DestinationInput = {
     display_name: form.displayName.trim() || null,

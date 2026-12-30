@@ -510,3 +510,29 @@ test('更多操作保留可聚焦的编辑入口', async () => {
   fireEvent.keyDown(edit, { key: 'Enter' });
   expect(await screen.findByRole('dialog', { name: '编辑 OAuth 客户端' })).toBeTruthy();
 });
+
+test('已配置 OAuth 客户端修改端点时必须重新填写客户端密钥', async () => {
+  const writes: Record<string, unknown>[] = [];
+  globalThis.fetch = mock(async (_input, options) => {
+    if (options?.method === 'PATCH') {
+      const body = JSON.parse(String(options.body));
+      writes.push(body);
+      return Response.json({ ...provider, ...body, version: provider.version + 1 });
+    }
+    return Response.json([provider]);
+  }) as typeof fetch;
+  mount();
+  fireEvent.click(await screen.findByText('Example OAuth'));
+  const saveButton = (await screen.findByRole('button', { name: '保存' })) as HTMLButtonElement;
+  expect(saveButton.disabled).toBe(false);
+  fireEvent.change(screen.getByLabelText('令牌端点'), { target: { value: 'https://next.example.test/token' } });
+  expect(saveButton.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText(/^客户端密钥/), { target: { value: 'rotated-secret' } });
+  expect(saveButton.disabled).toBe(false);
+  fireEvent.click(saveButton);
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({
+    token_endpoint: 'https://next.example.test/token',
+    client_secret: 'rotated-secret',
+  });
+});

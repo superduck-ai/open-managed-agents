@@ -268,3 +268,9 @@ OAuth 管理支持归档和恢复：归档保留客户端配置及归档前的�
 平台 OAuth 管理及默认飞书服务方继续独立管理。平台客户端的 `default_allowed_hosts` 沿用现有主机校验，选择时带入，不修改已有凭据的网络范围。
 
 旧工作区服务方凭据不提供兼容迁移。如开发或预发环境留有这类凭据，删除旧凭据后，在新建 ENV OAuth 中填写自定义配置并重新授权；不能直接对旧引用使用重新授权。
+
+## 只写凭据与外发目标强绑定
+
+- **白名单单调收窄**：更新 `env_oauth` 凭据的 `auth.networking` 时，若相对当前持久化边界扩大范围或切为 `unrestricted`，必须重新提交非空 `auth.access_token`；若原凭据持有 `refresh_token`，还必须同时重新提交非空 `auth.refresh_token`，防止通过假 `access_token` 触发自动刷新将新令牌注入新增域名。
+- **内联 `custom_provider` 端点不可变**：已创建凭据的 `custom_provider.token_endpoint` 与 `custom_provider.authorize_endpoint` 不可修改（对齐 `mcp_oauth`），更新接口与 `env-oauth/vault-auth/start` 重授权入口遇到任一端点变更（无论是否传入新 `client_secret`）均返回 `400`；前端编辑态将两项端点输入框置为只读，仅允许修改 `name` 与 `scope`。更换端点须归档旧凭据并新建。
+- **平台 OAuth 客户端端点变更重填密钥**：`platform_oauth_providers` 已配置 `client_secret` 时，修改 `token_endpoint` 或 `authorize_endpoint` 必须同时重新提交非空 `client_secret`，否则返回 `400` 并记录 `denied` 审计；前端管理表单同步在端点变化时将 `client_secret` 置为必填。

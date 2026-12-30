@@ -64,6 +64,24 @@ func AllowsHost(allowedHosts []string, host string, port string) (bool, error) {
 	return newHostMatcher(entries).match(normalized, port), nil
 }
 
+func AllowedHostsSubset(allowed, candidate []string) (bool, error) {
+	allowedEntries, err := parseConfigAllowedHosts(allowed)
+	if err != nil {
+		return false, err
+	}
+	candidateEntries, err := parseConfigAllowedHosts(candidate)
+	if err != nil {
+		return false, err
+	}
+	matcher := newHostMatcher(allowedEntries)
+	for _, entry := range candidateEntries {
+		if !matcher.covers(entry) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func parseAllowedHost(entry string) (allowedHost, error) {
 	if strings.Contains(entry, "://") || strings.Contains(entry, "/") {
 		return allowedHost{}, errAllowedHost
@@ -217,6 +235,28 @@ func (m hostMatcher) match(host string, port string) bool {
 	}
 	// 所有 label 都已消费，只有终止节点的 exact 规则可以匹配 apex。
 	return node.matchesExact(port)
+}
+
+func (m hostMatcher) covers(entry allowedHost) bool {
+	node := m.root
+	if node == nil {
+		return false
+	}
+	labels := strings.Split(entry.host, ".")
+	for index := len(labels) - 1; index >= 0; index-- {
+		next, ok := node.children[labels[index]]
+		if !ok {
+			return false
+		}
+		node = next
+		if index > 0 && node.matchesWildcard(entry.port) {
+			return true
+		}
+	}
+	if entry.wildcard {
+		return node.matchesWildcard(entry.port)
+	}
+	return node.matchesExact(entry.port)
 }
 
 func newHostMatcherNode() *hostMatcherNode {

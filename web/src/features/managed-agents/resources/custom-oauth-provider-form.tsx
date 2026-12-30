@@ -3,15 +3,17 @@ import { ChevronLeft } from 'lucide-react';
 import type { CustomOAuthProvider } from '../types';
 import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
-import { Field, FieldLabel } from '../../../shared/ui/field';
+import { Field, FieldDescription, FieldLabel } from '../../../shared/ui/field';
 import { Input } from '../../../shared/ui/input';
 
 export function CustomOAuthProviderForm({
   provider,
+  endpointsLocked = false,
   onClose,
   onSaved,
 }: {
   provider?: CustomOAuthProvider;
+  endpointsLocked?: boolean;
   onClose: () => void;
   onSaved: (provider: CustomOAuthProvider) => void;
 }) {
@@ -59,8 +61,9 @@ export function CustomOAuthProviderForm({
         if (!ready) return;
         onSaved({
           name: values.name.trim(),
-          authorize_endpoint: values.authorizeEndpoint.trim(),
-          token_endpoint: values.tokenEndpoint.trim(),
+          authorize_endpoint:
+            endpointsLocked && provider ? provider.authorize_endpoint : values.authorizeEndpoint.trim(),
+          token_endpoint: endpointsLocked && provider ? provider.token_endpoint : values.tokenEndpoint.trim(),
           scope: values.scope.trim(),
           client_id: provider?.client_id,
         });
@@ -102,12 +105,21 @@ export function CustomOAuthProviderForm({
                   : undefined
               }
               required={field.key !== 'scope'}
+              disabled={endpointsLocked && (field.key === 'authorizeEndpoint' || field.key === 'tokenEndpoint')}
               value={values[field.key]}
               onChange={(event) => patch({ [field.key]: event.target.value })}
             />
           </Field>
         ))}
       </div>
+      {endpointsLocked ? (
+        <FieldDescription>
+          {msg(
+            'managedAgents.credentialVaults.credentialDialog.customProviderEndpointsImmutable',
+            'Authorize and token endpoints cannot be changed after creation.',
+          )}
+        </FieldDescription>
+      ) : null}
       <div className="flex justify-end gap-2">
         <Button type="button" variant="outline" onClick={onClose}>
           {msg('common.cancel', 'Cancel')}

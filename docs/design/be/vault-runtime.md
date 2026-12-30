@@ -645,3 +645,9 @@ Mapper，不需要数据库迁移。授权期间更改映射时，以回调所�
 
 回归覆盖非法/重复映射、未绑定兼容、回调凭据构造、重新授权、连续两轮平台客户端刷新、
 业务目标路径匹配与服务地址隔离。普通单测使用本地 HTTP fake；真实飞书授权和集成链路需独立验收。
+
+### Environment Variable 白名单单调收窄更新
+
+`environment_variable` 凭据在更新接口中允许省略 `secret_value` 以沿用既有密文，但外发网络范围 `auth.networking` 遵循相对当前持久化边界的单调收窄规则（复用 `networkpolicy.AllowedHostsSubset` 判定）：
+- 保持等价（大小写、尾部根点、IDNA 归一化一致）或单调收窄（例如 `unrestricted → limited`、减少主机、通配符收窄为具体子域、全端口收窄为单端口）时，允许省略 `secret_value`。
+- 扩大范围（例如 `limited → unrestricted`、新增或更换主机、放宽通配符至 apex、放宽端口）时，必须同时重新提交非空 `auth.secret_value`，否则返回 `400` 拒绝更新，防止无明文主体通过放宽白名单引流旧密钥。

@@ -538,6 +538,7 @@ func normalizeEnvironmentVariableForUpdate(current db.VaultCredential, currentSe
 	if input.SecretName != nil {
 		return credentialAuthState{}, errors.New("auth.secret_name is immutable")
 	}
+	previousNetworking := publicAuth.Networking
 	if input.SecretValue != nil {
 		secretValue, err := requireNonBlankVerbatim(*input.SecretValue, "auth.secret_value")
 		if err != nil {
@@ -546,16 +547,12 @@ func normalizeEnvironmentVariableForUpdate(current db.VaultCredential, currentSe
 		secretPayload.SecretValue = secretValue
 	}
 	if len(input.Networking) != 0 {
-		var networkingInput *credentialNetworkingInput
-		if err := json.Unmarshal(input.Networking, &networkingInput); err != nil {
-			return credentialAuthState{}, errors.New("auth.networking must be an object")
-		}
-		if networkingInput == nil {
-			return credentialAuthState{}, errors.New("auth.networking is required")
-		}
-		networking, err := normalizeCredentialNetworkingRequired(networkingInput)
+		networking, err := decodeNetworkingUpdate(input.Networking)
 		if err != nil {
 			return credentialAuthState{}, err
+		}
+		if credentialNetworkingWidens(previousNetworking, networking) && input.SecretValue == nil {
+			return credentialAuthState{}, errors.New("expanding auth.networking requires resubmitting auth.secret_value")
 		}
 		publicAuth.Networking = networking
 	}
@@ -582,14 +579,17 @@ func normalizeEnvOAuthForUpdate(current db.VaultCredential, currentSecret []byte
 			return credentialAuthState{}, err
 		}
 	}
+	hadRefreshToken := secretPayload.RefreshToken != ""
+	previousNetworking := publicAuth.Networking
 	if input.CustomProvider != nil {
 		if err := NormalizeEnvOAuthCustomProvider(publicAuth.Provider, input.CustomProvider); err != nil {
 			return credentialAuthState{}, err
 		}
+		if err := validateEnvOAuthCustomProviderUpdate(publicAuth.CustomProvider, input.CustomProvider); err != nil {
+			return credentialAuthState{}, err
+		}
 		if input.CustomProvider.ClientSecret != "" {
 			secretPayload.ClientSecret = input.CustomProvider.ClientSecret
-		} else if publicAuth.CustomProvider != nil && publicAuth.CustomProvider.ClientID != input.CustomProvider.ClientID {
-			return credentialAuthState{}, errors.New("changing the client ID requires a client secret")
 		}
 		publicAuth.CustomProvider = customProviderDefinition(input.CustomProvider)
 	}
@@ -647,14 +647,7 @@ func normalizeEnvOAuthForUpdate(current db.VaultCredential, currentSecret []byte
 		}
 	}
 	if len(input.Networking) != 0 {
-		var networkingInput *credentialNetworkingInput
-		if err := json.Unmarshal(input.Networking, &networkingInput); err != nil {
-			return credentialAuthState{}, errors.New("auth.networking must be an object")
-		}
-		if networkingInput == nil {
-			return credentialAuthState{}, errors.New("auth.networking is required")
-		}
-		networking, err := normalizeCredentialNetworkingRequired(networkingInput)
+		networking, err := applyEnvOAuthNetworkingUpdate(previousNetworking, input, hadRefreshToken)
 		if err != nil {
 			return credentialAuthState{}, err
 		}
@@ -666,6 +659,63 @@ func normalizeEnvOAuthForUpdate(current db.VaultCredential, currentSecret []byte
 		return credentialAuthState{}, ErrMissingSecretEnvelope
 	}
 	return credentialAuthStateFromValues(credentialAuthTypeEnvOAuth, current.CredentialKey, publicAuth, secretPayload)
+}
+
+func decodeNetworkingUpdate(raw json.RawMessage) (credentialAuthNetworking, error) {
+	var networkingInput *credentialNetworkingInput
+	if err := json.Unmarshal(raw, &networkingInput); err != nil {
+		return credentialAuthNetworking{}, errors.New("auth.networking must be an object")
+	}
+	if networkingInput == nil {
+		return credentialAuthNetworking{}, errors.New("auth.networking is required")
+	}
+	return normalizeCredentialNetworkingRequired(networkingInput)
+}
+
+func applyEnvOAuthNetworkingUpdate(previous credentialAuthNetworking, input envOAuthCredentialUpdateInput, hadRefreshToken bool) (credentialAuthNetworking, error) {
+	networking, err := decodeNetworkingUpdate(input.Networking)
+	if err != nil {
+		return credentialAuthNetworking{}, err
+	}
+	if credentialNetworkingWidens(previous, networking) {
+		if input.AccessToken == nil {
+			return credentialAuthNetworking{}, errors.New("expanding auth.networking requires resubmitting auth.access_token")
+		}
+		if hadRefreshToken && input.RefreshToken == nil {
+			return credentialAuthNetworking{}, errors.New("expanding auth.networking requires resubmitting auth.refresh_token")
+		}
+	}
+	return networking, nil
+}
+
+func credentialNetworkingWidens(previous, next credentialAuthNetworking) bool {
+	if previous.Type == "unrestricted" {
+		return false
+	}
+	if next.Type == "unrestricted" {
+		return true
+	}
+	if previous.AllowedHosts == nil || next.AllowedHosts == nil {
+		return true
+	}
+	subset, err := networkpolicy.AllowedHostsSubset(*previous.AllowedHosts, *next.AllowedHosts)
+	return err != nil || !subset
+}
+
+func validateEnvOAuthCustomProviderUpdate(current *EnvOAuthProviderDefinition, next *EnvOAuthCustomProvider) error {
+	if current == nil {
+		return errors.New("stored custom OAuth provider is missing")
+	}
+	if !networkpolicy.SameTargetURL(current.TokenEndpoint, next.TokenEndpoint) {
+		return errors.New("auth.custom_provider.token_endpoint is immutable")
+	}
+	if !networkpolicy.SameTargetURL(current.AuthorizeEndpoint, next.AuthorizeEndpoint) {
+		return errors.New("auth.custom_provider.authorize_endpoint is immutable")
+	}
+	if next.ClientSecret == "" && current.ClientID != next.ClientID {
+		return errors.New("changing the client ID requires a client secret")
+	}
+	return nil
 }
 
 func optionalRFC3339String(value *string, name string) (*string, error) {

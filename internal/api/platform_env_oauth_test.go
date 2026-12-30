@@ -145,3 +145,117 @@ func TestEnvOAuthSecretNameRequiresExplicitReauthorization(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeStoredEnvOAuthCustomProvider(t *testing.T) {
+	t.Parallel()
+
+	stored := &vaultsapi.EnvOAuthCustomProvider{
+		EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+			Name:              "Internal OAuth",
+			AuthorizeEndpoint: "https://auth.example.com/authorize",
+			TokenEndpoint:     "https://auth.example.com/token",
+			Scope:             "read",
+			ClientID:          "client-1",
+		},
+		ClientSecret: "stored-secret",
+	}
+
+	t.Run("reject changed token_endpoint without secret", func(t *testing.T) {
+		t.Parallel()
+		req := &envOAuthVaultAuthStartRequest{
+			CustomProvider: &vaultsapi.EnvOAuthCustomProvider{
+				EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+					Name:              "Internal OAuth",
+					AuthorizeEndpoint: "https://auth.example.com/authorize",
+					TokenEndpoint:     "https://evil.example.net/token",
+					ClientID:          "client-1",
+				},
+			},
+		}
+		err := mergeStoredEnvOAuthCustomProvider(req, stored)
+		if err == nil || !strings.Contains(err.Error(), "token_endpoint is immutable") {
+			t.Fatalf("error = %v, want token_endpoint immutable", err)
+		}
+		if req.CustomProvider.ClientSecret != "" {
+			t.Fatal("stored client secret leaked into rejected request")
+		}
+	})
+
+	t.Run("reject changed token_endpoint even with new secret", func(t *testing.T) {
+		t.Parallel()
+		req := &envOAuthVaultAuthStartRequest{
+			CustomProvider: &vaultsapi.EnvOAuthCustomProvider{
+				EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+					Name:              "Internal OAuth",
+					AuthorizeEndpoint: "https://auth.example.com/authorize",
+					TokenEndpoint:     "https://evil.example.net/token",
+					ClientID:          "client-1",
+				},
+				ClientSecret: "new-secret",
+			},
+		}
+		err := mergeStoredEnvOAuthCustomProvider(req, stored)
+		if err == nil || !strings.Contains(err.Error(), "token_endpoint is immutable") {
+			t.Fatalf("error = %v, want token_endpoint immutable", err)
+		}
+	})
+
+	t.Run("reject changed authorize_endpoint", func(t *testing.T) {
+		t.Parallel()
+		req := &envOAuthVaultAuthStartRequest{
+			CustomProvider: &vaultsapi.EnvOAuthCustomProvider{
+				EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+					Name:              "Internal OAuth",
+					AuthorizeEndpoint: "https://evil.example.net/authorize",
+					TokenEndpoint:     "https://auth.example.com/token",
+					ClientID:          "client-1",
+				},
+			},
+		}
+		err := mergeStoredEnvOAuthCustomProvider(req, stored)
+		if err == nil || !strings.Contains(err.Error(), "authorize_endpoint is immutable") {
+			t.Fatalf("error = %v, want authorize_endpoint immutable", err)
+		}
+	})
+
+	t.Run("reuse stored secret when endpoints and client_id match", func(t *testing.T) {
+		t.Parallel()
+		req := &envOAuthVaultAuthStartRequest{
+			CustomProvider: &vaultsapi.EnvOAuthCustomProvider{
+				EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+					Name:              "Renamed",
+					AuthorizeEndpoint: "https://AUTH.EXAMPLE.COM:443/authorize",
+					TokenEndpoint:     "https://AUTH.EXAMPLE.COM:443/token",
+					Scope:             "read write",
+					ClientID:          "client-1",
+				},
+			},
+		}
+		if err := mergeStoredEnvOAuthCustomProvider(req, stored); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.CustomProvider.ClientSecret != "stored-secret" {
+			t.Fatalf("client secret = %q, want stored-secret", req.CustomProvider.ClientSecret)
+		}
+	})
+
+	t.Run("do not reuse stored secret when client_id changes", func(t *testing.T) {
+		t.Parallel()
+		req := &envOAuthVaultAuthStartRequest{
+			CustomProvider: &vaultsapi.EnvOAuthCustomProvider{
+				EnvOAuthProviderDefinition: vaultsapi.EnvOAuthProviderDefinition{
+					Name:              "Internal OAuth",
+					AuthorizeEndpoint: "https://auth.example.com/authorize",
+					TokenEndpoint:     "https://auth.example.com/token",
+					ClientID:          "client-2",
+				},
+			},
+		}
+		if err := mergeStoredEnvOAuthCustomProvider(req, stored); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if req.CustomProvider.ClientSecret != "" {
+			t.Fatalf("client secret = %q, want empty", req.CustomProvider.ClientSecret)
+		}
+	})
+}

@@ -18,6 +18,7 @@ export function CustomOAuthProviderPicker({
   onSaved,
   customProvider,
   canCreate = true,
+  endpointsLocked = false,
 }: {
   label: string;
   value: string;
@@ -27,6 +28,7 @@ export function CustomOAuthProviderPicker({
   onSaved: (provider: CustomOAuthProvider, editing: boolean) => void;
   customProvider?: CustomOAuthProvider;
   canCreate?: boolean;
+  endpointsLocked?: boolean;
 }) {
   const { msg } = useI18n();
   const id = useId();
@@ -81,6 +83,7 @@ export function CustomOAuthProviderPicker({
               <CustomOAuthProviderForm
                 key={mode}
                 provider={mode === 'edit' ? customProvider : undefined}
+                endpointsLocked={mode === 'edit' && endpointsLocked}
                 onClose={() => setMode(null)}
                 onSaved={(provider) => {
                   onSaved(provider, mode === 'edit');

@@ -51,7 +51,9 @@ describe('i18n locale handling', () => {
       let attempts = 0;
       const unhandled: unknown[] = [];
       const capture = (event: PromiseRejectionEvent) => unhandled.push(event.reason);
+      const captureProcess = (reason: unknown) => unhandled.push(reason);
       window.addEventListener('unhandledrejection', capture);
+      process.on('unhandledRejection', captureProcess);
       catalogs['zh-CN'] = {
         load: async () => {
           if (!attempts++) throw new Error('offline');
@@ -85,6 +87,7 @@ describe('i18n locale handling', () => {
       } finally {
         catalogs['zh-CN'] = original;
         window.removeEventListener('unhandledrejection', capture);
+        process.off('unhandledRejection', captureProcess);
       }
     });
   }

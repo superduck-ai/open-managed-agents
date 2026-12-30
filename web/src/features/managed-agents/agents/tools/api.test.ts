@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
 import { setConsoleRequestContext } from '../../../../shared/api/client';
 import {
+  fetchMcpDirectoryServers,
   loadAgentMcpToolCatalogs,
   loadMcpDirectoryServers,
   refreshAgentMcpToolCatalogs,
@@ -16,6 +17,26 @@ afterEach(() => {
 });
 
 describe('MCP directory API', () => {
+  test('shares cached directory results across callers and discards aborted responses', async () => {
+    globalThis.fetch = mock(async () => jsonResponse({ servers: [{ type: 'remote', slug: 'notion' }] }));
+    const controller = new AbortController();
+    const aborted = fetchMcpDirectoryServers(controller.signal);
+    controller.abort();
+    await expect(aborted).rejects.toMatchObject({ name: 'AbortError' });
+
+    const { signal } = new AbortController();
+    const first = await fetchMcpDirectoryServers(signal);
+    expect(first[0].slug).toBe('notion');
+    expect(await fetchMcpDirectoryServers(signal)).toBe(first);
+    expect(await loadMcpDirectoryServers()).toBe(first);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+
+    resetMcpDirectoryCacheForTests();
+    const next = await loadMcpDirectoryServers();
+    expect(await fetchMcpDirectoryServers(signal)).toBe(next);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+  });
+
   test('deduplicates concurrent requests and caches a successful response', async () => {
     let requestCount = 0;
     globalThis.fetch = mock(async () => {

@@ -22,11 +22,23 @@ oma_begin='# >>> oma package sources >>>'
 oma_end='# <<< oma package sources <<<'
 oma_replace_block() {
   oma_file=$1
+  oma_tmp=$(mktemp)
+  oma_next=$(mktemp)
+  if [ -f "$oma_file" ]; then
+    awk -v begin="$oma_begin" -v end="$oma_end" '$0 == begin { skip = 1; next } $0 == end { skip = 0; next } !skip' "$oma_file" > "$oma_tmp"
+  else
+    : > "$oma_tmp"
+  fi
+  { cat "$oma_tmp"; printf '%s\n' "$oma_begin"; printf '%s' "$2"; printf '%s\n' "$oma_end"; } > "$oma_next"
+  if [ -f "$oma_file" ] && cmp -s "$oma_file" "$oma_next" 2>/dev/null; then
+    rm -f "$oma_tmp" "$oma_next"
+    return 0
+  fi
   mkdir -p "$(dirname "$oma_file")"
-  touch "$oma_file"
-  awk -v begin="$oma_begin" -v end="$oma_end" '$0 == begin { skip = 1; next } $0 == end { skip = 0; next } !skip' "$oma_file" > "$oma_file.oma-tmp"
-  { cat "$oma_file.oma-tmp"; printf '%s\n' "$oma_begin"; printf '%s' "$2"; printf '%s\n' "$oma_end"; } > "$oma_file"
-  rm -f "$oma_file.oma-tmp"
+  oma_stage="${oma_file}.oma-next.$$"
+  cp "$oma_next" "$oma_stage"
+  mv -f "$oma_stage" "$oma_file"
+  rm -f "$oma_tmp" "$oma_next"
 }
 oma_prepare_file() {
   [ ! -e "$1" ] || return 0

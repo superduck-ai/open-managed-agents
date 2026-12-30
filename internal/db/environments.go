@@ -130,6 +130,7 @@ type EnvironmentSandbox struct {
 	PhaseStartedAt        time.Time
 	PausePending          bool
 	LeaseExpiresAt        *time.Time
+	PoolEntryUUID         *string
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
 	StoppedAt             *time.Time
@@ -709,7 +710,7 @@ func environmentSandboxWriteParamsFrom(sandbox EnvironmentSandbox) environmentSa
 		WorkExternalID: sandbox.WorkExternalID, Provider: sandbox.Provider, Template: sandbox.Template,
 		ProviderSandboxID: sandbox.ProviderSandboxID, State: sandbox.State,
 		Metadata: agentJSONArg(sandbox.Metadata), LastError: sandbox.LastError,
-		CreatedAt: sandbox.CreatedAt,
+		PoolEntryUUID: sandbox.PoolEntryUUID, CreatedAt: sandbox.CreatedAt,
 	}
 }
 
@@ -778,8 +779,8 @@ func (r environmentSandboxMapperRow) sandbox() EnvironmentSandbox {
 		ProviderSandboxID: r.ProviderSandboxID, State: r.State, StopReason: r.StopReason,
 		Metadata: bytes.Clone(r.Metadata), LastError: r.LastError,
 		PhaseState: r.PhaseState, PhaseStartedAt: r.PhaseStartedAt, PausePending: r.PausePending,
-		LeaseExpiresAt: r.LeaseExpiresAt,
-		CreatedAt:      r.CreatedAt, UpdatedAt: r.UpdatedAt, StoppedAt: r.StoppedAt,
+		LeaseExpiresAt: r.LeaseExpiresAt, PoolEntryUUID: r.PoolEntryUUID,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, StoppedAt: r.StoppedAt,
 	}
 }
 

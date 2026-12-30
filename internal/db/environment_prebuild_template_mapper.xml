@@ -216,6 +216,10 @@
                     WHERE w.workspace_uuid = s.workspace_uuid AND w.uuid = s.work_uuid
                     AND w.deleted_at IS NULL AND w.state &lt;&gt; 'stopped'
                 ))
+        ) OR EXISTS (
+            SELECT 1 FROM environment_sandbox_pool p
+            WHERE p.template = #{templateID}
+            AND p.state IN ('leased', 'idle_paused', 'draining')
         ) AS blocking
     </select>
 

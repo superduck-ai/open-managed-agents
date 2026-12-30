@@ -129,7 +129,7 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 	if !errors.Is(err, db.ErrInvalidState) {
 		t.Fatalf("two consecutive disappearances err = %v, want ErrInvalidState", err)
 	}
-	if attempts != 2 || sandbox.UUID != "" || !renewedAt.IsZero() {
+	if attempts != 2 || sandbox.UUID != "" || sandbox.ProviderSandboxID != nil || !renewedAt.IsZero() {
 		t.Fatalf("attempts=%d sandbox=%+v renewedAt=%v", attempts, sandbox, renewedAt)
 	}
 
@@ -188,5 +188,18 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 	})
 	if !errors.Is(err, fatalErr) || attempts != 1 {
 		t.Fatalf("non-retryable renew error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
+	}
+}
+
+func TestRecoverablePoolStopReasons(t *testing.T) {
+	for _, reason := range []string{"pool_returning", "pool_evicted", "pause_failed", "pool_sanitize_failed"} {
+		r := reason
+		if !isRecoverablePoolStopReason(&r) {
+			t.Fatalf("isRecoverablePoolStopReason(%q) = false, want true", reason)
+		}
+	}
+	nonRecoverable := "session_deleted"
+	if isRecoverablePoolStopReason(nil) || isRecoverablePoolStopReason(&nonRecoverable) {
+		t.Fatalf("unexpected recoverable stop reason")
 	}
 }

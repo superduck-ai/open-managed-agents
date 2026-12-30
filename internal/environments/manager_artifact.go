@@ -371,3 +371,32 @@ func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string
 	r.logger.InfoContext(ctx, "environment manager artifact installed", "sandbox_id", sandboxID, "manager_sha256", artifact.SHA256, "size_bytes", artifact.Size)
 	return nil
 }
+
+func managerArtifactVerifyCommand(target, entry, sha string) string {
+	return "set -eu\n" +
+		"resolved=$(readlink -f " + shellQuote(entry) + ")\n" +
+		"if [ \"$resolved\" != " + shellQuote(target) + " ]; then printf 'environment-manager link mismatch: %s\\n' \"$resolved\" >&2; exit 1; fi\n" +
+		"actual=$(sha256sum -- " + shellQuote(target) + " | cut -d ' ' -f 1)\n" +
+		"if [ \"$actual\" != " + shellQuote(sha) + " ]; then printf 'environment-manager checksum mismatch: %s\\n' \"$actual\" >&2; exit 1; fi"
+}
+
+func (r *Runner) verifyWarmEnvironmentManager(ctx context.Context, sandboxID string) error {
+	if r.managerArtifacts == nil {
+		return nil
+	}
+	if reusable, err := r.reuseEnvironmentManager(ctx, sandboxID, environmentManagerPath); err != nil {
+		return err
+	} else if reusable {
+		return nil
+	}
+	artifact, err := r.managerArtifacts.Load(ctx)
+	if err != nil {
+		return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_load", errEnvironmentManagerInstall, err)
+	}
+	_ = artifact.File.Close()
+	target := managerArtifactInstallPath(artifact.SHA256)
+	if err := r.runSandboxCommand(ctx, sandboxID, managerArtifactVerifyCommand(target, environmentManagerPath, artifact.SHA256), managerVersionProbeLimit); err != nil {
+		return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_warm_verify", errEnvironmentManagerInstall, err)
+	}
+	return nil
+}

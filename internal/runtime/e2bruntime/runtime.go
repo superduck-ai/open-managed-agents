@@ -229,6 +229,41 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	return err
 }
 
+func (p *E2BProvider) FindSandboxesByMetadata(ctx context.Context, metadata map[string]string) (_ []string, err error) {
+	ctx, finish := observeProviderCall(ctx, "list_by_metadata", "")
+	defer func() { finish(err) }()
+	if len(metadata) == 0 {
+		return nil, nil
+	}
+	if p.cfg.APIKey == "" && !p.cfg.Debug {
+		return nil, errors.New("e2b.api_key is required to list sandboxes")
+	}
+	paginator := e2b.List(&e2b.SandboxListOpts{
+		Query: &struct {
+			Metadata map[string]string
+			State    []e2b.SandboxState
+		}{
+			Metadata: metadata,
+			State:    []e2b.SandboxState{e2b.SandboxState("running"), e2b.SandboxState("paused")},
+		},
+		Limit: 100,
+	})
+	apiOpts := p.apiOpts()
+	var ids []string
+	for paginator.HasNext {
+		items, listErr := paginator.NextItemsContext(ctx, apiOpts)
+		if listErr != nil {
+			return nil, listErr
+		}
+		for _, item := range items {
+			if item.SandboxID != "" {
+				ids = append(ids, item.SandboxID)
+			}
+		}
+	}
+	return ids, nil
+}
+
 func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
 	ctx, finish := observeProviderCall(ctx, "set_timeout", sandboxID)
 	defer func() { finish(err) }()

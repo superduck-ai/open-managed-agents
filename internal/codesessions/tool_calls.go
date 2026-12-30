@@ -430,12 +430,20 @@ func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: chi.URLParam(r, "call_uuid"), Attempt: event.Attempt, Event: event.Event})
 	if err == nil {
-		h.notifyToolCall(call)
-		if toolCallAllowsSandboxRenewal(event.Event, event.Attempt, scope.SandboxUUID, call) {
-			h.extendSandboxForToolCall(r.Context(), scope)
-		}
+		h.afterToolCallEvent(r.Context(), scope, event.Event, event.Attempt, call)
 	}
 	h.finishToolCall(w, r, call, err)
+}
+
+func (h *Handler) afterToolCallEvent(ctx context.Context, scope db.SandboxToolCallScope, event string, attempt int, call db.SandboxToolCall) {
+	h.notifyToolCall(call)
+	if toolCallDone(call.State) {
+		h.handleTerminalToolCall(context.WithoutCancel(ctx), call, scope)
+		return
+	}
+	if toolCallAllowsSandboxRenewal(event, attempt, scope.SandboxUUID, call) {
+		h.extendSandboxForToolCall(ctx, scope)
+	}
 }
 
 func toolCallAllowsSandboxRenewal(event string, attempt int, sandboxUUID string, call db.SandboxToolCall) bool {

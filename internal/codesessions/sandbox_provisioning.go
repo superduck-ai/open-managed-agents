@@ -98,6 +98,16 @@ func (h *Handler) loadScopedCodeSessionByUUID(ctx context.Context, organizationU
 	return h.db.GetScopedCodeSessionByUUID(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
 }
 
+func (h *Handler) loadScopedCodeSession(ctx context.Context, organizationUUID, workspaceUUID, codeSessionID string) (db.CodeSession, bool, error) {
+	if h.loadScopedCodeSessionFunc != nil {
+		return h.loadScopedCodeSessionFunc(ctx, organizationUUID, workspaceUUID, codeSessionID)
+	}
+	if h.db == nil || codeSessionID == "" {
+		return db.CodeSession{}, false, nil
+	}
+	return h.db.GetScopedCodeSession(ctx, organizationUUID, workspaceUUID, codeSessionID)
+}
+
 func (h *Handler) ensureSandboxForPendingToolCall(ctx context.Context, scope db.SandboxToolCallScope, loaded *db.CodeSession) error {
 	if h.service == nil || h.service.sandboxProvisioner == nil {
 		return nil
@@ -133,12 +143,12 @@ func sandboxLeaseFresh(sandbox db.EnvironmentSandbox, now time.Time, timeout tim
 }
 
 func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.SandboxToolCallScope) {
-	if h.db == nil || scope.CodeSessionID == "" {
+	if (h.db == nil && h.findResumableSandboxFunc == nil) || scope.CodeSessionID == "" {
 		return
 	}
 	extendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(extendCtx, scope.CodeSessionID)
+	sandbox, err := h.findResumableSandbox(extendCtx, scope.CodeSessionID)
 	if err != nil {
 		return
 	}
@@ -155,7 +165,7 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 			return
 		}
 	}
-	if !renewed && sandbox.PhaseState != db.SandboxPhaseToolExecuting {
+	if !renewed && sandbox.PhaseState != db.SandboxPhaseToolExecuting && h.db != nil {
 		_, _ = h.db.TransitionSandboxPhase(extendCtx, db.SandboxPhaseTransition{
 			OrganizationUUID: sandbox.OrganizationUUID, WorkspaceUUID: sandbox.WorkspaceUUID,
 			SandboxUUID: sandbox.UUID, NextState: "running", NextPhase: db.SandboxPhaseToolExecuting,
@@ -239,7 +249,7 @@ func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.San
 }
 
 func (h *Handler) scheduleSandboxQuiesceForSession(_ context.Context, scope db.SandboxToolCallScope, loaded *db.CodeSession) {
-	if h.service == nil || h.service.sandboxProvisioner == nil || (loaded == nil && (h.db == nil || scope.CodeSessionID == "")) {
+	if h.service == nil || h.service.sandboxProvisioner == nil || (loaded == nil && ((h.db == nil && h.loadScopedCodeSessionFunc == nil) || scope.CodeSessionID == "")) {
 		return
 	}
 	var sessionCopy *db.CodeSession
@@ -254,7 +264,7 @@ func (h *Handler) scheduleSandboxQuiesceForSession(_ context.Context, scope db.S
 		if preloaded != nil {
 			session = *preloaded
 		} else {
-			loadedSession, found, err := h.db.GetScopedCodeSession(quiesceCtx, target.OrganizationUUID, target.WorkspaceUUID, target.CodeSessionID)
+			loadedSession, found, err := h.loadScopedCodeSession(quiesceCtx, target.OrganizationUUID, target.WorkspaceUUID, target.CodeSessionID)
 			if err != nil || !found {
 				return
 			}

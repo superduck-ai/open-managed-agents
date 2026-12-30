@@ -9,7 +9,6 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
@@ -63,16 +62,6 @@ func (r *Runner) sandboxTimeout() time.Duration {
 		return r.cfg.E2B.SandboxTimeout
 	}
 	return 20 * time.Second
-}
-
-func drainAndKillProviderSandbox(ctx context.Context, _ *db.DB, provider e2bruntime.Provider, _ db.EnvironmentSandbox, providerSandboxID string) (bool, error) {
-	if providerSandboxID == "" {
-		return true, nil
-	}
-	if err := provider.Kill(ctx, providerSandboxID); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 func (r *Runner) publishNotification(subject string, payload []byte, warnMsg, idField, idVal string) bool {

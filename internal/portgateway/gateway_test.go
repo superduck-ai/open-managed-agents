@@ -29,6 +29,8 @@ type fakeStore struct {
 	mu            sync.Mutex
 	target        db.SessionPortTarget
 	err           error
+	onFind        func(int) error
+	findCalls     int
 	transitionErr error
 	touches       atomic.Int64
 	transitions   atomic.Int64
@@ -38,6 +40,12 @@ type fakeStore struct {
 func (s *fakeStore) FindSessionPortTarget(_ context.Context, sessionUUID string) (db.SessionPortTarget, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.findCalls++
+	if s.onFind != nil {
+		if err := s.onFind(s.findCalls); err != nil {
+			return db.SessionPortTarget{}, err
+		}
+	}
 	if s.err != nil {
 		return db.SessionPortTarget{}, s.err
 	}
@@ -859,13 +867,32 @@ func TestGatewayHTTPStreamRenewsPortProtectionDuringSilentSSEInterval(t *testing
 }
 
 type burstBody struct {
+	gate      <-chan struct{}
 	remaining int
+	sentFirst bool
+	burstDone chan struct{}
+	burstOnce sync.Once
 	waitCtx   bool
 }
 
 func (b *burstBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
+	if !b.sentFirst {
+		b.sentFirst = true
+		return []byte("first"), nil
+	}
+	if b.gate != nil {
+		select {
+		case <-b.gate:
+			b.gate = nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if b.remaining > 0 {
 		b.remaining--
+		if b.remaining == 0 && b.burstDone != nil {
+			b.burstOnce.Do(func() { close(b.burstDone) })
+		}
 		return []byte("chunk"), nil
 	}
 	if b.waitCtx {
@@ -899,10 +926,16 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 	h.store.target.SandboxUUID = "sbx-uuid-burst"
 	h.store.target.SandboxState = sandboxRunning
 
+	var renewAttempts atomic.Int32
+	h.gateway.onRenewAttempt = func() { renewAttempts.Add(1) }
+
 	ext := &blockingExtender{entered: make(chan struct{}), release: make(chan struct{})}
+	burstDone := make(chan struct{})
 	h.gateway.sandboxes = ext
 	h.router.tunnel = &fakeTunnel{
-		newBody: func() porttunnel.ResponseBody { return &burstBody{remaining: 200, waitCtx: true} },
+		newBody: func() porttunnel.ResponseBody {
+			return &burstBody{gate: ext.entered, remaining: 200, burstDone: burstDone, waitCtx: true}
+		},
 	}
 
 	reqCtx, cancel := context.WithCancel(t.Context())
@@ -920,6 +953,15 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 		t.Fatal("timed out waiting for periodic renewal to block")
 	}
 
+	select {
+	case <-burstDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for 200-chunk burst while renewal was blocked")
+	}
+	if attempts := renewAttempts.Load(); attempts != 2 {
+		t.Fatalf("pre-singleflight renewal attempts during 200-chunk burst = %d, want 2 (initial + single periodic)", attempts)
+	}
+
 	cancel()
 	select {
 	case <-done:
@@ -930,4 +972,48 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 		t.Fatalf("SetTimeout calls during 200-chunk burst = %d, want 2 (initial + single periodic)", calls)
 	}
 	close(ext.release)
+}
+
+func TestGatewaySecondLookupDatabaseTimeoutReturns503Not409(t *testing.T) {
+	t.Run("port protection renewal preserves transient DB timeout as 503", func(t *testing.T) {
+		h := newHarness(t)
+		h.store.target.SandboxUUID = "sbx-uuid-timeout"
+		h.store.target.SandboxState = sandboxRunning
+		h.store.onFind = func(call int) error {
+			if call >= 2 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+		h.router.tunnel = &fakeTunnel{}
+
+		recorder := h.serve(h.request(http.MethodGet, ""))
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d body = %q, want %d", recorder.Code, recorder.Body.String(), http.StatusServiceUnavailable)
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("expected Retry-After header for transient 503 error")
+		}
+	})
+
+	t.Run("wake path preserves transient DB timeout as 503", func(t *testing.T) {
+		h := newHarness(t)
+		h.gateway.cfg.WakeTimeout = 50 * time.Millisecond
+		h.store.target.SandboxUUID = "sbx-uuid-wake-timeout"
+		h.store.target.SandboxState = sandboxPaused
+		h.store.onFind = func(call int) error {
+			if call >= 2 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+
+		recorder := h.serve(h.request(http.MethodGet, ""))
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d body = %q, want %d", recorder.Code, recorder.Body.String(), http.StatusServiceUnavailable)
+		}
+		if recorder.Header().Get("Retry-After") == "" {
+			t.Fatal("expected Retry-After header for transient 503 error")
+		}
+	})
 }

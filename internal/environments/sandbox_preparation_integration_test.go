@@ -451,6 +451,16 @@ func TestFailCreatedSandboxKeepsStoppingWhenKillFailsAndRequeuesRecovery(t *test
 func TestFailedKillKeepsRecoveryWorkQueuedUntilCleanupThenClaimsFresh(t *testing.T) {
 	database := preparationTestDatabase(t)
 	work := preparationTestWork(t, database)
+	scope := "organization"
+	if _, err := database.CreateEnvironment(t.Context(), db.Environment{
+		UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID,
+		OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+		CreatedByAPIKeyUUID: uuid.NewV4().String(), Name: "preparation",
+		Config: []byte(`{"type":"cloud"}`), Metadata: []byte(`{}`),
+		Scope: &scope, Provider: "e2b", ResolvedTemplate: "fixture", CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	insertActiveCodeSessionForWork(t, database, work)
 	record := preparationTestSandbox(t, database, work)
 	provider := &preparationTestProvider{killErr: errors.New("provider unavailable")}

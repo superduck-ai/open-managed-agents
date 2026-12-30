@@ -60,6 +60,7 @@ type Gateway struct {
 	renewals        *throttle
 	touches         *throttle
 	upgrader        websocket.Upgrader
+	onRenewAttempt  func()
 }
 
 type target struct {
@@ -171,15 +172,21 @@ func (g *Gateway) touchPortAccess(session db.SessionPortTarget, now time.Time) {
 	}
 }
 
-func (g *Gateway) canRenewSandbox(ctx context.Context, session db.SessionPortTarget) (db.SessionPortTarget, bool) {
+func (g *Gateway) canRenewSandbox(ctx context.Context, session db.SessionPortTarget) (db.SessionPortTarget, bool, error) {
 	latest, err := g.store.FindSessionPortTarget(ctx, session.SessionUUID)
-	ok := err == nil && !latest.Removed &&
+	if errors.Is(err, db.ErrNotFound) {
+		return db.SessionPortTarget{}, false, nil
+	}
+	if err != nil {
+		return db.SessionPortTarget{}, false, err
+	}
+	ok := !latest.Removed &&
 		latest.CodeSessionUUID == session.CodeSessionUUID &&
 		latest.ProviderSandboxID != "" &&
 		latest.ProviderSandboxID == session.ProviderSandboxID &&
 		latest.SandboxUUID == session.SandboxUUID &&
 		(latest.SandboxState == sandboxRunning || latest.SandboxState == sandboxPaused)
-	return latest, ok
+	return latest, ok, nil
 }
 
 func (g *Gateway) renewPortServingLease(ctx context.Context, session db.SessionPortTarget) error {
@@ -264,11 +271,17 @@ func (g *Gateway) ensurePortProtected(ctx context.Context, resolved *target) *ga
 }
 
 func (g *Gateway) renewPortServingOnce(ctx context.Context, session db.SessionPortTarget) error {
+	if g.onRenewAttempt != nil {
+		g.onRenewAttempt()
+	}
 	providerSandboxID := session.ProviderSandboxID
 	ch := g.portProtections.DoChan(providerSandboxID, func() (any, error) {
 		opCtx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
 		defer cancel()
-		latest, ok := g.canRenewSandbox(opCtx, session)
+		latest, ok, err := g.canRenewSandbox(opCtx, session)
+		if err != nil {
+			return nil, err
+		}
 		if !ok {
 			g.renewals.forget(providerSandboxID)
 			return nil, sandboxruntime.ErrSandboxNotFound

@@ -66,14 +66,19 @@ func (g *Gateway) wake(resolved target) error {
 	_, err, _ := g.wakes.Do(providerSandboxID, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), g.cfg.WakeTimeout)
 		defer cancel()
-		latest, ok := g.canRenewSandbox(ctx, resolved.session)
+		latest, ok, err := g.canRenewSandbox(ctx, resolved.session)
+		if err != nil {
+			g.recentWakes.forget(providerSandboxID)
+			g.logger.WarnContext(ctx, "lookup session port sandbox before wake", "session_id", resolved.session.SessionExternalID, "error", err)
+			return nil, err
+		}
 		if !ok {
 			return nil, sandboxruntime.ErrSandboxNotFound
 		}
 		if latest.SandboxState == sandboxRunning && !g.recentWakes.allow(providerSandboxID, time.Now()) {
 			return nil, nil
 		}
-		err := g.renewPortServingLease(ctx, latest)
+		err = g.renewPortServingLease(ctx, latest)
 		if err == nil {
 			now := time.Now()
 			g.renewals.mark(providerSandboxID, now)

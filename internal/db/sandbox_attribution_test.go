@@ -275,3 +275,46 @@ func TestSettleSandboxPhaseRowTxReconcilesToolExecutingWithLiveAttempts(t *testi
 		}
 	})
 }
+
+func TestSettleSandboxPhaseRowTxIdleRenewalRespectsPortProtectedUntilBoundary(t *testing.T) {
+	started := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	now := started.Add(10 * time.Second)
+	lease := now.Add(30 * time.Second)
+	beforeDeadline := now.Add(time.Second)
+	atDeadline := now
+	afterDeadline := now.Add(-time.Second)
+
+	for _, tc := range []struct {
+		name      string
+		portUntil *time.Time
+		wantPhase string
+	}{
+		{name: "just before deadline keeps port_serving", portUntil: &beforeDeadline, wantPhase: SandboxPhasePortServing},
+		{name: "at deadline transitions to idle_running", portUntil: &atDeadline, wantPhase: SandboxPhaseIdleRunning},
+		{name: "after deadline transitions to idle_running", portUntil: &afterDeadline, wantPhase: SandboxPhaseIdleRunning},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapper := &recordingPhaseMapper{}
+			row := environmentSandboxMapperRow{
+				OrganizationUUID:   "org-1",
+				WorkspaceUUID:      "ws-1",
+				UUID:               "sbx-port-boundary",
+				State:              "running",
+				PhaseState:         SandboxPhasePortServing,
+				PhaseStartedAt:     started,
+				LeaseExpiresAt:     &lease,
+				PortProtectedUntil: tc.portUntil,
+			}
+			if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+				NextState:      "running",
+				NextPhase:      SandboxPhaseIdleRunning,
+				LeaseExpiresAt: &lease,
+			}, false); err != nil {
+				t.Fatalf("settleSandboxPhaseRowTx() error = %v", err)
+			}
+			if mapper.lastParams.PhaseState != tc.wantPhase {
+				t.Fatalf("phase_state = %q, want %q", mapper.lastParams.PhaseState, tc.wantPhase)
+			}
+		})
+	}
+}

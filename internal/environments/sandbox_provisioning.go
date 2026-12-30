@@ -155,10 +155,7 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				return sandbox, timeoutAt, false, nil
 			}
 			renewedAt, err := r.renewSessionSandbox(ctx, &sandbox)
-			if errors.Is(err, db.ErrSandboxNotRunning) {
-				return db.EnvironmentSandbox{}, time.Time{}, true, nil
-			}
-			return sandbox, renewedAt, false, err
+			return classifyProvisionedSandboxRenewResult(sandbox, renewedAt, err)
 		}
 		if sandbox.CreatedAt.Add(sandboxPreparationMaxAge).Before(time.Now()) {
 			providerID := ""
@@ -174,6 +171,13 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 		case <-ticker.C:
 		}
 	}
+}
+
+func classifyProvisionedSandboxRenewResult(sandbox db.EnvironmentSandbox, renewedAt time.Time, err error) (db.EnvironmentSandbox, time.Time, bool, error) {
+	if errors.Is(err, db.ErrSandboxNotRunning) {
+		return db.EnvironmentSandbox{}, time.Time{}, true, nil
+	}
+	return sandbox, renewedAt, false, err
 }
 
 func (r *Runner) renewSessionSandbox(ctx context.Context, sandbox *db.EnvironmentSandbox) (time.Time, error) {

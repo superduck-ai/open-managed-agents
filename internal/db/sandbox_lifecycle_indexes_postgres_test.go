@@ -42,7 +42,7 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 		INSERT INTO code_sessions (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, environment_uuid, environment_external_id, status, worker_status, idle_since, deleted_at)
 		SELECT md5('c-' || n)::uuid, 'cs_' || n, $1, $2, md5('s-' || n)::uuid, 'sesn_' || n, $3, 'env_1',
 			CASE WHEN n % 5 = 0 THEN 'active' ELSE 'terminated' END, CASE WHEN n % 5 = 0 THEN 'running' ELSE 'idle' END,
-			CASE WHEN n % 5 = 0 THEN NULL ELSE NOW() - INTERVAL '48 hours' END, CASE WHEN n % 2 = 1 THEN NOW() - INTERVAL '1 hour' ELSE NULL END
+			CASE WHEN n % 5 = 0 THEN NULL ELSE NOW() - INTERVAL '48 hours' END, CASE WHEN n % 5 <> 0 AND n % 2 = 1 THEN NOW() - INTERVAL '1 hour' ELSE NULL END
 		FROM generate_series(1, 2000) n
 		UNION ALL VALUES ($4::uuid, 'cs_idle', $1::uuid, $2::uuid, $4::uuid, 'sesn_idle', $3::uuid, 'env_1', 'active', 'idle', NOW() - INTERVAL '48 hours', NULL::timestamptz), ($5::uuid, 'cs_blocked', $1::uuid, $2::uuid, $5::uuid, 'sesn_blocked', $3::uuid, 'env_1', 'active', 'idle', NOW() - INTERVAL '48 hours', NULL::timestamptz)`,
 		orgUUID, wsUUID, envUUID, idleID, blockedID)

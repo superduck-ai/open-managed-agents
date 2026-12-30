@@ -21,6 +21,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
@@ -608,18 +609,25 @@ func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.Environmen
 	return h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseIdleRunning)
 }
 
+func (h *Handler) leaseStore() sandboxruntime.LeaseStore {
+	if h.db == nil {
+		return nil
+	}
+	return h.db
+}
+
 func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) error {
 	if h.sandboxTimeoutExtender == nil {
 		return errors.New("sandbox timeout extender is not configured")
 	}
-	return h.sandboxRenewals.renew(ctx, h.db, h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
+	return h.sandboxRenewals.renew(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
 }
 
 func (h *Handler) renewRunningSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) error {
 	if h.sandboxTimeoutExtender == nil {
 		return errors.New("sandbox timeout extender is not configured")
 	}
-	return h.sandboxRenewals.renewRunning(ctx, h.db, h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
+	return h.sandboxRenewals.renewRunning(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
 }
 
 func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {

@@ -161,15 +161,32 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 	sandbox, renewedAt, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
 		attempts++
 		if attempts == 1 {
-			renewErr := db.ErrSandboxNotRunning
-			if errors.Is(renewErr, db.ErrSandboxNotRunning) {
-				return db.EnvironmentSandbox{}, time.Time{}, true, nil
-			}
-			return db.EnvironmentSandbox{}, time.Time{}, false, renewErr
+			return classifyProvisionedSandboxRenewResult(
+				db.EnvironmentSandbox{UUID: "sbx-stopping", State: "running", ProviderSandboxID: &providerID},
+				time.Time{},
+				db.ErrSandboxNotRunning,
+			)
 		}
-		return db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
+		return classifyProvisionedSandboxRenewResult(
+			db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID},
+			wantTime,
+			nil,
+		)
 	})
 	if err != nil || attempts != 2 || sandbox.UUID != "sbx-replaced" || !renewedAt.Equal(wantTime) {
 		t.Fatalf("pause-race replacement = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
+	}
+
+	attempts = 0
+	_, _, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		return classifyProvisionedSandboxRenewResult(
+			db.EnvironmentSandbox{UUID: "sbx-err", State: "running", ProviderSandboxID: &providerID},
+			time.Time{},
+			fatalErr,
+		)
+	})
+	if !errors.Is(err, fatalErr) || attempts != 1 {
+		t.Fatalf("non-retryable renew error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
 	}
 }

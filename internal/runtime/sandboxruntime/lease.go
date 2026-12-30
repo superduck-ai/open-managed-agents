@@ -50,7 +50,7 @@ func RenewLease(ctx context.Context, store LeaseStore, provider TimeoutExtender,
 		if err := renew(ctx, id, ttl); err != nil {
 			return time.Time{}, err
 		}
-		if sandbox.UUID == "" {
+		if sandbox.UUID == "" || store == nil {
 			return started, nil
 		}
 		expires := started.UTC().Add(ttl)
@@ -77,7 +77,7 @@ func RenewRunningLease(ctx context.Context, store LeaseStore, provider TimeoutEx
 	if err := extend(ctx, *sandbox.ProviderSandboxID, ttl); err != nil {
 		return time.Time{}, err
 	}
-	if sandbox.UUID == "" {
+	if sandbox.UUID == "" || store == nil {
 		return started, nil
 	}
 	expires := started.UTC().Add(ttl)

@@ -954,11 +954,10 @@ func (r *Runner) stopAndKillSandbox(ctx context.Context, record db.EnvironmentSa
 	}
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxKillTimeout)
 	defer cancel()
-	killed, err := drainAndKillProviderSandbox(killCtx, r.db, r.provider, record, providerID)
-	if err != nil {
+	if err = r.provider.Kill(killCtx, providerID); err != nil {
 		r.logger.WarnContext(killCtx, "sandbox kill deferred to lifecycle sweep", "sandbox_id", record.ExternalID, "stop_reason", stopReason, "error", err)
 	}
-	return killed, err
+	return err == nil, err
 }
 
 func (r *Runner) prepareManagedAgentLaunch(

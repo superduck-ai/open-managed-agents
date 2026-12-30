@@ -343,17 +343,14 @@ func resolveRunningSandboxPhase(row environmentSandboxMapperRow, nextState, requ
 	if nextState != "running" {
 		return requestedPhase
 	}
-	if hasRunningToolCall {
-		if row.PhaseState == SandboxPhaseToolExecuting || requestedPhase == SandboxPhaseToolExecuting {
-			return SandboxPhaseToolExecuting
-		}
-		return requestedPhase
-	}
-	if requestedPhase != SandboxPhaseToolExecuting {
-		return requestedPhase
+	if hasRunningToolCall && (row.PhaseState == SandboxPhaseToolExecuting || requestedPhase == SandboxPhaseToolExecuting) {
+		return SandboxPhaseToolExecuting
 	}
 	if (portProtectedUntil != nil && portProtectedUntil.After(now)) || (row.PortProtectedUntil != nil && row.PortProtectedUntil.After(now)) {
 		return SandboxPhasePortServing
 	}
-	return SandboxPhaseIdleRunning
+	if requestedPhase == SandboxPhaseToolExecuting {
+		return SandboxPhaseIdleRunning
+	}
+	return requestedPhase
 }

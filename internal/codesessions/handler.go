@@ -32,6 +32,7 @@ type Handler struct {
 	claimSandboxToolCallsFunc       func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error)
 	touchSandboxToolCallReadyFunc   func(context.Context, db.SandboxToolCallScope) error
 	loadScopedCodeSessionByUUIDFunc func(context.Context, string, string, string) (db.CodeSession, bool, error)
+	loadScopedCodeSessionFunc       func(context.Context, string, string, string) (db.CodeSession, bool, error)
 	settleSandboxToolExecutionFunc  func(context.Context, string, string, string) (bool, error)
 	finalizeSandboxToolCallFunc     func(context.Context, db.SandboxToolCall, []byte) (db.SandboxToolCall, error)
 	findResumableSandboxFunc        func(context.Context, string) (db.EnvironmentSandbox, error)

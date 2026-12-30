@@ -572,3 +572,110 @@ func TestMaintenanceRecoveredFinalizationAndExpiredSweepSettleAndQuiesce(t *test
 		}
 	})
 }
+
+func TestAfterToolCallEventTerminalHeartbeatSettlesAndQuiescesWithoutProviderRenewal(t *testing.T) {
+	sandboxUUID := "sbx-hb-terminal"
+	providerID := "prov-hb-terminal"
+	session := db.CodeSession{
+		UUID: "cs-hb-terminal", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "cse_hb_terminal",
+		Metadata: json.RawMessage(`{"config":{"worker_transport":"claim"}}`),
+	}
+	scope := db.SandboxToolCallScope{
+		OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+		CodeSessionID: session.ExternalID, SandboxUUID: sandboxUUID,
+	}
+
+	t.Run("heartbeat committing terminal lost state settles, quiesces, and skips provider renewal", func(t *testing.T) {
+		provisioner := &quiesceRecordingProvisioner{quiesced: make(chan db.CodeSession, 1)}
+		extender := &countingTimeoutExtender{}
+		var settled atomic.Int32
+		handler := &Handler{
+			service:                &Service{sandboxProvisioner: provisioner},
+			sandboxTimeoutExtender: extender,
+			findResumableSandboxFunc: func(context.Context, string) (db.EnvironmentSandbox, error) {
+				return db.EnvironmentSandbox{
+					UUID: sandboxUUID, OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+					State: "running", ProviderSandboxID: &providerID,
+				}, nil
+			},
+			loadScopedCodeSessionFunc: func(_ context.Context, org, ws, extID string) (db.CodeSession, bool, error) {
+				if org == "org-1" && ws == "ws-1" && extID == session.ExternalID {
+					return session, true, nil
+				}
+				return db.CodeSession{}, false, nil
+			},
+			settleSandboxToolExecutionFunc: func(_ context.Context, org, ws, sbx string) (bool, error) {
+				if org == "org-1" && ws == "ws-1" && sbx == sandboxUUID {
+					settled.Add(1)
+				}
+				return true, nil
+			},
+		}
+		handler.cfg.E2B.SandboxTimeout = 30 * time.Second
+
+		call := db.SandboxToolCall{
+			UUID: "tc-hb-lost", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+			CodeSessionUUID: session.UUID, SandboxUUID: &sandboxUUID,
+			Attempt: 1, State: "lost",
+		}
+		handler.afterToolCallEvent(t.Context(), scope, "heartbeat", 1, call)
+
+		if got := settled.Load(); got != 1 {
+			t.Fatalf("settled calls = %d, want 1", got)
+		}
+		if got := extender.calls.Load(); got != 0 {
+			t.Fatalf("SetTimeout calls = %d, want 0", got)
+		}
+		select {
+		case got := <-provisioner.quiesced:
+			if got.ExternalID != session.ExternalID {
+				t.Fatalf("quiesced session = %q, want %q", got.ExternalID, session.ExternalID)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected terminal heartbeat to schedule QuiesceSessionSandbox")
+		}
+	})
+
+	t.Run("live running heartbeat on same handler renews provider without settling or quiescing", func(t *testing.T) {
+		provisioner := &quiesceRecordingProvisioner{quiesced: make(chan db.CodeSession, 1)}
+		extender := &countingTimeoutExtender{}
+		var settled atomic.Int32
+		handler := &Handler{
+			service:                &Service{sandboxProvisioner: provisioner},
+			sandboxTimeoutExtender: extender,
+			findResumableSandboxFunc: func(context.Context, string) (db.EnvironmentSandbox, error) {
+				return db.EnvironmentSandbox{
+					UUID: sandboxUUID, OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+					State: "running", ProviderSandboxID: &providerID,
+				}, nil
+			},
+			loadScopedCodeSessionFunc: func(context.Context, string, string, string) (db.CodeSession, bool, error) {
+				return session, true, nil
+			},
+			settleSandboxToolExecutionFunc: func(context.Context, string, string, string) (bool, error) {
+				settled.Add(1)
+				return true, nil
+			},
+		}
+		handler.cfg.E2B.SandboxTimeout = 30 * time.Second
+
+		call := db.SandboxToolCall{
+			UUID: "tc-hb-live", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1",
+			CodeSessionUUID: session.UUID, SandboxUUID: &sandboxUUID,
+			Attempt: 1, State: "running",
+		}
+		handler.afterToolCallEvent(t.Context(), scope, "heartbeat", 1, call)
+
+		if got := extender.calls.Load(); got != 1 {
+			t.Fatalf("SetTimeout calls = %d, want 1", got)
+		}
+		if got := settled.Load(); got != 0 {
+			t.Fatalf("settled calls = %d, want 0", got)
+		}
+		select {
+		case got := <-provisioner.quiesced:
+			t.Fatalf("unexpected quiesce for live heartbeat: %q", got.ExternalID)
+		default:
+		}
+	})
+}

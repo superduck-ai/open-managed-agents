@@ -16,13 +16,22 @@ type cachedSandboxHandle struct {
 	expiresAt time.Time
 }
 
+type lifecycleEpochEntry struct {
+	sandboxID string
+	epoch     uint64
+}
+
 type sandboxHandleCache struct {
-	mu         sync.Mutex
-	maxEntries int
-	nextToken  uint64
-	entries    map[string]*list.Element
-	order      list.List
-	inflight   map[string]map[uint64]struct{}
+	mu           sync.Mutex
+	maxEntries   int
+	nextToken    uint64
+	globalEpoch  uint64
+	evictedFloor uint64
+	entries      map[string]*list.Element
+	order        list.List
+	inflight     map[string]map[uint64]struct{}
+	epochs       map[string]*list.Element
+	epochOrder   list.List
 }
 
 func (c *sandboxHandleCache) limitLocked() int {
@@ -32,8 +41,53 @@ func (c *sandboxHandleCache) limitLocked() int {
 	return defaultMaxCachedHandles
 }
 
-func (c *sandboxHandleCache) beginConnect(sandboxID string) uint64 {
+func (c *sandboxHandleCache) currentEpochLocked(sandboxID string) uint64 {
+	if elem, ok := c.epochs[sandboxID]; ok {
+		return elem.Value.(lifecycleEpochEntry).epoch
+	}
+	return c.evictedFloor
+}
+
+func (c *sandboxHandleCache) bumpEpochLocked(sandboxID string) uint64 {
+	if sandboxID == "" {
+		return c.globalEpoch
+	}
+	c.globalEpoch++
+	nextEpoch := c.globalEpoch
+	if c.epochs == nil {
+		c.epochs = make(map[string]*list.Element)
+	}
+	entry := lifecycleEpochEntry{sandboxID: sandboxID, epoch: nextEpoch}
+	if elem, ok := c.epochs[sandboxID]; ok {
+		elem.Value = entry
+		c.epochOrder.MoveToFront(elem)
+		return nextEpoch
+	}
+	limit := c.limitLocked()
+	for len(c.epochs) >= limit {
+		tail := c.epochOrder.Back()
+		if tail == nil {
+			break
+		}
+		evicted := tail.Value.(lifecycleEpochEntry)
+		if evicted.epoch > c.evictedFloor {
+			c.evictedFloor = evicted.epoch
+		}
+		delete(c.epochs, evicted.sandboxID)
+		c.epochOrder.Remove(tail)
+	}
+	c.epochs[sandboxID] = c.epochOrder.PushFront(entry)
+	return nextEpoch
+}
+
+func (c *sandboxHandleCache) matchesEpoch(sandboxID string, expectedEpoch uint64) bool {
 	c.mu.Lock()
+	matched := c.currentEpochLocked(sandboxID) == expectedEpoch
+	c.mu.Unlock()
+	return matched
+}
+
+func (c *sandboxHandleCache) registerInflightLocked(sandboxID string) uint64 {
 	c.nextToken++
 	token := c.nextToken
 	if c.inflight == nil {
@@ -43,8 +97,22 @@ func (c *sandboxHandleCache) beginConnect(sandboxID string) uint64 {
 		c.inflight[sandboxID] = make(map[uint64]struct{})
 	}
 	c.inflight[sandboxID][token] = struct{}{}
-	c.mu.Unlock()
 	return token
+}
+
+func (c *sandboxHandleCache) beginConnect(sandboxID string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.registerInflightLocked(sandboxID)
+}
+
+func (c *sandboxHandleCache) beginConnectIfEpoch(sandboxID string, expectedEpoch uint64) (uint64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.currentEpochLocked(sandboxID) != expectedEpoch {
+		return 0, false
+	}
+	return c.registerInflightLocked(sandboxID), true
 }
 
 func (c *sandboxHandleCache) cancelConnect(sandboxID string, token uint64) {
@@ -56,17 +124,17 @@ func (c *sandboxHandleCache) cancelConnect(sandboxID string, token uint64) {
 	c.mu.Unlock()
 }
 
-func (c *sandboxHandleCache) finishConnect(sandboxID string, token uint64, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) bool {
+func (c *sandboxHandleCache) finishConnect(sandboxID string, token uint64, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	tokens := c.inflight[sandboxID]
 	_, active := tokens[token]
 	c.removeInflightLocked(sandboxID, token)
 	if !active || sandboxID == "" || sandbox == nil || ttl <= 0 {
-		return false
+		return 0, false
 	}
 	c.putLocked(sandboxID, sandbox, ttl, now)
-	return true
+	return c.currentEpochLocked(sandboxID), true
 }
 
 func (c *sandboxHandleCache) removeInflightLocked(sandboxID string, token uint64) {
@@ -97,20 +165,26 @@ func (c *sandboxHandleCache) pruneExpiredTailLocked(now time.Time) {
 }
 
 func (c *sandboxHandleCache) get(sandboxID string, now time.Time) (*e2b.Sandbox, bool) {
+	sandbox, _, ok := c.getWithEpoch(sandboxID, now)
+	return sandbox, ok
+}
+
+func (c *sandboxHandleCache) getWithEpoch(sandboxID string, now time.Time) (*e2b.Sandbox, uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneExpiredTailLocked(now)
+	epoch := c.currentEpochLocked(sandboxID)
 	elem, ok := c.entries[sandboxID]
 	if !ok {
-		return nil, false
+		return nil, epoch, false
 	}
 	entry := elem.Value.(cachedSandboxHandle)
 	if !entry.expiresAt.After(now) {
 		c.removeElemLocked(elem)
-		return nil, false
+		return nil, epoch, false
 	}
 	c.order.MoveToFront(elem)
-	return entry.sandbox, true
+	return entry.sandbox, epoch, true
 }
 
 func (c *sandboxHandleCache) put(sandboxID string, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) {
@@ -142,6 +216,30 @@ func (c *sandboxHandleCache) refresh(sandboxID string, expected *e2b.Sandbox, tt
 	elem.Value = entry
 	c.order.MoveToFront(elem)
 	c.pruneExpiredTailLocked(now)
+	return true
+}
+
+func (c *sandboxHandleCache) refreshOrPut(sandboxID string, expected *e2b.Sandbox, expectedEpoch uint64, ttl time.Duration, now time.Time) bool {
+	if sandboxID == "" || expected == nil || ttl <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.currentEpochLocked(sandboxID) != expectedEpoch {
+		return false
+	}
+	if elem, ok := c.entries[sandboxID]; ok {
+		entry := elem.Value.(cachedSandboxHandle)
+		if entry.sandbox != expected {
+			return false
+		}
+		entry.expiresAt = now.Add(ttl)
+		elem.Value = entry
+		c.order.MoveToFront(elem)
+		c.pruneExpiredTailLocked(now)
+		return true
+	}
+	c.putLocked(sandboxID, expected, ttl, now)
 	return true
 }
 
@@ -191,6 +289,7 @@ func (c *sandboxHandleCache) evictHandle(sandboxID string, expected *e2b.Sandbox
 
 func (c *sandboxHandleCache) evict(sandboxID string) {
 	c.mu.Lock()
+	c.bumpEpochLocked(sandboxID)
 	if elem, ok := c.entries[sandboxID]; ok {
 		c.removeElemLocked(elem)
 	}

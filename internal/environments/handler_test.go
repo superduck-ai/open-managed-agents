@@ -1,13 +1,17 @@
 package environments
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 )
 
 func TestEnvironmentCreateValidatesBodyRegardlessOfBeta(t *testing.T) {
@@ -79,5 +83,64 @@ func TestDecodeEnvironmentWorkStopForceDecodesFirstObject(t *testing.T) {
 	}
 	if !force {
 		t.Fatal("decodeEnvironmentWorkStopForce() = false, want true")
+	}
+}
+
+func TestForceStopKillInvalidatesSharedProviderPendingConnect(t *testing.T) {
+	var starts atomic.Int32
+	var deletes atomic.Int32
+	envd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		starts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer envd.Close()
+
+	connectEntered := make(chan struct{})
+	releaseConnect := make(chan struct{})
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_force/connect":
+			close(connectEntered)
+			<-releaseConnect
+			_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_force","envdURL":%q}`, envd.URL)
+		case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
+			deletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer api.Close()
+
+	e2bCfg := config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 2 * time.Second,
+		SandboxTimeout: 20 * time.Second,
+	}
+	sharedProvider := e2bruntime.NewProvider(e2bCfg)
+	handler := NewHandler(config.Config{E2B: e2bCfg}, nil, nil).WithSandboxKiller(sharedProvider)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sharedProvider.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil)
+	}()
+	<-connectEntered
+
+	if err := handler.killProviderSandbox(t.Context(), "sbx_force"); err != nil {
+		t.Fatalf("killProviderSandbox() error = %v", err)
+	}
+	close(releaseConnect)
+
+	if err := <-done; err == nil {
+		t.Fatal("delayed StartBackgroundCommand() succeeded after force-stop Kill on shared provider")
+	}
+	if deletes.Load() != 1 {
+		t.Fatalf("DELETE calls = %d, want 1", deletes.Load())
+	}
+	if starts.Load() != 0 {
+		t.Fatalf("envd Start calls after force-stop = %d, want 0", starts.Load())
 	}
 }

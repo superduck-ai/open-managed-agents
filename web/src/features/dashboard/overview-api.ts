@@ -22,6 +22,18 @@ const overviewSchema = z.object({
 export type OverviewAgent = z.infer<typeof overviewAgentSchema>;
 export type WorkspaceOverview = z.infer<typeof overviewSchema>;
 
+export const WORKSPACE_OVERVIEW_STALE_TIME_MS = 15_000;
+
+export function workspaceOverviewQueryKey(
+  accountUuid: string | undefined,
+  organizationUuid: string,
+  workspaceId: string,
+  period: string,
+  timezone: string,
+) {
+  return ['workspace-overview', accountUuid, organizationUuid, workspaceId, period, timezone] as const;
+}
+
 export async function loadWorkspaceOverview(
   organizationUuid: string,
   workspaceId: string,

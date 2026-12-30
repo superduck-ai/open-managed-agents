@@ -20,10 +20,12 @@ export function BuilderEntry({
   builder,
   startHeader,
   onEnter,
+  onPrefetchWorkspace,
 }: {
   builder: Builder;
   startHeader?: ReactNode;
   onEnter: () => void;
+  onPrefetchWorkspace?: () => void;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -42,12 +44,14 @@ export function BuilderEntry({
       <BuilderStart
         builder={builder}
         onStart={begin}
+        onPrefetchWorkspace={onPrefetchWorkspace}
         resume={
           builder.state.initialized && (
             <Button
               variant="ghost"
               className="h-8 max-w-full justify-start gap-2 font-normal"
               aria-label={zh ? '继续上次构建' : 'Continue previous build'}
+              onPointerDown={onPrefetchWorkspace}
               onClick={onEnter}
             >
               <span className="shrink-0">{zh ? '继续上次构建' : 'Continue previous build'}</span>
@@ -56,7 +60,14 @@ export function BuilderEntry({
             </Button>
           )
         }
-        composer={<BuilderComposer builder={builder} entry onSend={(text) => begin(() => void builder.reply(text))} />}
+        composer={
+          <BuilderComposer
+            builder={builder}
+            entry
+            onPrefetchWorkspace={onPrefetchWorkspace}
+            onSend={(text) => begin(() => void builder.reply(text))}
+          />
+        }
       />
       <AlertDialog
         open={Boolean(pendingStart)}

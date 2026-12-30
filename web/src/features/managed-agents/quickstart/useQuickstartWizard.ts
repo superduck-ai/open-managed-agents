@@ -42,6 +42,7 @@ export function useQuickstartWizard(
   const resources = useQuery({
     queryKey: resourceKey,
     queryFn: ({ signal }) => loadQuickstartResources(workspaceID, signal),
+    staleTime: 60_000,
     retry: false,
   });
   const [progress, setProgress] = useState(() => {
@@ -96,6 +97,20 @@ export function useQuickstartWizard(
   const navigate = (step: number) => {
     if (canNavigate(step)) update((value) => ({ ...value, step }));
   };
+
+  useEffect(() => {
+    if (!modelID) return;
+    if (current.current.drafts[current.current.scenarioID]?.modelID) return;
+    update((value) => ({
+      ...value,
+      drafts: Object.fromEntries(
+        Object.entries(value.drafts).map(([scenarioId, item]) => [
+          scenarioId,
+          item.modelID ? item : { ...item, modelID },
+        ]),
+      ) as QuickstartProgress['drafts'],
+    }));
+  }, [modelID, update]);
 
   useEffect(() => {
     if (!resources.data) return;

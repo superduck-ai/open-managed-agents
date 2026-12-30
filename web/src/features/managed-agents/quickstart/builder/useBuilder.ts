@@ -47,15 +47,30 @@ export function loadBuilderRuntime(): Promise<BuilderRuntime> {
   return builderRuntimePromise;
 }
 
-type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
+const BUILDER_CATALOG_STALE_TIME_MS = 60_000;
+const PENDING_BUILDER_MODEL = '__pending__';
+
+type BuilderInput = {
+  accountId: string;
+  workspaceId: string;
+  orgUuid: string;
+  models: string[];
+  ensureModels?: () => Promise<string[]>;
+  active?: boolean;
+};
 export function useBuilder(input: BuilderInput) {
   const { locale } = useI18n();
   const key = builderStorageKey(input.accountId, input.workspaceId);
   const [state, setState] = useState(
     () =>
       loadBuilderState(key) ??
-      newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])),
+      newBuilderState(
+        createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0] || PENDING_BUILDER_MODEL),
+      ),
   );
+  const modelsRef = useRef(input.models);
+  modelsRef.current = input.models;
+  const primaryModel = input.models[0];
   const current = useRef(state);
   const mounted = useRef(true);
   const lock = useRef(false);
@@ -78,11 +93,20 @@ export function useBuilder(input: BuilderInput) {
       const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
       return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, signal);
     },
-    staleTime: 30_000,
+    enabled: input.active ?? true,
+    staleTime: BUILDER_CATALOG_STALE_TIME_MS,
     retry: false,
   });
   const catalogDataRef = useRef(catalog.data);
   catalogDataRef.current = catalog.data;
+  async function ensureModels() {
+    if (modelsRef.current.length > 0) return modelsRef.current;
+    const loaded = (await input.ensureModels?.()) ?? [];
+    if (loaded.length > 0) {
+      modelsRef.current = loaded;
+    }
+    return loaded;
+  }
   async function ensureCatalog() {
     if (catalogDataRef.current) return catalogDataRef.current;
     const loaded = await queryClient.fetchQuery({
@@ -91,11 +115,20 @@ export function useBuilder(input: BuilderInput) {
         const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
         return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, signal);
       },
-      staleTime: 30_000,
+      staleTime: BUILDER_CATALOG_STALE_TIME_MS,
     });
     catalogDataRef.current = loaded;
     return loaded;
   }
+  useEffect(() => {
+    if (!primaryModel || current.current.initialized) return;
+    const currentModel = current.current.config.model;
+    const currentModelId = typeof currentModel === 'string' ? currentModel : currentModel.id;
+    if (currentModelId === primaryModel) return;
+    const next = newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, primaryModel));
+    current.current = next;
+    setState(next);
+  }, [primaryModel, locale]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -160,13 +193,16 @@ export function useBuilder(input: BuilderInput) {
   }
   async function executeQuickstartTool(call: BuilderTool): Promise<QuickstartToolExecutionResult | null> {
     const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-    const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
+    const [resolvedModels, loadedCatalog] = await Promise.all([
+      ensureModels(),
+      catalogDataRef.current ? Promise.resolve(catalogDataRef.current) : ensureCatalog(),
+    ]);
     try {
       const prepared = await runtime.prepareBuilderTool({
         state: current.current,
         tool: call,
         catalog: loadedCatalog,
-        models: input.models,
+        models: resolvedModels,
         workspaceId: input.workspaceId,
       });
       if (!mounted.current || controller.current?.signal.aborted) return null;
@@ -184,7 +220,11 @@ export function useBuilder(input: BuilderInput) {
       return { content: errorMessage(cause), isError: true };
     }
   }
-  async function fetchNextTurn(runtime: BuilderRuntime, loadedCatalog: Awaited<ReturnType<typeof ensureCatalog>>) {
+  async function fetchNextTurn(
+    runtime: BuilderRuntime,
+    loadedCatalog: Awaited<ReturnType<typeof ensureCatalog>>,
+    resolvedModels: string[],
+  ) {
     controller.current?.abort();
     const turnController = new AbortController();
     controller.current = turnController;
@@ -193,23 +233,23 @@ export function useBuilder(input: BuilderInput) {
       step: value.step,
       wantsSchedule: value.wantsSchedule,
       config: value.config,
-      modelID: input.models[0],
+      modelID: resolvedModels[0],
       locale,
     });
     const turn = await runtime.streamBuilderTurn({
       ...input,
-      model: input.models[0],
-      backend: runtime.builderBackend(input.models[0], loadedCatalog),
+      model: resolvedModels[0],
+      backend: runtime.builderBackend(resolvedModels[0], loadedCatalog),
       system: runtime.builderSystem(
         value,
         locale,
-        input.models,
+        resolvedModels,
         loadedCatalog.skills,
         value.sessionID && !value.testClosed ? testEvents.current : '',
         loadedCatalog.agents,
         loadedCatalog.capabilities,
       ),
-      tools: runtime.builderTools(input.models),
+      tools: runtime.builderTools(resolvedModels),
       messages: baseMessages,
       signal: turnController.signal,
       onText: (text) => {
@@ -223,12 +263,15 @@ export function useBuilder(input: BuilderInput) {
   }
   async function startQuickstartTurn(round = 0): Promise<void> {
     const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-    const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
+    const [resolvedModels, loadedCatalog] = await Promise.all([
+      ensureModels(),
+      catalogDataRef.current ? Promise.resolve(catalogDataRef.current) : ensureCatalog(),
+    ]);
     if (!mounted.current || current.current.operation || current.current.gate) return;
     if (round >= 16) throw new Error('The builder paused after several steps. Continue to resume.');
     let toolCalls = current.current.queue;
     if (!toolCalls.length) {
-      const nextCalls = await fetchNextTurn(runtime, loadedCatalog);
+      const nextCalls = await fetchNextTurn(runtime, loadedCatalog, resolvedModels);
       if (!nextCalls) return;
       toolCalls = nextCalls;
     }
@@ -249,10 +292,18 @@ export function useBuilder(input: BuilderInput) {
     if (!trimmedReply) return Promise.resolve();
     return run(async () => {
       if (current.current.operation) throw new Error('Check the pending save before continuing.');
+      const currentModel = current.current.config.model;
+      const currentModelId = typeof currentModel === 'string' ? currentModel : currentModel.id;
+      const resolvedModelId =
+        currentModelId === PENDING_BUILDER_MODEL ? ((await ensureModels())[0] ?? currentModelId) : currentModelId;
       update((value) => {
         const call = value.gate;
         if (!call && value.queue.length) throw new Error('Continue the pending tools before sending a message.');
-        const next = call ? toolResult(value, call, quickstartChatReplyToolResult(call, trimmedReply, locale)) : value;
+        const base =
+          resolvedModelId && resolvedModelId !== currentModelId
+            ? { ...value, config: { ...value.config, model: resolvedModelId } }
+            : value;
+        const next = call ? toolResult(base, call, quickstartChatReplyToolResult(call, trimmedReply, locale)) : base;
         return { ...next, initialized: true, messages: [...next.messages, { role: 'user', content: trimmedReply }] };
       });
       await startQuickstartTurn();
@@ -332,13 +383,16 @@ export function useBuilder(input: BuilderInput) {
       const value = current.current;
       if (value.agent || value.operation || value.gate?.name !== 'build_agent_config') return;
       const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-      const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
+      const [resolvedModels, loadedCatalog] = await Promise.all([
+        ensureModels(),
+        catalogDataRef.current ? Promise.resolve(catalogDataRef.current) : ensureCatalog(),
+      ]);
       const tool = { ...value.gate, input: config };
       const prepared = await runtime.prepareBuilderTool({
         state: value,
         tool,
         catalog: loadedCatalog,
-        models: input.models,
+        models: resolvedModels,
         workspaceId: input.workspaceId,
       });
       update((state) => ({
@@ -366,12 +420,15 @@ export function useBuilder(input: BuilderInput) {
       const tool = current.current.gate;
       if (!tool || current.current.operation || draftEditing) return;
       const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-      const loadedCatalog = catalogDataRef.current ?? (await ensureCatalog());
+      const [resolvedModels, loadedCatalog] = await Promise.all([
+        ensureModels(),
+        catalogDataRef.current ? Promise.resolve(catalogDataRef.current) : ensureCatalog(),
+      ]);
       const prepared = await runtime.prepareBuilderTool({
         state: current.current,
         tool,
         catalog: loadedCatalog,
-        models: input.models,
+        models: resolvedModels,
         workspaceId: input.workspaceId,
       });
       if (!mounted.current || controller.current?.signal.aborted) return;
@@ -388,7 +445,14 @@ export function useBuilder(input: BuilderInput) {
   const startTemplate = (config: CreateAgentInput) =>
     run(async () => {
       if (current.current.initialized) return;
-      const initial = newBuilderState(config);
+      const resolvedModels = await ensureModels();
+      const currentModelId = typeof config.model === 'string' ? config.model : config.model.id;
+      const resolvedConfig =
+        (!currentModelId || currentModelId === PENDING_BUILDER_MODEL || !resolvedModels.includes(currentModelId)) &&
+        resolvedModels[0]
+          ? { ...config, model: resolvedModels[0] }
+          : config;
+      const initial = newBuilderState(resolvedConfig);
       const tool: BuilderTool = { id: crypto.randomUUID(), name: 'build_agent_config', input: initial.config };
       update(() => ({
         ...initial,
@@ -527,12 +591,24 @@ export function useBuilder(input: BuilderInput) {
       }),
     update,
     optimizePrompt: async (text: string, signal: AbortSignal) => {
-      const [runtime, available] = await Promise.all([loadBuilderRuntime(), catalog.refetch()]);
-      if (!available.data || available.error)
-        throw new Error(
-          locale === 'zh-CN' ? '无法读取工作区能力，请重试。' : 'Unable to load workspace capabilities. Retry.',
-        );
-      return runtime.optimizeBuilderPrompt({ ...input, model: input.models[0], catalog: available.data, text, signal });
+      const [runtime, resolvedModels, available] = await Promise.all([
+        loadBuilderRuntime(),
+        ensureModels(),
+        ensureCatalog().catch((cause) => {
+          if (signal.aborted) throw cause;
+          throw new Error(
+            locale === 'zh-CN' ? '无法读取工作区能力，请重试。' : 'Unable to load workspace capabilities. Retry.',
+          );
+        }),
+      ]);
+      signal.throwIfAborted();
+      return runtime.optimizeBuilderPrompt({
+        ...input,
+        model: resolvedModels[0],
+        catalog: available,
+        text,
+        signal,
+      });
     },
     reply: sendChatReply,
     resolve,
@@ -540,7 +616,11 @@ export function useBuilder(input: BuilderInput) {
     startTemplate,
     restart: () => {
       if (current.current.operation || current.current.unconfirmedMessage || lock.current) return false;
-      update(() => newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])));
+      update(() =>
+        newBuilderState(
+          createDialogAgentConfig(blankAgentTemplate, locale, undefined, modelsRef.current[0] || PENDING_BUILDER_MODEL),
+        ),
+      );
       return true;
     },
     recover,

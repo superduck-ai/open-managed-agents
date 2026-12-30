@@ -12,10 +12,12 @@ export function BuilderComposer({
   builder,
   entry = false,
   onSend,
+  onPrefetchWorkspace,
 }: {
   builder: Builder;
   entry?: boolean;
   onSend?: (text: string) => void;
+  onPrefetchWorkspace?: () => void;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -48,7 +50,10 @@ export function BuilderComposer({
         value={draft}
         onChange={(event) => optimization.edit(event.target.value)}
         placeholder={composerPlaceholder(entry, example, zh)}
-        onFocus={onFocus}
+        onFocus={() => {
+          onFocus();
+          onPrefetchWorkspace?.();
+        }}
         onBlur={onBlur}
         aria-label={zh ? '构建消息' : 'Builder message'}
         className="max-h-48 min-h-16 resize-none border-0 bg-transparent px-1 pt-1 pb-3 text-sm leading-6 shadow-none focus-visible:ring-0 dark:bg-transparent"

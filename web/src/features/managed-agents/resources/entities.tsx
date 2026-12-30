@@ -103,6 +103,7 @@ import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entity
 import {
   invalidateScopedSiblingQueries,
   keepScopedPreviousData,
+  MANAGED_AGENTS_LOOKUP_STALE_TIME_MS,
   MANAGED_LIST_STALE_TIME_MS,
   managedAgentsLookupQueryKey,
   managedEntitiesFilterScopePrefix,
@@ -553,7 +554,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     queryKey: managedAgentsLookupQueryKey(orgUuid, activeWorkspaceId),
     queryFn: ({ signal }) => listAgents(activeWorkspaceId, undefined, undefined, undefined, signal),
     enabled: shouldFetchAgentsLookup(config.section),
-    staleTime: MANAGED_LIST_STALE_TIME_MS,
+    staleTime: MANAGED_AGENTS_LOOKUP_STALE_TIME_MS,
     retry: false,
   });
   const entityFilterScopeKey = JSON.stringify(filterScopePrefix);

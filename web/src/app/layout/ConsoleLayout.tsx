@@ -9,7 +9,8 @@ import { currentOrganizationName, isSettingsPath, settingScope } from '../../sha
 import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
 import { navigateSpa } from '../../shared/navigation/spa-navigation';
 import { RouteOutletBoundary } from '../lazy-route';
-import { preloadRouteForHref, scheduleIdleSidebarPrefetch } from '../route-preload';
+import { prefetchRouteDataForHref, preloadRouteForHref, scheduleIdleSidebarPrefetch } from '../route-preload';
+import { QueryClientContext } from '@tanstack/react-query';
 import { SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigationHelpers';
 import { useSettingsHistory } from './use-settings-navigation';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
@@ -117,6 +118,22 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
   { href, onNavigate, onClick, onMouseEnter, onFocus, onPointerDown, target, children, ...props },
   ref,
 ) {
+  const queryClient = useContext(QueryClientContext);
+  const auth = useContext(AuthContext);
+  const { activeWorkspaceId, orgUuid } = useWorkspace();
+
+  const warmRoute = () => {
+    preloadRouteForHref(href);
+    if (queryClient) {
+      prefetchRouteDataForHref(href, {
+        queryClient,
+        account: auth?.account,
+        orgUuid,
+        workspaceId: activeWorkspaceId,
+      });
+    }
+  };
+
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
     onClick?.(event);
     if (!onNavigate || target || !isPlainNavigationClick(event)) {
@@ -136,15 +153,15 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
       onClick={handleClick}
       onMouseEnter={(event) => {
         onMouseEnter?.(event);
-        preloadRouteForHref(href);
+        warmRoute();
       }}
       onFocus={(event) => {
         onFocus?.(event);
-        preloadRouteForHref(href);
+        warmRoute();
       }}
       onPointerDown={(event) => {
         onPointerDown?.(event);
-        preloadRouteForHref(href);
+        warmRoute();
       }}
     >
       {children}

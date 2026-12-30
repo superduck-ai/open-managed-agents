@@ -21,26 +21,29 @@ export function BuilderPage({
   workspaceId,
   orgUuid,
   models,
+  ensureModels,
   startHeader,
 }: {
   accountId: string;
   workspaceId: string;
   orgUuid: string;
   models: string[];
+  ensureModels?: () => Promise<string[]>;
   startHeader?: ReactNode;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
-  const builder = useBuilder({ accountId, workspaceId, orgUuid, models });
   const [active, setActive] = useState(false);
+  const builder = useBuilder({ accountId, workspaceId, orgUuid, models, ensureModels, active });
   if (!active) {
     return (
-      <div
-        className="flex min-h-0 flex-1 flex-col gap-[clamp(1rem,3dvh,1.5rem)]"
-        onMouseEnter={prefetchBuilderWorkspace}
-        onFocus={prefetchBuilderWorkspace}
-      >
-        <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />
+      <div className="flex min-h-0 flex-1 flex-col gap-[clamp(1rem,3dvh,1.5rem)]">
+        <BuilderEntry
+          builder={builder}
+          startHeader={startHeader}
+          onEnter={() => setActive(true)}
+          onPrefetchWorkspace={prefetchBuilderWorkspace}
+        />
       </div>
     );
   }

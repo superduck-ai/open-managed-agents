@@ -1,9 +1,9 @@
 import { quickstartModelSetupHref } from '../../../shared/workspaces/model-setup-navigation';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from '@tanstack/react-router';
 import { Tabs, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { BuilderPage } from './builder/BuilderPage';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { navigateSpa } from '../../../shared/navigation/spa-navigation';
@@ -12,6 +12,7 @@ import { isModelConfigurationUnavailable } from '../../../shared/api/client';
 import { Button } from '../../../shared/ui/button';
 import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
+import { QUICKSTART_MODELS_STALE_TIME_MS, quickstartModelsQueryKey } from '../query-keys';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-models';
 
@@ -28,14 +29,27 @@ export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();
   const { msg } = useI18n();
   const { account } = useAuth();
+  const queryClient = useQueryClient();
+  const modelsKey = useMemo(
+    () => quickstartModelsQueryKey(account?.uuid, activeWorkspaceId),
+    [account?.uuid, activeWorkspaceId],
+  );
   const models = useQuery({
-    queryKey: ['agent-quickstart', 'models', account?.uuid, activeWorkspaceId],
+    queryKey: modelsKey,
     queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal),
-    staleTime: 30_000,
+    staleTime: QUICKSTART_MODELS_STALE_TIME_MS,
     retry: false,
   });
-  if (models.isPending) return <section aria-busy="true" className="min-h-96" />;
-  if (isModelConfigurationUnavailable(models.error) || (!models.isError && !models.data?.length)) {
+  const ensureModels = useCallback(async () => {
+    if (models.data?.length) return models.data.map((model) => model.id);
+    const loaded = await queryClient.fetchQuery({
+      queryKey: modelsKey,
+      queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal),
+      staleTime: QUICKSTART_MODELS_STALE_TIME_MS,
+    });
+    return loaded.map((model) => model.id);
+  }, [models.data, queryClient, modelsKey, activeWorkspaceId]);
+  if (isModelConfigurationUnavailable(models.error) || (models.isSuccess && !models.data.length)) {
     return (
       <div className="flex min-h-96 items-center justify-center">
         <LLMProviderRequired
@@ -56,7 +70,8 @@ export function AgentQuickstartPage() {
       accountId={account?.uuid ?? ''}
       workspaceId={activeWorkspaceId}
       orgUuid={orgUuid ?? ''}
-      models={models.data}
+      models={models.data ?? []}
+      ensureModels={ensureModels}
     />
   );
 }
@@ -66,11 +81,13 @@ function QuickstartModes({
   workspaceId,
   orgUuid,
   models,
+  ensureModels,
 }: {
   accountId: string;
   workspaceId: string;
   orgUuid: string;
   models: AgentModelOption[];
+  ensureModels: () => Promise<string[]>;
 }) {
   const { locale } = useI18n();
   const router = useRouter();
@@ -132,6 +149,7 @@ function QuickstartModes({
           workspaceId={workspaceId}
           orgUuid={orgUuid}
           models={models.map((model) => model.id)}
+          ensureModels={ensureModels}
         />
       ) : (
         <Suspense fallback={<section aria-busy="true" className="min-h-96" />}>

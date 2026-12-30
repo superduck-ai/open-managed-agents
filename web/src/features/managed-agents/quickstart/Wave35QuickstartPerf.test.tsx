@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
+import { loadCachedModule } from '../../../app/lazy-route';
+import { managedSectionLoaders } from '../../../app/route-preload';
 import { listCreateAgentSkills } from '../agents/create-dialog-api';
 import {
+  fireEvent,
   jsonResponse,
   mockAgentsApi,
   renderManagedAgentsPage,
@@ -16,104 +19,119 @@ afterEach(() => {
   window.sessionStorage.clear();
 });
 
-test('Quickstart renders prompt and starter templates immediately without blocking on environments and issues at most 1 page even across 20 environment pages', async () => {
+test('Quickstart renders prompt and starter templates synchronously on frame 0 with 0 catalog APIs on mount and 0 total APIs on revisit', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
   mockAgentsApi([]);
   const baseFetch = globalThis.fetch;
-  let environmentPagesRequested = 0;
-  let agentPagesRequested = 0;
-  let releaseFirstEnvironmentPage!: () => void;
-  const firstEnvironmentPending = new Promise<void>((resolve) => {
-    releaseFirstEnvironmentPage = resolve;
+  let modelsRequests = 0;
+  let catalogApiRequests = 0;
+  let releaseModels!: () => void;
+  const modelsPending = new Promise<void>((resolve) => {
+    releaseModels = resolve;
   });
 
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const method = (init?.method ?? 'GET').toUpperCase();
-    if (url.startsWith('/v1/environments?') && method === 'GET') {
-      environmentPagesRequested += 1;
-      const pageNum = environmentPagesRequested;
-      if (pageNum === 1) {
-        await firstEnvironmentPending;
-      }
-      return jsonResponse({
-        data: [
-          {
-            id: `env_page_${pageNum}`,
-            type: 'environment',
-            name: `Environment ${pageNum}`,
-            archived_at: null,
-            config: { type: 'cloud' },
-          },
-        ],
-        next_page: pageNum < 20 ? `env_cursor_${pageNum + 1}` : null,
-      });
+    if (url.includes('/v1/models') && method === 'GET') {
+      modelsRequests += 1;
+      await modelsPending;
+      return jsonResponse({ data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }], has_more: false });
     }
-    if (url.startsWith('/v1/agents?') && method === 'GET') {
-      agentPagesRequested += 1;
-      const pageNum = agentPagesRequested;
-      return jsonResponse({
-        data: [],
-        next_page: pageNum < 10 ? `agent_cursor_${pageNum + 1}` : null,
-      });
-    }
-    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
-      return jsonResponse([
-        {
-          id: 'provider',
-          slug: 'provider',
-          api_backend: 'messages',
-          models: [{ id: 'claude-sonnet-4-6' }],
-        },
-      ]);
+    if (
+      method === 'GET' &&
+      (url.startsWith('/v1/environments?') ||
+        url.startsWith('/v1/agents?') ||
+        url.startsWith('/v1/skills?') ||
+        url.includes('/llm_providers') ||
+        url.includes('/mcp_tool_catalogs'))
+    ) {
+      catalogApiRequests += 1;
     }
     return baseFetch(input, init);
   }) as typeof fetch;
 
-  renderManagedAgentsPage('quickstart');
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const first = renderManagedAgentsPage('quickstart', 'en', { queryClient });
 
   expect(await screen.findByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
   expect(screen.getByRole('textbox', { name: 'Builder message' })).toBeTruthy();
   expect(screen.queryByText(/Loading workspace resources/)).toBeNull();
   expect(screen.queryByText(/正在加载工作区资源/)).toBeNull();
 
-  releaseFirstEnvironmentPage();
+  releaseModels();
   await new Promise((resolve) => setTimeout(resolve, 40));
 
-  expect(environmentPagesRequested).toBeLessThanOrEqual(1);
-  expect(agentPagesRequested).toBeLessThanOrEqual(1);
+  expect(modelsRequests).toBe(1);
+  expect(catalogApiRequests).toBe(0);
+  first.unmount();
+
+  const second = renderManagedAgentsPage('quickstart', 'en', { queryClient });
+  expect(await screen.findByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  expect(screen.getByRole('textbox', { name: 'Builder message' })).toBeTruthy();
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  expect(modelsRequests).toBe(1);
+  expect(catalogApiRequests).toBe(0);
+  second.unmount();
 });
 
-test('leaving Quickstart aborts in-flight catalog requests and prevents leaked background pagination', async () => {
+test('starting a Quickstart build loads bounded 1-page workspace resources lazily and aborts all in-flight requests including mcp_tool_catalogs on unmount', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
   mockAgentsApi([]);
   const baseFetch = globalThis.fetch;
+  let environmentPagesRequested = 0;
+  let agentPagesRequested = 0;
   const trackedSignals: Array<{ url: string; signal: AbortSignal | null | undefined }> = [];
 
   globalThis.fetch = (async (input, init) => {
     const url = String(input);
     const method = (init?.method ?? 'GET').toUpperCase();
-    if (
-      method === 'GET' &&
-      (url.startsWith('/v1/environments?') || url.startsWith('/v1/agents?') || url.startsWith('/v1/skills?'))
-    ) {
-      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+    if (url.startsWith('/v1/environments?') && method === 'GET') {
+      environmentPagesRequested += 1;
       trackedSignals.push({ url, signal });
-      return await new Promise<Response>((_resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new DOMException('Aborted', 'AbortError'));
-          return;
-        }
-        signal?.addEventListener(
-          'abort',
-          () => {
-            reject(new DOMException('Aborted', 'AbortError'));
+      return jsonResponse({
+        data: [
+          {
+            id: `env_page_${environmentPagesRequested}`,
+            type: 'environment',
+            name: `Environment ${environmentPagesRequested}`,
+            archived_at: null,
+            config: { type: 'cloud' },
           },
-          { once: true },
-        );
+        ],
+        next_page: environmentPagesRequested < 20 ? `env_cursor_${environmentPagesRequested + 1}` : null,
       });
     }
+    if (url.startsWith('/v1/agents?') && method === 'GET') {
+      agentPagesRequested += 1;
+      trackedSignals.push({ url, signal });
+      return jsonResponse({
+        data: [
+          {
+            id: 'agent_with_mcp',
+            type: 'agent',
+            name: 'MCP Agent',
+            version: 1,
+            archived_at: null,
+            mcp_servers: [{ type: 'url', name: 'docs', url: 'https://mcp.example.com' }],
+            tools: [],
+            skills: [],
+            metadata: {},
+          },
+        ],
+        next_page: agentPagesRequested < 10 ? `agent_cursor_${agentPagesRequested + 1}` : null,
+      });
+    }
+    if (url.startsWith('/v1/skills?') && method === 'GET') {
+      trackedSignals.push({ url, signal });
+      return jsonResponse({ data: [], next_page: null });
+    }
     if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
+      trackedSignals.push({ url, signal });
       return jsonResponse([
         {
           id: 'provider',
@@ -123,21 +141,39 @@ test('leaving Quickstart aborts in-flight catalog requests and prevents leaked b
         },
       ]);
     }
+    if (url.includes('/mcp_tool_catalogs') && method === 'GET') {
+      trackedSignals.push({ url, signal });
+      return await new Promise<Response>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      });
+    }
     return baseFetch(input, init);
   }) as typeof fetch;
 
+  await loadCachedModule(managedSectionLoaders.quickstart);
   const view = renderManagedAgentsPage('quickstart');
-  await screen.findByRole('textbox', { name: 'Builder message' });
-  await waitFor(() => expect(trackedSignals.some((entry) => entry.url.startsWith('/v1/environments?'))).toBe(true));
+  const textbox = await screen.findByRole('textbox', { name: 'Builder message' });
+  expect(environmentPagesRequested).toBe(0);
+  expect(agentPagesRequested).toBe(0);
+
+  fireEvent.change(textbox, { target: { value: 'Build a daily digest agent' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }));
+
+  await waitFor(() => expect(trackedSignals.some((entry) => entry.url.includes('/mcp_tool_catalogs'))).toBe(true));
 
   const countBeforeUnmount = trackedSignals.length;
   view.unmount();
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await new Promise((resolve) => setTimeout(resolve, 25));
 
+  expect(environmentPagesRequested).toBe(1);
+  expect(agentPagesRequested).toBe(1);
   expect(trackedSignals.length).toBe(countBeforeUnmount);
-  for (const entry of trackedSignals) {
-    expect(entry.signal?.aborted).toBe(true);
-  }
+  const mcpCatalogSignal = trackedSignals.find((entry) => entry.url.includes('/mcp_tool_catalogs'))?.signal;
+  expect(mcpCatalogSignal?.aborted).toBe(true);
 });
 
 test('listCreateAgentSkills caps runaway pagination and aborts cleanly via AbortSignal', async () => {

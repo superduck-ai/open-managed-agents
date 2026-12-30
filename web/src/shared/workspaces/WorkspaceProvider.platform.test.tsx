@@ -384,3 +384,42 @@ test('目标工作区选择保存在标签偏好和当前模式，权限恢复�
   });
   expect(activeWorkspace).toBe('ws-custom');
 });
+
+test('平台管理员冷启动进入本人所属组织时复用初始 bootstrap，跨组织进入目标组织时仍请求目标 bootstrap', async () => {
+  setup();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(['auth', 'bootstrap'], {
+    ...bootstrap('home'),
+    platform_access: { role: 'super_admin', permissions: ['platform:access'] },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <AuthContext.Provider
+        value={{
+          account: identity,
+          status: 'authenticated',
+          csrfToken: 'csrf',
+          platformAccess: { role: 'super_admin', permissions: ['platform:access'] },
+          logout: async () => {},
+          refresh: async () => ({ account: identity }),
+        }}
+      >
+        <WorkspaceProvider>
+          <Probe />
+        </WorkspaceProvider>
+      </AuthContext.Provider>
+    </QueryClientProvider>,
+  );
+  await waitFor(() => expect(organizations.switching).toBe(false));
+  expect(organizations.orgUuid).toBe('home');
+  expect(activeWorkspace).toBe('ws-home');
+  expect(requests.filter((request) => request.path === '/api/bootstrap')).toHaveLength(0);
+
+  await act(async () => {
+    await organizations.enterOrganization!('target');
+  });
+  expect(organizations.orgUuid).toBe('target');
+  expect(requests.filter((request) => request.path === '/api/bootstrap')).toEqual([
+    { path: '/api/bootstrap', organization: 'target' },
+  ]);
+});

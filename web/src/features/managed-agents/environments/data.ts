@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { consoleResourceListLimit } from '../../../shared/console-list';
 import type { AnthropicPageResponse } from '../../../shared/api/anthropic';
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
@@ -38,6 +38,25 @@ export function useEnvironments(workspaceId: string, page: PageCursor, search = 
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     placeholderData: keepScopedPreviousData<AnthropicPageResponse<EnvironmentApiResponse>>(scopePrefix),
     retry: false,
+  });
+}
+
+export function prefetchEnvironmentsList(queryClient: QueryClient, workspaceId: string) {
+  if (!workspaceId) return Promise.resolve();
+  const scopePrefix = [...environmentQueryKey(workspaceId), 'list'] as const;
+  return queryClient.prefetchQuery<AnthropicPageResponse<EnvironmentApiResponse>>({
+    queryKey: [...scopePrefix, { page: null, search: '', status: 'all' }],
+    queryFn: ({ signal }) =>
+      anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+        {
+          limit: consoleResourceListLimit,
+          include_archived: true,
+          status: 'all',
+        },
+        workspaceId,
+        signal,
+      ),
+    staleTime: MANAGED_LIST_STALE_TIME_MS,
   });
 }
 

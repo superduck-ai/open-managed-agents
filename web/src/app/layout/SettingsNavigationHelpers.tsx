@@ -1,4 +1,5 @@
 import { useContext, type ReactNode } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import type { AuthAccount } from '../../shared/auth/api';
 import { AuthContext } from '../../shared/auth/context';
 import { useI18n } from '../../shared/i18n';
@@ -13,7 +14,7 @@ import {
 } from '../../shared/ui/dropdown-menu';
 import { AccessDenied } from '../../shared/ui/access-denied';
 import { isActivePath, isPlainNavigationClick, navigationHref } from '../../shared/navigation/navigation-paths';
-import { preloadRouteForHref } from '../route-preload';
+import { prefetchRouteDataForHref, preloadRouteForHref } from '../route-preload';
 import {
   canAccessSettings,
   currentOrganizationName,
@@ -32,7 +33,20 @@ export function CompactNavigationGroup({
   onNavigate,
 }: NavigationProps & { label: string; icon: IconComponent; items: NavGroupItem['children'] }) {
   const { msg } = useI18n();
-  const { activeWorkspaceId } = useWorkspace();
+  const { activeWorkspaceId, orgUuid } = useWorkspace();
+  const queryClient = useContext(QueryClientContext);
+  const auth = useContext(AuthContext);
+  const warmHref = (href: string) => {
+    preloadRouteForHref(href);
+    if (queryClient) {
+      prefetchRouteDataForHref(href, {
+        queryClient,
+        account: auth?.account,
+        orgUuid,
+        workspaceId: activeWorkspaceId,
+      });
+    }
+  };
   return (
     <SidebarMenuItem>
       <DropdownMenu>
@@ -55,8 +69,9 @@ export function CompactNavigationGroup({
               <DropdownMenuItem
                 key={item.href}
                 render={<a href={href} />}
-                onMouseEnter={() => preloadRouteForHref(href)}
-                onFocus={() => preloadRouteForHref(href)}
+                onMouseEnter={() => warmHref(href)}
+                onFocus={() => warmHref(href)}
+                onPointerDown={() => warmHref(href)}
                 onClick={(event) => {
                   if (onNavigate && isPlainNavigationClick(event)) {
                     event.preventDefault();

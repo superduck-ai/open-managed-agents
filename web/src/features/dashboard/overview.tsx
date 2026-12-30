@@ -5,7 +5,13 @@ import { useAuth } from '@/shared/auth/context';
 import { isModelConfigurationUnavailable } from '@/shared/api/client';
 import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-models';
 import { LLMProviderRequired } from '../llm-providers/LLMProviderRequired';
-import { loadWorkspaceOverview, overviewChartPoints, type WorkspaceOverview } from './overview-api';
+import {
+  WORKSPACE_OVERVIEW_STALE_TIME_MS,
+  loadWorkspaceOverview,
+  overviewChartPoints,
+  workspaceOverviewQueryKey,
+  type WorkspaceOverview,
+} from './overview-api';
 import { Activity, ArrowUpRight, ChevronDown, CircleAlert, Info, Plus } from 'lucide-react';
 import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { productIcons } from '@/shared/icons/product-icons';
@@ -63,9 +69,10 @@ function useOverview(workspaceId: string) {
   const [agent, setAgent] = useState('all');
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const overview = useQuery({
-    queryKey: ['workspace-overview', account?.uuid, organizationUuid, workspaceId, period, timezone],
+    queryKey: workspaceOverviewQueryKey(account?.uuid, organizationUuid, workspaceId, period, timezone),
     queryFn: ({ signal }) => loadWorkspaceOverview(organizationUuid, workspaceId, period, timezone, signal),
     enabled: Boolean(organizationUuid && workspaceId),
+    staleTime: WORKSPACE_OVERVIEW_STALE_TIME_MS,
     retry: false,
   });
   const data = overview.isError ? undefined : overview.data;

@@ -1,3 +1,4 @@
+import type { RouteDataPrefetchContext } from './route-data-prefetch';
 import { loadCachedModule } from './lazy-route';
 
 export const routeModuleLoaders = {
@@ -153,13 +154,40 @@ export function preloadRouteForHref(href: string) {
 }
 
 const CORE_SIDEBAR_PREFETCH_HREFS = ['/sessions', '/agents', '/deployments', '/environments', '/quickstart'] as const;
+const DATA_PREFETCH_PATH_PATTERN =
+  /^(?:\/workspaces\/[^/]+)?\/(?:dashboard|sessions|agents|deployments|environments|agent-quickstart|quickstart)?$/;
+const DEFAULT_IDLE_SETTLE_DELAY_MS = 2500;
+const DEFAULT_IDLE_STAGGER_DELAY_MS = 400;
+const DEFAULT_IDLE_TIMEOUT_MS = 1500;
+
+const loadRouteDataPrefetch = () => import('./route-data-prefetch');
 
 type NetworkInfo = { saveData?: boolean; effectiveType?: string };
+
+export type IdleSidebarPrefetchOptions = {
+  settleDelayMs?: number;
+  staggerDelayMs?: number;
+  idleTimeoutMs?: number;
+  waitForLoad?: boolean;
+};
 
 export function shouldSkipIdlePrefetch(): boolean {
   if (typeof navigator === 'undefined') return true;
   const connection = (navigator as Navigator & { connection?: NetworkInfo }).connection;
   return Boolean(connection?.saveData || connection?.effectiveType === 'slow-2g' || connection?.effectiveType === '2g');
+}
+
+export function prefetchRouteDataForHref(href: string, context?: RouteDataPrefetchContext) {
+  if (!context || !href || /^(?:https?:\/\/|mailto:|tel:|#)/i.test(href) || shouldSkipIdlePrefetch()) {
+    return;
+  }
+  const path = normalizedPathname(href);
+  if (!DATA_PREFETCH_PATH_PATTERN.test(path)) {
+    return;
+  }
+  void loadCachedModule(loadRouteDataPrefetch)
+    .then((module) => module.prefetchRouteData(path, context))
+    .catch(() => undefined);
 }
 
 export function prefetchCoreSidebarRoutes() {
@@ -171,31 +199,88 @@ export function prefetchCoreSidebarRoutes() {
   }
 }
 
-export function scheduleIdleSidebarPrefetch(delayMs = 300): () => void {
+export function scheduleIdleSidebarPrefetch(options?: number | IdleSidebarPrefetchOptions): () => void {
   if (typeof window === 'undefined' || shouldSkipIdlePrefetch()) {
     return () => undefined;
   }
+  const resolved: IdleSidebarPrefetchOptions =
+    typeof options === 'number' ? { settleDelayMs: options } : (options ?? {});
+  const settleDelayMs = resolved.settleDelayMs ?? DEFAULT_IDLE_SETTLE_DELAY_MS;
+  const staggerDelayMs = resolved.staggerDelayMs ?? DEFAULT_IDLE_STAGGER_DELAY_MS;
+  const idleTimeoutMs = resolved.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const waitForLoad = resolved.waitForLoad ?? true;
+
   let cancelled = false;
-  const run = () => {
-    if (!cancelled) {
-      prefetchCoreSidebarRoutes();
-    }
-  };
+  let timerId: number | undefined;
+  let idleId: number | undefined;
+  let nextIndex = 0;
+
   const win = window as Window & {
-    requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
+    requestIdleCallback?: (callback: () => void, opts?: { timeout?: number }) => number;
     cancelIdleCallback?: (id: number) => void;
   };
-  if (typeof win.requestIdleCallback === 'function') {
-    const idleId = win.requestIdleCallback(run, { timeout: 1200 });
-    return () => {
-      cancelled = true;
-      win.cancelIdleCallback?.(idleId);
+
+  const scheduleNext = () => {
+    if (cancelled || nextIndex >= CORE_SIDEBAR_PREFETCH_HREFS.length || shouldSkipIdlePrefetch()) {
+      return;
+    }
+    const runNext = () => {
+      idleId = undefined;
+      if (cancelled || shouldSkipIdlePrefetch()) {
+        return;
+      }
+      const href = CORE_SIDEBAR_PREFETCH_HREFS[nextIndex];
+      nextIndex += 1;
+      if (href) {
+        preloadRouteForHref(href);
+      }
+      if (nextIndex < CORE_SIDEBAR_PREFETCH_HREFS.length) {
+        timerId = window.setTimeout(() => {
+          timerId = undefined;
+          scheduleNext();
+        }, staggerDelayMs);
+      }
     };
+    if (typeof win.requestIdleCallback === 'function') {
+      idleId = win.requestIdleCallback(runNext, { timeout: idleTimeoutMs });
+    } else {
+      runNext();
+    }
+  };
+
+  const startSettleTimer = () => {
+    if (cancelled) return;
+    timerId = window.setTimeout(() => {
+      timerId = undefined;
+      scheduleNext();
+    }, settleDelayMs);
+  };
+
+  let loadListener: (() => void) | undefined;
+  if (waitForLoad && typeof document !== 'undefined' && document.readyState !== 'complete') {
+    loadListener = () => {
+      loadListener = undefined;
+      startSettleTimer();
+    };
+    window.addEventListener('load', loadListener, { once: true });
+  } else {
+    startSettleTimer();
   }
-  const timerId = window.setTimeout(run, delayMs);
+
   return () => {
     cancelled = true;
-    window.clearTimeout(timerId);
+    if (loadListener) {
+      window.removeEventListener('load', loadListener);
+      loadListener = undefined;
+    }
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      timerId = undefined;
+    }
+    if (idleId !== undefined) {
+      win.cancelIdleCallback?.(idleId);
+      idleId = undefined;
+    }
   };
 }
 

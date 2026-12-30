@@ -81,6 +81,7 @@ async function fetchAgentsPage(
   normalizedSearch: string,
   cursor: PageCursor,
   filters: { created: AgentCreatedFilter; status: AgentStatusFilter },
+  signal?: AbortSignal,
 ): Promise<AgentsQueryResult> {
   if (mode === 'retrieve') {
     try {
@@ -97,7 +98,7 @@ async function fetchAgentsPage(
     const page = await searchAgentsByName(workspaceId, normalizedSearch, filters);
     return { ...page, data: page.data ?? [], truncated: Boolean(page.truncated) };
   }
-  const page = await listAgents(workspaceId, cursor, filters, consoleResourceListLimit);
+  const page = await listAgents(workspaceId, cursor, filters, consoleResourceListLimit, signal);
   return { ...page, data: page.data ?? [], truncated: false };
 }
 
@@ -345,13 +346,14 @@ export function AgentsResourcePage({
       mountedRef.current = false;
     };
   }, []);
-  const agentsQuery = useQuery({
+  const agentsQuery = useQuery<AgentsQueryResult>({
     queryKey: agentsQueryKey,
-    queryFn: () => fetchAgentsPage(workspaceId, agentLoadMode, normalizedSearch, activeCursor, agentListFilters),
+    queryFn: ({ signal }) =>
+      fetchAgentsPage(workspaceId, agentLoadMode, normalizedSearch, activeCursor, agentListFilters, signal),
     enabled: isAgentsPage,
     staleTime: MANAGED_LIST_STALE_TIME_MS,
     retry: false,
-    placeholderData: keepScopedPreviousData(agentsScopeKey),
+    placeholderData: keepScopedPreviousData<AgentsQueryResult>(agentsScopeKey),
   });
   const agentsFilterScopeKey = JSON.stringify(agentsScopeKey);
   const currentAgentPageNumber = agentLoadMode === 'search' ? agentLocalPage + 1 : agentPageHistory.length + 1;

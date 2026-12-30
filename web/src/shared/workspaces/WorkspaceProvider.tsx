@@ -71,19 +71,11 @@ function selectPlatformScope(
   return { orgUuid, workspaces, activeWorkspaceId: selected.id, account, access, platform };
 }
 
-function hasPlatformAdminAccess(bootstrap: BootstrapResponse | undefined): boolean {
-  const access = bootstrap?.platform_access;
-  return Boolean(access && (access.role || access.permissions.length > 0));
-}
-
 function reusableStartupBootstrap(
   cached: BootstrapResponse | undefined,
   accountUuid: string,
   orgUuid: string,
 ): BootstrapResponse | undefined {
-  if (hasPlatformAdminAccess(cached)) {
-    return undefined;
-  }
   if (
     cached?.account?.uuid === accountUuid &&
     cached.organization_access?.source === 'organization_member' &&

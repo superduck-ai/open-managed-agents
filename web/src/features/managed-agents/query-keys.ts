@@ -9,6 +9,26 @@ import type {
 } from './types';
 
 export const MANAGED_LIST_STALE_TIME_MS = 15_000;
+export const MANAGED_AGENTS_LOOKUP_STALE_TIME_MS = 60_000;
+export const QUICKSTART_MODELS_STALE_TIME_MS = 60_000;
+
+export const DEFAULT_DEPLOYMENTS_LIST_FILTERS: ManagedEntityListFilters = {
+  agentId: undefined,
+  status: 'all',
+};
+
+export const DEFAULT_SESSIONS_LIST_FILTERS: ManagedEntityListFilters = {
+  agentId: undefined,
+  created: 'all_time',
+  deploymentId: undefined,
+  includeArchived: false,
+  sortBy: 'updated_at',
+  statuses: ['running', 'idle', 'rescheduling'],
+};
+
+export function quickstartModelsQueryKey(accountId: string | undefined, workspaceId: string) {
+  return ['agent-quickstart', 'models', accountId, workspaceId] as const;
+}
 
 export function managedEntitiesScopePrefix(orgUuid: string, workspaceId: string, section: ManagedEntitySection) {
   return ['managed-agents', 'entities', orgUuid, workspaceId, section] as const;

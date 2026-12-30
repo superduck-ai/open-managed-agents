@@ -88,7 +88,7 @@ test('quick view reports retrieval failures and retries without leaving the list
   }) as typeof fetch;
   render(<ManagedAgentsPage section="agents" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Quick view Server agent' }));
-  const panel = screen.getByRole('dialog', { name: 'Agent' });
+  const panel = await screen.findByRole('dialog', { name: 'Agent' });
   expect(await within(panel).findByText('Agent unavailable')).toBeTruthy();
   fail = false;
   fireEvent.click(within(panel).getByRole('button', { name: 'Retry' }));
@@ -110,7 +110,7 @@ test('failed session creation preserves title and selected agent for retry', asy
   await screen.findByRole('link', { name: 'Server agent' });
   fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Start conversation' }));
-  const dialog = screen.getByRole('dialog', { name: 'Create session' });
+  const dialog = await screen.findByRole('dialog', { name: 'Create session' });
   fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Retry run' } });
   const submit = within(dialog).getByRole('button', { name: 'Create session' });
   await waitFor(() => expect(submit.hasAttribute('disabled')).toBe(false));
@@ -129,7 +129,7 @@ test('quick view switches between agents and keeps full detail links available',
   ]);
   render(<ManagedAgentsPage section="agents" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Quick view Server agent' }));
-  const panel = screen.getByRole('dialog', { name: 'Agent' });
+  const panel = await screen.findByRole('dialog', { name: 'Agent' });
   expect(await within(panel).findByText('Read the supplied schema.')).toBeTruthy();
   expect(within(panel).getByText('V2')).toBeTruthy();
   expect(within(panel).getByRole('link', { name: 'Open' }).getAttribute('href')).toBe(
@@ -149,9 +149,9 @@ test('starting a conversation from quick view creates for that agent and opens t
   const api = mockAgentsApi([serverAgent]);
   render(<ManagedAgentsPage section="agents" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Quick view Server agent' }));
-  const panel = screen.getByRole('dialog', { name: 'Agent' });
+  const panel = await screen.findByRole('dialog', { name: 'Agent' });
   fireEvent.click(await within(panel).findByRole('button', { name: 'Start conversation' }));
-  const dialog = screen.getByRole('dialog', { name: 'Create session' });
+  const dialog = await screen.findByRole('dialog', { name: 'Create session' });
   expect(within(dialog).queryByRole('combobox', { name: 'Agent' })).toBeNull();
   expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeTruthy();
   expect(within(dialog).getByRole('combobox', { name: 'Credential vaults' }).textContent).toContain('Add vault');
@@ -223,7 +223,7 @@ test('archived agents can be previewed but cannot start a conversation', async (
   fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
   fireEvent.click(await screen.findByRole('option', { name: 'All' }));
   fireEvent.click(await screen.findByRole('button', { name: 'Quick view Server agent' }));
-  const panel = screen.getByRole('dialog', { name: 'Agent' });
+  const panel = await screen.findByRole('dialog', { name: 'Agent' });
   expect((await within(panel).findByRole('button', { name: 'Start conversation' })).hasAttribute('disabled')).toBe(
     true,
   );

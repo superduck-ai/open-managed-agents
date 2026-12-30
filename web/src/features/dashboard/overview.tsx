@@ -1,6 +1,7 @@
-import { lazy, Suspense, useState } from 'react';
+import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
+import { lazyExport } from '@/shared/lib/lazy';
 import { useWorkspace, getPrimaryOrganizationUuid } from '@/shared/workspaces/context';
 import { useAuth } from '@/shared/auth/context';
 import { isModelConfigurationUnavailable } from '@/shared/api/client';
@@ -21,8 +22,10 @@ import { quickstartModelSetupHref } from '@/shared/workspaces/model-setup-naviga
 import { OverviewOperations } from './overview-operations';
 import { useDashboardWorkspaceScope } from './model';
 
-const OverviewSessionChart = lazy(() =>
-  import('./overview-chart').then((module) => ({ default: module.OverviewSessionChart })),
+const OverviewSessionChart = lazyExport(
+  () => import('./overview-chart'),
+  'OverviewSessionChart',
+  <div className="mt-6 h-52 w-full" />,
 );
 
 function overviewMetrics(data: WorkspaceOverview | undefined, period: string, zh: boolean) {
@@ -266,16 +269,11 @@ export function OverviewPage() {
             ) : null}
           </div>
           {ready ? (
-            <Suspense fallback={<div className="mt-6 h-52 w-full" />}>
-              <OverviewSessionChart
-                data={points}
-                label={text('会话数', 'Sessions')}
-                ariaLabel={text(
-                  `过去 ${period} 天每日创建的会话数`,
-                  `Daily sessions created in the past ${period} days`,
-                )}
-              />
-            </Suspense>
+            <OverviewSessionChart
+              data={points}
+              label={text('会话数', 'Sessions')}
+              ariaLabel={text(`过去 ${period} 天每日创建的会话数`, `Daily sessions created in the past ${period} days`)}
+            />
           ) : (
             <div className="flex min-h-52 flex-col items-center justify-center gap-3 text-muted-foreground">
               <Activity className="size-6" strokeWidth={1.5} aria-hidden />

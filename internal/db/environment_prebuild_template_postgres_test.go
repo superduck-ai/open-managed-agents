@@ -452,6 +452,15 @@ func TestEnvironmentPrebuildTemplateReclamationGuardsPostgres(t *testing.T) {
 		seedSandbox("91000000-0000-0000-0000-000000000205", "tpl-paused", "paused", "91000000-0000-0000-0000-000000000101", time.Hour)
 		seedSandbox("91000000-0000-0000-0000-000000000203", "tpl-stale", "running", "91000000-0000-0000-0000-000000000102", time.Hour)
 		seedSandbox("91000000-0000-0000-0000-000000000204", "tpl-old-creating", "creating", "", time.Hour)
+		seedPoolEntry := func(providerID, template, state string) {
+			s.exec(t, `INSERT INTO environment_sandbox_pool (organization_uuid, workspace_uuid, environment_uuid, template, network_policy_hash, provider_sandbox_id, state)
+				VALUES ($1, $2, $3, $4, 'pool-hash', $5, $6)`,
+				gcTestOrganization, gcTestWorkspace, gcActiveEnv, template, providerID, state)
+		}
+		seedPoolEntry("prov-pool-leased", "tpl-pool-leased", "leased")
+		seedPoolEntry("prov-pool-idle", "tpl-pool-idle", "idle_paused")
+		seedPoolEntry("prov-pool-draining", "tpl-pool-draining", "draining")
+		seedPoolEntry("prov-pool-destroyed", "tpl-pool-destroyed", "destroyed")
 		for _, tc := range []struct {
 			template string
 			want     TemplateReclamationOutcome
@@ -459,6 +468,10 @@ func TestEnvironmentPrebuildTemplateReclamationGuardsPostgres(t *testing.T) {
 			{"tpl-creating", TemplateReclamationBlockingSandbox},
 			{"tpl-running", TemplateReclamationBlockingSandbox},
 			{"tpl-paused", TemplateReclamationBlockingSandbox},
+			{"tpl-pool-leased", TemplateReclamationBlockingSandbox},
+			{"tpl-pool-idle", TemplateReclamationBlockingSandbox},
+			{"tpl-pool-draining", TemplateReclamationBlockingSandbox},
+			{"tpl-pool-destroyed", TemplateReclamationClaimed},
 			{"tpl-stale", TemplateReclamationClaimed},
 			{"tpl-old-creating", TemplateReclamationClaimed},
 		} {
@@ -610,12 +623,12 @@ func TestEnvironmentPrebuildTemplateReferenceIndexesPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name  string
-		bound yourbatis.BoundSQL
-		index string
+		name    string
+		bound   yourbatis.BoundSQL
+		indexes []string
 	}{
-		{"active reference", buildEnvironmentMapperExistsActiveByResolvedTemplate(yourbatis.DialectPostgres, "tpl-x"), "environments_resolved_template_v1_idx"},
-		{"blocking sandbox", buildEnvironmentPrebuildTemplateMapperExistsBlockingSandbox(yourbatis.DialectPostgres, "tpl-x", time.Now()), "environment_sandboxes_template_live_v2_idx"},
+		{"active reference", buildEnvironmentMapperExistsActiveByResolvedTemplate(yourbatis.DialectPostgres, "tpl-x"), []string{"environments_resolved_template_v1_idx"}},
+		{"blocking sandbox", buildEnvironmentPrebuildTemplateMapperExistsBlockingSandbox(yourbatis.DialectPostgres, "tpl-x", time.Now()), []string{"environment_sandboxes_template_live_v2_idx", "environment_sandbox_pool_template_live_v1_idx"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := conn.ExecContext(s.ctx, `PREPARE gc_plan AS `+tc.bound.SQL); err != nil {
@@ -646,8 +659,10 @@ func TestEnvironmentPrebuildTemplateReferenceIndexesPostgres(t *testing.T) {
 			if err := rows.Err(); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(plan.String(), tc.index) {
-				t.Fatalf("generic plan does not use %s:\n%s", tc.index, plan.String())
+			for _, index := range tc.indexes {
+				if !strings.Contains(plan.String(), index) {
+					t.Fatalf("generic plan does not use %s:\n%s", index, plan.String())
+				}
 			}
 		})
 	}

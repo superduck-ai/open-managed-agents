@@ -169,8 +169,51 @@ var (
 	pauseRetryDelays            = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
 )
 
+var poolBaselineDependencyTrees = []string{
+	"/usr/local/bin",
+	"/usr/local/sbin",
+	"/opt/env-runner",
+	"/usr/local/lib",
+	"/usr/lib/node_modules",
+	"/usr/lib/python3/dist-packages",
+	"/usr/lib/python3/site-packages",
+	"/usr/lib/python3.*/dist-packages",
+	"/usr/lib/python3.*/site-packages",
+	"/usr/local/share/npm-global",
+	"/usr/share/nodejs",
+	"/opt/node",
+	"/opt/pnpm",
+	"/opt/bun",
+	"/var/lib/gems",
+	poolReadonlyPythonPath,
+}
+
+func poolBaselineTreeExpression(root, rel string) string {
+	if root == "" {
+		return rel
+	}
+	return shellQuote(strings.TrimRight(root, "/")) + rel
+}
+
+func poolBaselineDigestSnippetForRoot(root string) string {
+	dpkgStatus := poolBaselineTreeExpression(root, "/var/lib/dpkg/status")
+	trees := make([]string, len(poolBaselineDependencyTrees))
+	for i, tree := range poolBaselineDependencyTrees {
+		trees[i] = poolBaselineTreeExpression(root, tree)
+	}
+	joinedTrees := strings.Join(trees, " ")
+	return `{ ` +
+		`if [ -f ` + dpkgStatus + ` ]; then stat -c '%i|%s|%Y|%Z' ` + dpkgStatus + ` 2>/dev/null || stat -f '%i|%z|%Fm|%Fc' ` + dpkgStatus + `; fi; ` +
+		`{ if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then ` +
+		`for p in ` + joinedTrees + `; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" -printf '%p|%y|%i|%m|%s|%T@|%C@|%l\n' 2>/dev/null || true; done; ` +
+		`else ` +
+		`for p in ` + joinedTrees + `; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" -exec stat -f '%N|%HT|%i|%Lp|%z|%Fm|%Fc|%Y' {} + 2>/dev/null || true; done; ` +
+		`fi; } | LC_ALL=C sort; ` +
+		`} | (sha256sum 2>/dev/null || shasum -a 256) | cut -d ' ' -f 1`
+}
+
 func poolBaselineDigestSnippet() string {
-	return `{ [ -f /var/lib/dpkg/status ] && stat -c '%s|%Y|%Z' /var/lib/dpkg/status; { find /usr/local/bin /opt/env-runner /usr/lib/node_modules -maxdepth 2 -printf '%p|%y|%s|%T@\n' 2>/dev/null || true; find /usr/local/lib /usr/local/lib/python*/dist-packages /usr/lib/python3/dist-packages -maxdepth 1 -printf '%p|%y|%s|%T@\n' 2>/dev/null || true; } | LC_ALL=C sort; } | sha256sum | cut -d ' ' -f 1`
+	return poolBaselineDigestSnippetForRoot("")
 }
 
 func writePoolBaselineCommand() string {
@@ -568,31 +611,7 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	sandbox.PhaseStartedAt = startedAt
 	confirmed, pauseErr := r.pauseProviderWithRetry(pauseCtx, sandbox, providerID)
 	if pauseErr != nil {
-		if !errors.Is(pauseErr, sandboxruntime.ErrSandboxNotFound) {
-			if r.logger != nil {
-				r.logger.WarnContext(ctx, "pause sandbox failed transiently", "sandbox_id", sandbox.UUID, "provider_sandbox_id", providerID, "error", pauseErr)
-			}
-			restoreLease := prevLeaseExpiresAt
-			if restoreLease == nil {
-				fallback := startedAt.Add(r.sandboxTimeout())
-				restoreLease = &fallback
-			}
-			finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer finish()
-			_, _ = r.db.AbortSandboxPause(finishCtx, sandbox, restoreLease)
-			return pauseErr
-		}
-		claimed, err := r.destroyPoolSandbox(ctx, sandbox, poolKey, "pause_failed")
-		if err != nil {
-			return errors.Join(pauseErr, err)
-		}
-		if claimed {
-			return pauseErr
-		}
-		finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer finish()
-		_, _ = r.db.FinishSandboxPause(finishCtx, sandbox)
-		return nil
+		return r.handleQuiescePauseFailure(ctx, sandbox, poolKey, providerID, startedAt, prevLeaseExpiresAt, pauseErr)
 	}
 	if !confirmed {
 		return nil
@@ -609,6 +628,34 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	if hasPoolKey {
 		r.notifyPoolReturned(poolKey)
 	}
+	return nil
+}
+
+func (r *Runner) handleQuiescePauseFailure(ctx context.Context, sandbox db.EnvironmentSandbox, poolKey db.SandboxPoolKey, providerID string, startedAt time.Time, prevLeaseExpiresAt *time.Time, pauseErr error) error {
+	if !errors.Is(pauseErr, sandboxruntime.ErrSandboxNotFound) {
+		if r.logger != nil {
+			r.logger.WarnContext(ctx, "pause sandbox failed transiently", "sandbox_id", sandbox.UUID, "provider_sandbox_id", providerID, "error", pauseErr)
+		}
+		restoreLease := prevLeaseExpiresAt
+		if restoreLease == nil {
+			fallback := startedAt.Add(r.sandboxTimeout())
+			restoreLease = &fallback
+		}
+		finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer finish()
+		_, _ = r.db.AbortSandboxPause(finishCtx, sandbox, restoreLease)
+		return pauseErr
+	}
+	claimed, err := r.destroyPoolSandbox(ctx, sandbox, poolKey, "pause_failed")
+	if err != nil {
+		return errors.Join(pauseErr, err)
+	}
+	if claimed {
+		return pauseErr
+	}
+	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finish()
+	_, _ = r.db.FinishSandboxPause(finishCtx, sandbox)
 	return nil
 }
 

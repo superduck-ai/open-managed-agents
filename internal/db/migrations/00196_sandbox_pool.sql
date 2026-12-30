@@ -38,6 +38,10 @@ CREATE INDEX IF NOT EXISTS environment_sandbox_pool_orphaned_leased_idx
     ON environment_sandbox_pool (updated_at, uuid)
     WHERE state = 'leased';
 
+CREATE INDEX IF NOT EXISTS environment_sandbox_pool_template_live_v1_idx
+    ON environment_sandbox_pool (template)
+    WHERE state IN ('leased', 'idle_paused', 'draining');
+
 -- +goose Down
 DROP TABLE IF EXISTS environment_sandbox_pool;
 

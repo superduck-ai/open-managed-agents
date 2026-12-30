@@ -927,7 +927,7 @@ func TestSandboxPoolReturnAndPauseRejectActiveToolCallRace(t *testing.T) {
 		t.Fatalf("SubmitSandboxToolCall: %v", err)
 	}
 
-	if _, paused, err := app.db.TryPauseSandboxIfIdle(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || paused {
+	if _, _, paused, err := app.db.TryPauseSandboxIfIdle(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || paused {
 		t.Fatalf("TryPauseSandboxIfIdle must refuse while active tool call exists: paused=%v err=%v", paused, err)
 	}
 	if _, began, err := app.db.BeginSandboxPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || began {

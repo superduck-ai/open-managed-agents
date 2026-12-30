@@ -78,12 +78,12 @@ func TestFullPoolMakesProgressAfterPrivatePause(t *testing.T) {
 	}
 	pause := func() {
 		t.Helper()
-		startedAt, paused, err := database.TryPauseSandboxIfIdle(t.Context(), work.OrganizationUUID, work.WorkspaceUUID, first.UUID)
+		startedAt, _, paused, err := database.TryPauseSandboxIfIdle(t.Context(), work.OrganizationUUID, work.WorkspaceUUID, first.UUID)
 		if err != nil || !paused {
 			t.Fatalf("pause: %v, %v", paused, err)
 		}
 		first.PhaseStartedAt = startedAt
-		if err := database.FinishSandboxPause(t.Context(), first); err != nil {
+		if _, err := database.FinishSandboxPause(t.Context(), first); err != nil {
 			t.Fatal(err)
 		}
 	}

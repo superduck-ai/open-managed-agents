@@ -77,13 +77,13 @@ clean_dir() { d="$1"; s1="${2:-}"; s2="${3:-}"; [ -d "$d" ] || return 0; for ite
 (
   py_ro=0
   if [ -d __POOL_READONLY_PYTHON__ ]; then while read -r _ mp _ opts _; do [ "$mp" = "__POOL_READONLY_PYTHON__" ] && case ",$opts," in *,ro,*) py_ro=1; break ;; esac; done < /proc/mounts; fi
-  if [ "$py_ro" != "1" ]; then
-    [ -d __POOL_READONLY_PYTHON__ ] && { find __POOL_READONLY_PYTHON__ -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true; }
-    [ -d /home/user/.local ] && rm -rf /home/user/.local
-  fi
   clean_dir /root .claude; clean_dir /root/.claude skills
   clean_dir /tmp rclone-mounts rclone-mount-config.json; clean_dir /home/user .local
-  [ "$py_ro" = "1" ] && { clean_dir /home/user/.local share; clean_dir /home/user/.local/share oma; clean_dir /home/user/.local/share/oma python; }
+  if [ "$py_ro" = "1" ] || [ -d __POOL_READONLY_PYTHON__ ]; then
+    clean_dir /home/user/.local share; clean_dir /home/user/.local/share oma; clean_dir /home/user/.local/share/oma python
+  elif [ -d /home/user/.local ]; then
+    rm -rf /home/user/.local
+  fi
   clean_dir /var/tmp; clean_dir /dev/shm; clean_dir /workspace
 ) & clean_bg_pid=$!
 sync_writable_mounts() { while read -r _ mp fstype opts _; do case "$fstype" in fuse.rclone*) case ",$opts," in *,ro,*) ;; *) sync -f "$mp" ;; esac ;; esac; done < /proc/mounts; }

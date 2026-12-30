@@ -387,7 +387,6 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	providerSandboxID := provisioned.providerSandboxID
 	reusedFromPool := provisioned.reusedFromPool
 	if reusedFromPool {
-		preinstalled = true
 		provisionPackages = false
 	}
 

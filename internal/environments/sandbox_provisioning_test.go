@@ -190,3 +190,24 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 		t.Fatalf("non-retryable renew error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
 	}
 }
+
+func TestRecoverablePoolStopReasonsAndExhaustedPooledRetries(t *testing.T) {
+	for _, reason := range []string{"pool_returning", "pool_evicted", "pause_failed", "pool_sanitize_failed"} {
+		r := reason
+		if !isRecoverablePoolStopReason(&r) {
+			t.Fatalf("isRecoverablePoolStopReason(%q) = false, want true", reason)
+		}
+	}
+	nonRecoverable := "session_deleted"
+	if isRecoverablePoolStopReason(nil) || isRecoverablePoolStopReason(&nonRecoverable) {
+		t.Fatalf("unexpected recoverable stop reason")
+	}
+	attempts := 0
+	sandbox, renewedAt, err := provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		return db.EnvironmentSandbox{}, time.Time{}, true, nil
+	})
+	if !errors.Is(err, db.ErrInvalidState) || attempts != 2 || sandbox.UUID != "" || sandbox.ProviderSandboxID != nil || !renewedAt.IsZero() {
+		t.Fatalf("exhausted pooled retries = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
+	}
+}

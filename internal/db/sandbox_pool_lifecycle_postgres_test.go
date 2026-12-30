@@ -407,7 +407,7 @@ func TestIdleTransitionWaitsForToolSubmissionPostgres(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbx); err != nil || paused {
+	if _, _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbx); err != nil || paused {
 		t.Fatalf("pause with pending tool: %t %v", paused, err)
 	}
 }
@@ -772,7 +772,7 @@ func TestActiveTurnAllowsPauseButBlocksDestructiveReturnAndEvictionPostgres(t *t
 	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || began {
 		t.Fatalf("BeginSandboxPoolReturn during active turn = (%t, %v), want (false, nil)", began, err)
 	}
-	if _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || !paused {
+	if _, _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || !paused {
 		t.Fatalf("TryPauseSandboxIfIdle during active turn = (%t, %v), want (true, nil)", paused, err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET pause_pending_until=NULL WHERE uuid=$1`, sbxUUID)
@@ -814,7 +814,7 @@ func TestPortProtectionSurvivesToolLeaseOverwritePostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || paused {
+	if _, _, paused, err := store.TryPauseSandboxIfIdle(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || paused {
 		t.Fatalf("TryPauseSandboxIfIdle during active port protection = (%t, %v), want (false, nil)", paused, err)
 	}
 	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || began {

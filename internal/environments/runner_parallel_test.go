@@ -215,7 +215,7 @@ func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
 	existing := &managedAgentRuntimeLaunch{CodeSessionID: "cse_fast", Recovered: true}
 
 	ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_fast"}, runnerTriggerLazyMCP)
-	prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-1", false, preparation, existing, prebuilt)
+	prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-1", false, false, preparation, existing, prebuilt)
 	run.end(ctx, err)
 	if err != nil {
 		t.Fatalf("runSandboxPreparationStages() error = %v", err)
@@ -284,7 +284,7 @@ func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T
 			t.Fatalf("tokenCalls=%d subs=%d before package install, want 0 and 0", runtime.tokenCalls.Load(), server.NumSubscriptions()-baseSubs)
 		}
 
-		prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-pkg", true, preparation, existing, prebuilt)
+		prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-pkg", true, false, preparation, existing, prebuilt)
 		if err != nil || prestarted != nil || managerReady {
 			t.Fatalf("parallel stage on package branch = (%v, %t, %v), want (nil, false, nil)", prestarted, managerReady, err)
 		}
@@ -347,7 +347,7 @@ func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T
 		existing := &managedAgentRuntimeLaunch{CodeSessionID: "cse_fail", Recovered: true}
 
 		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_fail"}, runnerTriggerLazyMCP)
-		_, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-fail", false, preparation, existing, prebuilt)
+		_, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-fail", false, false, preparation, existing, prebuilt)
 		readySub.close()
 		run.end(ctx, err)
 		if err == nil {

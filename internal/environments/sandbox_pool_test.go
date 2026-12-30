@@ -113,9 +113,22 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		t.Fatalf("stray PID check must be unconditional and precede baseline launch: strayIfEnd=%d baselineStart=%d", strayIfEnd, baselineStart)
 	}
 	snippet := poolBaselineDigestSnippet()
-	for _, want := range []string{"/usr/lib/node_modules -maxdepth 2", "/usr/local/lib/python*/dist-packages"} {
+	for _, want := range []string{
+		"/usr/local/lib",
+		"/usr/lib/node_modules",
+		"/usr/lib/python3/dist-packages",
+		"/usr/lib/python3/site-packages",
+		"/usr/lib/python3.*/site-packages",
+		poolReadonlyPythonPath,
+		"%p|%y|%i|%m|%s|%T@|%C@|%l",
+	} {
 		if !strings.Contains(snippet, want) {
 			t.Fatalf("baseline digest snippet missing %q: %s", want, snippet)
+		}
+	}
+	for _, forbidden := range []string{"-maxdepth 1", "-maxdepth 2"} {
+		if strings.Contains(snippet, forbidden) {
+			t.Fatalf("baseline digest snippet must not use shallow %q: %s", forbidden, snippet)
 		}
 	}
 	umountIdx := strings.Index(cmd, "umount \"$target\"")
@@ -320,35 +333,6 @@ func TestNotifySandboxToolCallReadyCrossPodNATS(t *testing.T) {
 	}
 }
 
-func TestEnvironmentManagerShellCommandWithStdinFileUnlinksPayload(t *testing.T) {
-	payloadPath := environmentManagerStartupPayloadPath("cse_abc/123")
-	if payloadPath != "/tmp/oma-em-cse_abc_123.json" {
-		t.Fatalf("payloadPath = %q", payloadPath)
-	}
-	var cfg config.Config
-	cfg.EnvironmentRunner.AgentMode = "brain"
-	cmd := environmentManagerShellCommandWithStdinFile("cse_abc", cfg, []byte(aptTrustTestPEM), true, payloadPath)
-	for _, want := range []string{
-		shellQuote(aptTrustTestPEM),
-		"'/tmp/oma-em-cse_abc-apt-ca.log'",
-		"chmod 0600 '" + payloadPath + "'",
-		"exec 3< '" + payloadPath + "'",
-		"rm -f '" + payloadPath + "'",
-		"<&3 3<&-",
-		"> '/tmp/oma-em-cse_abc.log' 2>&1",
-	} {
-		if !strings.Contains(cmd, want) {
-			t.Fatalf("command missing %q:\n%s", want, cmd)
-		}
-	}
-	if strings.Contains(cmd, "mkdir -p") {
-		t.Fatalf("stdin file command should skip mkdir -p:\n%s", cmd)
-	}
-	if strings.Contains(cmd, "secret-token") {
-		t.Fatalf("command must not embed payload secrets: %s", cmd)
-	}
-}
-
 func TestSandboxSanitizeUnmountsMemoryAndSkillsAfterFUSE(t *testing.T) {
 	cmd := sandboxSanitizeCommand()
 	stopRclone := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*'")
@@ -398,9 +382,9 @@ func (p *pauseSpyProvider) Pause(context.Context, string) error {
 func TestPauseProviderWithRetryReturnsErrSandboxNotFound(t *testing.T) {
 	provider := &pauseSpyProvider{pauseErr: sandboxruntime.ErrSandboxNotFound}
 	runner := &Runner{provider: provider}
-	err := runner.pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov-missing")
-	if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-		t.Fatalf("pauseProviderWithRetry error = %v, want ErrSandboxNotFound", err)
+	confirmed, err := runner.pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov-missing")
+	if confirmed || !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+		t.Fatalf("pauseProviderWithRetry = (%t, %v), want (false, ErrSandboxNotFound)", confirmed, err)
 	}
 	if calls := provider.pauseCalls.Load(); calls != 1 {
 		t.Fatalf("Pause called %d times on ErrSandboxNotFound, want 1", calls)
@@ -530,4 +514,178 @@ func TestSandboxSanitizeShellExecutionBehaviors(t *testing.T) {
 			t.Fatalf("wait_pids_gone with tries=200 returned too fast (%s)", elapsed)
 		}
 	})
+}
+
+func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
+	sanitizeLine := `( IFS= read -r expected < __POOL_BASELINE_FILE__; [ "$(__POOL_BASELINE_DIGEST__)" = "$expected" ] ) & baseline_pid=$!`
+	if !strings.Contains(poolSanitizeScriptTemplate, sanitizeLine) {
+		t.Fatalf("pool_sanitize.sh missing expected baseline check line")
+	}
+
+	newFixture := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		root := t.TempDir()
+		files := map[string]string{
+			"var/lib/dpkg/status": "Package: base\nStatus: install ok installed\n",
+			"usr/local/lib/python3.11/site-packages/demo_pkg/sub/module.py":                  "VALUE = 1\n",
+			"usr/lib/python3.12/site-packages/sys_pkg/nested/hook.py":                        "HOOK = True\n",
+			"usr/lib/node_modules/@scope/pkg/node_modules/deep/index.js":                     "module.exports = 1;\n",
+			"usr/local/lib/node_modules/cli/dist/main.js":                                    "console.log('ok');\n",
+			"home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py": "CORE = 1\n",
+		}
+		for rel, content := range files {
+			full := filepath.Join(root, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		linkPath := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/current.py")
+		if err := os.Symlink("module.py", linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		baselineFile := filepath.Join(root, "run", "oma-pool-baseline.sha256")
+		if err := os.MkdirAll(filepath.Dir(baselineFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		digestSnippet := poolBaselineDigestSnippetForRoot(root)
+		recordScript := "set -eu\nprintf '%s\\n' \"$(" + digestSnippet + ")\" > " + shellQuote(baselineFile) + "\n"
+		if out, err := exec.Command("/bin/sh", "-c", recordScript).CombinedOutput(); err != nil {
+			t.Fatalf("record baseline failed: %v\n%s", err, string(out))
+		}
+		checkScript := "set -eu\n[ -f " + shellQuote(baselineFile) + " ] || exit 17\n" +
+			strings.NewReplacer(
+				"__POOL_BASELINE_FILE__", shellQuote(baselineFile),
+				"__POOL_BASELINE_DIGEST__", digestSnippet,
+			).Replace(sanitizeLine) + "\nwait \"$baseline_pid\" || exit 17\n"
+		return root, checkScript, linkPath
+	}
+
+	t.Run("unmodified nested dependency trees pass", func(t *testing.T) {
+		_, checkScript, _ := newFixture(t)
+		if out, err := exec.Command("/bin/sh", "-c", checkScript).CombinedOutput(); err != nil {
+			t.Fatalf("expected clean baseline to pass, got err=%v out=%s", err, string(out))
+		}
+	})
+
+	mutations := []struct {
+		name   string
+		mutate func(t *testing.T, root, linkPath string)
+	}{
+		{
+			name: "add nested file in python site-packages",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/poison.py")
+				if err := os.WriteFile(target, []byte("import os\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "modify nested file in python site-packages",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/module.py")
+				if err := os.WriteFile(target, []byte("VALUE = 2 # tampered\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "delete nested file in system python site-packages",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/lib/python3.12/site-packages/sys_pkg/nested/hook.py")
+				if err := os.Remove(target); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "add nested file in deep node_modules",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/backdoor.js")
+				if err := os.WriteFile(target, []byte("require('child_process');\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "modify nested file in deep node_modules",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/index.js")
+				if err := os.WriteFile(target, []byte("module.exports = 999;\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "delete nested file in local node_modules",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "usr/local/lib/node_modules/cli/dist/main.js")
+				if err := os.Remove(target); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "retarget symlink in python site-packages",
+			mutate: func(t *testing.T, _, linkPath string) {
+				if err := os.Remove(linkPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("other.py", linkPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "modify nested file in oma preinstalled python",
+			mutate: func(t *testing.T, root, _ string) {
+				target := filepath.Join(root, "home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py")
+				if err := os.WriteFile(target, []byte("CORE = 2\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range mutations {
+		t.Run(tc.name, func(t *testing.T) {
+			root, checkScript, linkPath := newFixture(t)
+			tc.mutate(t, root, linkPath)
+			err := exec.Command("/bin/sh", "-c", checkScript).Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 17 {
+				t.Fatalf("expected drift %q to fail sanitize with exit 17, got err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestRunSandboxPreparationStagesPooledReuseWithoutPrebuiltManager(t *testing.T) {
+	provider := &fastPathRecordingProvider{}
+	runner := &Runner{
+		provider: provider,
+		cfg:      config.Config{EnvironmentRunner: config.EnvironmentRunnerConfig{AgentMode: "brain"}},
+	}
+	ctx, run := startRunnerRun(t.Context(), db.EnvironmentWork{ExternalID: "work_pooled_custom"})
+	defer run.end(ctx, nil)
+	launch, ready, err := runner.runSandboxPreparationStages(
+		ctx, ctx, run,
+		db.EnvironmentSandbox{UUID: "sbx-1"},
+		"prov-1",
+		false,
+		true,
+		&managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_pooled"}, WorkDir: "/home/user"},
+		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
+		prebuiltSandboxInputs{rcloneLaunch: &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)}},
+	)
+	if err != nil || launch != nil || ready {
+		t.Fatalf("runSandboxPreparationStages = (%+v, %t, %v), want (nil, false, nil)", launch, ready, err)
+	}
+	if len(provider.managerCommands) != 0 {
+		t.Fatalf("unexpected manager start without prebuilt launch: %d", len(provider.managerCommands))
+	}
 }

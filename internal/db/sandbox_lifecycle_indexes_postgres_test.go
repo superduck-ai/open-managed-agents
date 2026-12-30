@@ -70,6 +70,7 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 	execMapperFixtureSQL(t, ctx, store, `CREATE INDEX code_sessions_session_created_idx ON code_sessions (uuid)`)
 
 	cutoff := time.Now().UTC().Add(-24 * time.Hour)
+	creatingCutoff := time.Now().UTC().Add(-5 * time.Minute)
 	for _, stage := range []string{"首次升级并替换残留索引", "回滚后重新升级"} {
 		t.Run(stage, func(t *testing.T) {
 			if _, err := provider.UpTo(ctx, 188); err != nil {
@@ -80,21 +81,6 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 				if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
 					t.Fatalf("索引 %s 无效：valid=%t %v", name, valid, err)
 				}
-			}
-			execMapperFixtureSQL(t, ctx, store, `ANALYZE sessions, code_sessions, environment_work, environment_sandboxes, sandbox_tool_calls`)
-			bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, cutoff, cursorID, 100, true)
-			var plan string
-			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+bound.SQL, bound.Values()...).Scan(&plan); err != nil {
-				t.Fatal(err)
-			}
-			for _, name := range indexes {
-				if !strings.Contains(plan, `"Index Name": "`+name+`"`) {
-					t.Fatalf("ListCandidates 未使用索引 %s：%s", name, plan)
-				}
-			}
-			rows, err := NewSandboxLifecycleMapper(store).ListCandidates(ctx, cutoff, cursorID, 100, true)
-			if err != nil || len(rows) != 1 || rows[0].SandboxUUID != idleID {
-				t.Fatalf("ListCandidates 结果不符合预期：%+v %v", rows, err)
 			}
 			if results, err := provider.UpTo(ctx, 188); err != nil || len(results) != 0 {
 				t.Fatalf("重复升级应无变更：%d %v", len(results), err)
@@ -110,4 +96,35 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 			}
 		})
 	}
+	t.Run("当前 schema 候选查询计划", func(t *testing.T) {
+		if _, err := provider.Up(ctx); err != nil {
+			t.Fatal(err)
+		}
+		currentIndexes := []string{
+			"code_sessions_session_created_idx",
+			"environment_sandboxes_reclaim_scan_v2_idx",
+			"sandbox_tool_calls_active_code_session_idx",
+		}
+		for _, name := range currentIndexes {
+			var valid bool
+			if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
+				t.Fatalf("索引 %s 无效：valid=%t %v", name, valid, err)
+			}
+		}
+		execMapperFixtureSQL(t, ctx, store, `ANALYZE sessions, code_sessions, environment_work, environment_sandboxes, sandbox_tool_calls`)
+		bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, cutoff, creatingCutoff, cursorID, 100, true)
+		var plan string
+		if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+bound.SQL, bound.Values()...).Scan(&plan); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range currentIndexes {
+			if !strings.Contains(plan, `"Index Name": "`+name+`"`) {
+				t.Fatalf("ListCandidates 未使用索引 %s：%s", name, plan)
+			}
+		}
+		rows, err := NewSandboxLifecycleMapper(store).ListCandidates(ctx, cutoff, creatingCutoff, cursorID, 100, true)
+		if err != nil || len(rows) != 1 || rows[0].SandboxUUID != idleID {
+			t.Fatalf("ListCandidates 结果不符合预期：%+v %v", rows, err)
+		}
+	})
 }

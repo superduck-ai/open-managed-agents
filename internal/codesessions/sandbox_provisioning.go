@@ -106,7 +106,7 @@ func sandboxLeaseFresh(sandbox db.EnvironmentSandbox, now time.Time, timeout tim
 }
 
 func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.SandboxToolCallScope) {
-	if scope.CodeSessionID == "" {
+	if h.db == nil || scope.CodeSessionID == "" {
 		return
 	}
 	extendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -115,24 +115,49 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 	if err != nil {
 		return
 	}
-	if sandbox.UUID != scope.SandboxUUID {
+	if sandbox.UUID != scope.SandboxUUID || sandbox.State != "running" || sandbox.PausePending {
 		return
 	}
 	renewed := false
 	if h.sandboxTimeoutExtender != nil && sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
 		var renewErr error
-		if renewed, renewErr = h.renewStaleSandboxTimeout(extendCtx, sandbox); renewErr != nil {
-			h.logger.WarnContext(extendCtx, "extend sandbox lease for tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", sandbox.ExternalID, "error", renewErr)
+		if renewed, renewErr = h.renewStaleRunningSandboxTimeout(extendCtx, sandbox, db.SandboxPhaseToolExecuting); renewErr != nil {
+			if !errors.Is(renewErr, db.ErrSandboxNotRunning) && h.logger != nil {
+				h.logger.WarnContext(extendCtx, "extend sandbox lease for tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", sandbox.ExternalID, "error", renewErr)
+			}
 			return
 		}
 	}
-	if !renewed && (sandbox.State != "running" || sandbox.PhaseState != db.SandboxPhaseToolExecuting) {
+	if !renewed && sandbox.PhaseState != db.SandboxPhaseToolExecuting {
 		_, _ = h.db.TransitionSandboxPhase(extendCtx, db.SandboxPhaseTransition{
 			OrganizationUUID: sandbox.OrganizationUUID, WorkspaceUUID: sandbox.WorkspaceUUID,
 			SandboxUUID: sandbox.UUID, NextState: "running", NextPhase: db.SandboxPhaseToolExecuting,
-			RequireRunningLease: true,
+			RequireRunning: true, RequireRunningLease: true,
 		})
 	}
+}
+
+func (h *Handler) settleSandboxToolExecutionIfIdle(ctx context.Context, scope db.SandboxToolCallScope, callSandboxUUID *string) {
+	if h.db == nil {
+		return
+	}
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	sandboxUUID := scope.SandboxUUID
+	if sandboxUUID == "" && callSandboxUUID != nil {
+		sandboxUUID = *callSandboxUUID
+	}
+	if sandboxUUID == "" && scope.CodeSessionID != "" {
+		sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(settleCtx, scope.CodeSessionID)
+		if err != nil || sandbox.State != "running" {
+			return
+		}
+		sandboxUUID = sandbox.UUID
+	}
+	if sandboxUUID == "" {
+		return
+	}
+	_, _ = h.db.SettleSandboxToolExecutionIfIdle(settleCtx, scope.OrganizationUUID, scope.WorkspaceUUID, sandboxUUID)
 }
 
 func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) bool {
@@ -154,19 +179,37 @@ func (h *Handler) scheduleDelayedToolCallReadyTouch(scope db.SandboxToolCallScop
 	})
 }
 
-func (h *Handler) scheduleSandboxQuiesceIfIdle(_ context.Context, scope db.SandboxToolCallScope) {
-	if h.db == nil || h.service.sandboxProvisioner == nil || scope.CodeSessionID == "" {
+func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.SandboxToolCallScope) {
+	h.scheduleSandboxQuiesceForSession(ctx, scope, nil)
+}
+
+func (h *Handler) scheduleSandboxQuiesceForSession(_ context.Context, scope db.SandboxToolCallScope, loaded *db.CodeSession) {
+	if h.service == nil || h.service.sandboxProvisioner == nil || (loaded == nil && (h.db == nil || scope.CodeSessionID == "")) {
 		return
 	}
-	go func(target db.SandboxToolCallScope) {
+	var sessionCopy *db.CodeSession
+	if loaded != nil {
+		copyValue := *loaded
+		sessionCopy = &copyValue
+	}
+	go func(target db.SandboxToolCallScope, preloaded *db.CodeSession) {
 		quiesceCtx, cancel := context.WithTimeout(context.Background(), max(h.cfg.E2B.RequestTimeout*2, 60*time.Second))
 		defer cancel()
-		session, found, err := h.db.GetScopedCodeSession(quiesceCtx, target.OrganizationUUID, target.WorkspaceUUID, target.CodeSessionID)
-		if err != nil || !found || !usesBrainClaimTransport(session) {
+		var session db.CodeSession
+		if preloaded != nil {
+			session = *preloaded
+		} else {
+			loadedSession, found, err := h.db.GetScopedCodeSession(quiesceCtx, target.OrganizationUUID, target.WorkspaceUUID, target.CodeSessionID)
+			if err != nil || !found {
+				return
+			}
+			session = loadedSession
+		}
+		if !usesBrainClaimTransport(session) {
 			return
 		}
-		if quiesceErr := h.service.sandboxProvisioner.QuiesceSessionSandbox(quiesceCtx, session); quiesceErr != nil {
+		if quiesceErr := h.service.sandboxProvisioner.QuiesceSessionSandbox(quiesceCtx, session); quiesceErr != nil && h.logger != nil {
 			h.logger.WarnContext(quiesceCtx, "quiesce idle session sandbox", "code_session_id", session.ExternalID, "error", quiesceErr)
 		}
-	}(scope)
+	}(scope, sessionCopy)
 }

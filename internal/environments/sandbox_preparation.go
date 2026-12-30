@@ -3,6 +3,7 @@ package environments
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -10,15 +11,20 @@ import (
 
 const sandboxPreparationMaxAge = 3 * time.Minute
 
-func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) (context.Context, func(), error) {
+func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, createStartedAt time.Time) (context.Context, func(), func() time.Time, error) {
 	if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	acquiredAt := time.Now()
+	if createStartedAt.IsZero() {
+		createStartedAt = acquiredAt
+	}
 	leaseAnchor := record.CreatedAt
 	if leaseAnchor.IsZero() {
-		leaseAnchor = acquiredAt
+		leaseAnchor = createStartedAt
 	}
+	var lastRenewedNano atomic.Int64
+	lastRenewedNano.Store(createStartedAt.UTC().UnixNano())
 	preparationDeadline := leaseAnchor.Add(sandboxPreparationMaxAge)
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, preparationDeadline)
 	ttl := r.sandboxTimeout()
@@ -33,13 +39,21 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 				return nil
 			}
 		}
-		return r.provider.SetTimeout(renewCtx, providerID, ttl)
+		renewStarted := time.Now().UTC()
+		if err := r.provider.SetTimeout(renewCtx, providerID, ttl); err != nil {
+			return err
+		}
+		lastRenewedNano.Store(renewStarted.UnixNano())
+		return nil
 	})
 	if err != nil {
 		cancelPreparation()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return leaseCtx, func() { stopLease(); cancelPreparation() }, nil
+	lastLeaseAt := func() time.Time {
+		return time.Unix(0, lastRenewedNano.Load()).UTC()
+	}
+	return leaseCtx, func() { stopLease(); cancelPreparation() }, lastLeaseAt, nil
 }
 
 func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) error {

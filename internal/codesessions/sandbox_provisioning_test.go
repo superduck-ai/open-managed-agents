@@ -2,7 +2,9 @@ package codesessions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -282,5 +284,153 @@ func TestRenewSandboxTimeoutWithPhaseReturnsTransitionErrorWithoutCachingFresh(t
 	store.err = nil
 	if err := renew(); err != nil || !cache.fresh(providerID, time.Now(), sandboxRenewalWindow(timeout)) || extender.calls.Load() != 2 {
 		t.Fatalf("expected successful retry: %v", err)
+	}
+}
+
+func TestToolCallAllowsSandboxRenewalRejectsCompletedAndMismatchedAttempts(t *testing.T) {
+	sbx := "sbx-1"
+	other := "sbx-2"
+	for _, tc := range []struct {
+		name    string
+		event   string
+		attempt int
+		call    db.SandboxToolCall
+		want    bool
+	}{
+		{"live running started", "started", 1, db.SandboxToolCall{State: "running", Attempt: 1, SandboxUUID: &sbx}, true},
+		{"live running heartbeat", "heartbeat", 2, db.SandboxToolCall{State: "running", Attempt: 2, SandboxUUID: &sbx}, true},
+		{"cancel requested heartbeat", "heartbeat", 1, db.SandboxToolCall{State: "cancel_requested", Attempt: 1, SandboxUUID: &sbx}, true},
+		{"completed succeeded", "heartbeat", 1, db.SandboxToolCall{State: "succeeded", Attempt: 1, SandboxUUID: &sbx}, false},
+		{"completed failed", "started", 1, db.SandboxToolCall{State: "failed", Attempt: 1, SandboxUUID: &sbx}, false},
+		{"completed cancelled", "heartbeat", 1, db.SandboxToolCall{State: "cancelled", Attempt: 1, SandboxUUID: &sbx}, false},
+		{"finalizing", "heartbeat", 1, db.SandboxToolCall{State: "finalizing", Attempt: 1, SandboxUUID: &sbx}, false},
+		{"wrong attempt", "heartbeat", 1, db.SandboxToolCall{State: "running", Attempt: 2, SandboxUUID: &sbx}, false},
+		{"wrong sandbox", "heartbeat", 1, db.SandboxToolCall{State: "running", Attempt: 1, SandboxUUID: &other}, false},
+		{"reject event", "reject", 1, db.SandboxToolCall{State: "running", Attempt: 1, SandboxUUID: &sbx}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toolCallAllowsSandboxRenewal(tc.event, tc.attempt, sbx, tc.call); got != tc.want {
+				t.Fatalf("toolCallAllowsSandboxRenewal() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+type barrierLeaseStore struct {
+	mu      sync.Mutex
+	sandbox db.EnvironmentSandbox
+}
+
+func (s *barrierLeaseStore) GetEnvironmentSandboxByUUID(_ context.Context, _, _, _ string) (db.EnvironmentSandbox, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sandbox, nil
+}
+
+func (s *barrierLeaseStore) TransitionSandboxPhase(_ context.Context, tr db.SandboxPhaseTransition) (db.SandboxPhaseDelta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tr.RequireRunning && s.sandbox.State != "running" {
+		return db.SandboxPhaseDelta{}, db.ErrSandboxNotRunning
+	}
+	s.sandbox.State = tr.NextState
+	s.sandbox.PhaseState = tr.NextPhase
+	s.sandbox.LeaseExpiresAt = tr.LeaseExpiresAt
+	return db.SandboxPhaseDelta{}, nil
+}
+
+type barrierResumableExtender struct {
+	setTimeoutCalls atomic.Int32
+	resumeCalls     atomic.Int32
+	entered         chan struct{}
+	release         chan struct{}
+}
+
+func (e *barrierResumableExtender) SetTimeout(context.Context, string, time.Duration) error {
+	e.setTimeoutCalls.Add(1)
+	close(e.entered)
+	<-e.release
+	return nil
+}
+
+func (e *barrierResumableExtender) ResumeSandbox(context.Context, string, time.Duration) error {
+	e.resumeCalls.Add(1)
+	return nil
+}
+
+func TestLateHeartbeatCannotReverseCompletedPauseWithBarrier(t *testing.T) {
+	providerID := "prov_barrier"
+	store := &barrierLeaseStore{
+		sandbox: db.EnvironmentSandbox{UUID: "sbx-barrier", State: "running", ProviderSandboxID: &providerID},
+	}
+	extender := &barrierResumableExtender{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var cache sandboxRenewals
+	done := make(chan error, 1)
+	go func() {
+		done <- cache.renewRunning(t.Context(), store, extender, store.sandbox, 30*time.Second, db.SandboxPhaseToolExecuting)
+	}()
+
+	<-extender.entered
+	store.mu.Lock()
+	store.sandbox.State = "paused"
+	store.sandbox.PhaseState = db.SandboxPhasePaused
+	store.sandbox.LeaseExpiresAt = nil
+	store.mu.Unlock()
+	close(extender.release)
+
+	if err := <-done; !errors.Is(err, db.ErrSandboxNotRunning) {
+		t.Fatalf("late heartbeat renewal err = %v, want ErrSandboxNotRunning", err)
+	}
+	if extender.resumeCalls.Load() != 0 {
+		t.Fatalf("ResumeSandbox calls = %d, want 0", extender.resumeCalls.Load())
+	}
+	if cache.fresh(providerID, time.Now(), sandboxRenewalWindow(30*time.Second)) {
+		t.Fatal("failed late heartbeat renewal must not cache fresh lease")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.sandbox.State != "paused" || store.sandbox.PhaseState != db.SandboxPhasePaused {
+		t.Fatalf("sandbox state after late heartbeat = %+v, want paused", store.sandbox)
+	}
+}
+
+type quiesceRecordingProvisioner struct {
+	quiesced chan db.CodeSession
+}
+
+func (p *quiesceRecordingProvisioner) EnsureSessionSandbox(context.Context, db.CodeSession) (db.EnvironmentSandbox, time.Time, error) {
+	return db.EnvironmentSandbox{}, time.Time{}, nil
+}
+
+func (p *quiesceRecordingProvisioner) QuiesceSessionSandbox(_ context.Context, session db.CodeSession) error {
+	p.quiesced <- session
+	return nil
+}
+
+func TestAfterToolCallSubmitQuiescesOnTerminalValidationFailure(t *testing.T) {
+	provisioner := &quiesceRecordingProvisioner{quiesced: make(chan db.CodeSession, 1)}
+	handler := &Handler{service: &Service{sandboxProvisioner: provisioner}}
+	session := db.CodeSession{
+		OrganizationUUID: "org-1",
+		WorkspaceUUID:    "ws-1",
+		ExternalID:       "cse_mem_denied",
+		Metadata:         json.RawMessage(`{"config":{"worker_transport":"claim"}}`),
+	}
+	scope := db.SandboxToolCallScope{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", CodeSessionID: "cse_mem_denied"}
+	deniedCall := db.SandboxToolCall{State: "failed"}
+
+	if err := handler.afterToolCallSubmit(t.Context(), scope, &session, deniedCall, nil); err != nil {
+		t.Fatalf("afterToolCallSubmit() error = %v", err)
+	}
+	select {
+	case got := <-provisioner.quiesced:
+		if got.ExternalID != session.ExternalID {
+			t.Fatalf("quiesced session = %q, want %q", got.ExternalID, session.ExternalID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected QuiesceSessionSandbox to be scheduled on terminal validation failure")
 	}
 }

@@ -153,7 +153,7 @@ func TestEnvironmentSandboxMapperStateLockContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.MarkRunningAtomic",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"workspaceUUID", "externalID", "workspaceUUID", "externalID", "providerSandboxID", "providerSandboxID", "providerSandboxID", "initialPhase", "leaseExpiresAt"},
-			wantSQLFragments:  []string{"locked_session AS MATERIALIZED", "FOR NO KEY UPDATE OF s", "owner_session AS MATERIALIZED", "FOR NO KEY UPDATE OF work", "WHEN work.state = 'stopped' AND ls.env_type = 'cloud' THEN 'work_stopped'", "sbx.state = 'creating'", "updated_work AS", "provider_sandbox_id", "tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "sbx.state AS state", "settled.state AS prev_state", "settled.phase_state AS prev_phase_state", "settled.phase_started_at AS prev_phase_started_at", "settled.lease_expires_at AS prev_lease_expires_at", "settled.ts AS db_now"},
+			wantSQLFragments:  []string{"locked_session AS MATERIALIZED", "FOR NO KEY UPDATE OF s", "owner_session AS MATERIALIZED", "FOR NO KEY UPDATE OF work", "WHEN work.state = 'stopped' AND ls.env_type = 'cloud' THEN 'work_stopped'", "sbx.state = 'creating'", "updated_work AS", "provider_sandbox_id", "COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "sbx.state AS state", "settled.state AS prev_state", "settled.phase_state AS prev_phase_state", "settled.phase_started_at AS prev_phase_started_at", "settled.lease_expires_at AS prev_lease_expires_at", "settled.ts AS db_now"},
 		}},
 		{"lock by uuid uses clock_timestamp", mapperBuilderContract{
 			statement:         environmentSandboxMapperLockByUUIDStatement,
@@ -210,8 +210,8 @@ func TestEnvironmentSandboxMapperStateLockContracts(t *testing.T) {
 			}),
 			wantID:            "EnvironmentSandboxMapper.UpdatePhase",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"params.State", "params.StopReason", "params.ProviderSandboxID", "params.PhaseState", "params.PhaseStartedAt", "params.LeaseExpiresAt", "params.State", "params.PortProtectedUntil", "params.State", "params.StoppedAt", "params.UpdatedAt", "params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID"},
-			wantSQLFragments:  []string{"provider_sandbox_id = COALESCE($3, provider_sandbox_id)", "phase_state = $4", "GREATEST(port_protected_until, $8)", "pause_pending_until = CASE WHEN $9 = 'paused' THEN pause_pending_until ELSE NULL END"},
+			wantArgumentNames: []string{"params.State", "params.StopReason", "params.ProviderSandboxID", "params.PhaseState", "params.PhaseStartedAt", "params.State", "params.State", "params.LeaseExpiresAt", "params.LeaseExpiresAt", "params.State", "params.PortProtectedUntil", "params.State", "params.StoppedAt", "params.UpdatedAt", "params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID"},
+			wantSQLFragments:  []string{"provider_sandbox_id = COALESCE($3, provider_sandbox_id)", "phase_state = $4", "GREATEST(lease_expires_at, $8)", "GREATEST(port_protected_until, $11)", "pause_pending_until = CASE WHEN $12 = 'paused' THEN pause_pending_until ELSE NULL END"},
 		}},
 	}
 	for _, test := range tests {
@@ -254,11 +254,31 @@ func TestSandboxLifecycleMapperReconcileExpiredRunningTargetsIdleExpiredLeases(t
 }
 
 func TestFinishSandboxPauseBindsPauseTimeAndTenant(t *testing.T) {
+	now := time.Now().UTC()
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: environmentSandboxMapperFinishPauseStatement,
-		bound:     buildEnvironmentSandboxMapperFinishPause(yourbatis.DialectPostgres, "org", "ws", "sbx", time.Now()),
+		bound:     buildEnvironmentSandboxMapperFinishPause(yourbatis.DialectPostgres, "org", "ws", "sbx", now),
 		wantID:    "EnvironmentSandboxMapper.FinishPause", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "pauseStartedAt"},
 		wantSQLFragments:  []string{"pause_pending_until = NULL", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'paused'", "phase_started_at = $4"},
+	})
+	restore := now.Add(20 * time.Second)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: environmentSandboxMapperAbortPauseStatement,
+		bound:     buildEnvironmentSandboxMapperAbortPause(yourbatis.DialectPostgres, "org", "ws", "sbx", now, &restore),
+		wantID:    "EnvironmentSandboxMapper.AbortPause", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"restoreLeaseExpiresAt", "organizationUUID", "workspaceUUID", "sandboxUUID", "pauseStartedAt"},
+		wantSQLFragments:  []string{"phase_state = 'idle_running'", "lease_expires_at = $1", "pause_pending_until = NULL", "state = 'paused'", "phase_started_at = $5"},
+	})
+	codeSessionUUID := "cs-1"
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: environmentSandboxMapperSettleToolExecutionIfIdleStatement,
+		bound: buildEnvironmentSandboxMapperSettleToolExecutionIfIdle(yourbatis.DialectPostgres, environmentSandboxIdleTransitionParams{
+			OrganizationUUID: "org", WorkspaceUUID: "ws", SandboxUUID: "sbx", CodeSessionUUID: &codeSessionUUID,
+		}),
+		wantID:            "EnvironmentSandboxMapper.SettleToolExecutionIfIdle",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "params.CodeSessionUUID"},
+		wantSQLFragments:  []string{"sbx.state = 'running'", "sbx.phase_state = 'tool_executing'", "tc.code_session_uuid = $4", "port_serving", "idle_running"},
 	})
 }

@@ -615,6 +615,13 @@ func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.E
 	return h.sandboxRenewals.renew(ctx, h.db, h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
 }
 
+func (h *Handler) renewRunningSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) error {
+	if h.sandboxTimeoutExtender == nil {
+		return errors.New("sandbox timeout extender is not configured")
+	}
+	return h.sandboxRenewals.renewRunning(ctx, h.db, h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
+}
+
 func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {
 	now := time.Now()
 	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
@@ -626,7 +633,27 @@ func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.Envir
 	if sandbox.State != "paused" && sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
 		return false, nil
 	}
-	if err := h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseToolExecuting); err != nil {
+	if err := h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseIdleRunning); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (h *Handler) renewStaleRunningSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) (bool, error) {
+	if sandbox.State != "running" || sandbox.PausePending {
+		return false, db.ErrSandboxNotRunning
+	}
+	now := time.Now()
+	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
+		if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
+			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+		}
+		return false, nil
+	}
+	if sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
+		return false, nil
+	}
+	if err := h.renewRunningSandboxTimeoutWithPhase(ctx, sandbox, phase); err != nil {
 		return false, err
 	}
 	return true, nil

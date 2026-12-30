@@ -371,6 +371,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	}
 
 	ctx = run.begin(ctx, "e2b_create")
+	createStartedAt := time.Now()
 	sandbox, err := r.provider.Create(ctx, env, work, resolution)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, "", err)
@@ -379,7 +380,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	providerSandboxID := sandbox.ID
 
 	parentCtx := ctx
-	preparationCtx, stopLease, err := r.startSandboxPreparation(ctx, record, *work, providerSandboxID)
+	preparationCtx, stopLease, lastLeaseAt, err := r.startSandboxPreparation(ctx, record, *work, providerSandboxID, createStartedAt)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
@@ -402,7 +403,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 		return db.EnvironmentSandbox{}, time.Time{}, true, nil
 	}
 
-	leaseExp, startedLaunch, err := r.finalizeCreatedSandbox(ctx, runtimeCtx, run, env, record, work, providerSandboxID, preparation, existingLaunch, prestartedLaunch, managerReady)
+	leaseExp, startedLaunch, err := r.finalizeCreatedSandbox(ctx, runtimeCtx, run, env, record, work, providerSandboxID, preparation, existingLaunch, prestartedLaunch, managerReady, lastLeaseAt)
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
 	}
@@ -424,13 +425,13 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 func (r *Runner) finalizeCreatedSandbox(
 	ctx, runtimeCtx context.Context, run *runnerRun, env db.Environment, record db.EnvironmentSandbox,
 	work *db.EnvironmentWork, providerSandboxID string, preparation *managedAgentLaunchPreparation,
-	existingLaunch, prestartedLaunch *managedAgentRuntimeLaunch, managerReady bool,
+	existingLaunch, prestartedLaunch *managedAgentRuntimeLaunch, managerReady bool, lastLeaseAt func() time.Time,
 ) (time.Time, *managedAgentRuntimeLaunch, error) {
 	ctx = run.begin(ctx, "mark_running")
 	var leaseExp time.Time
 	var err error
 	if preparation == nil || r.cfg.EnvironmentRunner.AgentMode != "brain" {
-		if leaseExp, err = r.markSandboxRunningWithLease(ctx, record, providerSandboxID, db.SandboxPhaseIdleRunning); err != nil {
+		if leaseExp, err = r.markSandboxRunningWithLease(ctx, record, providerSandboxID, db.SandboxPhaseIdleRunning, lastLeaseAt()); err != nil {
 			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 			return time.Time{}, nil, err
 		}
@@ -459,7 +460,7 @@ func (r *Runner) finalizeCreatedSandbox(
 				return time.Time{}, nil, err
 			}
 		}
-		if leaseExp, err = r.markSandboxRunningWithLease(ctx, record, providerSandboxID, db.SandboxPhaseToolExecuting); err != nil {
+		if leaseExp, err = r.markSandboxRunningWithLease(ctx, record, providerSandboxID, db.SandboxPhaseIdleRunning, lastLeaseAt()); err != nil {
 			r.failManagedAgentRuntime(ctx, record, work, providerSandboxID, preparation.Session, launch, err)
 			return time.Time{}, nil, err
 		}
@@ -654,8 +655,11 @@ func (r *Runner) prepareSessionFilesystem(ctx, runtimeCtx context.Context, recor
 	return r.startManagedAgentSessionFilesystem(ctx, runtimeCtx, providerSandboxID, rcloneLaunch)
 }
 
-func (r *Runner) markSandboxRunningWithLease(ctx context.Context, record db.EnvironmentSandbox, providerSandboxID, initialPhase string) (time.Time, error) {
-	leaseExp := time.Now().UTC().Add(r.sandboxTimeout())
+func (r *Runner) markSandboxRunningWithLease(ctx context.Context, record db.EnvironmentSandbox, providerSandboxID, initialPhase string, lastLeaseAt time.Time) (time.Time, error) {
+	if lastLeaseAt.IsZero() {
+		lastLeaseAt = time.Now()
+	}
+	leaseExp := lastLeaseAt.UTC().Add(r.sandboxTimeout())
 	if err := r.db.MarkEnvironmentSandboxRunningWithPhase(ctx, record.WorkspaceUUID, record.ExternalID, providerSandboxID, initialPhase, leaseExp); err != nil {
 		return time.Time{}, err
 	}

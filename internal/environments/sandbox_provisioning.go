@@ -77,25 +77,34 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
 	launch := managedAgentRuntimeLaunch{CodeSessionID: code.ExternalID, Recovered: true, PreloadedResources: resources, HasPreloaded: true}
-	for attempt := 0; attempt < 2; attempt++ {
+	return provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
 		runCtx, run := startSandboxRun(ctx, work, trigger)
 		readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
 		run.end(runCtx, err)
 		if err != nil {
-			return db.EnvironmentSandbox{}, time.Time{}, err
+			return db.EnvironmentSandbox{}, time.Time{}, false, err
 		}
 		ensureOutcome = "joined"
 		if created {
 			ensureOutcome = "created"
 			if readySandbox.State == "running" && readySandbox.ProviderSandboxID != nil {
-				return readySandbox, timeoutAt, nil
+				return readySandbox, timeoutAt, false, nil
 			}
 		}
-		sandbox, renewedAt, recreate, err := r.waitForProvisionedSandbox(ctx, work, created)
-		if recreate && attempt == 0 {
+		return r.waitForProvisionedSandbox(ctx, work, created)
+	})
+}
+
+func provisionSessionSandboxWithRetry(maxAttempts int, attempt func() (db.EnvironmentSandbox, time.Time, bool, error)) (db.EnvironmentSandbox, time.Time, error) {
+	for range maxAttempts {
+		sandbox, renewedAt, recreate, err := attempt()
+		if err != nil {
+			return db.EnvironmentSandbox{}, time.Time{}, err
+		}
+		if recreate {
 			continue
 		}
-		return sandbox, renewedAt, err
+		return sandbox, renewedAt, nil
 	}
 	return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
 }
@@ -166,12 +175,12 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 
 func (r *Runner) renewSessionSandbox(ctx context.Context, sandbox *db.EnvironmentSandbox) (time.Time, error) {
 	ttl := r.sandboxTimeout()
-	renewedAt, err := sandboxruntime.RenewLease(ctx, r.db, r.provider, *sandbox, ttl, db.SandboxPhaseToolExecuting)
+	renewedAt, err := sandboxruntime.RenewLease(ctx, r.db, r.provider, *sandbox, ttl, db.SandboxPhaseIdleRunning)
 	if err != nil {
 		return time.Time{}, err
 	}
 	expires := renewedAt.UTC().Add(ttl)
-	sandbox.State, sandbox.PhaseState = "running", db.SandboxPhaseToolExecuting
+	sandbox.State, sandbox.PhaseState = "running", db.SandboxPhaseIdleRunning
 	sandbox.LeaseExpiresAt, sandbox.PausePending = &expires, false
 	return renewedAt, nil
 }

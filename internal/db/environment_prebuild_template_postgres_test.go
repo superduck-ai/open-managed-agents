@@ -449,6 +449,7 @@ func TestEnvironmentPrebuildTemplateReclamationGuardsPostgres(t *testing.T) {
 		}
 		seedSandbox("91000000-0000-0000-0000-000000000201", "tpl-creating", "creating", "", time.Minute)
 		seedSandbox("91000000-0000-0000-0000-000000000202", "tpl-running", "running", "91000000-0000-0000-0000-000000000101", time.Hour)
+		seedSandbox("91000000-0000-0000-0000-000000000205", "tpl-paused", "paused", "91000000-0000-0000-0000-000000000101", time.Hour)
 		seedSandbox("91000000-0000-0000-0000-000000000203", "tpl-stale", "running", "91000000-0000-0000-0000-000000000102", time.Hour)
 		seedSandbox("91000000-0000-0000-0000-000000000204", "tpl-old-creating", "creating", "", time.Hour)
 		for _, tc := range []struct {
@@ -457,6 +458,7 @@ func TestEnvironmentPrebuildTemplateReclamationGuardsPostgres(t *testing.T) {
 		}{
 			{"tpl-creating", TemplateReclamationBlockingSandbox},
 			{"tpl-running", TemplateReclamationBlockingSandbox},
+			{"tpl-paused", TemplateReclamationBlockingSandbox},
 			{"tpl-stale", TemplateReclamationClaimed},
 			{"tpl-old-creating", TemplateReclamationClaimed},
 		} {
@@ -613,7 +615,7 @@ func TestEnvironmentPrebuildTemplateReferenceIndexesPostgres(t *testing.T) {
 		index string
 	}{
 		{"active reference", buildEnvironmentMapperExistsActiveByResolvedTemplate(yourbatis.DialectPostgres, "tpl-x"), "environments_resolved_template_v1_idx"},
-		{"blocking sandbox", buildEnvironmentPrebuildTemplateMapperExistsBlockingSandbox(yourbatis.DialectPostgres, "tpl-x", time.Now()), "environment_sandboxes_template_live_v1_idx"},
+		{"blocking sandbox", buildEnvironmentPrebuildTemplateMapperExistsBlockingSandbox(yourbatis.DialectPostgres, "tpl-x", time.Now()), "environment_sandboxes_template_live_v2_idx"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := conn.ExecContext(s.ctx, `PREPARE gc_plan AS `+tc.bound.SQL); err != nil {

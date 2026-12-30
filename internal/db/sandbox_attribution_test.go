@@ -152,3 +152,57 @@ func TestSettleSandboxPhaseRowTxClampsMonotonicTimestamp(t *testing.T) {
 		t.Fatalf("stopped_at = %v, want %v", mapper.lastParams.StoppedAt, started)
 	}
 }
+
+func TestSettleSandboxPhaseRowTxPreservesLaterLeaseExpiryAndClearsOnPauseOrStop(t *testing.T) {
+	started := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	now := started.Add(5 * time.Second)
+	laterLease := started.Add(35 * time.Second)
+	earlierLease := started.Add(30 * time.Second)
+
+	t.Run("out of order renewal preserves later lease expiry", func(t *testing.T) {
+		mapper := &recordingPhaseMapper{}
+		row := environmentSandboxMapperRow{
+			OrganizationUUID: "org-1",
+			WorkspaceUUID:    "ws-1",
+			UUID:             "sbx-1",
+			State:            "running",
+			PhaseState:       SandboxPhaseToolExecuting,
+			PhaseStartedAt:   started,
+			LeaseExpiresAt:   &laterLease,
+		}
+		if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+			NextState:      "running",
+			NextPhase:      SandboxPhaseToolExecuting,
+			LeaseExpiresAt: &earlierLease,
+		}); err != nil {
+			t.Fatalf("settleSandboxPhaseRowTx() error = %v", err)
+		}
+		if mapper.lastParams.LeaseExpiresAt == nil || !mapper.lastParams.LeaseExpiresAt.Equal(laterLease) {
+			t.Fatalf("lease_expires_at = %v, want preserved %v", mapper.lastParams.LeaseExpiresAt, laterLease)
+		}
+	})
+
+	t.Run("pause and stop explicitly clear lease expiry", func(t *testing.T) {
+		for _, nextState := range []string{"paused", "stopping", "stopped", "failed"} {
+			mapper := &recordingPhaseMapper{}
+			row := environmentSandboxMapperRow{
+				OrganizationUUID: "org-1",
+				WorkspaceUUID:    "ws-1",
+				UUID:             "sbx-1",
+				State:            "running",
+				PhaseState:       SandboxPhaseIdleRunning,
+				PhaseStartedAt:   started,
+				LeaseExpiresAt:   &laterLease,
+			}
+			if _, err := settleSandboxPhaseRowTx(context.Background(), mapper, row, now, SandboxPhaseTransition{
+				NextState:      nextState,
+				LeaseExpiresAt: &earlierLease,
+			}); err != nil {
+				t.Fatalf("nextState=%s error = %v", nextState, err)
+			}
+			if mapper.lastParams.LeaseExpiresAt != nil {
+				t.Fatalf("nextState=%s lease_expires_at = %v, want nil", nextState, mapper.lastParams.LeaseExpiresAt)
+			}
+		}
+	})
+}

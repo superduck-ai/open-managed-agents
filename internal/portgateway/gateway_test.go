@@ -801,3 +801,59 @@ func TestGatewayCreatingTargetProtectsAndRenewsWebSocket(t *testing.T) {
 		}
 	})
 }
+
+type silentSSEBody struct {
+	release <-chan struct{}
+	sent    bool
+	closed  atomic.Bool
+}
+
+func (b *silentSSEBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
+	if !b.sent {
+		b.sent = true
+		return []byte("data: start\n\n"), nil
+	}
+	select {
+	case <-b.release:
+		return nil, io.EOF
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (b *silentSSEBody) Close() {
+	b.closed.Store(true)
+}
+
+func TestGatewayHTTPStreamRenewsPortProtectionDuringSilentSSEInterval(t *testing.T) {
+	h := newHarness(t)
+	h.gateway.sandboxTimeout = 90 * time.Millisecond
+	h.gateway.renewals = newThrottle(30 * time.Millisecond)
+	h.store.target.SandboxUUID = "sbx-uuid-sse"
+	h.store.target.SandboxState = sandboxRunning
+
+	release := make(chan struct{})
+	body := &silentSSEBody{release: release}
+	h.router.tunnel = &fakeTunnel{
+		newBody: func() porttunnel.ResponseBody { return body },
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- h.serve(h.request(http.MethodGet, ""))
+	}()
+
+	waitForCount(t, &h.store.transitions, 3)
+	close(release)
+
+	recorder := <-done
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if calls := h.sandboxes.calls.Load(); calls < 3 {
+		t.Fatalf("SetTimeout calls during silent SSE stream = %d, want >= 3", calls)
+	}
+	if !body.closed.Load() {
+		t.Fatal("expected SSE response body to be closed")
+	}
+}

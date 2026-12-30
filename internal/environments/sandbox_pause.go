@@ -100,6 +100,12 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	if ctx.Err() != nil {
 		return nil
 	}
+	if r.cfg.SandboxLifecycle.DryRun {
+		if r.logger != nil {
+			r.logger.InfoContext(ctx, "sandbox idle pause skipped in dry run", "code_session_id", code.ExternalID)
+		}
+		return nil
+	}
 	sandbox, err := r.db.GetResumableEnvironmentSandboxForCodeSession(ctx, code.ExternalID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -113,7 +119,7 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	providerID := *sandbox.ProviderSandboxID
 	pauseCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	startedAt, paused, err := r.db.TryPauseSandboxIfIdle(pauseCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
+	startedAt, prevLeaseExpiresAt, paused, err := r.db.TryPauseSandboxIfIdle(pauseCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
 	if err != nil || !paused {
 		return err
 	}
@@ -123,15 +129,20 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 		cancel()
 	}
 	sandbox.PhaseStartedAt = startedAt
-	pauseErr := r.pauseProviderWithRetry(pauseCtx, sandbox, providerID)
+	confirmed, pauseErr := r.pauseProviderWithRetry(pauseCtx, sandbox, providerID)
 	if pauseErr != nil {
 		if !errors.Is(pauseErr, sandboxruntime.ErrSandboxNotFound) {
 			if r.logger != nil {
 				r.logger.WarnContext(ctx, "pause sandbox failed transiently", "sandbox_id", sandbox.UUID, "provider_sandbox_id", providerID, "error", pauseErr)
 			}
+			restoreLease := prevLeaseExpiresAt
+			if restoreLease == nil {
+				fallback := startedAt.Add(r.sandboxTimeout())
+				restoreLease = &fallback
+			}
 			finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer finish()
-			_ = r.db.FinishSandboxPause(finishCtx, sandbox)
+			_, _ = r.db.AbortSandboxPause(finishCtx, sandbox, restoreLease)
 			return pauseErr
 		}
 		claimed, err := r.destroyFailedPausedSandbox(ctx, sandbox)
@@ -143,15 +154,21 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 		}
 		finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer finish()
-		_ = r.db.FinishSandboxPause(finishCtx, sandbox)
+		_, _ = r.db.FinishSandboxPause(finishCtx, sandbox)
+		return nil
+	}
+	if !confirmed {
 		return nil
 	}
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer finish()
-	if err := r.db.FinishSandboxPause(finishCtx, sandbox); err != nil {
+	finished, err := r.db.FinishSandboxPause(finishCtx, sandbox)
+	if err != nil {
 		return err
 	}
-	recordSandboxPauseAction(ctx, "tool_quiescent")
+	if finished {
+		recordSandboxPauseAction(ctx, "tool_quiescent")
+	}
 	return nil
 }
 
@@ -168,7 +185,7 @@ func (r *Runner) destroyFailedPausedSandbox(ctx context.Context, sandbox db.Envi
 	return true, r.db.CompleteSandboxDestruction(killCtx, sandbox)
 }
 
-func (r *Runner) pauseProviderWithRetry(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) error {
+func (r *Runner) pauseProviderWithRetry(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) (bool, error) {
 	var lastErr error
 	for attempt := 0; attempt <= len(pauseRetryDelays); attempt++ {
 		if attempt > 0 {
@@ -176,25 +193,25 @@ func (r *Runner) pauseProviderWithRetry(ctx context.Context, sandbox db.Environm
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-timer.C:
 			}
 			latest, err := r.db.GetEnvironmentSandboxByUUID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if !latest.PausePending || latest.State != "paused" || !latest.PhaseStartedAt.Equal(sandbox.PhaseStartedAt) {
-				return nil
+				return false, nil
 			}
 		}
 		err := r.provider.Pause(ctx, providerID)
 		if err == nil {
-			return nil
+			return true, nil
 		}
 		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			return err
+			return false, err
 		}
 		lastErr = err
 	}
-	return lastErr
+	return false, lastErr
 }

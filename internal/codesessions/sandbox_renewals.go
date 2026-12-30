@@ -50,3 +50,12 @@ func (r *sandboxRenewals) renew(ctx context.Context, store sandboxruntime.LeaseS
 	r.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(ttl))
 	return nil
 }
+
+func (r *sandboxRenewals) renewRunning(ctx context.Context, store sandboxruntime.LeaseStore, provider SandboxTimeoutExtender, sandbox db.EnvironmentSandbox, ttl time.Duration, phase string) error {
+	renewedAt, err := sandboxruntime.RenewRunningLease(ctx, store, provider, sandbox, ttl, phase)
+	if err != nil {
+		return err
+	}
+	r.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(ttl))
+	return nil
+}

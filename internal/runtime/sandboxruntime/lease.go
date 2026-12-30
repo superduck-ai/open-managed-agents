@@ -61,6 +61,25 @@ func RenewLease(ctx context.Context, store LeaseStore, provider TimeoutExtender,
 	return time.Time{}, db.ErrSandboxPauseChanged
 }
 
+func RenewRunningLease(ctx context.Context, store LeaseStore, provider TimeoutExtender, sandbox db.EnvironmentSandbox, ttl time.Duration, phase string) (time.Time, error) {
+	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" || sandbox.State != "running" || sandbox.PausePending {
+		return time.Time{}, db.ErrSandboxNotRunning
+	}
+	started := time.Now()
+	if err := provider.SetTimeout(ctx, *sandbox.ProviderSandboxID, ttl); err != nil {
+		return time.Time{}, err
+	}
+	if sandbox.UUID == "" {
+		return started, nil
+	}
+	expires := started.UTC().Add(ttl)
+	_, err := store.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		OrganizationUUID: sandbox.OrganizationUUID, WorkspaceUUID: sandbox.WorkspaceUUID, SandboxUUID: sandbox.UUID,
+		NextState: "running", NextPhase: phase, LeaseExpiresAt: &expires, RequireRunning: true,
+	})
+	return started, err
+}
+
 func waitForPause(ctx context.Context, store LeaseStore, sandbox db.EnvironmentSandbox) (db.EnvironmentSandbox, error) {
 	for {
 		latest, err := store.GetEnvironmentSandboxByUUID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)

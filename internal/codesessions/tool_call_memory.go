@@ -84,6 +84,7 @@ func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall,
 	}
 	h.notifyToolCall(result)
 	if toolCallDone(result.State) {
+		h.settleSandboxToolExecutionIfIdle(ctx, scope, result.SandboxUUID)
 		h.scheduleSandboxQuiesceIfIdle(ctx, scope)
 	}
 }

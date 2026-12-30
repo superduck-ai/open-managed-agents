@@ -180,6 +180,51 @@
           AND state = 'paused' AND phase_started_at = #{pauseStartedAt}
     </update>
 
+    <update id="AbortPause" result="rows">
+        UPDATE environment_sandboxes
+        SET phase_state = 'idle_running',
+            lease_expires_at = #{restoreLeaseExpiresAt},
+            pause_pending_until = NULL
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID}
+          AND state = 'paused' AND phase_started_at = #{pauseStartedAt}
+    </update>
+
+    <update id="SettleToolExecutionIfIdle" result="returning" resultType="sandboxPhaseSnapshotRow">
+        WITH sandbox AS MATERIALIZED (
+            SELECT sbx.uuid, sbx.organization_uuid, sbx.workspace_uuid, sbx.state,
+                   sbx.phase_state, sbx.phase_started_at, sbx.lease_expires_at, sbx.port_protected_until
+            FROM environment_sandboxes sbx
+            WHERE sbx.organization_uuid = #{params.OrganizationUUID} AND sbx.workspace_uuid = #{params.WorkspaceUUID}
+              AND sbx.uuid = #{params.SandboxUUID}
+              AND sbx.state = 'running'
+              AND sbx.phase_state = 'tool_executing'
+            FOR UPDATE
+        ),
+        eligible AS MATERIALIZED (
+            SELECT sandbox.uuid, sandbox.organization_uuid, sandbox.workspace_uuid, sandbox.state,
+                   sandbox.phase_state, sandbox.phase_started_at, sandbox.lease_expires_at,
+                   sandbox.port_protected_until, clk.ts AS ts
+            FROM sandbox CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            WHERE NOT EXISTS (
+                SELECT 1 FROM sandbox_tool_calls tc
+                WHERE tc.organization_uuid = sandbox.organization_uuid AND tc.workspace_uuid = sandbox.workspace_uuid
+                  AND tc.code_session_uuid = #{params.CodeSessionUUID}
+                  AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+            )
+        )
+        UPDATE environment_sandboxes sbx
+        SET phase_state = CASE
+                WHEN eligible.port_protected_until IS NOT NULL AND eligible.port_protected_until &gt; eligible.ts THEN 'port_serving'
+                ELSE 'idle_running'
+            END,
+            phase_started_at = GREATEST(eligible.phase_started_at, eligible.ts),
+            updated_at = eligible.ts
+        FROM eligible
+        WHERE sbx.organization_uuid = eligible.organization_uuid AND sbx.workspace_uuid = eligible.workspace_uuid AND sbx.uuid = eligible.uuid
+        RETURNING eligible.state AS prev_state, eligible.phase_state AS prev_phase_state,
+            eligible.phase_started_at AS prev_phase_started_at, eligible.lease_expires_at AS prev_lease_expires_at, sbx.phase_started_at AS db_now
+    </update>
+
     <select id="LockOwnerSession" result="optional" resultType="string">
         SELECT s.uuid
         FROM sessions s JOIN environment_work work ON work.session_uuid = s.uuid
@@ -266,7 +311,11 @@
         SET state = #{params.State}, stop_reason = COALESCE(#{params.StopReason}, stop_reason),
             provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, provider_sandbox_id),
             phase_state = #{params.PhaseState}, phase_started_at = #{params.PhaseStartedAt},
-            lease_expires_at = #{params.LeaseExpiresAt},
+            lease_expires_at = CASE
+                WHEN #{params.State} IN ('paused', 'stopping', 'stopped', 'failed') THEN NULL
+                WHEN state = 'running' AND #{params.State} = 'running' THEN GREATEST(lease_expires_at, #{params.LeaseExpiresAt})
+                ELSE #{params.LeaseExpiresAt}
+            END,
             port_protected_until = CASE
                 WHEN #{params.State} IN ('stopped', 'failed') THEN NULL
                 ELSE GREATEST(port_protected_until, #{params.PortProtectedUntil})

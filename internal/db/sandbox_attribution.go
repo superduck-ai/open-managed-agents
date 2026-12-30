@@ -51,6 +51,7 @@ type SandboxPhaseTransition struct {
 	ProviderSandboxID   *string
 	LeaseExpiresAt      *time.Time
 	PortProtectedUntil  *time.Time
+	RequireRunning      bool
 	RequireRunningLease bool
 	RequireResumable    bool
 	ExpectedPauseAt     time.Time
@@ -201,17 +202,50 @@ func (d *DB) TransitionSandboxPhase(ctx context.Context, input SandboxPhaseTrans
 	return delta, err
 }
 
-func (d *DB) TryPauseSandboxIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (time.Time, bool, error) {
+func (d *DB) TryPauseSandboxIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (time.Time, *time.Time, bool, error) {
 	row, paused, err := d.transitionIdleSandboxAtomic(ctx, environmentSandboxIdleTransitionParams{
 		OrganizationUUID: organizationUUID, WorkspaceUUID: workspaceUUID, SandboxUUID: sandboxUUID,
 		AllowedStates: []string{"running"}, NextState: "paused", NextPhase: SandboxPhasePaused,
 	})
-	return row.DBNow, paused, err
+	return row.DBNow, row.PrevLeaseExpiresAt, paused, err
 }
 
-func (d *DB) FinishSandboxPause(ctx context.Context, sandbox EnvironmentSandbox) error {
-	_, err := NewEnvironmentSandboxMapper(d.mapperDB).FinishPause(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, sandbox.PhaseStartedAt)
-	return err
+func (d *DB) FinishSandboxPause(ctx context.Context, sandbox EnvironmentSandbox) (bool, error) {
+	rows, err := NewEnvironmentSandboxMapper(d.mapperDB).FinishPause(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, sandbox.PhaseStartedAt)
+	return rows == 1, err
+}
+
+func (d *DB) AbortSandboxPause(ctx context.Context, sandbox EnvironmentSandbox, restoreLeaseExpiresAt *time.Time) (bool, error) {
+	rows, err := NewEnvironmentSandboxMapper(d.mapperDB).AbortPause(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, sandbox.PhaseStartedAt, restoreLeaseExpiresAt)
+	return rows == 1, err
+}
+
+func (d *DB) SettleSandboxToolExecutionIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
+	var row sandboxPhaseSnapshotRow
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		params := environmentSandboxIdleTransitionParams{
+			OrganizationUUID: organizationUUID,
+			WorkspaceUUID:    workspaceUUID,
+			SandboxUUID:      sandboxUUID,
+		}
+		mapper := NewEnvironmentSandboxMapper(executor)
+		id, found, err := mapper.LockIdleCodeSession(ctx, params)
+		if err != nil {
+			return err
+		}
+		if found {
+			params.CodeSessionUUID = &id
+		}
+		row, err = mapper.SettleToolExecutionIfIdle(ctx, params)
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err == nil {
+		d.notifySandboxPhaseDelta(ctx, row.delta())
+	}
+	return err == nil, err
 }
 
 func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {
@@ -222,6 +256,9 @@ func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, 
 	}
 	if !found {
 		return SandboxPhaseDelta{}, ErrNotFound
+	}
+	if input.RequireRunning && row.State != "running" {
+		return SandboxPhaseDelta{}, ErrSandboxNotRunning
 	}
 	if input.RequireResumable {
 		switch row.State {
@@ -264,7 +301,11 @@ func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMappe
 	delta := computePhaseDelta(row.State, row.PhaseState, row.PhaseStartedAt, row.LeaseExpiresAt, now)
 	leaseExpiresAt := row.LeaseExpiresAt
 	if input.LeaseExpiresAt != nil {
-		leaseExpiresAt = input.LeaseExpiresAt
+		if row.State == "running" && nextState == "running" && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(*input.LeaseExpiresAt) {
+			leaseExpiresAt = row.LeaseExpiresAt
+		} else {
+			leaseExpiresAt = input.LeaseExpiresAt
+		}
 	}
 	portProtectedUntil := input.PortProtectedUntil
 	if nextPhase == SandboxPhasePortServing && portProtectedUntil == nil && leaseExpiresAt != nil {

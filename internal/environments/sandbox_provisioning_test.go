@@ -2,8 +2,10 @@ package environments
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -115,5 +117,33 @@ func TestBrainUpstreamProxyEnabledGuardsSecurityBoundaries(t *testing.T) {
 	ssrfCfg.CodeSession.UpstreamProxyDisableSSRFProtection = false
 	if !brainUpstreamProxyEnabled(ssrfCfg, unrestricted, nil, nil) {
 		t.Fatal("SSRF protection enabled must keep upstream proxy enabled")
+	}
+}
+
+func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *testing.T) {
+	attempts := 0
+	sandbox, renewedAt, err := provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		return db.EnvironmentSandbox{}, time.Time{}, true, nil
+	})
+	if !errors.Is(err, db.ErrInvalidState) {
+		t.Fatalf("two consecutive disappearances err = %v, want ErrInvalidState", err)
+	}
+	if attempts != 2 || sandbox.UUID != "" || !renewedAt.IsZero() {
+		t.Fatalf("attempts=%d sandbox=%+v renewedAt=%v", attempts, sandbox, renewedAt)
+	}
+
+	providerID := "prov_recovered"
+	wantTime := time.Now().UTC()
+	attempts = 0
+	sandbox, renewedAt, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+		attempts++
+		if attempts == 1 {
+			return db.EnvironmentSandbox{}, time.Time{}, true, nil
+		}
+		return db.EnvironmentSandbox{UUID: "sbx-ok", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
+	})
+	if err != nil || attempts != 2 || sandbox.UUID != "sbx-ok" || !renewedAt.Equal(wantTime) {
+		t.Fatalf("recovery after single disappearance = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
 	}
 }

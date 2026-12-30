@@ -107,7 +107,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("load model capabilities: %w", err)
 	}
 
-	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
+	database, err := db.OpenServer(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

@@ -141,6 +141,7 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 				wantKind:          yourbatis.StatementSelect,
 				wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "sessionUUID", "maxOutputResources"},
 				wantSQLFragments: []string{
+					"CAST(NULL AS jsonb) AS secret_payload",
 					"PARTITION BY resource.session_uuid",
 					"resource.session_uuid IN ( $2 , $3 )",
 					"resource.resource_type IN ('file', 'github_repository', 'memory_store')",

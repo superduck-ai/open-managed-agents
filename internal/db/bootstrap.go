@@ -2,10 +2,13 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
+	"github.com/superduck-ai/yourbatis"
 )
 
 func (d *DB) FindBootstrapUserContext(ctx context.Context, preferredOrgUUID string) (string, string, error) {
@@ -25,8 +28,7 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 		return nil, platform.ErrNotFound
 	}
 	userExternalID = strings.TrimSpace(userExternalID)
-	mapper := NewConsoleUserMapper(d.mapperDB)
-	row, err := mapper.FindBootstrapUser(ctx, userExternalID, tryParseDBUUIDIdentifierString(userExternalID))
+	row, err := findBootstrapUserByIdentifier(ctx, d.mapperDB, userExternalID)
 	if err != nil {
 		return nil, mapNoRows(err)
 	}
@@ -41,6 +43,22 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 		Settings:      map[string]any{},
 		CreatedAt:     row.CreatedAt,
 	}, nil
+}
+
+func findBootstrapUserByIdentifier(ctx context.Context, executor yourbatis.Executor, identifier string) (bootstrapUserRow, error) {
+	mapper := NewConsoleUserMapper(executor)
+	if userUUID := tryParseDBUUIDIdentifierString(identifier); userUUID != "" {
+		row, err := mapper.FindBootstrapUserByUUID(ctx, userUUID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return row, err
+		}
+		return mapper.FindBootstrapUserByExternalID(ctx, identifier)
+	}
+	row, err := mapper.FindBootstrapUserByExternalID(ctx, identifier)
+	if !errors.Is(err, sql.ErrNoRows) || !strings.HasPrefix(identifier, "user_") {
+		return row, err
+	}
+	return mapper.FindBootstrapUserByDerivedID(ctx, identifier)
 }
 
 func (d *DB) GetPlatformOrganization(ctx context.Context, orgUUID string) (*platform.OrganizationRecord, error) {

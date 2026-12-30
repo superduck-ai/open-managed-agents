@@ -89,7 +89,7 @@ const (
 )
 
 func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	pool, err := openPool(ctx, cfg.Database.URL, cliDBPoolDefaults)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +97,19 @@ func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 }
 
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	return openWithDefaults(ctx, cfg, logger, cliDBPoolDefaults)
+}
+
+func OpenServer(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
+	return openWithDefaults(ctx, cfg, logger, serverDBPoolDefaults)
+}
+
+func openWithDefaults(ctx context.Context, cfg config.Config, logger *slog.Logger, defaults poolDefaults) (*DB, error) {
+	poolCfg, err := parsePoolConfig(cfg.Database.URL, defaults)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := openPoolWithConfig(ctx, poolCfg)
 	if err == nil {
 		return openRuntimeDB(newDB(pool, logger), cfg), nil
 	}
@@ -106,7 +118,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, err
 		return nil, fmt.Errorf("connect database: %w; bootstrap database: %v", err, bootstrapErr)
 	}
 
-	pool, err = openPool(ctx, cfg.Database.URL)
+	pool, err = openPoolWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect database after bootstrap: %w", err)
 	}
@@ -155,34 +167,69 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-const (
-	defaultDBPoolMaxConns int32 = 40
-	defaultDBPoolMinConns int32 = 4
+type poolDefaults struct {
+	maxConns int32
+	minConns int32
+}
+
+var (
+	serverDBPoolDefaults      = poolDefaults{maxConns: 25, minConns: 4}
+	cliDBPoolDefaults         = poolDefaults{maxConns: 4, minConns: 0}
+	maintenanceDBPoolDefaults = poolDefaults{maxConns: 1, minConns: 0}
 )
 
-func parsePoolConfig(databaseURL string) (*pgxpool.Config, error) {
+func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
 	if !hasPoolParam(databaseURL, "pool_max_conns") {
-		poolCfg.MaxConns = defaultDBPoolMaxConns
+		poolCfg.MaxConns = defaults.maxConns
 	}
 	if !hasPoolParam(databaseURL, "pool_min_conns") {
 		if poolCfg.MaxConns > 0 {
-			poolCfg.MinConns = min(defaultDBPoolMinConns, poolCfg.MaxConns)
+			poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
 		} else {
-			poolCfg.MinConns = defaultDBPoolMinConns
+			poolCfg.MinConns = defaults.minConns
 		}
+	}
+	if poolCfg.MinConns > poolCfg.MaxConns {
+		return nil, fmt.Errorf("invalid database pool config: pool_min_conns (%d) exceeds pool_max_conns (%d)", poolCfg.MinConns, poolCfg.MaxConns)
+	}
+	if poolCfg.MinIdleConns > poolCfg.MaxConns {
+		return nil, fmt.Errorf("invalid database pool config: pool_min_idle_conns (%d) exceeds pool_max_conns (%d)", poolCfg.MinIdleConns, poolCfg.MaxConns)
 	}
 	return poolCfg, nil
 }
 
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	poolCfg, err := parsePoolConfig(databaseURL)
+func parseMaintenancePoolConfig(databaseURL string) (*pgxpool.Config, error) {
+	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	poolCfg.MaxConns = maintenanceDBPoolDefaults.maxConns
+	poolCfg.MinConns = maintenanceDBPoolDefaults.minConns
+	poolCfg.MinIdleConns = 0
+	return poolCfg, nil
+}
+
+func openPool(ctx context.Context, databaseURL string, defaults poolDefaults) (*pgxpool.Pool, error) {
+	poolCfg, err := parsePoolConfig(databaseURL, defaults)
+	if err != nil {
+		return nil, err
+	}
+	return openPoolWithConfig(ctx, poolCfg)
+}
+
+func openMaintenancePool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	poolCfg, err := parseMaintenancePoolConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return openPoolWithConfig(ctx, poolCfg)
+}
+
+func openPoolWithConfig(ctx context.Context, poolCfg *pgxpool.Config) (*pgxpool.Pool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -267,7 +314,7 @@ func ensureDatabaseWithMaintenanceConnection(ctx context.Context, databaseURL, m
 		return errors.New("database URL must include a database user")
 	}
 
-	maintenancePool, err := openPool(ctx, maintenanceDatabaseURL)
+	maintenancePool, err := openMaintenancePool(ctx, maintenanceDatabaseURL)
 	if err != nil {
 		return fmt.Errorf("connect maintenance database: %w", err)
 	}

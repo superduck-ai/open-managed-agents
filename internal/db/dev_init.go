@@ -50,9 +50,9 @@ func createDevWorkspaces(ctx context.Context, executor yourbatis.Executor, input
 	workspaces := NewAdminWorkspaceMapper(executor)
 	members := NewAdminWorkspaceMemberMapper(executor)
 	for _, workspace := range input.Workspaces {
-		existing, err := workspaces.FindByIdentifier(ctx, input.OrganizationUUID, workspace.ExternalID, workspace.UUID)
+		existing, err := findExistingDevWorkspace(ctx, workspaces, input.OrganizationUUID, workspace)
 		if err == nil {
-			if existing.UUID != workspace.UUID || existing.ArchivedAt != nil {
+			if existing.UUID != workspace.UUID || existing.ExternalID != workspace.ExternalID || existing.ArchivedAt != nil {
 				return ErrDuplicate
 			}
 			continue
@@ -71,6 +71,16 @@ func createDevWorkspaces(ctx context.Context, executor yourbatis.Executor, input
 		}
 	}
 	return nil
+}
+
+func findExistingDevWorkspace(ctx context.Context, workspaces AdminWorkspaceMapper, organizationUUID string, workspace AdminWorkspace) (AdminWorkspace, error) {
+	if workspace.UUID != "" {
+		existing, err := workspaces.FindByUUID(ctx, organizationUUID, workspace.UUID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return existing, err
+		}
+	}
+	return workspaces.FindByExternalID(ctx, organizationUUID, workspace.ExternalID)
 }
 
 func devMembershipParams(organizationUUID string, workspace AdminWorkspace, userExternalID, userUUID string) insertAdminWorkspaceMemberParams {

@@ -106,4 +106,30 @@ func TestPlatformLoginIdentityPostgres(t *testing.T) {
 			t.Fatalf("历史来源回退: %+v, %v", session, err)
 		}
 	})
+	t.Run("UUID形式external_id与派生ID均可解析Bootstrap用户", func(t *testing.T) {
+		uuidShapedExternalID := "62000000-2222-4000-8000-000000000099"
+		actualUUID := "62000000-1111-4000-8000-000000000088"
+		execMapperFixtureSQL(t, ctx, store.mapperDB, `
+			INSERT INTO users (uuid, external_id, organization_uuid, email, role, registration_identity, deleted_at, added_at)
+			VALUES ($1, $2, $3, 'uuid-ext@example.com', 'user', true, NULL, NOW())
+		`, actualUUID, uuidShapedExternalID, home)
+
+		byUUIDExternalID, err := store.GetBootstrapUser(ctx, uuidShapedExternalID)
+		if err != nil || byUUIDExternalID.UUID != actualUUID || byUUIDExternalID.ExternalID != uuidShapedExternalID {
+			t.Fatalf("GetBootstrapUser(uuid-shaped external_id) = (%+v, %v)", byUUIDExternalID, err)
+		}
+		byActualUUID, err := store.GetBootstrapUser(ctx, actualUUID)
+		if err != nil || byActualUUID.UUID != actualUUID {
+			t.Fatalf("GetBootstrapUser(actual uuid) = (%+v, %v)", byActualUUID, err)
+		}
+		byExternalID, err := store.GetBootstrapUser(ctx, "user_member")
+		if err != nil || byExternalID.UUID != member {
+			t.Fatalf("GetBootstrapUser(external_id) = (%+v, %v)", byExternalID, err)
+		}
+		derivedID := "user_620000001111400080000000"
+		byDerivedID, err := store.GetBootstrapUser(ctx, derivedID)
+		if err != nil || byDerivedID.UUID != actualUUID {
+			t.Fatalf("GetBootstrapUser(derived id) = (%+v, %v)", byDerivedID, err)
+		}
+	})
 }

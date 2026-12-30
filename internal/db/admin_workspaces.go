@@ -2,8 +2,12 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
+
+	"github.com/superduck-ai/yourbatis"
 )
 
 type AdminWorkspace struct {
@@ -56,14 +60,27 @@ func workspaceInsertParams(workspace AdminWorkspace) insertAdminWorkspaceParams 
 }
 
 func (d *DB) GetAdminWorkspace(ctx context.Context, organizationUUID, externalID string) (AdminWorkspace, error) {
-	mapper := NewAdminWorkspaceMapper(d.mapperDB)
-	workspace, err := mapper.FindByIdentifier(
-		ctx,
-		organizationUUID,
-		externalID,
-		tryParseDBUUIDIdentifierString(externalID),
-	)
+	workspace, err := findAdminWorkspaceByIdentifier(ctx, d.mapperDB, organizationUUID, externalID)
 	return workspace, mapNoRows(err)
+}
+
+func findAdminWorkspaceByIdentifier(ctx context.Context, executor yourbatis.Executor, organizationUUID, identifier string) (AdminWorkspace, error) {
+	mapper := NewAdminWorkspaceMapper(executor)
+	if identifier == "default" {
+		workspace, err := mapper.FindDefault(ctx, organizationUUID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return workspace, err
+		}
+		return mapper.FindByExternalID(ctx, organizationUUID, identifier)
+	}
+	if workspaceUUID := tryParseDBUUIDIdentifierString(identifier); workspaceUUID != "" {
+		workspace, err := mapper.FindByUUID(ctx, organizationUUID, workspaceUUID)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return workspace, err
+		}
+		return mapper.FindByExternalID(ctx, organizationUUID, identifier)
+	}
+	return mapper.FindByExternalID(ctx, organizationUUID, identifier)
 }
 
 func (d *DB) ListAdminWorkspacesPage(ctx context.Context, params ListAdminWorkspacesParams) ([]AdminWorkspace, bool, error) {

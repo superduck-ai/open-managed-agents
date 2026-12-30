@@ -343,8 +343,8 @@ func (d *DB) ApplyScheduledOccurrenceTx(ctx context.Context, tx *yourbatis.Tx, i
 		return DeploymentRun{}, err
 	}
 	if input.Session != nil {
-		workspace, err := NewAdminWorkspaceMapper(tx).FindByIdentifier(
-			ctx, deployment.OrganizationUUID, "", deployment.WorkspaceUUID,
+		workspace, err := NewAdminWorkspaceMapper(tx).FindByUUID(
+			ctx, deployment.OrganizationUUID, deployment.WorkspaceUUID,
 		)
 		if err != nil {
 			return DeploymentRun{}, mapNoRows(err)

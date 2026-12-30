@@ -32,7 +32,7 @@ func (tx *WorkspaceMemberTx) GetAdminUser(ctx context.Context, orgUUID, userID s
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) GetAdminWorkspace(ctx context.Context, orgUUID, workspaceID string) (AdminWorkspace, error) {
-	value, err := NewAdminWorkspaceMapper(tx.executor).FindByIdentifier(ctx, orgUUID, workspaceID, tryParseDBUUIDIdentifierString(workspaceID))
+	value, err := findAdminWorkspaceByIdentifier(ctx, tx.executor, orgUUID, workspaceID)
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceUUID, userUUID string) (AdminWorkspaceMember, error) {

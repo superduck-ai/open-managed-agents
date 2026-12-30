@@ -85,32 +85,31 @@ func TestAdminWorkspaceMapperInsert(t *testing.T) {
 	})
 }
 
-func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
+func TestAdminWorkspaceMapperLookups(t *testing.T) {
 	organizationUUID := "11111111-1111-4111-8111-111111111111"
 	workspaceUUID := "22222222-2222-4222-8222-222222222222"
 
 	t.Run("not found by UUID", func(t *testing.T) {
 		executor := newMapperTestExecutor(t, mapperTestResponse{columns: adminWorkspaceMapperTestColumns()})
-		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
+		workspace, err := NewAdminWorkspaceMapper(executor).FindByUUID(
 			context.Background(),
 			organizationUUID,
 			workspaceUUID,
-			workspaceUUID,
 		)
 		if !errors.Is(err, sql.ErrNoRows) || workspace.UUID != "" {
-			t.Fatalf("FindByIdentifier() = (%+v, %v), want zero and sql.ErrNoRows", workspace, err)
+			t.Fatalf("FindByUUID() = (%+v, %v), want zero and sql.ErrNoRows", workspace, err)
 		}
 		assertMapperTestExecution(
 			t,
 			executor,
-			"AdminWorkspaceMapper.FindByIdentifier",
+			"AdminWorkspaceMapper.FindByUUID",
 			yourbatis.StatementSelect,
 			[]any{organizationUUID, workspaceUUID},
 			"organization_uuid = $1",
 			"uuid = $2",
 		)
 		if strings.Contains(executor.bound.SQL, " OR ") {
-			t.Fatalf("FindByIdentifier() SQL unexpectedly contains OR: %s", executor.bound.SQL)
+			t.Fatalf("FindByUUID() SQL unexpectedly contains OR: %s", executor.bound.SQL)
 		}
 	})
 
@@ -120,26 +119,24 @@ func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
 			columns: adminWorkspaceMapperTestColumns(),
 			rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_default", createdAt)},
 		})
-		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
+		workspace, err := NewAdminWorkspaceMapper(executor).FindDefault(
 			context.Background(),
 			organizationUUID,
-			"default",
-			"",
 		)
 		if err != nil || workspace.ExternalID != "wrkspc_default" {
-			t.Fatalf("FindByIdentifier() = (%+v, %v)", workspace, err)
+			t.Fatalf("FindDefault() = (%+v, %v)", workspace, err)
 		}
 		assertMapperTestExecution(
 			t,
 			executor,
-			"AdminWorkspaceMapper.FindByIdentifier",
+			"AdminWorkspaceMapper.FindDefault",
 			yourbatis.StatementSelect,
 			[]any{organizationUUID},
 			"organization_uuid = $1",
 			"is_default",
 		)
 		if strings.Contains(executor.bound.SQL, " OR ") {
-			t.Fatalf("FindByIdentifier() SQL unexpectedly contains OR: %s", executor.bound.SQL)
+			t.Fatalf("FindDefault() SQL unexpectedly contains OR: %s", executor.bound.SQL)
 		}
 	})
 
@@ -149,26 +146,134 @@ func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
 			columns: adminWorkspaceMapperTestColumns(),
 			rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_mapper", createdAt)},
 		})
-		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
+		workspace, err := NewAdminWorkspaceMapper(executor).FindByExternalID(
 			context.Background(),
 			organizationUUID,
 			"wrkspc_mapper",
-			"",
 		)
 		if err != nil || workspace.ExternalID != "wrkspc_mapper" {
-			t.Fatalf("FindByIdentifier() = (%+v, %v)", workspace, err)
+			t.Fatalf("FindByExternalID() = (%+v, %v)", workspace, err)
 		}
 		assertMapperTestExecution(
 			t,
 			executor,
-			"AdminWorkspaceMapper.FindByIdentifier",
+			"AdminWorkspaceMapper.FindByExternalID",
 			yourbatis.StatementSelect,
 			[]any{organizationUUID, "wrkspc_mapper"},
 			"organization_uuid = $1",
 			"external_id = $2",
 		)
 		if strings.Contains(executor.bound.SQL, "AND uuid =") || strings.Contains(executor.bound.SQL, " OR ") {
-			t.Fatalf("FindByIdentifier() SQL unexpectedly contains UUID or OR filter: %s", executor.bound.SQL)
+			t.Fatalf("FindByExternalID() SQL unexpectedly contains UUID or OR filter: %s", executor.bound.SQL)
+		}
+	})
+}
+
+func TestFindAdminWorkspaceByIdentifierFallback(t *testing.T) {
+	organizationUUID := "11111111-1111-4111-8111-111111111111"
+	uuidExternalID := "33333333-3333-4333-8333-333333333333"
+	createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
+
+	t.Run("uuid-shaped external_id falls back to FindByExternalID on ErrNoRows", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns()},
+			mapperTestResponse{
+				columns: adminWorkspaceMapperTestColumns(),
+				rows:    [][]driver.Value{adminWorkspaceMapperTestRow(uuidExternalID, createdAt)},
+			},
+		)
+		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, uuidExternalID)
+		if err != nil || workspace.ExternalID != uuidExternalID {
+			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindByUUID", "AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("default falls back to FindByExternalID when no is_default row exists", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns()},
+			mapperTestResponse{
+				columns: adminWorkspaceMapperTestColumns(),
+				rows:    [][]driver.Value{adminWorkspaceMapperTestRow("default", createdAt)},
+			},
+		)
+		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, "default")
+		if err != nil || workspace.ExternalID != "default" {
+			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindDefault", "AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("default hot path stops after FindDefault hit", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{
+				columns: adminWorkspaceMapperTestColumns(),
+				rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_default", createdAt)},
+			},
+		)
+		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, "default")
+		if err != nil || workspace.ExternalID != "wrkspc_default" {
+			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindDefault"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("standard external_id uses single FindByExternalID lookup", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{
+				columns: adminWorkspaceMapperTestColumns(),
+				rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_plain", createdAt)},
+			},
+		)
+		workspace, err := findAdminWorkspaceByIdentifier(context.Background(), executor, organizationUUID, "wrkspc_plain")
+		if err != nil || workspace.ExternalID != "wrkspc_plain" {
+			t.Fatalf("findAdminWorkspaceByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+
+	t.Run("createDevWorkspaces checks FindByUUID then FindByExternalID and returns ErrDuplicate on conflict", func(t *testing.T) {
+		executor := newMapperSequenceExecutor(
+			t,
+			mapperTestResponse{columns: adminWorkspaceMapperTestColumns()},
+			mapperTestResponse{
+				columns: adminWorkspaceMapperTestColumns(),
+				rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_conflict", createdAt)},
+			},
+		)
+		err := createDevWorkspaces(context.Background(), executor, DevIdentity{
+			OrganizationUUID: organizationUUID,
+			User:             AdminUser{ExternalID: "user_dev"},
+			Workspaces: []AdminWorkspace{
+				{
+					UUID:             "99999999-9999-4999-8999-999999999999",
+					ExternalID:       "wrkspc_conflict",
+					OrganizationUUID: organizationUUID,
+				},
+			},
+		}, "user-uuid")
+		if !errors.Is(err, ErrDuplicate) {
+			t.Fatalf("createDevWorkspaces() error = %v, want ErrDuplicate", err)
+		}
+		wantStatements := []string{"AdminWorkspaceMapper.FindByUUID", "AdminWorkspaceMapper.FindByExternalID"}
+		if !reflect.DeepEqual(executor.statements, wantStatements) {
+			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
 		}
 	})
 }

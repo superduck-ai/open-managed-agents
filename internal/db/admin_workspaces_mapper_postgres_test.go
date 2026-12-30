@@ -7,11 +7,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 	"time"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/yourbatis"
 )
 
 func TestAdminWorkspaceMappersPostgreSQL(t *testing.T) {
@@ -80,14 +82,13 @@ func TestAdminWorkspaceMappersPostgreSQL(t *testing.T) {
 	baseTime := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
 
 	t.Run("failure does not find or mutate unknown rows", func(t *testing.T) {
-		_, findErr := workspaceMapper.FindByIdentifier(
+		_, findErr := workspaceMapper.FindByExternalID(
 			ctx,
 			organizationUUID.String(),
 			"wrkspc_missing",
-			"",
 		)
 		if !errors.Is(findErr, sql.ErrNoRows) {
-			t.Fatalf("FindByIdentifier() error = %v, want sql.ErrNoRows", findErr)
+			t.Fatalf("FindByExternalID() error = %v, want sql.ErrNoRows", findErr)
 		}
 		_, archiveErr := workspaceMapper.ArchiveByExternalID(
 			ctx,
@@ -141,23 +142,21 @@ func TestAdminWorkspaceMappersPostgreSQL(t *testing.T) {
 			assertAdminWorkspaceJSONField(t, created.DataResidency, "region", "us")
 		}
 
-		foundByExternalID, findErr := workspaceMapper.FindByIdentifier(
+		foundByExternalID, findErr := workspaceMapper.FindByExternalID(
 			ctx,
 			organizationUUID.String(),
 			"wrkspc_mapper_a",
-			"",
 		)
 		if findErr != nil || foundByExternalID.UUID != workspaceUUID.String() {
-			t.Fatalf("FindByIdentifier(external ID) = (%+v, %v)", foundByExternalID, findErr)
+			t.Fatalf("FindByExternalID() = (%+v, %v)", foundByExternalID, findErr)
 		}
-		foundByUUID, findErr := workspaceMapper.FindByIdentifier(
+		foundByUUID, findErr := workspaceMapper.FindByUUID(
 			ctx,
 			organizationUUID.String(),
 			workspaceUUID.String(),
-			workspaceUUID.String(),
 		)
 		if findErr != nil || foundByUUID.ExternalID != "wrkspc_mapper_a" {
-			t.Fatalf("FindByIdentifier(UUID) = (%+v, %v)", foundByUUID, findErr)
+			t.Fatalf("FindByUUID() = (%+v, %v)", foundByUUID, findErr)
 		}
 
 		listed, listErr := workspaceMapper.ListPage(ctx, organizationUUID.String(), false, nil, false, 2)
@@ -337,4 +336,74 @@ func assertAdminWorkspaceJSONField(t *testing.T, raw json.RawMessage, key, want 
 	if err := json.Unmarshal(raw, &value); err != nil || value[key] != want {
 		t.Fatalf("JSON field %q = %q, want %q (raw: %s, error: %v)", key, value[key], want, raw, err)
 	}
+}
+
+func TestGetAdminWorkspaceIdentifierCompatibilityPostgreSQL(t *testing.T) {
+	databaseURL := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, databaseURL)
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	orgWithDefault := uuid.NewV4().String()
+	orgWithoutDefault := uuid.NewV4().String()
+	execMapperFixtureSQL(t, ctx, store.mapperDB, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Org With Default'), ($2, 'Org Without Default')`, orgWithDefault, orgWithoutDefault)
+
+	uuidExternalID := uuid.NewV4().String()
+	uuidExternalWorkspaceUUID := uuid.NewV4().String()
+	if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+		UUID: uuidExternalWorkspaceUUID, ExternalID: uuidExternalID, OrganizationUUID: orgWithDefault,
+		Name: "UUID-shaped External ID", CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nonDefaultNamedDefaultUUID := uuid.NewV4().String()
+	if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+		UUID: nonDefaultNamedDefaultUUID, ExternalID: "default", OrganizationUUID: orgWithoutDefault,
+		Name: "Non-default Named Default", CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("UUID-shaped external_id resolves when external_id differs from uuid", func(t *testing.T) {
+		got, err := store.GetAdminWorkspace(ctx, orgWithDefault, uuidExternalID)
+		if err != nil || got.UUID != uuidExternalWorkspaceUUID || got.ExternalID != uuidExternalID {
+			t.Fatalf("GetAdminWorkspace(uuid-shaped external_id) = (%+v, %v)", got, err)
+		}
+		gotByUUID, err := store.GetAdminWorkspace(ctx, orgWithDefault, uuidExternalWorkspaceUUID)
+		if err != nil || gotByUUID.UUID != uuidExternalWorkspaceUUID {
+			t.Fatalf("GetAdminWorkspace(actual uuid) = (%+v, %v)", gotByUUID, err)
+		}
+	})
+
+	t.Run("default resolves non-default workspace with external_id default when no default exists", func(t *testing.T) {
+		got, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, "default")
+		if err != nil || got.UUID != nonDefaultNamedDefaultUUID || got.IsDefault {
+			t.Fatalf("GetAdminWorkspace(default fallback) = (%+v, %v)", got, err)
+		}
+	})
+
+	t.Run("default prefers is_default workspace when both is_default and external_id default exist", func(t *testing.T) {
+		realDefaultUUID := uuid.NewV4().String()
+		if _, err := store.CreateAdminWorkspace(ctx, AdminWorkspace{
+			UUID: realDefaultUUID, ExternalID: "wrkspc_real_default", OrganizationUUID: orgWithoutDefault,
+			Name: "Real Default", IsDefault: true, CreatedAt: now, DataResidency: json.RawMessage(`{}`), Tags: json.RawMessage(`[]`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, "default")
+		if err != nil || got.UUID != realDefaultUUID || !got.IsDefault {
+			t.Fatalf("GetAdminWorkspace(default with is_default) = (%+v, %v)", got, err)
+		}
+		gotNonDefault, err := store.GetAdminWorkspace(ctx, orgWithoutDefault, nonDefaultNamedDefaultUUID)
+		if err != nil || gotNonDefault.UUID != nonDefaultNamedDefaultUUID || gotNonDefault.ExternalID != "default" {
+			t.Fatalf("GetAdminWorkspace(non-default uuid) = (%+v, %v)", gotNonDefault, err)
+		}
+	})
 }

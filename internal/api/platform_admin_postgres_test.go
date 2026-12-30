@@ -125,6 +125,17 @@ func TestPlatformAdminOrganizationAccessPostgres(t *testing.T) {
 	}
 	request(t, "GET", "/api/platform-admin/organizations", operator, home, "default", 403)
 	request(t, "GET", "/v1/agents?beta=true", operator, home, "default", 200)
+	uuidShapedExternalID := uuid.NewV4().String()
+	uuidShapedWorkspaceUUID := uuid.NewV4().String()
+	if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
+		UUID: uuidShapedWorkspaceUUID, ExternalID: uuidShapedExternalID, OrganizationUUID: home,
+		Name: "UUID-shaped External ID", CreatedAt: time.Now().UTC(), DataResidency: []byte(`{}`), Tags: []byte(`[]`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request(t, "GET", "/v1/agents?beta=true", ordinary, home, uuidShapedExternalID, 200)
+	request(t, "GET", "/v1/organizations/workspaces/"+uuidShapedExternalID, ordinary, home, "default", 200)
+	request(t, "GET", "/v1/organizations/workspaces/default", ordinary, home, "default", 200)
 	service := platformadmin.New(database, nil)
 	if err := service.SetAdministrator(t.Context(), operator, "测试运维", "权限隔离验收", true); err != nil {
 		t.Fatal(err)

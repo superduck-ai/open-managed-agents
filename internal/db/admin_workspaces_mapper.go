@@ -34,8 +34,9 @@ type updateAdminWorkspaceParams struct {
 
 type AdminWorkspaceMapper interface {
 	Insert(ctx context.Context, params insertAdminWorkspaceParams) (AdminWorkspace, error)
-	FindByIdentifier(ctx context.Context, organizationUUID, externalID string,
-		workspaceUUID string) (AdminWorkspace, error)
+	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID string) (AdminWorkspace, error)
+	FindByExternalID(ctx context.Context, organizationUUID, externalID string) (AdminWorkspace, error)
+	FindDefault(ctx context.Context, organizationUUID string) (AdminWorkspace, error)
 	FindPageAnchorByExternalID(ctx context.Context, organizationUUID, externalID string) (pagePosition, bool, error)
 	ListPage(ctx context.Context, organizationUUID string, includeArchived bool,
 		anchor *pagePosition, before bool, limit int) ([]AdminWorkspace, error)

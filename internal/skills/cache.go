@@ -35,9 +35,9 @@ func newBuiltinSkillsCache(load listedSystemSkillsLoader) *builtinSkillsCache {
 }
 
 func (c *builtinSkillsCache) list(ctx context.Context) ([]db.SystemSkill, error) {
-	now := c.now()
+	start := c.now()
 	c.mu.RLock()
-	if c.loaded && now.Before(c.expiresAt) {
+	if c.loaded && start.Before(c.expiresAt) {
 		items := c.items
 		c.mu.RUnlock()
 		return items, nil
@@ -52,10 +52,12 @@ func (c *builtinSkillsCache) list(ctx context.Context) ([]db.SystemSkill, error)
 	snapshot := make([]db.SystemSkill, len(loaded))
 	copy(snapshot, loaded)
 
+	expiresAt := start.Add(c.ttl)
 	c.mu.Lock()
-	if c.gen == startGen {
+	if c.gen == startGen && expiresAt.After(c.now()) {
+		c.gen++
 		c.items = snapshot
-		c.expiresAt = c.now().Add(c.ttl)
+		c.expiresAt = expiresAt
 		c.loaded = true
 	}
 	c.mu.Unlock()

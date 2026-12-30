@@ -136,3 +136,105 @@ func TestBuiltinSkillsCacheInvalidationDuringInflightLoad(t *testing.T) {
 		t.Fatalf("unexpected post-invalidation items: %+v", fresh)
 	}
 }
+
+func TestBuiltinSkillsCacheConcurrentFillPreservesNewerAndBoundsTTL(t *testing.T) {
+	base := time.Date(2026, time.December, 30, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	now := base
+	currentTime := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	setTime := func(ts time.Time) {
+		mu.Lock()
+		now = ts
+		mu.Unlock()
+	}
+
+	load1Started := make(chan struct{})
+	releaseLoad1 := make(chan struct{})
+	var loads atomic.Int32
+
+	cache := newBuiltinSkillsCache(func(context.Context) ([]db.SystemSkill, error) {
+		switch loads.Add(1) {
+		case 1:
+			close(load1Started)
+			<-releaseLoad1
+			return []db.SystemSkill{
+				{ExternalID: "skill_kept", DisplayTitle: "Kept"},
+				{ExternalID: "skill_unlisted", DisplayTitle: "Unlisted"},
+			}, nil
+		default:
+			return []db.SystemSkill{
+				{ExternalID: "skill_kept", DisplayTitle: "Kept"},
+			}, nil
+		}
+	})
+	cache.now = currentTime
+
+	load1Done := make(chan error, 1)
+	go func() {
+		_, err := cache.list(t.Context())
+		load1Done <- err
+	}()
+
+	<-load1Started
+	setTime(base.Add(2 * time.Second))
+	second, err := cache.list(t.Context())
+	if err != nil {
+		t.Fatalf("second load error: %v", err)
+	}
+	if len(second) != 1 || second[0].ExternalID != "skill_kept" {
+		t.Fatalf("second load items = %+v", second)
+	}
+
+	setTime(base.Add(5 * time.Second))
+	close(releaseLoad1)
+	if err := <-load1Done; err != nil {
+		t.Fatalf("first load error: %v", err)
+	}
+
+	cached, err := cache.list(t.Context())
+	if err != nil {
+		t.Fatalf("cached read error: %v", err)
+	}
+	if loads.Load() != 2 {
+		t.Fatalf("expected 2 loads, got %d", loads.Load())
+	}
+	if len(cached) != 1 || cached[0].ExternalID != "skill_kept" {
+		t.Fatalf("older slow load overwrote newer fill: %+v", cached)
+	}
+
+	setTime(base.Add(2*time.Second + builtinSkillsCacheTTL))
+	if _, err := cache.list(t.Context()); err != nil {
+		t.Fatalf("expired reload error: %v", err)
+	}
+	if loads.Load() != 3 {
+		t.Fatalf("expected expiry at start+60s (3 loads), got %d", loads.Load())
+	}
+
+	var slowLoads atomic.Int32
+	slowNow := base
+	slowCache := newBuiltinSkillsCache(func(context.Context) ([]db.SystemSkill, error) {
+		slowLoads.Add(1)
+		mu.Lock()
+		slowNow = slowNow.Add(builtinSkillsCacheTTL + time.Second)
+		mu.Unlock()
+		return []db.SystemSkill{{ExternalID: "skill_slow"}}, nil
+	})
+	slowCache.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return slowNow
+	}
+	if _, err := slowCache.list(t.Context()); err != nil {
+		t.Fatalf("slow load 1 error: %v", err)
+	}
+	if _, err := slowCache.list(t.Context()); err != nil {
+		t.Fatalf("slow load 2 error: %v", err)
+	}
+	if slowLoads.Load() != 2 {
+		t.Fatalf("already-expired slow load must not populate cache: loads=%d", slowLoads.Load())
+	}
+}

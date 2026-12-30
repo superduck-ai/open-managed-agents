@@ -199,7 +199,3 @@ func (p *chatDockerProvider) SetTimeout(ctx context.Context, sandbox string, _ t
 	}
 	return nil
 }
-
-func (*chatDockerProvider) Pause(context.Context, string) error {
-	return nil
-}

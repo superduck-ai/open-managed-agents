@@ -290,6 +290,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		BrainClaims:            codeRuntime.claims,
 		WebTools:               codeRuntime.web,
 		SandboxTimeoutExtender: sandboxProvider,
+		SandboxKiller:          sandboxProvider,
 		SandboxProvisioner:     environmentRunner,
 		FilestoreCredentials:   filestoreCredentials,
 		FilestoreService:       filestoreService,

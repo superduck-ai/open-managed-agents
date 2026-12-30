@@ -138,6 +138,7 @@ type ServerDeps struct {
 	BrainClaims            codesessions.BrainClaimAuthenticator
 	WebTools               *webtools.Client
 	SandboxTimeoutExtender codesessions.SandboxTimeoutExtender
+	SandboxKiller          environments.SandboxKiller
 	FilestoreCredentials   *filestoreapi.TokenCredentials
 	FilestoreService       *filestoreapi.Service
 	VaultSecrets           *secrets.Service
@@ -236,6 +237,10 @@ func NewServer(deps ServerDeps) *Server {
 		WithEnvOAuthProviders(envOAuthProviders).
 		WithWebhooks(webhookEnqueuer).
 		WithRefreshLease(oauthRefreshLease)
+	sandboxKiller := deps.SandboxKiller
+	if sandboxKiller == nil {
+		sandboxKiller, _ = deps.SandboxTimeoutExtender.(environments.SandboxKiller)
+	}
 	s := &Server{
 		platformAccess:       platformadmin.New(deps.DB, componentLogger("platform_access")),
 		envOAuthProviders:    envOAuthProviders,
@@ -262,7 +267,7 @@ func NewServer(deps ServerDeps) *Server {
 		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, vaultInjector).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithImageAttachments(deps.ObjectStore).WithToolCallNotifications(deps.ToolCallNotifications),
 		deployments:       deploymentsapi.NewHandler(deps.DB, deps.Deployments, deps.VaultSecrets, billingCalculator, componentLogger("deployments")),
 		deploymentRuns:    deploymentsapi.NewRunsHandler(deps.DB, componentLogger("deployment_runs")),
-		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds),
+		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds).WithSandboxKiller(sandboxKiller),
 		files:             files.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("files")),
 		filestore:         filestoreHandler,
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),

@@ -29,12 +29,22 @@ import (
 
 const maxEnvironmentBodySize = 4 << 20
 
+type SandboxKiller interface {
+	Kill(ctx context.Context, sandboxID string) error
+}
+
 type Handler struct {
-	prebuilds *Prebuilds
-	cfg       config.Config
-	db        *db.DB
-	webhooks  webhookEnqueuer
-	router    chi.Router
+	prebuilds     *Prebuilds
+	cfg           config.Config
+	db            *db.DB
+	webhooks      webhookEnqueuer
+	sandboxKiller SandboxKiller
+	router        chi.Router
+}
+
+func (h *Handler) WithSandboxKiller(killer SandboxKiller) *Handler {
+	h.sandboxKiller = killer
+	return h
 }
 
 type environmentResponse struct {
@@ -627,13 +637,21 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 	if err := h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopping", &providerSandboxID, nil, nil); err != nil {
 		return err
 	}
-	if err := e2bruntime.NewProvider(h.cfg.E2B).Kill(ctx, providerSandboxID); err != nil {
+	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
 		message := err.Error()
 		_ = h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "failed", &providerSandboxID, &message, nil)
 		return err
 	}
 	stoppedAt := time.Now().UTC()
 	return h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopped", &providerSandboxID, nil, &stoppedAt)
+}
+
+func (h *Handler) killProviderSandbox(ctx context.Context, providerSandboxID string) error {
+	killer := h.sandboxKiller
+	if killer == nil {
+		killer = e2bruntime.NewProvider(h.cfg.E2B)
+	}
+	return killer.Kill(ctx, providerSandboxID)
 }
 
 func (h *Handler) authorizeWork(r *http.Request) (db.Environment, error) {

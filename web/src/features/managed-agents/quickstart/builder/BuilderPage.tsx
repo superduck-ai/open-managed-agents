@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Settings2 } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';
 import { Button } from '../../../../shared/ui/button';
@@ -12,17 +12,18 @@ import {
 } from '../../../../shared/ui/message-scroller';
 import { ManagedErrorAlert } from '../../components/common';
 import { errorMessage } from '../../utils';
-import { BuilderHistory } from './BuilderHistory';
 import { BuilderAvatar } from './BuilderAvatar';
-import { BuilderInspector } from './BuilderInspector';
 import { useBuilder, type Builder } from './useBuilder';
-import { BuilderGate } from './BuilderGate';
-import { BuilderTest } from './BuilderTest';
-import { BuilderIntegration } from './BuilderIntegration';
 import { BuilderEntry } from './BuilderEntry';
-import { BuilderPanels } from './BuilderPanels';
 import { useBuilderPanel } from './panelContext';
 import { BuilderComposer } from './BuilderComposer';
+
+const BuilderHistory = lazy(() => import('./BuilderHistory').then((m) => ({ default: m.BuilderHistory })));
+const BuilderInspector = lazy(() => import('./BuilderInspector').then((m) => ({ default: m.BuilderInspector })));
+const BuilderGate = lazy(() => import('./BuilderGate').then((m) => ({ default: m.BuilderGate })));
+const BuilderTest = lazy(() => import('./BuilderTest').then((m) => ({ default: m.BuilderTest })));
+const BuilderIntegration = lazy(() => import('./BuilderIntegration').then((m) => ({ default: m.BuilderIntegration })));
+const BuilderPanels = lazy(() => import('./BuilderPanels').then((m) => ({ default: m.BuilderPanels })));
 
 export function BuilderPage({
   accountId,
@@ -65,16 +66,18 @@ export function BuilderPage({
       </div>
     );
   return (
-    <BuilderWorkspace
-      builder={builder}
-      workspaceId={workspaceId}
-      orgUuid={orgUuid}
-      accountId={accountId}
-      onBack={() => {
-        builder.cancel();
-        setActive(false);
-      }}
-    />
+    <Suspense fallback={<div className="min-h-96" />}>
+      <BuilderWorkspace
+        builder={builder}
+        workspaceId={workspaceId}
+        orgUuid={orgUuid}
+        accountId={accountId}
+        onBack={() => {
+          builder.cancel();
+          setActive(false);
+        }}
+      />
+    </Suspense>
   );
 }
 

@@ -2,7 +2,7 @@ import { buildQuickstartToolResultMessage, toolResultBlock } from '../chatModel'
 import { z } from 'zod';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import type { CreateAgentInput } from '../../types';
-import { stableStringify } from '../platformQuickstartRequest';
+import { stableStringify } from '../quickstartContext';
 
 export const builderStepSchema = z.enum(['agent', 'environment', 'session', 'deploy', 'integrate']);
 export const builderToolSchema = z.object({

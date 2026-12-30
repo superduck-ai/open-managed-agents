@@ -57,7 +57,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     renderManagedAgentsPage('environments', 'zh-CN');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: '名称' }), { target: { value: '服务器校验' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: '名称' }), { target: { value: '服务器校验' } });
     const knownErrors = [
       ['Environment name already exists', '已存在同名环境。'],
       ['name is required', '请输入环境名称。'],
@@ -90,7 +90,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: '   ' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), { target: { value: '   ' } });
     await replacePythonPackage('httpx==1.0.0', 'x'.repeat(256));
     fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata key 2' }), { target: { value: 'Owner' } });

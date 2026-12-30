@@ -36,8 +36,6 @@ import {
   type BuilderState,
   type BuilderTool,
 } from './model';
-import { builderSystem } from './prompt';
-import { builderTools } from './tools';
 import { prepareBuilderTool, type BuilderVaultOption } from './dispatch';
 import { streamBuilderTurn } from './protocol';
 import {
@@ -55,10 +53,9 @@ function mergeCatalogEnvironments(
   page: Awaited<ReturnType<typeof loadQuickstartEnvironmentsPage>>,
 ): BuilderCatalog {
   const seen = new Set(existing.environments.map((item) => item.id));
-  const added = page.environments.filter((item) => !seen.has(item.id));
   return {
     ...existing,
-    environments: [...existing.environments, ...added],
+    environments: [...existing.environments, ...page.environments.filter((item) => !seen.has(item.id))],
     environmentsNextPage: page.nextPage,
     environmentsHasMore: page.hasMore,
   };
@@ -221,6 +218,10 @@ export function useBuilder(input: BuilderInput) {
       const turnController = new AbortController();
       controller.current = turnController;
       const value = current.current;
+      const [{ builderSystem }, { builderTools }] = await Promise.all([
+        import('./prompt'),
+        import('./toolDefinitions'),
+      ]);
       const baseMessages = quickstartTurnMessages(value.messages, {
         step: value.step,
         wantsSchedule: value.wantsSchedule,

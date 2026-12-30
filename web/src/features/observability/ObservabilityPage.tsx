@@ -1,4 +1,5 @@
-import { lazy, Suspense, useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
+import { lazyExport } from '../../shared/lib/lazy';
 import { useI18n } from '../../shared/i18n';
 import { ResourcePageHeader } from '../../shared/ui/resource-page-header';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../shared/ui/tabs';
@@ -22,8 +23,10 @@ import { TimeControls } from './time/TimeControls';
 import { useDashboardTime } from './useDashboardTime';
 import { useSessionOptions } from './useSessionOptions';
 
-const LazyDashboardView = lazy(() =>
-  import('./dashboard/DashboardView').then((module) => ({ default: module.DashboardView })),
+const DashboardView = lazyExport(
+  () => import('./dashboard/DashboardView'),
+  'DashboardView',
+  <div className="min-h-72" />,
 );
 
 function dashboardFilters(state: DashboardState): DashboardQuery {
@@ -157,11 +160,7 @@ export function ObservabilityPage({ scope }: { scope: ObservabilityScope }) {
             </TabsList>
             {DASHBOARD_TABS.map(([value]) => (
               <TabsContent key={value} value={value}>
-                {state.tab === value && time.timeWindow && (
-                  <Suspense fallback={<div className="min-h-72" />}>
-                    <LazyDashboardView query={query} viewPanel={state.viewPanel} />
-                  </Suspense>
-                )}
+                {state.tab === value && time.timeWindow && <DashboardView query={query} viewPanel={state.viewPanel} />}
               </TabsContent>
             ))}
           </Tabs>

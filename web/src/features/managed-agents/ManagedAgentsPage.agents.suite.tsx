@@ -40,7 +40,7 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
 
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('No models configured');
@@ -62,9 +62,8 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
 
-    const emptyState = await within(screen.getByRole('main', { name: 'Create agent' })).findByTestId(
-      'llm-provider-required',
-    );
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
+    const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('Configure a model to get started.');
     expect(within(emptyState).getByRole('button', { name: 'Configure models' })).toBeTruthy();
   });
@@ -104,7 +103,7 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
 
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     expect(within(dialog).queryByText('Start from a template or describe what you need.')).toBeNull();
     const startingPointTablist = within(dialog).getByRole('tablist', { name: 'Starting point' });

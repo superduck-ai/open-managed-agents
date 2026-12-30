@@ -1,5 +1,6 @@
 import { CalendarDays, Check, ChevronDown, Clock } from 'lucide-react';
-import { lazy, Suspense, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import type { DateRange } from 'react-day-picker';
 import { useI18n } from '../../../shared/i18n';
 import { cn } from '../../../shared/lib/utils';
@@ -31,7 +32,11 @@ import {
 } from './range';
 import { readRecentRanges, rememberRange } from './recent';
 
-const LazyCalendar = lazy(() => import('../../../shared/ui/calendar').then((module) => ({ default: module.Calendar })));
+const Calendar = lazyExport(
+  () => import('../../../shared/ui/calendar'),
+  'Calendar',
+  <div className="h-72 self-center" />,
+);
 
 function dayText(date: Date, time: string) {
   const pad = (value: number) => String(value).padStart(2, '0');
@@ -135,14 +140,12 @@ function AbsoluteRangeForm({
         onCalendar={() => setCalendar((open) => !open)}
       />
       {calendar && (
-        <Suspense fallback={<div className="h-72 self-center" />}>
-          <LazyCalendar
-            mode="range"
-            className="self-center rounded-md border border-border p-2"
-            selected={{ from: calendarDay(from, now, timeZone), to: calendarDay(to, now, timeZone) }}
-            onSelect={selectDays}
-          />
-        </Suspense>
+        <Calendar
+          mode="range"
+          className="self-center rounded-md border border-border p-2"
+          selected={{ from: calendarDay(from, now, timeZone), to: calendarDay(to, now, timeZone) }}
+          onSelect={selectDays}
+        />
       )}
       {problem && (
         <p role="alert" className="text-xs text-destructive">

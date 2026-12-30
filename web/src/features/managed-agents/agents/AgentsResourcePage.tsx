@@ -57,7 +57,6 @@ import { AgentListOverlays } from './AgentListOverlays';
 import { agentMatchesClientFilters, emptyAgents, rowFromAgent } from './model';
 import { archiveAgentBatch } from './archive';
 
-export { AgentDetailPage } from './detail';
 export {
   agentDetailCreatedRange,
   agentDetailStatusValues,

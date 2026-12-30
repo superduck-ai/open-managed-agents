@@ -8,7 +8,8 @@ import {
   invalidateBuilderTest,
   builderHistoryText,
 } from './model';
-import { proposedAgentConfig, validatedDeployment, builderTools } from './tools';
+import { proposedAgentConfig, validatedDeployment } from './tools';
+import { builderTools } from './toolDefinitions';
 import { authenticationServers, credentialCovers, type BuilderCatalog } from './api';
 import { prepareBuilderTool } from './dispatch';
 import type { VaultCredentialApiResponse } from '../../types';

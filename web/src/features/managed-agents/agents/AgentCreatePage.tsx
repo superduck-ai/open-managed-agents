@@ -1,9 +1,11 @@
 import { useEffect } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import { createAgent } from '../api';
 import type { AgentApiResponse, CreateAgentInput } from '../types';
 import { navigateToAgentConfig, navigateToInternalHref } from '../utils';
-import { CreateAgentEditor } from './create-dialog';
 import { agentCreateHref } from './creation-route';
+
+const CreateAgentEditor = lazyExport(() => import('./create-dialog'), 'CreateAgentEditor');
 
 export function AgentCreatePage({
   workspaceId,

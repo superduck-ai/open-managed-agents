@@ -1,23 +1,20 @@
-import { type Locale } from '../../../shared/i18n';
 import { platformQuickstartOfficialRequest } from './platformQuickstartOfficialRequest.generated';
 import { resolveQuickstartSystem } from './quickstartPromptText';
+import {
+  buildInitialQuickstartMessage,
+  isPlainObject,
+  type QuickstartMessage,
+  type QuickstartRequestInput,
+} from './quickstartContext';
 
-export type QuickstartStep = 'agent' | 'environment' | 'session' | 'deploy' | 'integrate';
-
-export type QuickstartMessage = {
-  role: 'user' | 'assistant';
-  content: string | Array<Record<string, unknown>>;
-};
-
-export type QuickstartRequestInput = {
-  step: QuickstartStep;
-  deploymentSchedulePlanned: boolean;
-  agentConfig: Record<string, unknown>;
-  modelID: string;
-  agentDescription?: string | null;
-  messages?: QuickstartMessage[];
-  locale?: Locale;
-};
+export {
+  buildInitialQuickstartMessage,
+  buildQuickstartTurnContextText,
+  stableStringify,
+  type QuickstartMessage,
+  type QuickstartRequestInput,
+  type QuickstartStep,
+} from './quickstartContext';
 
 export type PlatformQuickstartRequest = {
   messages: QuickstartMessage[];
@@ -67,76 +64,4 @@ function quickstartToolsForModel(modelID: string) {
       },
     };
   });
-}
-
-export function buildInitialQuickstartMessage(input: QuickstartRequestInput): QuickstartMessage {
-  return {
-    role: 'user',
-    content: buildQuickstartTurnContextText(input),
-  };
-}
-
-export function buildQuickstartTurnContextText(input: QuickstartRequestInput): string {
-  const trimmedDescription = input.agentDescription?.trim();
-
-  // Bracketed state lines are machine state the model reads to align with the system
-  // prompt's step keys; keep them in English for both locales. Only the natural-language
-  // sentences are localized.
-  const stateLines = [
-    `[Current quickstart step: "${input.step}". Follow this step's instructions from the system prompt.]`,
-    '',
-    `[Deployment schedule planned: ${input.deploymentSchedulePlanned ? 'yes' : 'no'}.]`,
-    '',
-  ];
-
-  if ((input.locale ?? 'en') === 'zh-CN') {
-    const agentIntro = trimmedDescription
-      ? ['我正在构建一个 agent。这是我的描述：', `"${trimmedDescription}"`]
-      : ['我正在构建一个新的 agent。'];
-    return [
-      ...stateLines,
-      ...agentIntro,
-      '',
-      '这是当前的配置：',
-      JSON.stringify(input.agentConfig, null, 2),
-      '',
-      '请从当前 quickstart 步骤开始（见 turn context）。',
-    ].join('\n');
-  }
-
-  const agentIntro = trimmedDescription
-    ? ["I'm building an agent. Here's my description:", `"${trimmedDescription}"`]
-    : ["I'm building a new agent."];
-
-  return [
-    ...stateLines,
-    ...agentIntro,
-    '',
-    "Here's the current config:",
-    JSON.stringify(input.agentConfig, null, 2),
-    '',
-    'Start from the current quickstart step (see turn context).',
-  ].join('\n');
-}
-
-export function stableStringify(value: unknown) {
-  return JSON.stringify(sortObjectKeys(value), null, 2);
-}
-
-function sortObjectKeys(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(sortObjectKeys);
-  }
-  if (!isPlainObject(value)) {
-    return value;
-  }
-  return Object.fromEntries(
-    Object.keys(value)
-      .sort()
-      .map((key) => [key, sortObjectKeys(value[key])]),
-  );
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }

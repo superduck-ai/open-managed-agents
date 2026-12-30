@@ -2,6 +2,7 @@ import { documentationHref } from '../../../shared/documentation';
 import './styles.css';
 import { BookOpen, Cloud, Monitor } from 'lucide-react';
 import { useState } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import { cn } from '../../../shared/lib/utils';
 import { useLocation } from '@tanstack/react-router';
 import { useFormatters, useI18n } from '../../../shared/i18n';
@@ -18,10 +19,11 @@ import { EnvironmentArchivedNotice, EnvironmentWorkPanel } from '../resources/en
 import { EnvironmentActionDialog, EnvironmentActions, type EnvironmentActionRequest } from './actions';
 import { EnvironmentHosting, EnvironmentScope } from './common';
 import { useEnvironment, useEnvironmentRefresh } from './data';
-import { EnvironmentForm } from './form';
 import { EnvironmentList } from './list';
-import { EnvironmentPreview } from './preview';
 import type { EnvironmentApiResponse } from '../types';
+
+const EnvironmentPreview = lazyExport(() => import('./preview'), 'EnvironmentPreview', null);
+const EnvironmentForm = lazyExport(() => import('./form'), 'EnvironmentForm', null);
 
 export function EnvironmentsPage() {
   const { activeWorkspaceId } = useWorkspace();

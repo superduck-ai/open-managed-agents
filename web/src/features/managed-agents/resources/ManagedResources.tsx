@@ -3,20 +3,18 @@ import { useI18n } from '../../../shared/i18n';
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../../shared/ui/empty';
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { Bot, Brain } from 'lucide-react';
-import { lazy, Suspense, type ReactNode, useEffect, useState } from 'react';
-import { AgentDetailPage, AgentsResourcePage } from '../agents/AgentsResourcePage';
+import { type ReactNode, useEffect, useState } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
+import { AgentsResourcePage } from '../agents/AgentsResourcePage';
 import { CompactChip, StatusPill } from '../components/common';
 import { type ManagedAgentSection, type ManagedEntitySection, type ResourceConfig } from '../types';
 import { currentPathname, managedAgentIdFromPath, managedEntityIdFromPath } from '../utils';
-import { ManagedEntityDetailPage } from './detail';
 import { ManagedEntitiesPage } from './entities';
 
-const LazySessionDetailPage = lazy(() =>
-  import('../sessions/SessionDetailPage').then((module) => ({ default: module.SessionDetailPage })),
-);
+const SessionDetailPage = lazyExport(() => import('../sessions/SessionDetailPage'), 'SessionDetailPage');
+const ManagedEntityDetailPage = lazyExport(() => import('./detail'), 'ManagedEntityDetailPage');
+const AgentDetailPage = lazyExport(() => import('../agents/detail'), 'AgentDetailPage');
 
-export * from './detail';
-export * from './dialogs';
 export * from './entities';
 export * from './model';
 
@@ -198,11 +196,7 @@ export function ManagedResourcePage({
     const detailId = managedEntityIdFromPath(entityConfig.section, pathname);
     if (detailId) {
       if (entityConfig.section === 'sessions') {
-        return (
-          <Suspense fallback={<div className="min-h-96" />}>
-            <LazySessionDetailPage config={entityConfig} sessionId={detailId} />
-          </Suspense>
-        );
+        return <SessionDetailPage config={entityConfig} sessionId={detailId} />;
       }
       return <ManagedEntityDetailPage config={entityConfig} entityId={detailId} />;
     }

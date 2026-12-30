@@ -15,7 +15,6 @@ import { sessionFileResourcePayload } from './sessions/file-resource-form';
 import { managedResourcesBody } from './resources/git-resource';
 import { budgetCreateBody, budgetUpdateBody } from './resources/budget';
 import { sessionEditBody } from './sessions/sessionEdit';
-import { sessionEventType } from './sessions/sessionTraceModel';
 import {
   type AgentApiResponse,
   type AgentCreatedFilter,
@@ -58,6 +57,10 @@ import {
   type VaultCredentialApiResponse,
 } from './types';
 import { isContentSha256, toRecord } from './utils';
+
+function sessionEventType(event: QuickstartSessionEvent) {
+  return typeof event.type === 'string' && event.type ? event.type : 'event';
+}
 
 export function workspaceHeaders(workspaceId: string) {
   return workspaceId ? { 'x-workspace-id': workspaceId } : undefined;

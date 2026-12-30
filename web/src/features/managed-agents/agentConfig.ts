@@ -1,7 +1,6 @@
 import { type ApiError } from '../../shared/api/client';
 import { type Locale } from '../../shared/i18n';
 import { zhTemplateText } from './agentConfigTemplateText';
-import { buildPlatformQuickstartRequest } from './quickstart/platformQuickstartRequest';
 import YAML from 'yaml';
 import { z } from 'zod';
 import { agentModelName, BUILT_IN_AGENT_TOOLSETS } from './agents/AgentsResourcePage';
@@ -488,6 +487,7 @@ export async function generateCreateAgentConfig({
   signal: AbortSignal;
   locale?: Locale;
 }) {
+  const { buildPlatformQuickstartRequest } = await import('./quickstart/platformQuickstartRequest');
   const requestBody = {
     ...buildPlatformQuickstartRequest({
       step: 'agent',

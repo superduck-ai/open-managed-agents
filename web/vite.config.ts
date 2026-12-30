@@ -11,6 +11,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
+      luxon: fileURLToPath(new URL('./node_modules/luxon/build/es6/luxon.mjs', import.meta.url)),
     },
   },
   build: {
@@ -30,7 +31,7 @@ export default defineConfig({
             },
             {
               name: 'vendor-ui',
-              test: /node_modules\/(@base-ui|@floating-ui|@shadcn|lucide-react|sonner|cmdk|react-resizable-panels|clsx|tailwind-merge|class-variance-authority|input-otp|qrcode\.react|boring-avatars)\//,
+              test: /node_modules\/(@base-ui|@floating-ui|@shadcn|lucide-react|sonner|cmdk|clsx|tailwind-merge|class-variance-authority|input-otp)\//,
               priority: 30,
             },
             {
@@ -50,12 +51,27 @@ export default defineConfig({
             },
             {
               name: 'vendor-markdown',
-              test: /node_modules\/(react-markdown|remark-|micromark|mdast-|hast-|unist-|unified|vfile|property-information|highlight\.js)\//,
+              test: /node_modules\/(react-markdown|remark-|micromark|mdast-|hast-|unist-|unified|vfile|property-information)\//,
               priority: 25,
             },
             {
-              name: 'vendor-utils',
-              test: /node_modules\/(luxon|cron-parser|yaml|diff|anser)\//,
+              name: 'vendor-hljs',
+              test: /node_modules\/highlight\.js\//,
+              priority: 25,
+            },
+            {
+              name: 'vendor-yaml',
+              test: /node_modules\/yaml\//,
+              priority: 25,
+            },
+            {
+              name: 'vendor-schedule',
+              test: /node_modules\/(luxon|cron-parser)\//,
+              priority: 25,
+            },
+            {
+              name: 'vendor-diff',
+              test: /node_modules\/(diff|anser)\//,
               priority: 25,
             },
           ],

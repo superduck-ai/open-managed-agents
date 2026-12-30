@@ -274,7 +274,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Memory one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create memory store' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create memory store' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create memory store' });
     expect(within(dialog).getByLabelText('Name').className).toContain('managed-resource-field');
     expect(within(dialog).getByLabelText('Name').className).toContain('focus-visible:shadow-none');
     expect(within(dialog).getByLabelText('Description').className).toContain('managed-resource-field');
@@ -2690,7 +2690,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Console session' } });
     expect(within(dialog).getByText('Mount files, Git repositories, or memory stores into the session.')).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add resource' }));
@@ -4018,7 +4018,7 @@ export function registerManagedAgentsResourceTests() {
       '/workspaces/default/environments',
     );
     expect(breadcrumb.querySelector('[data-slot="breadcrumb-page"]')?.textContent).toBe('Environment one');
-    expect(screen.getByRole('heading', { name: 'General' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'General' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
     const detailActionMenu = screen
       .getByRole('menuitem', { name: 'Archive' })
@@ -4042,7 +4042,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
     for (const name of ['General', 'Networking', 'Packages', 'Metadata']) {
-      const section = screen.getByRole('heading', { name }).closest('section');
+      const section = (await screen.findByRole('heading', { name })).closest('section');
       expect(section).toBeTruthy();
       expect(section?.querySelector('[data-slot="card"]')).toBeNull();
     }

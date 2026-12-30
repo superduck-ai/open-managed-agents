@@ -12,7 +12,7 @@ import {
 } from './api';
 import { builderNextStep, invalidateBuilderTest, type BuilderState, type BuilderTool } from './model';
 import { proposedAgentConfig, validateBuilderTool, environmentInputSchema, validatedDeployment } from './tools';
-import { stableStringify } from '../platformQuickstartRequest';
+import { stableStringify } from '../quickstartContext';
 
 export type BuilderVaultOption = { id: string; name: string; covered: string[] };
 export type PreparedTool = {

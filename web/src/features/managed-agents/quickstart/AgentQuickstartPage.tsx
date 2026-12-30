@@ -1,5 +1,6 @@
 import { quickstartModelSetupHref } from '../../../shared/workspaces/model-setup-navigation';
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import { useRouter } from '@tanstack/react-router';
 import { Tabs, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { BuilderPage } from './builder/BuilderPage';
@@ -14,9 +15,7 @@ import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-api';
 
-const LazyQuickstartWizardPage = lazy(() =>
-  import('./QuickstartWizardPage').then((module) => ({ default: module.QuickstartWizardPage })),
-);
+const QuickstartWizardPage = lazyExport(() => import('./QuickstartWizardPage'), 'QuickstartWizardPage');
 
 export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();
@@ -123,15 +122,13 @@ function QuickstartModes({
           models={models.map((model) => model.id)}
         />
       ) : (
-        <Suspense fallback={<div className="min-h-96" />}>
-          <LazyQuickstartWizardPage
-            key={`${accountId}:${workspaceId}:${navigationKey}`}
-            startHeader={startHeader}
-            workspaceID={workspaceId}
-            accountID={accountId}
-            models={models}
-          />
-        </Suspense>
+        <QuickstartWizardPage
+          key={`${accountId}:${workspaceId}:${navigationKey}`}
+          startHeader={startHeader}
+          workspaceID={workspaceId}
+          accountID={accountId}
+          models={models}
+        />
       )}
     </div>
   );

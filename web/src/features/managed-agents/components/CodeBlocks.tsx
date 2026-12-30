@@ -10,8 +10,12 @@ import python from 'highlight.js/lib/languages/python';
 import typescript from 'highlight.js/lib/languages/typescript';
 import yamlLanguage from 'highlight.js/lib/languages/yaml';
 import { templateBody, templateTitle } from '../labels';
-import { looksLikeJson } from '../sessions/sessionTraceModel';
 import { type AgentTemplate, type CodeFormat, type HighlightLanguage } from '../types';
+
+function looksLikeJson(value: string) {
+  const trimmed = value.trim();
+  return (trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'));
+}
 
 export { CopyButton } from '../../../shared/ui/copy-button';
 

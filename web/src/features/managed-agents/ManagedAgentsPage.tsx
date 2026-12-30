@@ -1,13 +1,15 @@
 import { useWorkspace } from '../../shared/workspaces/context';
 import { useEffect } from 'react';
+import { lazyExport } from '../../shared/lib/lazy';
 import { EnvironmentsPage } from './environments/EnvironmentsPage';
 import { AgentQuickstartPage } from './quickstart/AgentQuickstartPage';
-import { ObservabilityPage } from '../observability/ObservabilityPage';
 import { DreamingPage, ManagedResourcePage, resourceConfigs } from './resources/ManagedResources';
 import { type ManagedAgentSection } from './types';
 import { currentPathname, managedWorkspaceIdFromPath } from './utils';
 import { AgentCreatePage } from './agents/AgentCreatePage';
 import { isAgentCreateLocation } from './agents/creation-route';
+
+const ObservabilityPage = lazyExport(() => import('../observability/ObservabilityPage'), 'ObservabilityPage');
 
 export function ManagedAgentsPage({ section }: { section: ManagedAgentSection }) {
   const { activeWorkspaceId, selectWorkspace } = useWorkspace();

@@ -1,6 +1,8 @@
+import { lazyExport } from '../../../shared/lib/lazy';
 import type { AgentApiResponse } from '../types';
-import { AgentQuickView } from './AgentQuickView';
-import { AgentStartSessionDialog } from './AgentStartSessionDialog';
+
+const AgentQuickView = lazyExport(() => import('./AgentQuickView'), 'AgentQuickView', null);
+const AgentStartSessionDialog = lazyExport(() => import('./AgentStartSessionDialog'), 'AgentStartSessionDialog', null);
 
 export function AgentListOverlays({
   workspaceId,

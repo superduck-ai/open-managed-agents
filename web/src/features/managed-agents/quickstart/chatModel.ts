@@ -1,9 +1,5 @@
 import type { Locale } from '../../../shared/i18n';
-import {
-  buildQuickstartTurnContextText,
-  type QuickstartMessage,
-  type QuickstartStep,
-} from './platformQuickstartRequest';
+import { buildQuickstartTurnContextText, type QuickstartMessage, type QuickstartStep } from './quickstartContext';
 
 export type QuickstartToolExecutionResult = { content: string; isError?: boolean };
 

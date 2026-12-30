@@ -236,15 +236,10 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 }
 
 func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte) string {
-	return environmentManagerShellCommandWithStdinFile(codeSessionID, cfg, upstreamProxyCAPEM, false, "")
+	return environmentManagerShellCommandWithOptions(codeSessionID, cfg, upstreamProxyCAPEM, false)
 }
 
-func environmentManagerStartupPayloadPath(codeSessionID string) string {
-	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
-	return path.Join("/tmp", "oma-em-"+safeSessionID+".json")
-}
-
-func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte, skipGitConfig bool, stdinFilePath string) string {
+func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte, skipGitConfig bool) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -254,12 +249,7 @@ func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg confi
 	gitConfigCount := environmentManagerBuiltInGitConfigCount + len(extraGitConfig)
 	commandParts := []string{
 		"set -eu",
-	}
-	if stdinFilePath != "" {
-		logPath = path.Join("/tmp", "oma-em-"+safeSessionID+".log")
-		aptPaths.logPath = path.Join("/tmp", "oma-em-"+safeSessionID+"-apt-ca.log")
-	} else {
-		commandParts = append(commandParts, "mkdir -p "+shellQuote(baseDir))
+		"mkdir -p " + shellQuote(baseDir),
 	}
 	commandParts = append(commandParts,
 		"if [ ! -x "+shellQuote(environmentManagerPath)+" ]; then printf '%s\\n' "+shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath)+" >&2; exit 1; fi",
@@ -297,15 +287,6 @@ func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg confi
 		" --session-mode resume-cached" +
 		" --claude-agent-version " + shellQuote("current") +
 		" --claude-path " + shellQuote(claudePath)
-	if stdinFilePath != "" {
-		quotedPayload := shellQuote(stdinFilePath)
-		commandParts = append(commandParts,
-			"chmod 0600 "+quotedPayload,
-			"exec 3< "+quotedPayload,
-			"rm -f "+quotedPayload,
-		)
-		execLine += " <&3 3<&-"
-	}
 	commandParts = append(commandParts,
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",

@@ -52,6 +52,7 @@ type environmentSandboxStateParams struct {
 	ProviderSandboxID *string
 	LastError         *string
 	StoppedAt         *time.Time
+	ToolCallReadyAt   *time.Time
 }
 
 type environmentSandboxRecoveryParams struct {

@@ -233,6 +233,9 @@ func mapBrainClaimReleaseError(err error) error {
 }
 
 func workerIngressAuthorizationFailure(cause error) error {
+	if errors.Is(cause, errRuntimeCredentialUnavailable) {
+		return apperr.New(apperr.Unavailable, "Runtime credential validation is temporarily unavailable", cause)
+	}
 	if errors.Is(cause, errSessionIngressIdentity) {
 		return apperr.New(apperr.Unauthenticated, "Session ingress identity is no longer active", cause)
 	}
@@ -262,6 +265,9 @@ func toolCallInputError(cause error) error {
 }
 
 func toolCallAuthenticationError(cause error) error {
+	if errors.Is(cause, errRuntimeCredentialUnavailable) {
+		return apperr.New(apperr.Unavailable, "Sandbox credential validation is temporarily unavailable", cause)
+	}
 	return apperr.New(apperr.Unauthenticated, "Invalid sandbox credential", cause)
 }
 

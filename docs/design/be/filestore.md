@@ -161,13 +161,15 @@ OMA 在 Managed Agent 的 `appendSystemPrompt` 中同步声明这组公开路径
 
 Runner 在启动 rclone 前创建 `/mnt/session/outputs` → `/mnt/user-data/outputs` 软链，使标准输出路径与既有挂载共享同一 namespace 和缓存。已有相同软链可复用，空目录可替换；普通文件、非空目录或其他目标软链会使启动失败并触发既有 Sandbox 清理，不覆盖数据。Runner 不为五个固定盘单独准备挂载目录；`rclone-filestore multimount` 在内部对每个 destination 执行 `MkdirAll`。有 memory store 时 Runner 会先 `mkdir -p /mnt/memory`，再启动 rclone。镜像和 Environment Manager 不得创建 skill 软链，也不会复制或解压 archive；destination 无法创建时，由 multimount 启动或 ready 阶段失败并进入统一 Sandbox 清理。
 
-Runner 先通过 E2B Files API 完整写入强类型 JSON，再将 `/tmp/rclone-mount-config.json` 权限设置为 `0600`。文件写入完成后才直接执行固定镜像命令，不使用 stdin bootstrap、临时文件或 shell trap：
+Runner 先通过 E2B Files API 完整写入强类型 JSON 到 `/tmp/rclone-mount-config.json`，随后在单条后台启动命令内以 `0700` 创建状态目录 `/tmp/rclone-mounts`、清理可能残留的旧 RC socket、将配置文件权限设为 `0600`，再启动固定镜像命令（不使用 stdin bootstrap、临时副本或 shell trap）：
 
 ```bash
-/opt/rclone/rclone-filestore multimount --config /tmp/rclone-mount-config.json
+mkdir -p -m 0700 '/tmp/rclone-mounts' && chmod 0700 '/tmp/rclone-mounts' && rm -f '/tmp/rclone-mounts/rc.sock' && chmod 0600 '/tmp/rclone-mount-config.json' && RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache' RCLONE_VFS_WRITE_BACK=200ms '/opt/rclone/rclone-filestore' multimount --config '/tmp/rclone-mount-config.json' --rc --rc-addr 'unix:///tmp/rclone-mounts/rc.sock' --rc-no-auth
 ```
 
-Runner 启动 rclone 后只使用 E2B Files API 探测 `/tmp/rclone-mounts/ready`，每 `50ms` 一次，最长 `20s`，不执行 Sandbox shell wait 命令，也不探测进程 PID。ready 后立即删除包含 Token 的配置文件；删除命令失败时最多重试三次，并用 E2B Files API 验证文件是否已经不存在。三次都无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox；残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
+Brain 模式下启动 `environment-manager` 时同步导出 `RCLONE_RC_SOCKET='/tmp/rclone-mounts/rc.sock'`，配合 `RCLONE_VFS_WRITE_BACK=200ms` 供外部 Manager 在工具结束或暂停前通过本地 Unix Domain Socket 刷新待上传的 VFS 写缓存；非 Brain 模式不导出该变量。`rclone-filestore` 必须支持上述 `--rc` 参数（不支持时进程无法就绪，由 ready 阶段 fail-closed 终止 Sandbox）；当 RC socket 在运行时暂不可用时，外部 Manager 必须显式处理降级或失败，不能静默吞掉未落盘状态。真实镜像的写后即停持久性（写入 `/mnt/session/outputs` → 立即完成并暂停 → 独立读取对象存储）仍须在 FAT（`SUP-110`）针对实际部署镜像完成黑盒验收。
+
+Runner 启动 rclone 后通过单条 Sandbox shell 命令（`rcloneWaitAndCleanupCommand`）轮询 `/tmp/rclone-mounts/ready`（首次等待 `55ms`，前 20 次每 `5ms`、之后每 `10ms`，外层超时 `20s + 5s` 宽限，不探测进程 PID），并在 ready 出现后就地删除包含 Token 的 `/tmp/rclone-mount-config.json`。若就地删除返回退出码 `125`，Runner 才回退到最多三次删除重试，并在失败时用 E2B Files API 验证文件是否已不存在；三次仍无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox。残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
 
 ```mermaid
 sequenceDiagram
@@ -183,16 +185,12 @@ sequenceDiagram
     R->>E: Create Sandbox
     R->>D: Resolve trusted filesystem scope
     R->>R: Issue filesystem RW and readonly tokens
-    R->>E: Write 0600 rclone config
-    R->>E: Remove legacy skill symlink and create mountpoint
-    R->>E: Start fixed rclone binary
-    loop Every 50ms, up to 20s
-        R->>E: Files.Exists(/tmp/rclone-mounts/ready)
-    end
-    R->>E: Delete token config, retry up to 3 times
-    R->>R: Mark running and heartbeat Work
-    R->>D: Create local Code Session
-    R->>M: Start Environment Manager
+    R->>E: Write rclone config JSON
+    R->>E: Prepare outputs alias and start rclone-filestore with RC socket
+    R->>E: Wait /tmp/rclone-mounts/ready and delete token config in-place (fallback up to 3 retries)
+    R->>R: Mark running (Brain waits for Manager ready and sets tool_call_ready_at)
+    R->>D: Create local Code Session (if not pre-created)
+    R->>M: Start Environment Manager over stdin (parallel in Brain fast path)
     R->>D: Atomically publish Session and Work runtime metadata
 ```
 

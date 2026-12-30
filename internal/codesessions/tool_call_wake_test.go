@@ -2,17 +2,23 @@ package codesessions
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 )
 
-func TestToolCallNotificationFailureLogsStructuredIdentity(t *testing.T) {
+func startTestToolCallWakeNATS(t *testing.T) string {
+	t.Helper()
 	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
 	if err != nil {
 		t.Fatal(err)
@@ -22,7 +28,27 @@ func TestToolCallNotificationFailureLogsStructuredIdentity(t *testing.T) {
 	if !server.ReadyForConnections(5 * time.Second) {
 		t.Fatal("NATS did not start")
 	}
-	connection, err := nats.Connect(server.ClientURL())
+	return server.ClientURL()
+}
+
+func newTestToolCallWakePair(t *testing.T) (*Handler, *nats.Conn) {
+	t.Helper()
+	clientURL := startTestToolCallWakeNATS(t)
+	listener, err := nats.Connect(clientURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(listener.Close)
+	publisher, err := nats.Connect(clientURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(publisher.Close)
+	return &Handler{toolCallNotifications: listener, logger: slog.New(slog.DiscardHandler)}, publisher
+}
+
+func TestToolCallNotificationFailureLogsStructuredIdentity(t *testing.T) {
+	connection, err := nats.Connect(startTestToolCallWakeNATS(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,26 +71,7 @@ func TestToolCallNotificationFailureLogsStructuredIdentity(t *testing.T) {
 }
 
 func TestToolCallWakeReceivesPublishImmediatelyAfterSubscribe(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go server.Start()
-	t.Cleanup(func() { server.Shutdown(); server.WaitForShutdown() })
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("NATS did not start")
-	}
-	listener, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(listener.Close)
-	publisher, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(publisher.Close)
-	handler := &Handler{toolCallNotifications: listener}
+	handler, publisher := newTestToolCallWakePair(t)
 	for range 50 {
 		next, closeWait := handler.toolCallWake(t.Context(), []string{"oma.cs.wake.calls"}, 2*time.Second)
 		if err := publisher.Publish("oma.cs.wake.calls", nil); err != nil {
@@ -82,16 +89,7 @@ func TestToolCallWakeReceivesPublishImmediatelyAfterSubscribe(t *testing.T) {
 }
 
 func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go server.Start()
-	t.Cleanup(func() { server.Shutdown(); server.WaitForShutdown() })
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("NATS did not start")
-	}
-	connection, err := nats.Connect(server.ClientURL())
+	connection, err := nats.Connect(startTestToolCallWakeNATS(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,32 +130,16 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 }
 
 func TestToolCallWakeAbortsImmediatelyOnSandboxPause(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go server.Start()
-	t.Cleanup(func() { server.Shutdown(); server.WaitForShutdown() })
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("NATS did not start")
-	}
-	listener, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(listener.Close)
-	publisher, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(publisher.Close)
-	handler := &Handler{toolCallNotifications: listener}
-	next, closeWait := handler.toolCallWakeWithOptions(t.Context(), toolCallWakeOptions{
+	handler, publisher := newTestToolCallWakePair(t)
+	next, closeWait, subscribed := handler.toolCallWakeWithOptions(t.Context(), toolCallWakeOptions{
 		wakeSubjects:  []string{"oma.cs.wake.calls"},
 		abortSubjects: []string{"oma.sbx.sbx-1.paused"},
 		wait:          5 * time.Second,
 	})
 	defer closeWait()
+	if !subscribed {
+		t.Fatal("subscribed = false, want true")
+	}
 	if err := publisher.Publish("oma.sbx.sbx-1.paused", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -171,31 +153,14 @@ func TestToolCallWakeAbortsImmediatelyOnSandboxPause(t *testing.T) {
 }
 
 func TestToolCallWakeFlushesSubscriptionBeforeOnSubscribed(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go server.Start()
-	t.Cleanup(func() { server.Shutdown(); server.WaitForShutdown() })
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("NATS did not start")
-	}
-	listener, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(listener.Close)
-	publisher, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(publisher.Close)
-	handler := &Handler{toolCallNotifications: listener}
+	handler, publisher := newTestToolCallWakePair(t)
 	for range 50 {
-		next, closeWait := handler.toolCallWakeWithOptions(t.Context(), toolCallWakeOptions{
+		sawSubscribed := false
+		next, closeWait, subscribed := handler.toolCallWakeWithOptions(t.Context(), toolCallWakeOptions{
 			wakeSubjects: []string{"oma.cs.flush.calls"},
 			wait:         2 * time.Second,
-			onSubscribed: func() {
+			onSubscribed: func(ok bool) {
+				sawSubscribed = ok
 				if err := publisher.Publish("oma.cs.flush.calls", nil); err != nil {
 					t.Errorf("publish wake: %v", err)
 					return
@@ -207,8 +172,110 @@ func TestToolCallWakeFlushesSubscriptionBeforeOnSubscribed(t *testing.T) {
 		})
 		woke, aborted := next()
 		closeWait()
-		if !woke || aborted {
-			t.Fatalf("next() = (woke=%t, aborted=%t), want (true, false)", woke, aborted)
+		if !subscribed || !sawSubscribed || !woke || aborted {
+			t.Fatalf("subscribed=%t sawSubscribed=%t next=(woke=%t, aborted=%t), want all ready", subscribed, sawSubscribed, woke, aborted)
 		}
+	}
+}
+
+func TestToolCallClaimsFallBackToBoundedRechecksOnDisconnectedListener(t *testing.T) {
+	disconnected, err := nats.Connect(startTestToolCallWakeNATS(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	disconnected.Close()
+
+	firstCheckDone := make(chan struct{})
+	var callAvailable atomic.Bool
+	var claimCalls atomic.Int32
+	var touchCalls atomic.Int32
+
+	handler := &Handler{
+		toolCallNotifications: disconnected,
+		toolCallFallbackPoll:  15 * time.Millisecond,
+		logger:                slog.New(slog.DiscardHandler),
+		errorAdapter:          httpapi.NewErrorAdapter(slog.New(slog.DiscardHandler)),
+		service:               &Service{},
+		authenticateSandboxClaimFunc: func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
+			return SessionCredentialClaims{
+				OrganizationUUID: "org-1",
+				WorkspaceUUID:    "ws-1",
+				SessionID:        "cse_1",
+				SandboxUUID:      "sbx-1",
+			}, db.SandboxClaimAuthResult{
+				CodeSessionUUID: "cs-uuid-1",
+				SandboxState:    "creating",
+			}, nil
+		},
+		touchSandboxToolCallReadyFunc: func(context.Context, db.SandboxToolCallScope) error {
+			touchCalls.Add(1)
+			return nil
+		},
+		claimSandboxToolCallsFunc: func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error) {
+			attempt := claimCalls.Add(1)
+			if attempt == 1 {
+				close(firstCheckDone)
+				return nil, db.ErrToolCallSandboxPreparing
+			}
+			if !callAvailable.Load() {
+				return nil, db.ErrToolCallSandboxPreparing
+			}
+			return []db.SandboxToolCall{{
+				UUID:       "call-uuid-1",
+				ExternalID: "call_1",
+				Attempt:    1,
+				ToolName:   "bash",
+				Input:      []byte(`{"command":"echo ok"}`),
+				State:      "dispatched",
+				DeadlineAt: time.Now().UTC().Add(time.Minute),
+			}}, nil
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/code/sandbox/tool-calls/claims?block_ms=25000&max=1", nil)
+	req.Header.Set("X-Api-Key", "sandbox-token")
+	recorder := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		defer close(done)
+		handler.handleToolCallClaims(recorder, req)
+	}()
+
+	select {
+	case <-firstCheckDone:
+	case <-time.After(time.Second):
+		t.Fatal("disconnected listener did not execute initial claim check")
+	}
+	time.Sleep(25 * time.Millisecond)
+	callAvailable.Store(true)
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("claim handler stalled instead of falling back to bounded DB rechecks")
+	}
+
+	if elapsed := time.Since(started); elapsed >= 2*time.Second {
+		t.Fatalf("claim fallback took %s, want bounded recheck", elapsed)
+	}
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if touchCalls.Load() != 1 {
+		t.Fatalf("synchronous ready touch calls = %d, want 1", touchCalls.Load())
+	}
+	if claimCalls.Load() < 2 {
+		t.Fatalf("claim calls = %d, want >= 2", claimCalls.Load())
+	}
+	var payload struct {
+		Calls []toolCallResponse `json:"calls"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode claims response: %v", err)
+	}
+	if len(payload.Calls) != 1 || payload.Calls[0].CallID != "call_1" {
+		t.Fatalf("claims = %+v, want call_1", payload.Calls)
 	}
 }

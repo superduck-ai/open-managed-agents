@@ -8,9 +8,11 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '.
 import { deleteEvaluationRubric, evaluationError, listEvaluationRubrics, type EvaluationRubric } from './api';
 import { CopyButton } from '../../shared/ui/copy-button';
 import { EvaluationEmpty, EvaluationSearch, formatEvaluationTime, shortenId } from './evaluationChrome';
-import { RubricDetailDialog } from './RubricDetailDialog';
+import { lazyExport } from '../../shared/lib/lazy';
 import { useEvaluationCursor } from './useEvaluationCursor';
 import { useEvaluationScope } from './useEvaluationScope';
+
+const RubricDetailDialog = lazyExport(() => import('./RubricDetailDialog'), 'RubricDetailDialog', null);
 
 export function RubricPanel({ onCreate }: { onCreate: () => void }) {
   const { msg } = useI18n();
@@ -137,14 +139,16 @@ export function RubricPanel({ onCreate }: { onCreate: () => void }) {
           onNext={() => cursor.next(rubrics.data?.next_page ?? null)}
         />
       ) : null}
-      <RubricDetailDialog
-        rubric={selected}
-        onOpenChange={(open) => {
-          if (!open) setSelected(null);
-        }}
-        orgUuid={scope.orgUuid}
-        workspaceId={scope.workspaceId}
-      />
+      {selected && (
+        <RubricDetailDialog
+          rubric={selected}
+          onOpenChange={(open) => {
+            if (!open) setSelected(null);
+          }}
+          orgUuid={scope.orgUuid}
+          workspaceId={scope.workspaceId}
+        />
+      )}
     </div>
   );
 }

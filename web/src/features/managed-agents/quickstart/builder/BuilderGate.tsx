@@ -9,6 +9,7 @@ import { authenticationServers } from './api';
 import { BuilderQuestions } from './BuilderQuestions';
 import { invalidateBuilderTest } from './model';
 import { environmentFormValues } from '../../environments/model';
+import { errorMessage } from '../../utils';
 import { ManagedErrorAlert } from '../../components/common';
 import type { Builder } from './useBuilder';
 import { useBuilderPanel } from './panelContext';
@@ -108,6 +109,11 @@ function ConfirmationGate({ builder }: GateProps) {
 }
 
 function EnvironmentGate({ builder }: GateProps) {
+  const environments = [
+    ...(builder.catalog.data?.environments ?? []),
+    ...(builder.more.data?.pages.flatMap((page) => page.environments) ?? []),
+  ];
+  const unique = new Map(environments.map((item) => [item.id, item]));
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   return (
@@ -118,7 +124,7 @@ function EnvironmentGate({ builder }: GateProps) {
           ? '环境决定智能体可以访问的网络和使用的软件。选择已有环境，或创建一个新环境。'
           : 'An environment defines the network and software available to your agent. Choose an existing environment or create one.'}
       </p>
-      {builder.catalog.data?.environments
+      {[...unique.values()]
         .filter((environment) => !environment.archived_at)
         .map((environment) => (
           <Button
@@ -142,13 +148,14 @@ function EnvironmentGate({ builder }: GateProps) {
             </span>
           </Button>
         ))}
-      {builder.catalog.data?.environmentsHasMore && (
+      {builder.more.error && <ManagedErrorAlert>{errorMessage(builder.more.error)}</ManagedErrorAlert>}
+      {builder.hasMoreEnvironments && (
         <Button
           variant="outline"
-          disabled={builder.busy || builder.loadingMoreEnvironments}
-          onClick={() => void builder.loadMoreEnvironments()}
+          disabled={builder.busy || builder.more.isFetching}
+          onClick={() => void builder.more.fetchNextPage({ cancelRefetch: false })}
         >
-          {builder.loadingMoreEnvironments
+          {builder.more.isFetching
             ? zh
               ? '正在加载更多环境…'
               : 'Loading more environments…'
@@ -267,11 +274,12 @@ function CredentialGate({ builder, workspaceId, orgUuid }: GateProps) {
         </Button>
         <Button
           variant="ghost"
-          disabled={builder.busy}
+          disabled={builder.busy || !server}
           onClick={() =>
+            server &&
             void builder.resolve(
               { authorized: false, skipped: true, service: tool.input.mcp_server_name },
-              { skippedServers: [...state.skippedServers, ...(server ? [server.url] : [])] },
+              { skippedServers: [...state.skippedServers, server.url] },
             )
           }
         >

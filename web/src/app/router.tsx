@@ -1,4 +1,4 @@
-import { type ReactElement } from 'react';
+import { EvaluationsPage } from '../features/evaluations/EvaluationsPage';
 import { lazyExport } from '../shared/lib/lazy';
 import { createRootRoute, createRoute, createRouter, Navigate, redirect } from '@tanstack/react-router';
 import { organizationSection, type OrganizationSection } from '../features/platform-admin/organizationNavigation';
@@ -13,89 +13,75 @@ import { channelSessionsReturnTo } from '../features/managed-agents/sessions/ses
 import { LegacyLLMSettingsRedirect, LegacySettingsRedirect } from './layout/LegacySettingsRedirect';
 import { normalizeReturnTo } from '../shared/auth/redirects';
 
-function lazyRoute<T>(load: () => Promise<T>, key: keyof T): () => ReactElement {
-  return lazyExport(
-    load as unknown as () => Promise<Record<string, () => ReactElement>>,
-    key as string,
-  ) as () => ReactElement;
-}
-
-function lazyPropsRoute<P extends object>(load: () => Promise<unknown>, key: string): (props: P) => ReactElement {
-  return lazyExport(load as () => Promise<Record<string, (props: P) => ReactElement>>, key);
-}
-
 const loadAnalytics = () => import('../features/analytics/AnalyticsPages');
 const loadMcpServers = () => import('../features/mcp-servers/MCPServersPage');
-const WorkbenchRoutePage = lazyRoute(() => import('../features/workbench/WorkbenchPage'), 'WorkbenchPage');
-const PlatformAdminLayoutRoute = lazyRoute(
+const WorkbenchRoutePage = lazyExport(() => import('../features/workbench/WorkbenchPage'), 'WorkbenchPage');
+const PlatformAdminLayoutRoute = lazyExport(
   () => import('../features/platform-admin/PlatformAdminLayout'),
   'PlatformAdminLayout',
 );
-const OrganizationsRoutePage = lazyRoute(
+const OrganizationsRoutePage = lazyExport(
   () => import('../features/platform-admin/OrganizationsPage'),
   'OrganizationsPage',
 );
-const SuperAdministratorsRoutePage = lazyRoute(
+const SuperAdministratorsRoutePage = lazyExport(
   () => import('../features/platform-admin/SuperAdministratorsPage'),
   'SuperAdministratorsPage',
 );
-const SystemSkillsRoutePage = lazyRoute(
+const SystemSkillsRoutePage = lazyExport(
   () => import('../features/platform-admin/skills/SystemSkillsPage'),
   'SystemSkillsPage',
 );
-const OAuthProvidersRoutePage = lazyRoute(
+const OAuthProvidersRoutePage = lazyExport(
   () => import('../features/platform-admin/oauth/OAuthProvidersPage'),
   'OAuthProvidersPage',
 );
-const OrganizationDetailRoutePage = lazyRoute(
+const OrganizationDetailRoutePage = lazyExport(
   () => import('../features/platform-admin/OrganizationDetailPage'),
   'OrganizationDetailPage',
 );
-const InvitationsPage = lazyRoute(() => import('../features/organizations/InvitationsPage'), 'InvitationsPage');
-const FileDetailsPage = lazyRoute(() => import('../features/dashboard/FileDetailsPage'), 'FileDetailsPage');
-const LLMModelsPage = lazyRoute(() => import('../features/llm-providers/LLMModelsPage'), 'LLMModelsPage');
-const UsagePage = lazyRoute(loadAnalytics, 'UsagePage');
-const CachingPage = lazyRoute(loadAnalytics, 'CachingPage');
-const RateLimitsPage = lazyRoute(loadAnalytics, 'RateLimitsPage');
-const CostPage = lazyRoute(loadAnalytics, 'CostPage');
-const LogsPage = lazyRoute(loadAnalytics, 'LogsPage');
-const EvaluationsPage = lazyRoute(() => import('../features/evaluations/EvaluationsPage'), 'EvaluationsPage');
-const DatasetDetailPage = lazyRoute(() => import('../features/evaluations/DatasetDetailPage'), 'DatasetDetailPage');
-const TaskDetailPage = lazyRoute(() => import('../features/evaluations/TaskDetailPage'), 'TaskDetailPage');
-const ChannelsPage = lazyRoute(() => import('../features/managed-agents/channels/ChannelsPage'), 'ChannelsPage');
-const ChannelWizardPage = lazyPropsRoute<{ mode: 'create' | 'edit' }>(
+const InvitationsPage = lazyExport(() => import('../features/organizations/InvitationsPage'), 'InvitationsPage');
+const FileDetailsPage = lazyExport(() => import('../features/dashboard/FileDetailsPage'), 'FileDetailsPage');
+const LLMModelsPage = lazyExport(() => import('../features/llm-providers/LLMModelsPage'), 'LLMModelsPage');
+const UsagePage = lazyExport(loadAnalytics, 'UsagePage');
+const CachingPage = lazyExport(loadAnalytics, 'CachingPage');
+const RateLimitsPage = lazyExport(loadAnalytics, 'RateLimitsPage');
+const CostPage = lazyExport(loadAnalytics, 'CostPage');
+const LogsPage = lazyExport(loadAnalytics, 'LogsPage');
+const DatasetDetailPage = lazyExport(() => import('../features/evaluations/DatasetDetailPage'), 'DatasetDetailPage');
+const TaskDetailPage = lazyExport(() => import('../features/evaluations/TaskDetailPage'), 'TaskDetailPage');
+const ChannelsPage = lazyExport(() => import('../features/managed-agents/channels/ChannelsPage'), 'ChannelsPage');
+const ChannelWizardPage = lazyExport(
   () => import('../features/managed-agents/channels/ChannelWizardPage'),
   'ChannelWizardPage',
 );
-const ChannelDetailPage = lazyRoute(
+const ChannelDetailPage = lazyExport(
   () => import('../features/managed-agents/channels/ChannelDetailPage'),
   'ChannelDetailPage',
 );
-const IdentitiesPage = lazyRoute(
+const IdentitiesPage = lazyExport(
   () => import('../features/managed-agents/identities/IdentitiesPage'),
   'IdentitiesPage',
 );
-const MCPServersPage = lazyRoute(loadMcpServers, 'MCPServersPage');
-const CreateMCPServerPage = lazyRoute(loadMcpServers, 'CreateMCPServerPage');
-const MCPServerDetailPage = lazyRoute(loadMcpServers, 'MCPServerDetailPage');
-const McpTunnelsPage = lazyRoute(() => import('../features/mcp-tunnels/McpTunnelsPage'), 'McpTunnelsPage');
-const McpTunnelDetailPage = lazyRoute(
+const MCPServersPage = lazyExport(loadMcpServers, 'MCPServersPage');
+const CreateMCPServerPage = lazyExport(loadMcpServers, 'CreateMCPServerPage');
+const MCPServerDetailPage = lazyExport(loadMcpServers, 'MCPServerDetailPage');
+const McpTunnelsPage = lazyExport(() => import('../features/mcp-tunnels/McpTunnelsPage'), 'McpTunnelsPage');
+const McpTunnelDetailPage = lazyExport(
   () => import('../features/mcp-tunnels/McpTunnelDetailPage'),
   'McpTunnelDetailPage',
 );
-const OrganizationSettingsPage = lazyPropsRoute<{ section?: 'organization' | 'members' | 'retired' }>(
-  () => import('../features/settings/OrganizationSettingsPage'),
-  'OrganizationSettingsPage',
-);
-const WorkspaceApiKeysPage = lazyRoute(
+const OrganizationSettingsPage: (props: { section?: 'organization' | 'members' | 'retired' }) => React.ReactElement =
+  lazyExport(() => import('../features/settings/OrganizationSettingsPage'), 'OrganizationSettingsPage');
+const WorkspaceApiKeysPage = lazyExport(
   () => import('../features/settings/WorkspaceApiKeysPage'),
   'WorkspaceApiKeysPage',
 );
-const WorkspaceWebhooksPage = lazyRoute(
+const WorkspaceWebhooksPage = lazyExport(
   () => import('../features/settings/WorkspaceWebhooksPage'),
   'WorkspaceWebhooksPage',
 );
-const WorkspaceSettingsRedirect = lazyPropsRoute<{ resource: 'keys' | 'webhooks' | 'telemetry' | 'mcp-tunnels' }>(
+const WorkspaceSettingsRedirect = lazyExport(
   () => import('../features/settings/WorkspaceSettingsRedirect'),
   'WorkspaceSettingsRedirect',
 );

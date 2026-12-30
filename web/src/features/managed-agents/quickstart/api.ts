@@ -3,7 +3,7 @@ import { listAgents, listManagedEntities } from '../api';
 import type { AgentApiResponse, EnvironmentApiResponse, PageResponse, SessionApiResponse } from '../types';
 import { environmentFormBody, environmentFormValues } from '../environments/model';
 
-export const quickstartEnvironmentPageLimit = 50;
+const quickstartEnvironmentPageLimit = 50;
 
 export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>, signal?: AbortSignal) {
   const items: T[] = [];
@@ -28,28 +28,19 @@ export function loadQuickstartAgents(workspaceID: string, signal?: AbortSignal) 
   );
 }
 
-export async function loadQuickstartEnvironmentsPage(
-  workspaceID: string,
-  options?: {
-    page?: string;
-    limit?: number;
-    includeArchived?: boolean;
-    signal?: AbortSignal;
-  },
-) {
-  options?.signal?.throwIfAborted();
+export async function loadQuickstartEnvironmentsPage(workspaceID: string, page?: string | null, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const result = await listManagedEntities(
     'environments',
     workspaceID,
-    options?.page,
-    { includeArchived: options?.includeArchived ?? false },
-    options?.limit ?? quickstartEnvironmentPageLimit,
-    options?.signal,
+    page ?? undefined,
+    { includeArchived: false },
+    quickstartEnvironmentPageLimit,
+    signal,
   );
   return {
     environments: result.data.filter((item): item is EnvironmentApiResponse => item.type === 'environment'),
-    nextPage: result.next_page ?? null,
-    hasMore: Boolean(result.next_page),
+    nextPage: result.next_page,
   };
 }
 

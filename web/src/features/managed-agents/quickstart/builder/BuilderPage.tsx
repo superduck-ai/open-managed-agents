@@ -18,13 +18,13 @@ import { useBuilder, type Builder } from './useBuilder';
 import { BuilderEntry } from './BuilderEntry';
 import { useBuilderPanel } from './panelContext';
 import { BuilderComposer } from './BuilderComposer';
+import { BuilderPanels } from './BuilderPanels';
+import { BuilderHistory } from './BuilderHistory';
+import { BuilderInspector } from './BuilderInspector';
 
-const BuilderHistory = lazyExport(() => import('./BuilderHistory'), 'BuilderHistory', null);
-const BuilderInspector = lazyExport(() => import('./BuilderInspector'), 'BuilderInspector', null);
 const BuilderGate = lazyExport(() => import('./BuilderGate'), 'BuilderGate', null);
 const BuilderTest = lazyExport(() => import('./BuilderTest'), 'BuilderTest', null);
 const BuilderIntegration = lazyExport(() => import('./BuilderIntegration'), 'BuilderIntegration', null);
-const BuilderPanels = lazyExport(() => import('./BuilderPanels'), 'BuilderPanels', null);
 
 export function BuilderPage({
   accountId,
@@ -43,40 +43,33 @@ export function BuilderPage({
   const zh = locale === 'zh-CN';
   const builder = useBuilder({ accountId, workspaceId, orgUuid, models });
   const [active, setActive] = useState(false);
-  if (!active)
-    return (
-      <>
-        {builder.catalog.isError && (
-          <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center gap-3">
-            <div className="min-w-0 flex-1">
-              <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
-            </div>
-            <Button variant="outline" onClick={() => void builder.catalog.refetch()}>
-              {zh ? '重试' : 'Retry'}
-            </Button>
-          </div>
-        )}
-        <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />
-      </>
-    );
-  if (builder.catalog.isError)
-    return (
-      <div className="mx-auto max-w-xl space-y-4 py-12">
-        <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
-        <Button onClick={() => void builder.catalog.refetch()}>{zh ? '重试' : 'Retry'}</Button>
-      </div>
-    );
   return (
-    <BuilderWorkspace
-      builder={builder}
-      workspaceId={workspaceId}
-      orgUuid={orgUuid}
-      accountId={accountId}
-      onBack={() => {
-        builder.cancel();
-        setActive(false);
-      }}
-    />
+    <>
+      {builder.catalog.isError && (
+        <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1">
+            <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
+          </div>
+          <Button variant="outline" onClick={() => void builder.catalog.refetch()}>
+            {zh ? '重试' : 'Retry'}
+          </Button>
+        </div>
+      )}
+      {!active ? (
+        <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />
+      ) : (
+        <BuilderWorkspace
+          builder={builder}
+          workspaceId={workspaceId}
+          orgUuid={orgUuid}
+          accountId={accountId}
+          onBack={() => {
+            builder.cancel();
+            setActive(false);
+          }}
+        />
+      )}
+    </>
   );
 }
 

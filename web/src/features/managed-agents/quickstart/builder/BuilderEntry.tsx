@@ -80,7 +80,7 @@ export function BuilderEntry({
           <AlertDialogFooter>
             <AlertDialogCancel>{zh ? '取消' : 'Cancel'}</AlertDialogCancel>
             <AlertDialogAction
-              disabled={builder.busy || Boolean(builder.state.operation) || Boolean(builder.state.unconfirmedMessage)}
+              disabled={builder.entryBlocked}
               onClick={() => {
                 if (!builder.restart()) return;
                 onEnter();

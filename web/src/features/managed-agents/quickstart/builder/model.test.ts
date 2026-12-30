@@ -9,7 +9,7 @@ import {
   builderHistoryText,
 } from './model';
 import { proposedAgentConfig, validatedDeployment } from './tools';
-import { builderTools } from './toolDefinitions';
+import { builderTools } from './prompt';
 import { authenticationServers, credentialCovers, type BuilderCatalog } from './api';
 import { prepareBuilderTool } from './dispatch';
 import type { VaultCredentialApiResponse } from '../../types';
@@ -27,6 +27,16 @@ const catalog: BuilderCatalog = {
     { slug: 'public', displayName: 'Public', url: 'https://public.example/mcp', authless: true, toolNames: [] },
   ],
 };
+test('list_environments tells the model when more choices exist', async () => {
+  const { result } = await prepareBuilderTool({
+    state: initial(),
+    tool: { id: 'list', name: 'list_environments', input: {} },
+    catalog: { ...catalog, environmentsNextPage: 'more' },
+    models: ['model'],
+    workspaceId: 'workspace',
+  });
+  expect(result).toEqual({ environments: [], has_more: true });
+});
 test('advancing an unsaved draft explains the missing confirmation tool without changing state', async () => {
   const state = initial();
   const before = structuredClone(state);

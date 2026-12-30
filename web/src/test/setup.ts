@@ -1,10 +1,10 @@
 import { Window } from 'happy-dom';
-import { registerLocaleCatalog } from '../shared/i18n';
+import { catalogs } from '../shared/i18n/I18nProvider';
 import enMessages from '../shared/i18n/messages/en.json';
 import zhCnMessages from '../shared/i18n/messages/zh-CN.json';
 
-registerLocaleCatalog('en', enMessages);
-registerLocaleCatalog('zh-CN', zhCnMessages);
+catalogs.en.messages = enMessages;
+catalogs['zh-CN'].messages = zhCnMessages;
 
 const testWindow = new Window({ url: 'https://oma.duck.ai/' });
 const globalScope = globalThis as unknown as Record<string, unknown>;

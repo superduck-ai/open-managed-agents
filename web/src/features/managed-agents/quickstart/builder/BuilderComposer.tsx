@@ -19,10 +19,10 @@ export function BuilderComposer({
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
-  const state = builder.state;
+  const inputDisabled = Boolean(builder.state.operation) || builder.draftEditing;
   const [draft, setDraft] = useState('');
   const optimization = usePromptOptimization(builder.optimizePrompt, draft, setDraft);
-  const blocked = builder.busy || Boolean(state.operation) || builder.draftEditing;
+  const blocked = entry ? builder.entryBlocked : builder.busy || inputDisabled;
   const { example, onFocus, onBlur } = useBuilderExamples(entry && draft === '', zh);
   const suggestion = entry && draft === '' ? example : '';
   const send = () => {
@@ -52,7 +52,7 @@ export function BuilderComposer({
         onBlur={onBlur}
         aria-label={zh ? '构建消息' : 'Builder message'}
         className="max-h-48 min-h-16 resize-none border-0 bg-transparent px-1 pt-1 pb-3 text-sm leading-6 shadow-none focus-visible:ring-0 dark:bg-transparent"
-        disabled={Boolean(state.operation) || builder.draftEditing}
+        disabled={inputDisabled}
         onKeyDown={(event) => handleComposerKey(event, suggestion, optimization.edit, send)}
       />
       <div className={entry ? 'flex w-full shrink-0 items-center justify-between text-muted-foreground' : 'contents'}>

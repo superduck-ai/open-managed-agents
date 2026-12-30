@@ -5,7 +5,7 @@ import {
 } from './environmentRequirements';
 import { z } from 'zod';
 import { loadBuilderCapabilities, builderCapabilityDirectory } from './capabilities';
-import { loadMcpDirectoryServers } from '../../agents/tools/api';
+import { fetchMcpDirectoryServers } from '../../agents/tools/api';
 import { errorMessage } from '../../utils';
 import { anthropicBetaApi } from '../../../../shared/api/anthropic';
 import { listOrganizationLLMProviders } from '../../../llm-providers/api';
@@ -25,7 +25,6 @@ import {
   allPages,
   loadQuickstartAgents,
   loadQuickstartEnvironmentsPage,
-  quickstartEnvironmentPageLimit,
   findQuickstartSession,
   createQuickstartSession,
 } from '../api';
@@ -36,35 +35,26 @@ export async function loadBuilderCatalog(orgUuid: string, workspaceId: string, s
   signal?.throwIfAborted();
   const [agents, environmentsPage, skills, providers] = await Promise.all([
     loadQuickstartAgents(workspaceId, signal),
-    loadQuickstartEnvironmentsPage(workspaceId, {
-      limit: quickstartEnvironmentPageLimit,
-      includeArchived: false,
-      signal,
-    }),
+    loadQuickstartEnvironmentsPage(workspaceId, undefined, signal),
     listCreateAgentSkills(workspaceId, signal),
     listOrganizationLLMProviders(orgUuid, signal),
   ]);
   const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, agents, signal);
-  const metadata = capabilities.length ? await loadMcpDirectoryServers().catch(() => []) : [];
+  const metadata = capabilities.length ? await fetchMcpDirectoryServers(signal).catch(() => []) : [];
   signal?.throwIfAborted();
   const directory = builderCapabilityDirectory(capabilities, metadata);
   return {
     agents,
     environments: environmentsPage.environments,
     environmentsNextPage: environmentsPage.nextPage,
-    environmentsHasMore: environmentsPage.hasMore,
     capabilities,
     directory,
     skills,
     providers,
   };
 }
-export type BuilderCatalog = Omit<
-  Awaited<ReturnType<typeof loadBuilderCatalog>>,
-  'environmentsNextPage' | 'environmentsHasMore'
-> & {
+export type BuilderCatalog = Omit<Awaited<ReturnType<typeof loadBuilderCatalog>>, 'environmentsNextPage'> & {
   environmentsNextPage?: string | null;
-  environmentsHasMore?: boolean;
 };
 export function builderBackend(model: string, catalog: BuilderCatalog) {
   const qualified = catalog.providers.find((provider) =>

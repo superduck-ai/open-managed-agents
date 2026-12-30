@@ -43,7 +43,7 @@ export function BuilderStart({
               aria-label={config.name}
               variant="ghost"
               className={quickstartTemplateCard}
-              disabled={builder.busy || Boolean(builder.state.operation) || Boolean(builder.state.unconfirmedMessage)}
+              disabled={builder.entryBlocked}
               onClick={() => onStart(() => void builder.startTemplate(config))}
             >
               <QuickstartTemplateContent icon={Icon} title={config.name} description={description} />
@@ -53,7 +53,7 @@ export function BuilderStart({
         <Button
           variant="link"
           className="mt-[clamp(0.75rem,2.5dvh,1.75rem)] font-normal text-muted-foreground"
-          disabled={builder.busy || Boolean(builder.state.operation) || Boolean(builder.state.unconfirmedMessage)}
+          disabled={builder.entryBlocked}
           onClick={() =>
             onStart(
               () =>

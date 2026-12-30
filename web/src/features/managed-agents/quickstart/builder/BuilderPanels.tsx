@@ -1,18 +1,18 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowUpRight, Maximize2, Minimize2, X } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';
-import { ButtonLink } from '../../../../shared/ui/button';
+import { Button, ButtonLink } from '../../../../shared/ui/button';
 import './builder-panels.css';
-import { EnvironmentSummary } from '../../environments/preview';
 import { useEnvironment } from '../../environments/data';
 import { ManagedErrorAlert } from '../../components/common';
-import { Button } from '../../../../shared/ui/button';
 import { errorMessage } from '../../utils';
-import { BuilderAgentPanel } from './BuilderAgentPanel';
+import { lazyExport } from '../../../../shared/lib/lazy';
 import type { Builder } from './useBuilder';
-
 import { BuilderPanelContext, type BuilderPanel } from './panelContext';
 import { BuilderInspector } from './BuilderInspector';
+
+const BuilderAgentPanel = lazyExport(() => import('./BuilderAgentPanel'), 'BuilderAgentPanel');
+const EnvironmentSummary = lazyExport(() => import('../../environments/preview'), 'EnvironmentSummary');
 
 export function BuilderPanels({
   builder,

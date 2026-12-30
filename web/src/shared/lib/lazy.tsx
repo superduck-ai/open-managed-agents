@@ -1,9 +1,8 @@
 import {
-  Component,
+  PureComponent,
   createElement,
   lazy,
   Suspense,
-  useState,
   type ComponentType,
   type ReactElement,
   type ReactNode,
@@ -28,36 +27,18 @@ function LazyErrorFallback({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-class LazyErrorBoundary extends Component<
-  { retryKey: number; onRetry: () => void; children: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  componentDidUpdate(prevProps: { retryKey: number }) {
-    if (this.state.failed && prevProps.retryKey !== this.props.retryKey) {
-      this.setState({ failed: false });
-    }
-  }
-  render() {
-    if (this.state.failed) return <LazyErrorFallback onRetry={this.props.onRetry} />;
-    return this.props.children;
-  }
-}
+class ViewLoadError extends Error {}
+
+type ViewProps<F> = F extends (props: infer P) => ReactNode ? P & object : object;
 
 export function lazyExport<K extends string, M extends Record<K, LazyFn>>(
   load: () => Promise<M>,
   key: K,
-  fallback:
-    | ReactElement
-    | null
-    | ((props: M[K] extends (props: infer P) => ReactNode ? P : Record<string, never>) => ReactElement | null) = (
+  fallback: ReactElement | null | ((props: Readonly<ViewProps<M[K]>>) => ReactElement | null) = (
     <div className="min-h-96" />
   ),
-): (props: M[K] extends (props: infer P) => ReactNode ? P : Record<string, never>) => ReactElement {
-  type Props = M[K] extends (props: infer P) => ReactNode ? P : Record<string, never>;
+) {
+  type Props = ViewProps<M[K]>;
   let cached: ComponentType<object> | null = null;
   const createComponent = (): ComponentType<object> =>
     lazy(() =>
@@ -65,23 +46,30 @@ export function lazyExport<K extends string, M extends Record<K, LazyFn>>(
         (m) => ({ default: m[key] as unknown as ComponentType<object> }),
         (cause) => {
           cached = null;
-          throw cause;
+          throw new ViewLoadError(key, { cause });
         },
       ),
     );
+  class LazyErrorBoundary extends PureComponent<Props, { failed: boolean }> {
+    state = { failed: false };
+    static getDerivedStateFromError(error: unknown) {
+      if (!(error instanceof ViewLoadError)) throw error;
+      return { failed: true };
+    }
+    componentDidUpdate(previous: Props, state: { failed: boolean }) {
+      if (state.failed && this.state.failed && previous !== this.props) this.setState({ failed: false });
+    }
+    render() {
+      if (this.state.failed) return <LazyErrorFallback onRetry={() => this.setState({ failed: false })} />;
+      return (
+        <Suspense fallback={typeof fallback === 'function' ? fallback(this.props) : fallback}>
+          {createElement((cached ??= createComponent()), this.props)}
+        </Suspense>
+      );
+    }
+  }
+
   return function LazyExportView(props: Props) {
-    const [retryKey, setRetryKey] = useState(0);
-    const [component, setComponent] = useState<ComponentType<object>>(() => (cached ??= createComponent()));
-    const handleRetry = () => {
-      cached = createComponent();
-      setComponent(() => cached!);
-      setRetryKey((value) => value + 1);
-    };
-    const resolvedFallback = typeof fallback === 'function' ? fallback(props) : fallback;
-    return (
-      <LazyErrorBoundary retryKey={retryKey} onRetry={handleRetry}>
-        <Suspense fallback={resolvedFallback}>{createElement(component, props as object)}</Suspense>
-      </LazyErrorBoundary>
-    );
+    return <LazyErrorBoundary {...props} />;
   };
 }

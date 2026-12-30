@@ -83,9 +83,12 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
     },
   }),
   list_environments: ({ catalog }) => ({
-    result: catalog.environments
-      .filter((environment) => !environment.archived_at)
-      .map((environment) => ({ id: environment.id, name: environment.name, config: environment.config })),
+    result: {
+      has_more: Boolean(catalog.environmentsNextPage),
+      environments: catalog.environments
+        .filter((environment) => !environment.archived_at)
+        .map((environment) => ({ id: environment.id, name: environment.name, config: environment.config })),
+    },
   }),
   pick_environment: ({ state }) => {
     beforeTest(state);

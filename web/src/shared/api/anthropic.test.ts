@@ -13,6 +13,22 @@ afterEach(() => {
 });
 
 describe('anthropicBetaApi', () => {
+  for (const [name, read] of Object.entries({
+    agent: (signal: AbortSignal) => anthropicBetaApi.agents.retrieve('agent', {}, 'ws', signal),
+    environment: (signal: AbortSignal) => anthropicBetaApi.environments.retrieve('env', 'ws', signal),
+    credentials: (signal: AbortSignal) => anthropicBetaApi.vaults.credentials.list('vault', {}, 'ws', signal),
+  })) {
+    test(`aborted ${name} read rejects with AbortError`, async () => {
+      const controller = new AbortController();
+      globalThis.fetch = (async () => {
+        controller.abort();
+        return Response.json({ error: { message: 'late failure' } }, { status: 503 });
+      }) as typeof fetch;
+      await expect(read(controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(controller.signal.aborted).toBe(true);
+    });
+  }
+
   test('工作区渠道列表走 /v1/channels', async () => {
     setConsoleRequestContext({ organizationUuid: 'org_test', workspaceId: 'other', csrfToken: 'csrf' });
     let captured: { url: URL; init: RequestInit | undefined } | undefined;

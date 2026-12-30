@@ -17,9 +17,10 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
   const labels = panelLabels(locale === 'zh-CN');
   const { state } = builder;
   const proposal = state.gate?.name === 'build_agent_config';
+  const original = proposal && state.savedConfig;
   const value = proposal ? state.config : (state.savedConfig ?? state.config);
   const [format, setFormat] = useState<CodeFormat>('YAML');
-  const [view, setView] = useState(proposal && state.savedConfig ? 'changes' : 'config');
+  const [view, setView] = useState(original ? 'changes' : 'config');
   const [draft, setDraft] = useState('');
   const serialized = serializeConfig(value, format);
   const text = builder.draftEditing ? draft : serialized;
@@ -43,7 +44,7 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
         <p className="text-sm text-muted-foreground">{configStatus(state, proposal, locale === 'zh-CN')}</p>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {proposal && state.savedConfig && (
+        {original && (
           <ToggleGroup
             value={[view]}
             onValueChange={(values) => {
@@ -66,12 +67,8 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
         </ToggleGroup>
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {view === 'changes' && proposal && state.savedConfig ? (
-          <ConfigChanges
-            original={serializeConfig(state.savedConfig, format)}
-            proposed={serialized}
-            label={labels.changes}
-          />
+        {view === 'changes' && original ? (
+          <ConfigChanges original={serializeConfig(original, format)} proposed={serialized} label={labels.changes} />
         ) : (
           <LazyAgentConfigEditor
             value={text}
@@ -93,7 +90,7 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
       {builder.draftEditing && (
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
-            disabled={Boolean(validation) || builder.busy}
+            disabled={Boolean(validation) || builder.busy || !builder.catalog.data}
             onClick={async () => {
               if (await builder.editDraft(read(text))) setDraft('');
             }}

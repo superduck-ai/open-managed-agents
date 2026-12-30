@@ -28,10 +28,33 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 	ctx, finish := observeProviderCall(ctx, "service_endpoint", sandboxID)
 	defer func() { finish(err) }()
 	if p.cfg.LocalPortLookup {
-		if _, _, err := p.connect(ctx, sandboxID); err != nil {
+		sandbox, fromCache, err := p.connect(ctx, sandboxID)
+		if err != nil {
 			return "", classifySandboxError(err)
 		}
-		return p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		endpoint, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		if err == nil {
+			return endpoint, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		p.handles.evictHandle(sandboxID, sandbox)
+		if !fromCache {
+			return "", err
+		}
+		fresh, reconnectErr := p.connectFresh(ctx, sandboxID)
+		if reconnectErr != nil {
+			return "", classifySandboxError(reconnectErr)
+		}
+		endpoint, err = p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		if err != nil {
+			if ctx.Err() == nil {
+				p.handles.evictHandle(sandboxID, fresh)
+			}
+			return "", err
+		}
+		return endpoint, nil
 	}
 	key := sandboxID + ":" + strconv.Itoa(port)
 	host, ok := p.serviceHosts.get(key, time.Now())

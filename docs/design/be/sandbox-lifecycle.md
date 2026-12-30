@@ -240,5 +240,7 @@ Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙�
 
 ## E2B Provider 句柄缓存与命令安全重试
 
-- `E2BProvider` 缓存活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，通过互斥锁内单调递增 `uint64` in-flight token 与指针校验 `refresh` 防止驱逐后迟到 `Connect` 覆盖新连接并在 `evict` 后零内存残留），并通过 `singleflight` 合并并发 `POST /connect`；提供 `Pause` 与 `ResumeSandbox` 原语供后续生命周期与热池能力复用。
-- `RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅对缓存旧句柄在首次 `Start` 尚未返回 PID 前发生的拨号类错误（`unacceptedStartError`）重连重试一次，一旦拿到 PID 后 `SendStdin`/`CloseStdin`/`Wait`/`Kill` 产生的任何错误绝不重放 `Start`。
+- `E2BProvider` 使用固定上限（默认 4096 条，LRU 淘汰 + 尾部过期清理）的进程内缓存持有活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，在远端调用前采样起点）；通过互斥锁内单调递增 `uint64` in-flight token、指针校验 `refresh` / `evictHandle` 防止并发单句柄失败误删新句柄，且被 `Pause`/`Kill`/`ResumeSandbox` 失效的迟到 `Connect` 既不回填缓存也返回失效错误，不会将旧句柄交给调用方执行。
+- 并发 `POST /connect` 通过 `singleflight` 合并并在发起前检查调用方 `ctx.Err()`，避免已取消/超时请求在后台唤醒沙箱；热路径 `SetTimeout` 遇到调用方取消/超时直接返回而不驱逐句柄或回退 `Connect`；`LocalPortLookup` 命中过期句柄失败时驱逐旧句柄并重连一次。
+- `Pause` 在 SDK 将 HTTP 409 映射为 `(false, nil)` 时，通过只读 `GetInfo` 确认远端状态为 `paused` 才返回成功，非 `paused` 状态返回错误、404 映射为 `ErrSandboxNotFound`，不调用 `Connect` 避免误唤醒；`ResumeSandbox` 校验非空 `sandboxID` 并将 `timeout <= 0` 归一化为默认超时。
+- `RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行，`startE2BCommand` 尊重 `e2b.request_timeout` 与命令超时的较小值（且正数毫秒至少为 1，不做硬编码 5s 截断）；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅当 `httptrace` 证明仅发生一次尝试且从未建立连接或写出字节的纯拨号错误（`unacceptedStartError`）时，才对缓存旧句柄重连重试一次，一旦发生任何连接/写入（含 SDK 内部 EOF 重试后的拨号错误）或拿到 PID 后绝不重放 `Start`；后台命令在 `SendStdin`/`CloseStdin` 失败时使用独立有界清理上下文终止已启动进程。

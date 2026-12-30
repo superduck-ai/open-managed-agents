@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http/httptrace"
 	pathpkg "path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/common/collections"
@@ -68,7 +70,20 @@ type E2BProvider struct {
 	connects     singleflight.Group
 }
 
-const defaultSandboxTimeout = 20 * time.Second
+const defaultSandboxTimeout = 30 * time.Second
+
+var errStaleSandboxConnect = errors.New("sandbox connection invalidated by concurrent lifecycle change")
+
+func durationToPositiveMs(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	ms := int(d / time.Millisecond)
+	if ms == 0 {
+		return 1
+	}
+	return ms
+}
 
 func NewProvider(cfg config.E2BConfig, packageHosts ...string) *E2BProvider {
 	return &E2BProvider{cfg: cfg, packageHosts: append([]string(nil), packageHosts...)}
@@ -130,10 +145,11 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 			return Sandbox{}, err
 		}
 	}
-	timeoutMs := int(resolved.Timeout / time.Millisecond)
-	if timeoutMs <= 0 {
-		timeoutMs = int(defaultSandboxTimeout / time.Millisecond)
+	timeout := resolved.Timeout
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
 	}
+	timeoutMs := durationToPositiveMs(timeout)
 	allowInternet := resolved.AllowInternetAccess
 	opts := &e2b.SandboxOpts{
 		ConnectionOpts:      ConnectionOptsFromConfig(p.cfg),
@@ -146,11 +162,12 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 			OnTimeout: "pause",
 		},
 	}
+	startedAt := time.Now()
 	sandbox, err := e2b.Create(ctx, resolved.Template, opts)
 	if err != nil {
 		return Sandbox{}, err
 	}
-	p.handles.put(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), time.Now())
+	p.handles.put(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), startedAt)
 	return Sandbox{ID: sandbox.SandboxID}, nil
 }
 
@@ -176,8 +193,25 @@ func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 		p.handles.evict(sandboxID)
 		p.connects.Forget(sandboxID)
 	}()
-	_, err = e2b.Pause(ctx, sandboxID, p.apiOpts())
-	return classifySandboxError(err)
+	paused, err := e2b.Pause(ctx, sandboxID, p.apiOpts())
+	if err != nil {
+		return classifySandboxError(err)
+	}
+	if paused {
+		return nil
+	}
+	info, err := e2b.GetInfo(ctx, sandboxID, p.apiOpts())
+	if err != nil {
+		return classifySandboxError(err)
+	}
+	if info == nil || info.State != e2b.SandboxState("paused") {
+		state := e2b.SandboxState("")
+		if info != nil {
+			state = info.State
+		}
+		return fmt.Errorf("pause sandbox conflict: sandbox state is %q", state)
+	}
+	return nil
 }
 
 func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
@@ -203,12 +237,19 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if handle, cached := p.handles.get(sandboxID, time.Now()); cached {
-		if err := e2b.SetTimeout(ctx, sandboxID, int(timeout/time.Millisecond), p.apiOpts()); err == nil {
-			p.handles.refresh(sandboxID, handle, p.handleTTL(timeout), time.Now())
+		startedAt := time.Now()
+		if err := e2b.SetTimeout(ctx, sandboxID, durationToPositiveMs(timeout), p.apiOpts()); err == nil {
+			p.handles.refresh(sandboxID, handle, p.handleTTL(timeout), startedAt)
 			return nil
 		}
-		p.handles.evict(sandboxID)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		p.handles.evictHandle(sandboxID, handle)
 	}
 	return p.resumeSandbox(ctx, sandboxID, timeout)
 }
@@ -216,22 +257,38 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
 	ctx, finish := observeProviderCall(ctx, "resume", sandboxID)
 	defer func() { finish(err) }()
+	if strings.TrimSpace(sandboxID) == "" {
+		return errors.New("sandbox id is required")
+	}
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	p.handles.evict(sandboxID)
 	p.connects.Forget(sandboxID)
 	return p.resumeSandbox(ctx, sandboxID, timeout)
 }
 
 func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
+	}
 	sandbox, err := p.connectFresh(ctx, sandboxID)
 	if err != nil {
 		return classifySandboxError(err)
 	}
 	if timeout != p.sandboxTimeout() {
-		if err := sandbox.SetTimeout(ctx, int(timeout/time.Millisecond), nil); err != nil {
-			p.handles.evict(sandboxID)
+		startedAt := time.Now()
+		if err := sandbox.SetTimeout(ctx, durationToPositiveMs(timeout), nil); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			p.handles.evictHandle(sandboxID, sandbox)
 			return classifySandboxError(err)
 		}
-		p.handles.refresh(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
+		p.handles.refresh(sandboxID, sandbox, p.handleTTL(timeout), startedAt)
 	}
 	return nil
 }
@@ -239,7 +296,7 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 func classifySandboxError(err error) error {
 	var notFound *e2b.SandboxNotFoundError
 	if errors.As(err, &notFound) {
-		return fmt.Errorf("%w: %v", sandboxruntime.ErrSandboxNotFound, err)
+		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
 	}
 	return err
 }
@@ -261,8 +318,41 @@ func (e *unacceptedStartError) Unwrap() error {
 	return e.err
 }
 
-func wrapUnacceptedStartError(err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+type startAttemptTrace struct {
+	getConnCount  atomic.Int32
+	touchedServer atomic.Bool
+}
+
+func withStartAttemptTrace(ctx context.Context) (context.Context, *startAttemptTrace) {
+	tracker := &startAttemptTrace{}
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			tracker.getConnCount.Add(1)
+		},
+		ConnectDone: func(_, _ string, err error) {
+			if err == nil {
+				tracker.touchedServer.Store(true)
+			}
+		},
+		GotConn: func(httptrace.GotConnInfo) {
+			tracker.touchedServer.Store(true)
+		},
+		WroteHeaders: func() {
+			tracker.touchedServer.Store(true)
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			tracker.touchedServer.Store(true)
+		},
+	}
+	return httptrace.WithClientTrace(ctx, trace), tracker
+}
+
+func (t *startAttemptTrace) unaccepted() bool {
+	return t != nil && t.getConnCount.Load() == 1 && !t.touchedServer.Load()
+}
+
+func wrapUnacceptedStartError(err error, unaccepted bool) error {
+	if !unaccepted || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return err
 	}
 	var opErr *net.OpError
@@ -288,30 +378,32 @@ func withSandboxHandle[T any](
 	var zero T
 	sandbox, fromCache, err := p.connect(ctx, sandboxID)
 	if err != nil {
-		return zero, err
+		return zero, classifySandboxError(err)
 	}
 	res, err := fn(sandbox)
 	if err == nil {
 		return res, nil
 	}
-	p.handles.evict(sandboxID)
+	if ctx.Err() == nil {
+		p.handles.evictHandle(sandboxID, sandbox)
+	}
 	if !fromCache || ctx.Err() != nil || isSandboxNotFoundError(err) || (canRetry != nil && !canRetry(err)) {
 		return zero, err
 	}
 	if retryDelay > 0 {
 		select {
 		case <-ctx.Done():
-			return zero, err
+			return zero, errors.Join(ctx.Err(), err)
 		case <-time.After(retryDelay):
 		}
 	}
 	fresh, reconnectErr := p.connectFresh(ctx, sandboxID)
 	if reconnectErr != nil {
-		return zero, err
+		return zero, errors.Join(classifySandboxError(reconnectErr), err)
 	}
 	res, err = fn(fresh)
-	if err != nil {
-		p.handles.evict(sandboxID)
+	if err != nil && ctx.Err() == nil {
+		p.handles.evictHandle(sandboxID, fresh)
 	}
 	return res, err
 }
@@ -345,7 +437,9 @@ func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, fileP
 		return err
 	}
 	if err := p.writeToSandbox(ctx, sandbox, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true}); err != nil {
-		p.handles.evict(sandboxID)
+		if ctx.Err() == nil {
+			p.handles.evictHandle(sandboxID, sandbox)
+		}
 		return err
 	}
 	return nil
@@ -389,7 +483,7 @@ func (p *E2BProvider) RunCommand(ctx context.Context, sandboxID string, request 
 	defer cancel()
 	return withSandboxHandle(p, commandCtx, sandboxID, 20*time.Millisecond, isUnacceptedCommandStartError, func(sandbox *e2b.Sandbox) (CommandResult, error) {
 		return runConnectedCommand(commandCtx, request, func(context.Context) (commandStarter, error) {
-			return startE2BCommand(sandbox.Commands), nil
+			return startE2BCommand(sandbox.Commands, p.cfg.RequestTimeout), nil
 		})
 	})
 }
@@ -436,7 +530,7 @@ func executeCommand(ctx context.Context, request CommandRequest, start commandSt
 
 	process, err := start(commandCtx, request)
 	if err != nil {
-		return CommandResult{}, fmt.Errorf("start sandbox command: %w", wrapUnacceptedStartError(err))
+		return CommandResult{}, fmt.Errorf("start sandbox command: %w", err)
 	}
 	if process == nil {
 		return CommandResult{}, errors.New("start sandbox command: missing process handle")
@@ -495,7 +589,16 @@ type e2bCommandProcess struct {
 	handle   *e2b.CommandHandle
 }
 
-func startE2BCommand(commands *e2b.Commands) commandStarter {
+func commandStartTimeouts(requestTimeout time.Duration, commandTimeout time.Duration) (int, int) {
+	timeoutMs := durationToPositiveMs(commandTimeout)
+	reqTimeout := commandTimeout
+	if requestTimeout > 0 && requestTimeout < reqTimeout {
+		reqTimeout = requestTimeout
+	}
+	return timeoutMs, durationToPositiveMs(reqTimeout)
+}
+
+func startE2BCommand(commands *e2b.Commands, requestTimeout time.Duration) commandStarter {
 	return func(ctx context.Context, request CommandRequest) (commandProcess, error) {
 		opts := &e2b.CommandStartOpts{Background: true}
 		if len(request.Stdin) != 0 {
@@ -503,17 +606,14 @@ func startE2BCommand(commands *e2b.Commands) commandStarter {
 			opts.Stdin = &stdinEnabled
 		}
 		if request.Timeout > 0 {
-			timeoutMs := int(request.Timeout / time.Millisecond)
+			timeoutMs, reqTimeoutMs := commandStartTimeouts(requestTimeout, request.Timeout)
 			opts.TimeoutMs = &timeoutMs
-			reqTimeoutMs := timeoutMs
-			if reqTimeoutMs > 5000 {
-				reqTimeoutMs = 5000
-			}
 			opts.RequestTimeoutMs = &reqTimeoutMs
 		}
-		execution, err := commands.Run(ctx, request.Command, opts)
+		traceCtx, tracker := withStartAttemptTrace(ctx)
+		execution, err := commands.Run(traceCtx, request.Command, opts)
 		if err != nil {
-			return nil, err
+			return nil, wrapUnacceptedStartError(err, tracker.unaccepted())
 		}
 		handle, ok := execution.(*e2b.CommandHandle)
 		if !ok {
@@ -596,9 +696,10 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 			stdinEnabled := true
 			opts.Stdin = &stdinEnabled
 		}
-		execution, err := sandbox.Commands.Run(ctx, command, opts)
+		traceCtx, tracker := withStartAttemptTrace(ctx)
+		execution, err := sandbox.Commands.Run(traceCtx, command, opts)
 		if err != nil {
-			return struct{}{}, fmt.Errorf("start sandbox background command: %w", wrapUnacceptedStartError(err))
+			return struct{}{}, fmt.Errorf("start sandbox background command: %w", wrapUnacceptedStartError(err, tracker.unaccepted()))
 		}
 		handle, ok := execution.(*e2b.CommandHandle)
 		if !ok {
@@ -611,13 +712,8 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 		if len(stdin) == 0 {
 			return struct{}{}, nil
 		}
-		if err := sandbox.Commands.SendStdin(ctx, handle.Pid, stdin, nil); err != nil {
-			_, _ = handle.Kill()
-			return struct{}{}, fmt.Errorf("send sandbox command stdin: %w", err)
-		}
-		if err := sandbox.Commands.CloseStdin(ctx, handle.Pid, nil); err != nil {
-			_, _ = handle.Kill()
-			return struct{}{}, fmt.Errorf("close sandbox command stdin: %w", err)
+		if err := sendCommandStdin(ctx, &e2bCommandProcess{commands: sandbox.Commands, handle: handle}, stdin); err != nil {
+			return struct{}{}, err
 		}
 		return struct{}{}, nil
 	})
@@ -633,6 +729,9 @@ func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandb
 }
 
 func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.Sandbox, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	resultCh := p.connects.DoChan(sandboxID, func() (any, error) {
 		token := p.handles.beginConnect(sandboxID)
 		defer p.handles.cancelConnect(sandboxID, token)
@@ -643,7 +742,8 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.
 		connectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectTimeout)
 		defer cancel()
 		timeout := p.sandboxTimeout()
-		timeoutMs := int(timeout / time.Millisecond)
+		timeoutMs := durationToPositiveMs(timeout)
+		startedAt := time.Now()
 		sandbox, err := e2b.Connect(connectCtx, sandboxID, &e2b.SandboxConnectOpts{
 			ConnectionOpts: ConnectionOptsFromConfig(p.cfg),
 			TimeoutMs:      &timeoutMs,
@@ -651,7 +751,9 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.
 		if err != nil {
 			return nil, err
 		}
-		p.handles.finishConnect(sandboxID, token, sandbox, p.handleTTL(timeout), time.Now())
+		if !p.handles.finishConnect(sandboxID, token, sandbox, p.handleTTL(timeout), startedAt) {
+			return nil, errStaleSandboxConnect
+		}
 		return sandbox, nil
 	})
 	select {

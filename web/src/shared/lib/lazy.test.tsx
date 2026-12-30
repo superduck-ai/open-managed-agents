@@ -1,4 +1,11 @@
 import { Component, type ReactNode } from 'react';
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router';
 import { afterEach, expect, test } from 'bun:test';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nProvider } from '../i18n';
@@ -50,6 +57,31 @@ test('changing view props retries a failed import without resetting the host', a
   view.rerender(<Panel id="second" />);
   expect(await screen.findByText('second')).toBeTruthy();
   expect(attempts).toBe(2);
+});
+
+test('a failed zero-prop route retries when only its path parameter changes', async () => {
+  let attempts = 0;
+  const Detail = lazyExport(async () => {
+    if (!attempts++) throw new Error('offline');
+    return { Detail: () => <div>Loaded detail</div> };
+  }, 'Detail');
+  const root = createRootRoute();
+  const route = createRoute({ getParentRoute: () => root, path: 'tasks/$id', component: Detail });
+  const history = createMemoryHistory({ initialEntries: ['/tasks/a'] });
+  const router = createRouter({ history, routeTree: root.addChildren([route]) });
+  const scroll = Object.getOwnPropertyDescriptor(globalThis, 'scrollTo');
+  Object.assign(globalThis, { scrollTo: () => {} });
+  try {
+    render(<RouterProvider router={router} />, { onCaughtError: () => undefined });
+    await screen.findByRole('alert');
+    expect(attempts).toBe(1);
+    history.push('/tasks/b');
+    expect(await screen.findByText('Loaded detail')).toBeTruthy();
+    expect(attempts).toBe(2);
+  } finally {
+    if (scroll) Object.defineProperty(globalThis, 'scrollTo', scroll);
+    else Reflect.deleteProperty(globalThis, 'scrollTo');
+  }
 });
 
 test('a lazy view forwards render errors to the host boundary', async () => {

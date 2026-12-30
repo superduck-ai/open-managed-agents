@@ -42,15 +42,20 @@ export function BuilderPage({
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   const builder = useBuilder({ accountId, workspaceId, orgUuid, models });
+  const { catalog } = builder;
   const [active, setActive] = useState(false);
   return (
     <>
-      {builder.catalog.isError && (
+      {(catalog.isError || (!catalog.data && catalog.fetchStatus === 'idle')) && (
         <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center gap-3">
           <div className="min-w-0 flex-1">
-            <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
+            {catalog.isError ? (
+              <ManagedErrorAlert>{errorMessage(catalog.error)}</ManagedErrorAlert>
+            ) : (
+              <p className="text-sm">{zh ? '工作区目录加载已停止。' : 'Workspace catalog loading stopped.'}</p>
+            )}
           </div>
-          <Button variant="outline" onClick={() => void builder.catalog.refetch()}>
+          <Button variant="outline" onClick={() => void catalog.refetch()}>
             {zh ? '重试' : 'Retry'}
           </Button>
         </div>

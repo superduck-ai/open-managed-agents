@@ -95,7 +95,7 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
               if (await builder.editDraft(read(text))) setDraft('');
             }}
           >
-            {labels.apply}
+            {builder.catalog.isLoading ? labels.loading : labels.apply}
           </Button>
           <Button
             variant="outline"
@@ -128,6 +128,7 @@ function panelLabels(zh: boolean) {
         format: '配置格式',
         content: '智能体配置内容',
         apply: '应用草稿',
+        loading: '正在加载目录…',
         discard: '放弃编辑',
         notice: '有未应用修改',
       }
@@ -138,6 +139,7 @@ function panelLabels(zh: boolean) {
         format: 'Configuration format',
         content: 'Agent configuration content',
         apply: 'Apply draft',
+        loading: 'Loading catalog…',
         discard: 'Discard edits',
         notice: 'Unapplied changes',
       };

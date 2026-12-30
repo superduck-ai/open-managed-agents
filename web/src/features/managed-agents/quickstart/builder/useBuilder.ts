@@ -5,7 +5,7 @@ import {
   quickstartTurnMessages,
   type QuickstartToolExecutionResult,
 } from '../chatModel';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useI18n } from '../../../../shared/i18n';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
@@ -63,12 +63,16 @@ export function useBuilder(input: BuilderInput) {
   const queryClient = useQueryClient();
   const key = builderStorageKey(input.accountId, input.workspaceId);
   const catalogQueryKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
-  const [state, setState] = useState(
-    () =>
-      loadBuilderState(key) ??
-      newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])),
+  const [saved, setState] = useState(() => loadBuilderState(key));
+  const model = input.models[0];
+  const state = useMemo(
+    () => saved ?? newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, model)),
+    [saved, locale, model],
   );
   const current = useRef(state);
+  useLayoutEffect(() => {
+    if (!saved) current.current = state;
+  }, [saved, state]);
   const mounted = useRef(true);
   const lock = useRef(false);
   const controller = useRef<AbortController | null>(null);
@@ -89,7 +93,7 @@ export function useBuilder(input: BuilderInput) {
     retry: false,
   });
   const catalog = useQuery(catalogOptions);
-  const pagesKey = ['builder-environments', key, state.gate?.id];
+  const pagesKey = ['builder-environments', key, state.gate?.id, catalog.data?.environmentsNextPage];
   const more = useInfiniteQuery({
     queryKey: pagesKey,
     enabled: false,

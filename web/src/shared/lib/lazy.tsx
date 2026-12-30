@@ -2,11 +2,13 @@ import {
   PureComponent,
   createElement,
   lazy,
+  useEffect,
   Suspense,
   type ComponentType,
   type ReactElement,
   type ReactNode,
 } from 'react';
+import { useRouter } from '@tanstack/react-router';
 import { useI18n } from '../i18n';
 import { Button } from '../ui/button';
 
@@ -14,6 +16,14 @@ type LazyFn = (props: never) => ReactNode;
 
 function LazyErrorFallback({ onRetry }: { onRetry: () => void }) {
   const { locale, msg } = useI18n();
+  const router = useRouter({ warn: false });
+  useEffect(
+    () =>
+      router?.subscribe('onResolved', ({ pathChanged }) => {
+        if (pathChanged) onRetry();
+      }),
+    [router, onRetry],
+  );
   return (
     <div
       role="alert"

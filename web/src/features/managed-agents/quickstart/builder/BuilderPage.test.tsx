@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import { catalogs } from '../../../../shared/i18n/I18nProvider';
 import { builderActionSystem } from './capabilities';
 import { builderFileDeliverySystem } from './fileDelivery';
 import { builderStorageKey, builderTestBinding, newBuilderState } from './model';
@@ -1857,6 +1858,54 @@ const firstPage = () => jsonResponse({ data: [environment('First Env')], next_pa
 const resumeBuild = async () => fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
 const loadMore = () => fireEvent.click(screen.getByRole('button', { name: 'Load more environments' }));
 
+async function editRestoredDraft(config: object) {
+  fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }));
+  await screen.findByRole('textbox', { name: 'Agent configuration content' });
+  fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
+  setAgentConfigEditorValue(document.body, JSON.stringify(config), 'Agent configuration content');
+}
+
+for (const restored of [false, true]) {
+  test(`late Chinese catalog ${restored ? 'preserves a restored draft and local edits' : 'localizes the first proposal'}`, async () => {
+    resetTestDom('/workspaces/default/agent-quickstart');
+    const api = setup([toolStream('build_agent_config', { name: '订单助手', system: '汇总订单' })]);
+    const original = catalogs['zh-CN'];
+    const delayed = Promise.withResolvers<{ default: Record<string, string> }>();
+    catalogs['zh-CN'] = { load: () => delayed.promise };
+    const key = builderStorageKey('acct_managed_agents_test', 'default');
+    try {
+      const state = restored && restoreGate('build_agent_config');
+      renderManagedAgentsPage('quickstart', 'zh-CN');
+      await screen.findByRole('textbox', { name: 'Builder message' });
+      expect(api.requests.some(({ url }) => url.startsWith('/v1/models?'))).toBe(true);
+      if (state) {
+        await resumeBuild();
+        await editRestoredDraft({ ...state.config, name: 'Custom' });
+      }
+      await act(async () => delayed.resolve({ default: original.messages! }));
+      if (state) {
+        expect(JSON.parse(window.sessionStorage.getItem(key)!).config).toEqual(state.config);
+        fireEvent.click(await screen.findByRole('button', { name: '应用草稿' }));
+        await waitFor(() => expect(JSON.parse(window.sessionStorage.getItem(key)!).config.name).toBe('Custom'));
+      } else {
+        fireEvent.change(await screen.findByRole('textbox', { name: '构建消息' }), { target: { value: '汇总订单' } });
+        fireEvent.click(screen.getByRole('button', { name: '发送' }));
+        const config = JSON.parse(window.sessionStorage.getItem(key)!).config;
+        expect(config.name).toBe('未命名 Agent');
+        expect(config.system).toBe(createDialogAgentConfig(blankAgentTemplate, 'zh-CN').system);
+        await waitFor(() => expect(api.calls).toHaveLength(1));
+        expect(
+          (api.calls[0].system as { text: string }[]).some(({ text }) =>
+            text.includes(`"proposedConfig":${JSON.stringify(config)}`),
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      catalogs['zh-CN'] = original;
+    }
+  });
+}
+
 test('builder entry renders immediately and aborts pending catalog on unmount', async () => {
   const { signals, resolve } = pendingCatalog();
   const view = renderManagedAgentsPage('quickstart');
@@ -1934,23 +1983,33 @@ test('restored credential cannot be skipped before its server resolves', async (
   await waitFor(() => expect(skip.hasAttribute('disabled')).toBe(false));
 });
 
-test('restored draft cannot be applied until catalog validation is available', async () => {
-  const { resolve } = pendingCatalog();
+test('Stop leaves an explicit catalog retry that preserves restored draft edits', async () => {
+  const { signals, resolve } = pendingCatalog();
   const state = restoreGate('build_agent_config');
   renderManagedAgentsPage('quickstart');
   await resumeBuild();
-  fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }));
-  await screen.findByRole('textbox', { name: 'Agent configuration content' });
-  fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
-  setAgentConfigEditorValue(
-    document.body,
-    JSON.stringify({ ...state.config, name: 'Edited' }),
-    'Agent configuration content',
-  );
+  fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  expect(signals[0].aborted).toBe(true);
+  await act(async () => resolve(firstPage()));
+  await screen.findByRole('button', { name: 'Retry' });
+  await editRestoredDraft({ ...state.config, name: 'Edited' });
   const apply = await screen.findByRole('button', { name: 'Apply draft' });
   expect(apply.hasAttribute('disabled')).toBe(true);
-  resolve(firstPage());
+  expect(signals).toHaveLength(1);
+  interceptEnvironments(unavailable);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  await screen.findByText('Environments temporarily unavailable');
+  const retry = Promise.withResolvers<Response>();
+  interceptEnvironments(() => retry.promise);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('button', { name: 'Loading catalog…' })).toBe(apply);
+  expect(apply.hasAttribute('disabled')).toBe(true);
+  retry.resolve(firstPage());
   await waitFor(() => expect(apply.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(apply);
+  await screen.findByText('Edited', { selector: 'p' });
+  expect(screen.getByRole('button', { name: 'Create agent' }).hasAttribute('disabled')).toBe(false);
 });
 
 test('Stop after template creation releases the pending catalog refresh', async () => {
@@ -1988,6 +2047,40 @@ for (const action of ['First Env', 'New environment', 'Back to quickstart', 'unm
     expect(signal?.aborted).toBe(true);
     await act(async () => pending.resolve(unavailable()));
     expect(screen.queryByText('Environments temporarily unavailable')).toBeNull();
+  });
+}
+
+for (const pending of [false, true]) {
+  test(`Load more discards a ${pending ? 'pending' : 'completed'} chain when the first cursor changes`, async () => {
+    resetTestDom('/workspaces/default/agent-quickstart');
+    setup([]);
+    restoreGate();
+    const old = Promise.withResolvers<Response>();
+    const pages: (string | null)[] = [];
+    interceptEnvironments((page) => {
+      pages.push(page);
+      if (!page) return jsonResponse({ data: [environment('First Env')], next_page: pages.length === 1 ? 'c1' : 'c2' });
+      return page === 'c1' ? old.promise : jsonResponse({ data: [environment('Active Env')] });
+    });
+    const { queryClient } = renderManagedAgentsPage('quickstart');
+    await resumeBuild();
+    await screen.findByRole('button', { name: /First Env/ });
+    loadMore();
+    await waitFor(() => expect(pages).toEqual([null, 'c1']));
+    const stale = () => old.resolve(jsonResponse({ data: [environment('Old Env')] }));
+    if (!pending) {
+      stale();
+      await screen.findByRole('button', { name: /Old Env/ });
+    }
+    await act(async () => queryClient.refetchQueries({ queryKey: ['builder-catalog'] }));
+    if (pending) await act(async () => stale());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Load more environments' }).hasAttribute('disabled')).toBe(false),
+    );
+    loadMore();
+    await screen.findByRole('button', { name: /Active Env/ });
+    expect(screen.queryByRole('button', { name: /Old Env/ })).toBeNull();
+    expect(pages).toEqual([null, 'c1', null, 'c2']);
   });
 }
 

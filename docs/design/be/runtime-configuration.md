@@ -176,7 +176,7 @@ HTTPS。它用于生成 canonical Tunnel MCP URL 和 RFC 9728 metadata URL，也
 内识别“这个 Agent Snapshot URL 属于本进程 Tunnel”。它不能用 `server.addr` 推导，也不能用只在 sandbox
 内部可见的 `code_session.sandbox_api_base_url` 代替。
 
-Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base_url` 作为 rclone `service_url`，因此启用 Environment Runner 时该地址必须同时能从 E2B Sandbox 访问 Filestore HTTP 路由。Runner 通过 E2B Files API 每 `50ms` 探测 `/tmp/rclone-mounts/ready`，最长 `20s`；这两个值是运行时合同，不提供 YAML 配置。
+Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base_url` 作为 rclone `service_url`，因此启用 Environment Runner 时该地址必须同时能从 E2B Sandbox 访问 Filestore HTTP 路由。Runner 通过单条 Sandbox shell 命令等待 `/tmp/rclone-mounts/ready`（最长 `20s` 加 `5s` 宽限）并在就绪后就地删除配置文件，仅在就地删除返回退出码 `125` 时回退到有限删除重试与 E2B Files API 校验（详见 [Filestore 设计](filestore.md)）；这些等待与重试参数属于运行时合同，不提供 YAML 配置。
 
 `rclone-filestore` 的路径不是配置项。E2B 镜像合同固定要求可执行文件位于 `/opt/rclone/rclone-filestore`；缺失或不可执行会使该次 Sandbox 启动失败。五个 source、destination、cache、权限、ready/config/state 路径同样属于版本化运行时合同，不能通过租户数据、Session resource 或 YAML 改写。第五个 source 固定为 Filestore `/skills`，以只读方式直接挂载到 `/root/.claude/skills`；destination 由 `rclone-filestore multimount` 内部创建，Runner 不执行独立准备命令。
 

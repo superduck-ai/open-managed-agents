@@ -693,12 +693,6 @@ func (r *Runner) beginSandboxToolCallReadyWait(ctx context.Context, sandboxUUID 
 }
 
 func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, preSub *sandboxToolCallReadySubscription, checkInitial bool) error {
-	readySub := preSub
-	if readySub == nil {
-		sub := r.beginSandboxToolCallReadyWait(ctx, record.UUID)
-		defer sub.close()
-		readySub = &sub
-	}
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if checkInitial {
@@ -713,7 +707,7 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 		select {
 		case <-readyCtx.Done():
 			return readyCtx.Err()
-		case <-readySub.readyCh:
+		case <-preSub.readyCh:
 			return nil
 		case <-timer.C:
 			if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {

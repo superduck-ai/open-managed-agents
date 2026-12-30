@@ -183,9 +183,6 @@ func rcloneWaitAndCleanupCommand(timeout time.Duration) string {
 	if remainingMS > fastPollCount*fastPollStepMS {
 		maxChecks += (remainingMS - fastPollCount*fastPollStepMS + slowPollStepMS - 1) / slowPollStepMS
 	}
-	if maxChecks < 1 {
-		maxChecks = 1
-	}
 	return fmt.Sprintf(
 		"if [ ! -f %s ]; then sleep 0.055; fi; i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; if [ \"$i\" -le %d ]; then sleep 0.005; else sleep 0.01; fi; done; rm -f %s || exit %d",
 		shellQuote(rcloneReadyPath),

@@ -356,7 +356,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"params.LastError"},
 			wantSQLFragments: []string{
 				"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived",
-				"COALESCE(sandbox.tool_call_ready_at, $7)",
+				"tool_call_ready_at = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN sandbox.tool_call_ready_at ELSE COALESCE(sandbox.tool_call_ready_at, $7) END",
 			},
 		}},
 		{"find active", mapperBuilderContract{

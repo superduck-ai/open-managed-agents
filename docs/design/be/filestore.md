@@ -185,13 +185,21 @@ sequenceDiagram
     R->>E: Create Sandbox
     R->>D: Resolve trusted filesystem scope
     R->>R: Issue filesystem RW and readonly tokens
-    R->>E: Write rclone config JSON
-    R->>E: Prepare outputs alias and start rclone-filestore with RC socket
-    R->>E: Wait /tmp/rclone-mounts/ready and delete token config in-place (fallback up to 3 retries)
-    R->>R: Mark running (Brain waits for Manager ready and sets tool_call_ready_at)
-    R->>D: Create local Code Session (if not pre-created)
-    R->>M: Start Environment Manager over stdin (parallel in Brain fast path)
-    R->>D: Atomically publish Session and Work runtime metadata
+    alt Brain fast path (no package provisioning)
+        par Filestore mount
+            R->>E: Write rclone config JSON, prepare outputs alias, start rclone-filestore (RC)
+            R->>E: Shell wait /tmp/rclone-mounts/ready and delete config in-place (fallback up to 3 retries)
+        and Manager prestart
+            R->>M: Start Environment Manager over stdin and await ready wake
+        end
+        R->>D: Join readiness, then MarkBrainSandboxRunning (running + tool_call_ready_at)
+    else Serial path (non-Brain or package provisioning)
+        R->>E: Write rclone config JSON, prepare outputs alias, start rclone-filestore (RC)
+        R->>E: Shell wait /tmp/rclone-mounts/ready and delete config in-place (fallback up to 3 retries)
+        R->>D: Mark running / heartbeat Work and create local Code Session (if needed)
+        R->>M: Start Environment Manager over stdin
+        R->>D: Brain awaits ready & MarkBrainSandboxRunning; otherwise publish runtime metadata
+    end
 ```
 
 Session 与 Deployment File resource 的公开合同固定为：
@@ -231,7 +239,7 @@ Input attach 在同一 Yourbatis 事务内创建新的 `files` 行，复制源 F
 
 Environment Manager 不再接收 `type=file` resource。它只在 rclone ready 后看到已经完成的 `/uploads` 文件系统视图；File 的下载、路径投影或内容刷新均不属于 Environment Manager 职责。
 
-Provider Sandbox 创建前的普通启动失败会停止 Environment Work，且不会创建 Sandbox 或 Code Session；创建后的身份解析、rclone 启动、ready、heartbeat 或 Environment Manager 启动失败会把 Sandbox 标记为 `failed`、停止 Environment Work 并 Kill provider Sandbox。Code Session 只在 rclone ready、Sandbox running 和首次 heartbeat 成功之后创建；首次创建时 Environment Manager 启动或运行时 metadata 原子发布失败会将新 Code Session 标记为 `terminated`、清除 OAuth hash 与 worker lease，再 Kill Sandbox。若 Work 仍能关联到唯一 active durable Code Session，则按丢失 Sandbox 的恢复启动处理：保留该 Code Session、延迟重新排队 Work，只清理本次 replacement Sandbox。ready 失败路径会 best-effort 删除 Token 配置；ready 后的配置删除按上面的有限重试与告警处理，不使已就绪 Sandbox 失败。对外错误保留稳定阶段 sentinel，服务日志只记录阶段和错误类型，不包含 Token 或完整配置。
+Provider Sandbox 创建前的普通启动失败会停止 Environment Work，且不会创建 Sandbox 或 Code Session；创建后的身份解析、rclone 启动、ready、heartbeat 或 Environment Manager 启动失败会把 Sandbox 标记为 `failed`、停止 Environment Work 并 Kill provider Sandbox。非 Brain / 串行路径下，Code Session 与 Environment Manager 在 rclone ready、Sandbox running 与首次 heartbeat 成功之后启动；Brain 快路径（无需现场安装软件包）复用已创建的 durable Code Session，并与 rclone 并行经 stdin 启动 Environment Manager，在挂载与 Manager 均就绪后才推进 `running` 并持久化 `tool_call_ready_at`——若挂载失败或超时则取消并行阶段、不派发任何工具调用并统一清理 Sandbox。首次创建时 Environment Manager 启动或运行时 metadata 原子发布失败会将新 Code Session 标记为 `terminated`、清除 OAuth hash 与 worker lease，再 Kill Sandbox。若 Work 仍能关联到唯一 active durable Code Session，则按丢失 Sandbox 的恢复启动处理：保留该 Code Session、延迟重新排队 Work，只清理本次 replacement Sandbox。ready 失败路径会 best-effort 删除 Token 配置；ready 后的配置删除按上面的有限重试与告警处理，不使已就绪 Sandbox 失败。对外错误保留稳定阶段 sentinel，服务日志只记录阶段和错误类型，不包含 Token 或完整配置。
 
 ## 数据模型
 

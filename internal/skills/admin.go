@@ -328,7 +328,7 @@ func systemImportInput(r *http.Request, pkg skillPackage) (db.SystemSkillImport,
 }
 
 func (h *Handler) withSystemSkillWrite(ctx context.Context, actor string, write func(*db.PlatformAdminTx) error) error {
-	return h.db.WithPlatformAdminTx(ctx, func(tx *db.PlatformAdminTx) error {
+	err := h.db.WithPlatformAdminTx(ctx, func(tx *db.PlatformAdminTx) error {
 		granted, err := tx.LockGrant(ctx, actor)
 		if errors.Is(err, db.ErrNotFound) || (err == nil && !granted) {
 			return errSystemSkillDenied
@@ -338,6 +338,10 @@ func (h *Handler) withSystemSkillWrite(ctx context.Context, actor string, write 
 		}
 		return write(tx)
 	})
+	if err == nil {
+		h.invalidateBuiltinSkillsCache()
+	}
+	return err
 }
 
 func (h *Handler) changeSystemIcon(w http.ResponseWriter, r *http.Request) error {

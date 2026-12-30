@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/superduck-ai/open-managed-agents/internal/platformadmin"
@@ -14,6 +15,17 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
 )
+
+type platformAdminAccessCheckKey struct{}
+
+func withPlatformAdminAccessCheck(ctx context.Context, granted bool) context.Context {
+	return context.WithValue(ctx, platformAdminAccessCheckKey{}, granted)
+}
+
+func platformAdminAccessCheckFromContext(ctx context.Context) (bool, bool) {
+	granted, ok := ctx.Value(platformAdminAccessCheckKey{}).(bool)
+	return granted, ok
+}
 
 func (s *Server) loadPlatformSession(r *http.Request) (platformsession.Session, *httpapi.Error) {
 	sessionKey := auth.ExtractPlatformSessionKey(r)
@@ -47,9 +59,14 @@ func (s *Server) loadPlatformSession(r *http.Request) (platformsession.Session, 
 }
 
 func (s *Server) resolvePlatformSessionPrincipal(r *http.Request, session platformsession.Session, header string) (auth.Principal, *httpapi.Error) {
+	principal, _, _, err := s.resolvePlatformSessionPrincipalWithAdminStatus(r, session, header)
+	return principal, err
+}
+
+func (s *Server) resolvePlatformSessionPrincipalWithAdminStatus(r *http.Request, session platformsession.Session, header string) (auth.Principal, bool, bool, *httpapi.Error) {
 	query := strings.TrimSpace(r.URL.Query().Get("organization_uuid"))
 	if header != "" && query != "" && header != query {
-		return auth.Principal{}, platformOrganizationInvalid()
+		return auth.Principal{}, false, false, platformOrganizationInvalid()
 	}
 	organizationUUID := header
 	if organizationUUID == "" {
@@ -59,24 +76,27 @@ func (s *Server) resolvePlatformSessionPrincipal(r *http.Request, session platfo
 		organizationUUID = session.OrganizationUUID
 	}
 	if _, err := uuid.Parse(organizationUUID); err != nil {
-		return auth.Principal{}, platformOrganizationInvalid()
+		return auth.Principal{}, false, false, platformOrganizationInvalid()
 	}
+	adminChecked := false
 	if header != "" && session.VerifiedLogin() && s.platformAuth.VerifiedLoginEnabled() {
 		principal, granted, accessErr := s.resolvePlatformAdministrator(r, session, organizationUUID, "")
 		if accessErr != nil {
-			return auth.Principal{}, accessErr
+			return auth.Principal{}, false, false, accessErr
 		}
+		adminChecked = true
 		if granted {
-			return s.resolvePlatformWorkspaceScope(r, principal)
+			resolved, scopeErr := s.resolvePlatformWorkspaceScope(r, principal)
+			return resolved, true, true, scopeErr
 		}
 	}
 	user, err := s.db.GetActivePlatformUserByEmail(r.Context(), organizationUUID, session.VerifiedEmail)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return auth.Principal{}, platformOrganizationDenied()
+			return auth.Principal{}, adminChecked, false, platformOrganizationDenied()
 		}
 		s.logger.ErrorContext(r.Context(), "resolve organization login membership", "error", err)
-		return auth.Principal{}, platformIdentityUnavailable()
+		return auth.Principal{}, adminChecked, false, platformIdentityUnavailable()
 	}
 	principal := session.Principal()
 	principal.AccountUUID = session.UserUUID
@@ -87,7 +107,8 @@ func (s *Server) resolvePlatformSessionPrincipal(r *http.Request, session platfo
 	principal.UserExternalID = user.ExternalID
 	principal.WorkspaceUUID = ""
 	principal.WorkspaceExternalID = ""
-	return s.resolvePlatformWorkspaceScopeWithUser(r, principal, user)
+	resolved, scopeErr := s.resolvePlatformWorkspaceScopeWithUser(r, principal, user)
+	return resolved, adminChecked, false, scopeErr
 }
 
 func (s *Server) platformIdentityMiddleware(next http.Handler) http.Handler {

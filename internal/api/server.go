@@ -651,8 +651,16 @@ func (s *Server) optionalPlatformAuthMiddleware(next http.Handler) http.Handler 
 		var scopeErr *httpapi.Error
 		if workspaceBootstrap {
 			principal, scopeErr = s.workspaceBootstrapPrincipal(r, session, query.Get("target_workspace_id"))
+			if scopeErr == nil && principal.OrganizationAccessSource == auth.OrganizationAccessPlatformAdmin {
+				ctx = withPlatformAdminAccessCheck(ctx, true)
+			}
 		} else {
-			principal, scopeErr = s.resolvePlatformSessionPrincipal(r, session, orgHeader)
+			var adminChecked bool
+			var adminGranted bool
+			principal, adminChecked, adminGranted, scopeErr = s.resolvePlatformSessionPrincipalWithAdminStatus(r, session, orgHeader)
+			if adminChecked {
+				ctx = withPlatformAdminAccessCheck(ctx, adminGranted)
+			}
 		}
 		if scopeErr == nil {
 			ctx = auth.WithPrincipal(ctx, principal)
@@ -720,6 +728,7 @@ func (s *Server) resolvePlatformWorkspaceScopeWithUser(r *http.Request, principa
 	}
 	principal.WorkspaceUUID = workspace.UUID
 	principal.WorkspaceExternalID = workspace.ExternalID
+	principal.WorkspaceIsDefault = workspace.IsDefault
 	principal.WorkspaceAccess = access
 	return principal, nil
 }
@@ -734,6 +743,7 @@ func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Princi
 	}
 	principal.WorkspaceUUID = workspace.UUID
 	principal.WorkspaceExternalID = workspace.ExternalID
+	principal.WorkspaceIsDefault = workspace.IsDefault
 	principal.WorkspaceAccess = access
 	return principal, nil
 }

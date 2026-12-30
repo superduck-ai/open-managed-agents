@@ -52,10 +52,25 @@ type llmProviderWriteParams struct {
 	UpdatedAt            time.Time
 }
 
+type llmProviderCatalogRow struct {
+	Models           []byte    `db:"models"`
+	UUID             string    `db:"uuid"`
+	ExternalID       string    `db:"external_id"`
+	OrganizationUUID string    `db:"organization_uuid"`
+	Name             string    `db:"name"`
+	Slug             string    `db:"slug"`
+	APIBackend       string    `db:"api_backend"`
+	BaseURL          string    `db:"base_url"`
+	APIKeyLast4      string    `db:"api_key_last4"`
+	CreatedAt        time.Time `db:"created_at"`
+	UpdatedAt        time.Time `db:"updated_at"`
+}
+
 type LLMProviderMapper interface {
 	Insert(ctx context.Context, params llmProviderWriteParams) (llmProviderRow, error)
 	FindByExternalID(ctx context.Context, organizationUUID, externalID string) (llmProviderRow, error)
 	ListByOrganization(ctx context.Context, organizationUUID string) ([]llmProviderRow, error)
+	ListCatalogByOrganization(ctx context.Context, organizationUUID string) ([]llmProviderCatalogRow, error)
 	FindOrganizationDefault(ctx context.Context, organizationUUID string) (llmProviderRow, error)
 	UpdateByExternalID(ctx context.Context, params llmProviderWriteParams) (llmProviderRow, error)
 	DeleteByExternalID(ctx context.Context, organizationUUID, externalID string) (int64, error)

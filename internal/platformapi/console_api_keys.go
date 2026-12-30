@@ -547,6 +547,26 @@ func resolveSingleConsoleWorkspaceScope(
 	orgUUID string,
 	workspaceReference string,
 ) (WorkspaceScope, string, auth.WorkspaceAccess, bool) {
+	principal, authenticated := auth.PrincipalFromContext(r.Context())
+	if authenticated &&
+		principal.CredentialType == auth.CredentialTypePlatformSession &&
+		principal.OrganizationUUID == orgUUID &&
+		principal.WorkspaceUUID != "" &&
+		principal.WorkspaceAccess.UseResources() {
+		matchesDefault := workspaceReference == defaultConsoleWorkspaceID && principal.WorkspaceIsDefault
+		matchesWorkspace := workspaceReference == principal.WorkspaceUUID ||
+			(principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID)
+		if matchesDefault || matchesWorkspace {
+			displayID := principal.WorkspaceExternalID
+			if matchesDefault {
+				displayID = defaultConsoleWorkspaceID
+			}
+			if displayID == "" {
+				displayID = principal.WorkspaceUUID
+			}
+			return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: displayID}, principal.WorkspaceExternalID, principal.WorkspaceAccess, true
+		}
+	}
 	workspace, err := accessStore.GetAdminWorkspace(r.Context(), orgUUID, workspaceReference)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -564,7 +584,6 @@ func resolveSingleConsoleWorkspaceScope(
 		workspaceAccessDenied(w)
 		return WorkspaceScope{}, "", auth.WorkspaceAccess{}, false
 	}
-	principal, authenticated := auth.PrincipalFromContext(r.Context())
 	if !authenticated {
 		workspaceAccessDenied(w)
 		return WorkspaceScope{}, "", auth.WorkspaceAccess{}, false

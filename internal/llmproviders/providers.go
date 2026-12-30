@@ -81,6 +81,24 @@ func LoadCatalog(ctx context.Context, database *db.DB, organizationUUID string) 
 	return catalog, nil
 }
 
+func LoadPublicCatalog(ctx context.Context, database *db.DB, organizationUUID string) (Catalog, error) {
+	if database == nil {
+		return Catalog{}, ErrNotConfigured
+	}
+	providers, err := database.ListLLMProviderCatalog(ctx, organizationUUID)
+	if err != nil {
+		return Catalog{}, err
+	}
+	if len(providers) == 0 {
+		return Catalog{}, ErrNotConfigured
+	}
+	return Catalog{providers: providers}, nil
+}
+
+func (c Catalog) Providers() []db.LLMProvider {
+	return c.providers
+}
+
 func (c Catalog) ModelIDs() []string {
 	models := make([]string, 0)
 	for _, provider := range c.providers {

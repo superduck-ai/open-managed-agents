@@ -16,11 +16,15 @@ func (s *Server) registerPlatformAccountRoutes(router chi.Router) {
 	platformapi.RegisterPlatformAccountRoutes(router, s.db, func(ctx context.Context, session platformsession.Session) (platformapi.PlatformAccess, error) {
 		access := platformadmin.Permissions(false)
 		if s.platformAuth.VerifiedLoginEnabled() && session.VerifiedLogin() {
-			_, err := service.Authorize(ctx, session.UserUUID)
-			if err != nil && !errors.Is(err, platformadmin.ErrDenied) {
-				return platformapi.PlatformAccess{}, err
+			if granted, checked := platformAdminAccessCheckFromContext(ctx); checked {
+				access = platformadmin.Permissions(granted)
+			} else {
+				_, err := service.Authorize(ctx, session.UserUUID)
+				if err != nil && !errors.Is(err, platformadmin.ErrDenied) {
+					return platformapi.PlatformAccess{}, err
+				}
+				access = platformadmin.Permissions(err == nil)
 			}
-			access = platformadmin.Permissions(err == nil)
 		}
 		return platformapi.PlatformAccess{Role: access.Role, Permissions: access.Permissions}, nil
 	})

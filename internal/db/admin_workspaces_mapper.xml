@@ -53,12 +53,20 @@
         <include refid="adminWorkspaceColumns"/>
         FROM workspaces
         WHERE organization_uuid = #{organizationUUID}
-        AND (
-            (#{externalID} = 'default' AND is_default) OR external_id = #{externalID}
-            <if test="workspaceUUID != ''">
-                OR uuid = #{workspaceUUID}
-            </if>
-        )
+        <choose>
+            <when test="externalID == 'default'">
+                AND is_default
+            </when>
+            <when test="workspaceUUID != '' &amp;&amp; (externalID == '' || externalID == workspaceUUID)">
+                AND uuid = #{workspaceUUID}
+            </when>
+            <when test="workspaceUUID != ''">
+                AND (external_id = #{externalID} OR uuid = #{workspaceUUID})
+            </when>
+            <otherwise>
+                AND external_id = #{externalID}
+            </otherwise>
+        </choose>
     </select>
 
     <select id="FindPageAnchorByExternalID" resultType="pagePosition">

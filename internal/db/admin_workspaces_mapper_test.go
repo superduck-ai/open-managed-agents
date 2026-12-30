@@ -88,9 +88,8 @@ func TestAdminWorkspaceMapperInsert(t *testing.T) {
 func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
 	organizationUUID := "11111111-1111-4111-8111-111111111111"
 	workspaceUUID := "22222222-2222-4222-8222-222222222222"
-	wantValues := []any{organizationUUID, "wrkspc_mapper", "wrkspc_mapper", workspaceUUID}
 
-	t.Run("not found", func(t *testing.T) {
+	t.Run("not found with both external ID and UUID", func(t *testing.T) {
 		executor := newMapperTestExecutor(t, mapperTestResponse{columns: adminWorkspaceMapperTestColumns()})
 		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
 			context.Background(),
@@ -106,9 +105,9 @@ func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
 			executor,
 			"AdminWorkspaceMapper.FindByIdentifier",
 			yourbatis.StatementSelect,
-			wantValues,
+			[]any{organizationUUID, "wrkspc_mapper", workspaceUUID},
 			"organization_uuid = $1",
-			"external_id = $3 OR uuid = $4",
+			"external_id = $2 OR uuid = $3",
 		)
 	})
 
@@ -132,12 +131,70 @@ func TestAdminWorkspaceMapperFindByIdentifier(t *testing.T) {
 			executor,
 			"AdminWorkspaceMapper.FindByIdentifier",
 			yourbatis.StatementSelect,
-			[]any{organizationUUID, "wrkspc_mapper", "wrkspc_mapper"},
+			[]any{organizationUUID, "wrkspc_mapper"},
 			"organization_uuid = $1",
-			"external_id = $3",
+			"external_id = $2",
 		)
-		if strings.Contains(executor.bound.SQL, "uuid = $4") {
-			t.Fatalf("FindByIdentifier() SQL unexpectedly contains UUID filter: %s", executor.bound.SQL)
+		if strings.Contains(executor.bound.SQL, "AND uuid =") || strings.Contains(executor.bound.SQL, "AND is_default") || strings.Contains(executor.bound.SQL, " OR ") {
+			t.Fatalf("FindByIdentifier() SQL unexpectedly contains OR branch: %s", executor.bound.SQL)
+		}
+	})
+
+	t.Run("found by UUID", func(t *testing.T) {
+		createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
+		executor := newMapperTestExecutor(t, mapperTestResponse{
+			columns: adminWorkspaceMapperTestColumns(),
+			rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_mapper", createdAt)},
+		})
+		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
+			context.Background(),
+			organizationUUID,
+			workspaceUUID,
+			workspaceUUID,
+		)
+		if err != nil || workspace.ExternalID != "wrkspc_mapper" {
+			t.Fatalf("FindByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		assertMapperTestExecution(
+			t,
+			executor,
+			"AdminWorkspaceMapper.FindByIdentifier",
+			yourbatis.StatementSelect,
+			[]any{organizationUUID, workspaceUUID},
+			"organization_uuid = $1",
+			"uuid = $2",
+		)
+		if strings.Contains(executor.bound.SQL, "AND external_id =") || strings.Contains(executor.bound.SQL, "AND is_default") || strings.Contains(executor.bound.SQL, " OR ") {
+			t.Fatalf("FindByIdentifier(UUID) SQL unexpectedly contains OR branch: %s", executor.bound.SQL)
+		}
+	})
+
+	t.Run("found default workspace", func(t *testing.T) {
+		createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
+		executor := newMapperTestExecutor(t, mapperTestResponse{
+			columns: adminWorkspaceMapperTestColumns(),
+			rows:    [][]driver.Value{adminWorkspaceMapperTestRow("wrkspc_default", createdAt)},
+		})
+		workspace, err := NewAdminWorkspaceMapper(executor).FindByIdentifier(
+			context.Background(),
+			organizationUUID,
+			"default",
+			"",
+		)
+		if err != nil || workspace.ExternalID != "wrkspc_default" {
+			t.Fatalf("FindByIdentifier() = (%+v, %v)", workspace, err)
+		}
+		assertMapperTestExecution(
+			t,
+			executor,
+			"AdminWorkspaceMapper.FindByIdentifier",
+			yourbatis.StatementSelect,
+			[]any{organizationUUID},
+			"organization_uuid = $1",
+			"is_default",
+		)
+		if strings.Contains(executor.bound.SQL, "AND external_id =") || strings.Contains(executor.bound.SQL, "AND uuid =") || strings.Contains(executor.bound.SQL, " OR ") {
+			t.Fatalf("FindByIdentifier(default) SQL unexpectedly contains OR branch: %s", executor.bound.SQL)
 		}
 	})
 }

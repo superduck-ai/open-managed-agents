@@ -746,14 +746,14 @@ func (d *DB) ListSessionResources(ctx context.Context, workspaceUUID string, ses
 	return sessionResourcesFromRows(rows), err
 }
 
-func (d *DB) ListSessionResourcesBySessionIDs(ctx context.Context, workspaceUUID string, sessionExternalIDs []string) (map[string][]SessionResource, error) {
-	result := make(map[string][]SessionResource, len(sessionExternalIDs))
-	unique := uniqueNonEmptyStrings(sessionExternalIDs)
+func (d *DB) ListSessionResourcesBySessionUUIDs(ctx context.Context, workspaceUUID string, sessionUUIDs []string) (map[string][]SessionResource, error) {
+	result := make(map[string][]SessionResource, len(sessionUUIDs))
+	unique := uniqueNonEmptyStrings(sessionUUIDs)
 	if len(unique) == 0 {
 		return result, nil
 	}
 	mapper := NewSessionResourceMapper(d.mapperDB)
-	rows, err := mapper.ListBySessionExternalIDs(ctx, workspaceUUID, unique, MaxSessionOutputFileResources)
+	rows, err := mapper.ListBySessionUUIDs(ctx, workspaceUUID, unique, MaxSessionOutputFileResources)
 	if err != nil {
 		return nil, err
 	}

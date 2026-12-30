@@ -172,7 +172,7 @@ func applyConsoleWorkspaceMemberChange(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusOK, map[string]any{"id": taggedUserID(target.UUID), "type": "workspace_member_deleted"})
 		return
 	}
-	member, err := memberStore.GetAdminWorkspaceMember(r.Context(), orgUUID, workspace.ExternalID, target.ExternalID)
+	member, err := memberStore.GetAdminWorkspaceMember(r.Context(), orgUUID, workspace.UUID, target.UUID)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		writeConsoleWorkspaceMemberError(w, err)
 		return

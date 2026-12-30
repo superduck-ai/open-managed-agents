@@ -119,6 +119,53 @@ func TestAdminWorkspaceMemberMapperFindByUserExternalID(t *testing.T) {
 	})
 }
 
+func TestAdminWorkspaceMemberMapperFindByWorkspaceAndUserUUID(t *testing.T) {
+	organizationUUID := "11111111-1111-4111-8111-111111111111"
+	workspaceUUID := "22222222-2222-4222-8222-222222222222"
+	userUUID := "33333333-3333-4333-8333-333333333333"
+
+	t.Run("not found", func(t *testing.T) {
+		executor := newMapperTestExecutor(t, mapperTestResponse{columns: adminWorkspaceMemberMapperTestColumns()})
+		member, err := NewAdminWorkspaceMemberMapper(executor).FindByWorkspaceAndUserUUID(
+			context.Background(),
+			organizationUUID,
+			workspaceUUID,
+			userUUID,
+		)
+		if !errors.Is(err, sql.ErrNoRows) || member.UUID != "" {
+			t.Fatalf("FindByWorkspaceAndUserUUID() = (%+v, %v), want zero and sql.ErrNoRows", member, err)
+		}
+		assertMapperTestExecution(
+			t,
+			executor,
+			"AdminWorkspaceMemberMapper.FindByWorkspaceAndUserUUID",
+			yourbatis.StatementSelect,
+			[]any{organizationUUID, workspaceUUID, userUUID},
+			"organization_uuid = $1",
+			"workspace_uuid = $2",
+			"user_uuid = $3",
+			"deleted_at IS NULL",
+		)
+	})
+
+	t.Run("found", func(t *testing.T) {
+		createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
+		executor := newMapperTestExecutor(t, mapperTestResponse{
+			columns: adminWorkspaceMemberMapperTestColumns(),
+			rows:    [][]driver.Value{adminWorkspaceMemberMapperTestRow("user_mapper", createdAt)},
+		})
+		member, err := NewAdminWorkspaceMemberMapper(executor).FindByWorkspaceAndUserUUID(
+			context.Background(),
+			organizationUUID,
+			workspaceUUID,
+			userUUID,
+		)
+		if err != nil || member.UserUUID != userUUID || member.WorkspaceUUID != workspaceUUID {
+			t.Fatalf("FindByWorkspaceAndUserUUID() = (%+v, %v)", member, err)
+		}
+	})
+}
+
 func TestAdminWorkspaceMemberMapperListPageBuildsFilters(t *testing.T) {
 	organizationUUID := "11111111-1111-4111-8111-111111111111"
 	workspaceUUID := "22222222-2222-4222-8222-222222222222"

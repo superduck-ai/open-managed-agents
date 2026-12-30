@@ -262,11 +262,11 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	}
 	resourcesBySession := map[string][]db.SessionResource{}
 	if len(records) > 0 {
-		sessionIDs := make([]string, 0, len(records))
+		sessionUUIDs := make([]string, 0, len(records))
 		for _, record := range records {
-			sessionIDs = append(sessionIDs, record.ExternalID)
+			sessionUUIDs = append(sessionUUIDs, record.UUID)
 		}
-		resourcesBySession, err = h.db.ListSessionResourcesBySessionIDs(r.Context(), params.WorkspaceUUID, sessionIDs)
+		resourcesBySession, err = h.db.ListSessionResourcesBySessionUUIDs(r.Context(), params.WorkspaceUUID, sessionUUIDs)
 		if err != nil {
 			return internalError("Could not list sessions", fmt.Errorf("load session resources batch: %w", err))
 		}

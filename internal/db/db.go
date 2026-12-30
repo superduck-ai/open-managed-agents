@@ -155,15 +155,21 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-const defaultDBPoolMaxConns int32 = 10
+const (
+	defaultDBPoolMaxConns int32 = 40
+	defaultDBPoolMinConns int32 = 4
+)
 
 func parsePoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if !hasPoolMaxConnsParam(databaseURL) {
+	if !hasPoolParam(databaseURL, "pool_max_conns") {
 		poolCfg.MaxConns = defaultDBPoolMaxConns
+	}
+	if !hasPoolParam(databaseURL, "pool_min_conns") {
+		poolCfg.MinConns = min(defaultDBPoolMinConns, poolCfg.MaxConns)
 	}
 	return poolCfg, nil
 }
@@ -184,12 +190,12 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func hasPoolMaxConnsParam(databaseURL string) bool {
+func hasPoolParam(databaseURL, name string) bool {
 	connCfg, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
 		return false
 	}
-	_, ok := connCfg.Config.RuntimeParams["pool_max_conns"]
+	_, ok := connCfg.Config.RuntimeParams[name]
 	return ok
 }
 

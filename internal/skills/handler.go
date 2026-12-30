@@ -41,6 +41,7 @@ type Handler struct {
 	store        storage.ObjectStore
 	errorAdapter *httpapi.ErrorAdapter
 	router       chi.Router
+	builtinCache *builtinSkillsCache
 }
 
 type skillResponse struct {
@@ -83,6 +84,9 @@ func NewHandler(database *db.DB, store storage.ObjectStore, logger *slog.Logger)
 		logger:       logger,
 		store:        store,
 		errorAdapter: httpapi.NewErrorAdapter(logger),
+		builtinCache: newBuiltinSkillsCache(func(ctx context.Context) ([]db.SystemSkill, error) {
+			return loadAllListedSystemSkills(ctx, database)
+		}),
 	}
 	wrap := h.errorAdapter.Wrap
 	router := chi.NewRouter()
@@ -210,13 +214,11 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	var hasMore bool
 	switch source {
 	case "anthropic":
-		builtins, more, err := h.db.ListListedSystemSkillsPage(r.Context(), db.ListSystemSkillsPageParams{
-			Limit:  limit,
-			Offset: offset,
-		})
+		allBuiltins, err := h.listedSystemSkills(r.Context())
 		if err != nil {
 			return internalError("Could not list skills", fmt.Errorf("list built-in skills: %w", err))
 		}
+		builtins, more := sliceSystemSkillsPage(allBuiltins, offset, limit)
 		data = responsesFromSystemSkills(builtins)
 		hasMore = more
 	case "custom":
@@ -246,28 +248,31 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	return h.writeSkillsPage(w, r, pageResponse[skillResponse]{Data: data, HasMore: hasMore, NextPage: nextPage})
 }
 
+func (h *Handler) listedSystemSkills(ctx context.Context) ([]db.SystemSkill, error) {
+	if h.builtinCache == nil {
+		return loadAllListedSystemSkills(ctx, h.db)
+	}
+	return h.builtinCache.list(ctx)
+}
+
+func (h *Handler) invalidateBuiltinSkillsCache() {
+	if h.builtinCache != nil {
+		h.builtinCache.invalidate()
+	}
+}
+
 func (h *Handler) listAllSkills(r *http.Request, principal auth.Principal, offset, limit int) ([]skillResponse, bool, error) {
-	builtinCount, err := h.db.CountListedSystemSkills(r.Context())
+	allBuiltins, err := h.listedSystemSkills(r.Context())
 	if err != nil {
 		return nil, false, err
 	}
+	builtinCount := len(allBuiltins)
 	if offset < builtinCount {
-		// The combined feed is ordered as all builtin skills first, followed by
-		// workspace custom skills. Offsets inside the builtin range page through
-		// builtin rows before spilling into custom rows.
-		builtins, builtinMore, err := h.db.ListListedSystemSkillsPage(r.Context(), db.ListSystemSkillsPageParams{
-			Limit:  limit,
-			Offset: offset,
-		})
-		if err != nil {
-			return nil, false, err
-		}
+		builtins, builtinMore := sliceSystemSkillsPage(allBuiltins, offset, limit)
 		data := responsesFromSystemSkills(builtins)
 		if len(data) == limit {
 			hasMore := builtinMore || builtinCount > offset+len(data)
 			if !hasMore && offset+len(data) >= builtinCount {
-				// If builtin rows exactly fill this page at the boundary, probe
-				// custom rows so has_more still exposes the next custom page.
 				records, _, err := h.db.ListSkillsPage(r.Context(), db.ListSkillsPageParams{
 					OnlyVersioned: !hasSkillsBeta(r),
 					WorkspaceUUID: principal.WorkspaceUUID,
@@ -281,8 +286,6 @@ func (h *Handler) listAllSkills(r *http.Request, principal auth.Principal, offse
 			}
 			return data, hasMore, nil
 		}
-		// A partial builtin page is completed from the first custom row because
-		// no custom rows have been consumed yet.
 		customLimit := limit - len(data)
 		records, customMore, err := h.db.ListSkillsPage(r.Context(), db.ListSkillsPageParams{
 			OnlyVersioned: !hasSkillsBeta(r),
@@ -297,8 +300,6 @@ func (h *Handler) listAllSkills(r *http.Request, principal auth.Principal, offse
 		return data, customMore, nil
 	}
 
-	// Once the offset has passed all builtin rows, translate the combined
-	// offset into the custom-only feed.
 	records, hasMore, err := h.db.ListSkillsPage(r.Context(), db.ListSkillsPageParams{
 		OnlyVersioned: !hasSkillsBeta(r),
 		WorkspaceUUID: principal.WorkspaceUUID,

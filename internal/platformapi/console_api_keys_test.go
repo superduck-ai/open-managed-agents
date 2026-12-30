@@ -446,3 +446,54 @@ func TestFormatConsoleAPIKeyOmitsMissingCreatorProfile(t *testing.T) {
 		t.Fatalf("created_by unexpectedly contains email: %#v", createdBy)
 	}
 }
+
+func TestResolveSingleConsoleWorkspaceScopeReusesResolvedPrincipal(t *testing.T) {
+	const (
+		orgUUID      = "00000000-0000-4000-8000-000000000002"
+		wsUUID       = "00000000-0000-4000-8000-000000000001"
+		wsExternalID = "wrkspc_resolved"
+	)
+	basePrincipal := auth.Principal{
+		CredentialType:      auth.CredentialTypePlatformSession,
+		OrganizationUUID:    orgUUID,
+		WorkspaceUUID:       wsUUID,
+		WorkspaceExternalID: wsExternalID,
+		WorkspaceIsDefault:  true,
+		UserExternalID:      "actor",
+		WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: "organization"},
+	}
+
+	for _, tc := range []struct {
+		name          string
+		ref           string
+		principal     auth.Principal
+		wantDisplayID string
+		wantLookups   int
+	}{
+		{name: "matches external ID", ref: wsExternalID, principal: basePrincipal, wantDisplayID: wsExternalID, wantLookups: 0},
+		{name: "matches UUID", ref: wsUUID, principal: basePrincipal, wantDisplayID: wsExternalID, wantLookups: 0},
+		{name: "matches default when default", ref: defaultConsoleWorkspaceID, principal: basePrincipal, wantDisplayID: defaultConsoleWorkspaceID, wantLookups: 0},
+		{name: "falls back on non-default default ref", ref: defaultConsoleWorkspaceID, principal: func() auth.Principal { p := basePrincipal; p.WorkspaceIsDefault = false; return p }(), wantDisplayID: defaultConsoleWorkspaceID, wantLookups: 1},
+		{name: "falls back on different workspace", ref: "wrkspc_other", principal: basePrincipal, wantDisplayID: "wrkspc_other", wantLookups: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &consoleAPIKeyScopeStore{workspaces: []ConsoleWorkspace{
+				{UUID: wsUUID, ExternalID: wsExternalID, IsDefault: true},
+				{UUID: "00000000-0000-4000-8000-000000000009", ExternalID: "wrkspc_other"},
+			}}
+			req := consoleWorkspaceAPIKeyTestRequest(tc.ref)
+			req = req.WithContext(auth.WithPrincipal(req.Context(), tc.principal))
+			rec := httptest.NewRecorder()
+			scope, extID, access, ok := resolveSingleConsoleWorkspaceScope(rec, req, store, orgUUID, tc.ref)
+			if !ok {
+				t.Fatalf("expected ok, status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if scope.DisplayID != tc.wantDisplayID || extID == "" || !access.UseResources() {
+				t.Fatalf("scope=%+v extID=%q access=%+v", scope, extID, access)
+			}
+			if store.workspaceLookupCalls != tc.wantLookups {
+				t.Fatalf("workspaceLookupCalls = %d, want %d", store.workspaceLookupCalls, tc.wantLookups)
+			}
+		})
+	}
+}

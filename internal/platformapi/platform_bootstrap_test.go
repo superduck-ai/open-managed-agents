@@ -110,8 +110,9 @@ func TestBootstrapSessionAndCurrentPermissions(t *testing.T) {
 }
 
 type sessionBootstrapStore struct {
-	orgs  []UserOrganizationRecord
-	email string
+	orgs         []UserOrganizationRecord
+	email        string
+	getOrgCalled int
 }
 
 func (s *sessionBootstrapStore) GetBootstrapUser(_ context.Context, id string) (*UserRecord, error) {
@@ -160,7 +161,24 @@ func TestBootstrapStableAccount(t *testing.T) {
 }
 
 func (s *sessionBootstrapStore) GetPlatformOrganization(_ context.Context, id string) (*OrganizationRecord, error) {
+	s.getOrgCalled++
 	return &OrganizationRecord{UUID: id, Name: "目标组织"}, nil
+}
+
+func TestBootstrapReusesOrganizationFromMemberships(t *testing.T) {
+	store := &sessionBootstrapStore{orgs: []UserOrganizationRecord{{OrganizationRecord: OrganizationRecord{UUID: "home", Name: "Home Org"}, UserUUID: "member", Role: "admin"}}}
+	principal := auth.Principal{AccountUUID: "stable-login", OrganizationUUID: "home", CredentialType: auth.CredentialTypePlatformSession, OrganizationAccessSource: auth.OrganizationAccessMember, WorkspaceAccess: auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: "organization"}}
+	ctx := platformsession.WithSession(auth.WithPrincipal(t.Context(), principal), platformsession.Session{UserUUID: "stable-login", VerifiedEmail: "verified@example.com", HomeOrganizationUUID: "home"})
+	response := httptest.NewRecorder()
+	handleBootstrap(store, nil)(response, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil).WithContext(ctx))
+	var body BootstrapCompatibilityResponse
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || store.getOrgCalled != 0 || body.OrganizationAccess == nil ||
+		body.OrganizationAccess.Organization.UUID != "home" || body.OrganizationAccess.Organization.Name != "Home Org" {
+		t.Fatalf("code=%d getOrgCalled=%d orgAccess=%+v", response.Code, store.getOrgCalled, body.OrganizationAccess)
+	}
 }
 
 func TestBootstrapPlatformOrganizationWithoutMembership(t *testing.T) {

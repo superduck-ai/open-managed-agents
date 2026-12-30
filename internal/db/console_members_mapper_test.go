@@ -63,8 +63,9 @@ func TestConsoleMemberMapperBuilders(t *testing.T) {
 			bound:             buildConsoleUserMapperFindBootstrapUser(yourbatis.DialectPostgres, identifier.UserID, userUUID),
 			wantID:            "ConsoleUserMapper.FindBootstrapUser",
 			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"userExternalID", "userExternalID", "userUUID"},
-			wantSQLFragments:  []string{"u.external_id = $1", "OR u.uuid = $3"},
+			wantArgumentNames: []string{"userUUID"},
+			wantSQLFragments:  []string{"u.uuid = $1"},
+			wantSQLAbsent:     []string{"u.external_id ="},
 		},
 		{
 			statement:         consoleUserMapperListBootstrapOrganizationsStatement,

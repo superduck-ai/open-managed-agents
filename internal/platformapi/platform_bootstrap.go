@@ -41,18 +41,22 @@ func handleBootstrap(store OrganizationStore, resolveAccess PlatformAccessResolv
 		}
 		var organizationAccess *OrganizationAccess
 		if principal, ok := auth.PrincipalFromContext(r.Context()); ok && principal.OrganizationUUID != "" {
-			getter, available := store.(platformOrganizationGetter)
-			if !available {
-				internalError(w, "failed to load current organization")
-				return
+			resolvedOrg, matched := bootstrapOrganizationFromAccount(account, principal.OrganizationUUID)
+			if !matched {
+				getter, available := store.(platformOrganizationGetter)
+				if !available {
+					internalError(w, "failed to load current organization")
+					return
+				}
+				organization, err := getter.GetPlatformOrganization(r.Context(), principal.OrganizationUUID)
+				if err != nil || organization == nil {
+					internalError(w, "failed to load current organization")
+					return
+				}
+				resolvedOrg = OrganizationAccessOrganization{UUID: organization.UUID, Name: organization.Name}
 			}
-			organization, err := getter.GetPlatformOrganization(r.Context(), principal.OrganizationUUID)
-			if err != nil || organization == nil {
-				internalError(w, "failed to load current organization")
-				return
-			}
-			orgUUID = organization.UUID
-			organizationAccess = &OrganizationAccess{Source: principal.OrganizationAccessSource, Organization: OrganizationAccessOrganization{UUID: organization.UUID, Name: organization.Name}, OrganizationRole: principal.WorkspaceAccess.OrganizationRole, WorkspaceRole: principal.WorkspaceAccess.Role}
+			orgUUID = resolvedOrg.UUID
+			organizationAccess = &OrganizationAccess{Source: principal.OrganizationAccessSource, Organization: resolvedOrg, OrganizationRole: principal.WorkspaceAccess.OrganizationRole, WorkspaceRole: principal.WorkspaceAccess.Role}
 		}
 		response := buildBootstrapCompatibilityResponse(account, orgUUID != "", bootstrapGrowthbookHashingAlgorithm(r))
 		response.PlatformAccess = platformAccess
@@ -95,4 +99,19 @@ func buildBootstrapAccount(ctx context.Context, store bootstrapAccountStore, ses
 	user.Email = session.VerifiedEmail
 	user.IsVerified = session.VerifiedEmail != ""
 	return buildAccount(*user, orgs, preferredOrgUUID)
+}
+
+func bootstrapOrganizationFromAccount(account *Account, orgUUID string) (OrganizationAccessOrganization, bool) {
+	if account == nil {
+		return OrganizationAccessOrganization{}, false
+	}
+	for _, membership := range account.Memberships {
+		id, _ := membership.Organization["uuid"].(string)
+		if id != orgUUID {
+			continue
+		}
+		name, _ := membership.Organization["name"].(string)
+		return OrganizationAccessOrganization{UUID: id, Name: name}, true
+	}
+	return OrganizationAccessOrganization{}, false
 }

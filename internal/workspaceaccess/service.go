@@ -44,7 +44,7 @@ func (s *Service) ResolveWorkspaceWithUser(ctx context.Context, organizationUUID
 	}
 	explicitRole := ""
 	if !workspace.IsDefault && user.Role != "admin" {
-		member, memberErr := s.store.GetAdminWorkspaceMember(ctx, organizationUUID, workspace.ExternalID, user.ExternalID)
+		member, memberErr := s.store.GetAdminWorkspaceMember(ctx, organizationUUID, workspace.UUID, user.UUID)
 		if memberErr != nil && !errors.Is(memberErr, db.ErrNotFound) {
 			return auth.WorkspaceAccess{}, memberErr
 		}

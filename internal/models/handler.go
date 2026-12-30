@@ -32,7 +32,7 @@ type listResponse struct {
 
 func NewHandler(database *db.DB) *Handler {
 	return newHandler(func(ctx context.Context, organizationUUID string) (llmproviders.Catalog, error) {
-		return llmproviders.LoadCatalog(ctx, database, organizationUUID)
+		return llmproviders.LoadPublicCatalog(ctx, database, organizationUUID)
 	})
 }
 
@@ -66,11 +66,13 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	modelIDs := catalog.ModelIDs()
-	response := listResponse{Data: modelResponses(catalog, h.modelCapabilities)}
-	if len(modelIDs) > 0 {
-		response.FirstID = &modelIDs[0]
-		response.LastID = &modelIDs[len(modelIDs)-1]
+	data := modelResponses(catalog, h.modelCapabilities)
+	response := listResponse{Data: data}
+	if len(data) > 0 {
+		firstID := data[0].ID
+		lastID := data[len(data)-1].ID
+		response.FirstID = &firstID
+		response.LastID = &lastID
 	}
 	httpapi.WriteJSON(w, http.StatusOK, response)
 	return nil

@@ -49,6 +49,16 @@
         AND deleted_at IS NULL
     </select>
 
+    <select id="FindByWorkspaceAndUserUUID" resultType="AdminWorkspaceMember">
+        SELECT
+        <include refid="adminWorkspaceMemberColumns"/>
+        FROM workspace_members
+        WHERE organization_uuid = #{organizationUUID}
+        AND workspace_uuid = #{workspaceUUID}
+        AND user_uuid = #{userUUID}
+        AND deleted_at IS NULL
+    </select>
+
     <select id="FindPageAnchorByUserExternalID" resultType="pagePosition">
         SELECT created_at, uuid
         FROM workspace_members

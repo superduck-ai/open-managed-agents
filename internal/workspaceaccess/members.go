@@ -67,7 +67,7 @@ func validateMemberChange(orgRole, role, operation string) error {
 }
 
 func writeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, workspace db.AdminWorkspace, user db.AdminUser, role, operation string) (db.AdminWorkspaceMember, error) {
-	member, err := tx.GetAdminWorkspaceMember(ctx, workspace.OrganizationUUID, workspace.ExternalID, user.ExternalID)
+	member, err := tx.GetAdminWorkspaceMember(ctx, workspace.OrganizationUUID, workspace.UUID, user.UUID)
 	found := err == nil
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		return member, err

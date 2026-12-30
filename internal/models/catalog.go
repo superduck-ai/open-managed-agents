@@ -23,11 +23,24 @@ type modelResponse struct {
 
 func modelResponses(catalog llmproviders.Catalog, capabilities *modelcaps.Store) []modelResponse {
 	snapshot := capabilities.Snapshot()
-	modelIDs := catalog.ModelIDs()
-	models := make([]modelResponse, 0, len(modelIDs))
-	for _, modelID := range modelIDs {
-		selected, _ := catalog.Lookup(modelID)
-		models = append(models, newModelResponse(selected, snapshot))
+	providers := catalog.Providers()
+	total := 0
+	for _, provider := range providers {
+		total += len(provider.Models)
+	}
+	models := make([]modelResponse, 0, total)
+	for _, provider := range providers {
+		for _, model := range provider.Models {
+			modelID := llmproviders.QualifiedModelID(provider.Slug, model.ID)
+			models = append(models, modelResponse{
+				Type:        "model",
+				ID:          modelID,
+				DisplayName: cmp.Or(model.Name, modelID),
+				CreatedAt:   unknownModelCreatedAt,
+				APIBackend:  provider.APIBackend,
+				OMAEffort:   llmproviders.ResolveModelEffortFromSnapshot(model.ID, provider.APIBackend, snapshot),
+			})
+		}
 	}
 	return models
 }

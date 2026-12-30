@@ -53,6 +53,24 @@
         ORDER BY created_at, uuid
     </select>
 
+    <select id="ListCatalogByOrganization" resultType="llmProviderCatalogRow">
+        SELECT
+            uuid,
+            external_id,
+            organization_uuid,
+            name,
+            slug,
+            api_backend,
+            base_url,
+            api_key_last4,
+            models,
+            created_at,
+            updated_at
+        FROM llm_providers
+        WHERE organization_uuid = #{organizationUUID}
+        ORDER BY created_at, uuid
+    </select>
+
     <select id="FindOrganizationDefault" resultType="llmProviderRow">
         SELECT <include refid="columns"/>
         FROM llm_providers

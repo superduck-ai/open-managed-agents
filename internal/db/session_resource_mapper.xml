@@ -151,12 +151,12 @@
         ORDER BY resource.created_at DESC, resource.uuid DESC
     </select>
 
-    <select id="ListBySessionExternalIDs" resultType="sessionResourceRow">
+    <select id="ListBySessionUUIDs" resultType="sessionResourceRow">
         SELECT <include refid="publicSessionResourceOuterColumns"/>
         FROM (
             SELECT <include refid="publicSessionResourceColumns"/>,
                 row_number() OVER (
-                    PARTITION BY resource.session_external_id, (
+                    PARTITION BY resource.session_uuid, (
                         resource.resource_type = 'file'
                         AND resource.file_ownership = 'owned'
                         AND left(resource.path, char_length('/outputs/')) = '/outputs/'
@@ -171,14 +171,14 @@
             ON memory_store.uuid = resource.memory_store_uuid
             AND memory_store.workspace_uuid = resource.workspace_uuid
             WHERE resource.workspace_uuid = #{workspaceUUID}
-            AND resource.session_external_id IN
-            <foreach collection="sessionExternalIDs" item="sessionExternalID" open="(" separator="," close=")">#{sessionExternalID}</foreach>
+            AND resource.session_uuid IN
+            <foreach collection="sessionUUIDs" item="sessionUUID" open="(" separator="," close=")">#{sessionUUID}</foreach>
             AND resource.deleted_at IS NULL
             <include refid="publicSessionResourcePredicate"/>
         ) resource
         WHERE resource.file_ownership IS DISTINCT FROM 'owned'
         OR resource.output_rank &lt;= #{maxOutputResources}
-        ORDER BY resource.session_external_id ASC, resource.created_at DESC, resource.uuid DESC
+        ORDER BY resource.session_uuid ASC, resource.created_at DESC, resource.uuid DESC
     </select>
 
     <update id="UpdateGitHubRepositorySecret" result="returning" resultType="sessionResourceRow">

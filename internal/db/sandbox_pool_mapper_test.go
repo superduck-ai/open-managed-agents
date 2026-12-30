@@ -89,8 +89,51 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		bound:             pending,
 		wantID:            "SandboxPoolMapper.CountPendingCreatingForKey",
 		wantKind:          yourbatis.StatementSelect,
-		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID"},
-		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL", "FROM sessions", "archived_at IS NULL", "status IN ('running', 'rescheduling')", "OR EXISTS"},
+		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
+		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL", "pool_create_hash IS NULL OR pool_create_hash = $5"},
+		wantSQLAbsent:     []string{"FROM sessions"},
+	})
+	activePeers := buildSandboxPoolMapperCountActivePeerSessionsForEnv(yourbatis.DialectPostgres, "org-1", "ws-1", "env-1")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperCountActivePeerSessionsForEnvStatement,
+		bound:             activePeers,
+		wantID:            "SandboxPoolMapper.CountActivePeerSessionsForEnv",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "environmentUUID"},
+		wantSQLFragments:  []string{"FROM sessions", "archived_at IS NULL", "status IN ('running', 'rescheduling')"},
+	})
+	countIdle := buildSandboxPoolMapperCountIdleForKey(yourbatis.DialectPostgres, SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperCountIdleForKeyStatement,
+		bound:             countIdle,
+		wantID:            "SandboxPoolMapper.CountIdleForKey",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
+		wantSQLFragments:  []string{"FROM environment_sandbox_pool pool", "pool.state = 'idle_paused'"},
+	})
+	staleRes := buildSandboxPoolMapperListStaleReservations(yourbatis.DialectPostgres, time.Now(), 50)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperListStaleReservationsStatement,
+		bound:             staleRes,
+		wantID:            "SandboxPoolMapper.ListStaleReservations",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"cutoff", "limit"},
+		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL", "pool_create_hash IS NOT NULL", "phase_started_at <= $1"},
+	})
+	retireStale := buildSandboxPoolMapperRetireStaleReservation(yourbatis.DialectPostgres, "org-1", "ws-1", "sbx-stale")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperRetireStaleReservationStatement,
+		bound:             retireStale,
+		wantID:            "SandboxPoolMapper.RetireStaleReservation",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
+		wantSQLFragments:  []string{"state = 'failed'", "pool_create_hash = NULL", "pool_create_hash IS NOT NULL"},
 	})
 	orphaned := buildSandboxPoolMapperClaimOrphanedLeased(yourbatis.DialectPostgres, time.Now(), 50)
 	assertMapperBuilderContract(t, mapperBuilderContract{

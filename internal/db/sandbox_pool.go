@@ -116,13 +116,67 @@ func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, works
 	return row.delta(), began, err
 }
 
+type StalePoolReservation struct {
+	SandboxUUID       string
+	OrganizationUUID  string
+	WorkspaceUUID     string
+	EnvironmentUUID   string
+	Template          string
+	NetworkPolicyHash string
+	PhaseStartedAt    time.Time
+}
+
+func (r StalePoolReservation) PoolKey() SandboxPoolKey {
+	return SandboxPoolKey{
+		OrganizationUUID:  r.OrganizationUUID,
+		WorkspaceUUID:     r.WorkspaceUUID,
+		EnvironmentUUID:   r.EnvironmentUUID,
+		Template:          r.Template,
+		NetworkPolicyHash: r.NetworkPolicyHash,
+	}
+}
+
+func (d *DB) RetireFailedPoolLeaseAndClearBinding(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID, providerSandboxID, sandboxUUID string, destroyed bool) error {
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		poolMapper := NewSandboxPoolMapper(executor)
+		var poolRows int64
+		var err error
+		if destroyed {
+			poolRows, err = poolMapper.MarkDestroyedBySandbox(ctx, organizationUUID, workspaceUUID, providerSandboxID, sandboxUUID)
+		} else {
+			poolRows, err = poolMapper.MarkDrainingBySandbox(ctx, organizationUUID, workspaceUUID, providerSandboxID, sandboxUUID)
+		}
+		if err != nil {
+			return err
+		}
+		if poolRows != 1 {
+			return ErrInvalidState
+		}
+		sbxRows, err := NewEnvironmentSandboxMapper(executor).ClearPoolBinding(ctx, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID)
+		if err != nil {
+			return err
+		}
+		if sbxRows != 1 {
+			return ErrInvalidState
+		}
+		return nil
+	})
+}
+
 func (d *DB) RetractAndReleaseSandboxToPool(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string, maxIdlePerKey int) (SandboxPoolEntry, []SandboxPoolEntry, bool, error) {
 	var released SandboxPoolEntry
 	var victims []SandboxPoolEntry
 	var delta SandboxPhaseDelta
 	var ok bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		sbxRow, found, err := NewEnvironmentSandboxMapper(executor).FindByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+		if err != nil || !found {
+			return err
+		}
 		poolMapper := NewSandboxPoolMapper(executor)
+		if err := poolMapper.LockCreates(ctx, sbxRow.EnvironmentUUID); err != nil {
+			return err
+		}
 		row, err := poolMapper.RetractAndReleaseBySandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -132,13 +186,19 @@ func (d *DB) RetractAndReleaseSandboxToPool(ctx context.Context, organizationUUI
 		}
 		released = row.entry()
 		delta = row.delta()
-		if maxIdlePerKey >= 0 && int(row.IdleCount) > maxIdlePerKey {
+		if maxIdlePerKey >= 0 {
 			key := SandboxPoolKey{row.OrganizationUUID, row.WorkspaceUUID, row.EnvironmentUUID, row.Template, row.NetworkPolicyHash}
-			victimRows, err := poolMapper.ClaimExcessIdle(ctx, key, int(row.IdleCount)-maxIdlePerKey)
+			idleCount, err := poolMapper.CountIdleForKey(ctx, key)
 			if err != nil {
 				return err
 			}
-			victims = poolEntriesFromRows(victimRows)
+			if int(idleCount) > maxIdlePerKey {
+				victimRows, err := poolMapper.ClaimExcessIdle(ctx, key, int(idleCount)-maxIdlePerKey)
+				if err != nil {
+					return err
+				}
+				victims = poolEntriesFromRows(victimRows)
+			}
 		}
 		ok = true
 		return nil
@@ -148,6 +208,30 @@ func (d *DB) RetractAndReleaseSandboxToPool(ctx context.Context, organizationUUI
 	}
 	d.notifySandboxPhaseDelta(ctx, delta)
 	return released, victims, true, nil
+}
+
+func (d *DB) TrimExcessIdlePooledSandboxes(ctx context.Context, key SandboxPoolKey, maxIdlePerKey int) ([]SandboxPoolEntry, error) {
+	if maxIdlePerKey < 0 || key.EnvironmentUUID == "" || key.NetworkPolicyHash == "" {
+		return nil, nil
+	}
+	var victims []SandboxPoolEntry
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		poolMapper := NewSandboxPoolMapper(executor)
+		if err := poolMapper.LockCreates(ctx, key.EnvironmentUUID); err != nil {
+			return err
+		}
+		idleCount, err := poolMapper.CountIdleForKey(ctx, key)
+		if err != nil || int(idleCount) <= maxIdlePerKey {
+			return err
+		}
+		victimRows, err := poolMapper.ClaimExcessIdle(ctx, key, int(idleCount)-maxIdlePerKey)
+		if err != nil {
+			return err
+		}
+		victims = poolEntriesFromRows(victimRows)
+		return nil
+	})
+	return victims, err
 }
 
 func (d *DB) ClaimExpiredPooledSandboxes(ctx context.Context, cutoff time.Time, limit int) ([]SandboxPoolEntry, error) {
@@ -321,4 +405,25 @@ func (d *DB) CompleteSandboxDestruction(ctx context.Context, sandbox Environment
 
 func (d *DB) CountPendingCreatingSandboxesForKey(ctx context.Context, key SandboxPoolKey) (int64, error) {
 	return NewSandboxPoolMapper(d.mapperDB).CountPendingCreatingForKey(ctx, key)
+}
+
+func (d *DB) CountActivePeerSessionsForEnv(ctx context.Context, organizationUUID, workspaceUUID, environmentUUID string) (int64, error) {
+	return NewSandboxPoolMapper(d.mapperDB).CountActivePeerSessionsForEnv(ctx, organizationUUID, workspaceUUID, environmentUUID)
+}
+
+func (d *DB) ListStalePoolReservations(ctx context.Context, cutoff time.Time, limit int) ([]StalePoolReservation, error) {
+	rows, err := NewSandboxPoolMapper(d.mapperDB).ListStaleReservations(ctx, cutoff, normalizePoolLimit(limit))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]StalePoolReservation, len(rows))
+	for i, row := range rows {
+		out[i] = StalePoolReservation(row)
+	}
+	return out, nil
+}
+
+func (d *DB) RetireStalePoolReservation(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
+	rows, err := NewSandboxPoolMapper(d.mapperDB).RetireStaleReservation(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	return rows == 1, err
 }

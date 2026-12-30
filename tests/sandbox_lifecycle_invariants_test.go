@@ -547,6 +547,8 @@ func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
 	cfg := app.cfg
 	cfg.EnvironmentRunner.AgentMode = "brain"
 	cfg.CodeSession.SandboxAPIBaseURL = "http://sandbox.example.test"
+	cfg.SandboxLifecycle.Enabled = true
+	cfg.SandboxLifecycle.DryRun = false
 	cfg.SandboxLifecycle.IdlePauseEnabled = true
 	cfg.SandboxLifecycle.PoolEnabled = true
 	cfg.SandboxLifecycle.PoolMaxIdlePerEnv = 4
@@ -615,7 +617,11 @@ func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
 	}
 	provider.mu.Lock()
 	sanitizedAfterQuiesce := len(provider.sanitized)
+	pausedAfterQuiesce := len(provider.paused)
 	provider.mu.Unlock()
+	if pausedAfterQuiesce != 1 {
+		t.Fatalf("same-session quiesce must execute a real pause, got paused=%d", pausedAfterQuiesce)
+	}
 	if sanitizedAfterQuiesce != 0 {
 		t.Fatalf("same-session quiesce must pause in-place without sanitizing/returning to pool, got sanitized=%d", sanitizedAfterQuiesce)
 	}
@@ -656,6 +662,14 @@ func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
 		markSessionIdle(codes[i])
 		if err := runner.QuiesceSessionSandbox(ctx, codes[i]); err != nil {
 			t.Fatalf("session %d QuiesceSessionSandbox error = %v", i, err)
+		}
+		if i == 1 {
+			provider.mu.Lock()
+			sanitizedAfterFirstAuto := len(provider.sanitized)
+			provider.mu.Unlock()
+			if sanitizedAfterFirstAuto < 2 {
+				t.Fatalf("expected automatic pool return via QuiesceSessionSandbox for session 1, sanitized=%d", sanitizedAfterFirstAuto)
+			}
 		}
 	}
 	if returned, err := runner.ReleaseSandboxToPool(ctx, lastSandbox); err != nil || !returned {

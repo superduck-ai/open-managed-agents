@@ -205,7 +205,8 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			wantID:            "SandboxPoolMapper.RetractAndReleaseBySandbox",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"locked_sbx AS MATERIALIZED", "stop_reason = 'pool_returning'", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "settled_sbx.prev_state", "settled_sbx.prev_port_protected_until", "AS idle_count"},
+			wantSQLFragments:  []string{"locked_sbx AS MATERIALIZED", "stop_reason = 'pool_returning'", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "settled_sbx.prev_state", "settled_sbx.prev_port_protected_until"},
+			wantSQLAbsent:     []string{"AS idle_count"},
 		}},
 		{"update phase with provider sandbox id", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdatePhaseStatement,

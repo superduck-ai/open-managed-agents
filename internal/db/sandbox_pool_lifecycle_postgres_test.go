@@ -869,3 +869,103 @@ func TestOrphanDrainingRecordAndBackoffOrderPostgres(t *testing.T) {
 		t.Fatalf("expected prov_orphan_b before backed-off prov_orphan_a, got %+v", entries)
 	}
 }
+
+func TestRetireFailedPoolLeaseAndClearBindingAtomicPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	codeID := seedClaimCodeSession(t, ctx, database, 261, "claim", "running")
+	workUUID, sbxUUID := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_retire_atom',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, codeID)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state) SELECT $1,'envsbx_retire_atom',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_retire_atom','e2b','tpl_retire','creating','preparing' FROM code_sessions WHERE external_id=$3`, sbxUUID, workUUID, codeID)
+	key := SandboxPoolKey{
+		OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace,
+		EnvironmentUUID: "53000000-0000-0000-0000-000000000003", Template: "tpl_retire", NetworkPolicyHash: "net_retire",
+	}
+	reserveTestPoolSlot(t, ctx, store, key, sbxUUID)
+	entry, err := store.RegisterLeasedPoolSandbox(ctx, key, "prov_retire_1", sbxUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.RetireFailedPoolLeaseAndClearBinding(ctx, claimTestOrganization, claimTestWorkspace, entry.UUID, "wrong_provider", sbxUUID, true); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("mismatched first update err = %v, want ErrInvalidState", err)
+	}
+	sbx, err := store.GetEnvironmentSandboxByUUID(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID)
+	if err != nil || sbx.PoolEntryUUID == nil || *sbx.PoolEntryUUID != entry.UUID || sbx.ProviderSandboxID == nil || *sbx.ProviderSandboxID != "prov_retire_1" {
+		t.Fatalf("binding must remain intact after failed first update: sbx=%+v err=%v", sbx, err)
+	}
+
+	if err := store.RetireFailedPoolLeaseAndClearBinding(ctx, claimTestOrganization, claimTestWorkspace, entry.UUID, "prov_retire_1", sbxUUID, true); err != nil {
+		t.Fatalf("RetireFailedPoolLeaseAndClearBinding() error = %v", err)
+	}
+	sbx, err = store.GetEnvironmentSandboxByUUID(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID)
+	if err != nil || sbx.PoolEntryUUID != nil || sbx.ProviderSandboxID != nil {
+		t.Fatalf("binding must be cleared atomically: sbx=%+v err=%v", sbx, err)
+	}
+	gotEntry, found, err := store.GetSandboxPoolEntryByUUID(ctx, claimTestOrganization, claimTestWorkspace, entry.UUID)
+	if err != nil || !found || gotEntry.State != "destroyed" {
+		t.Fatalf("pool entry = (%+v, %t, %v), want destroyed", gotEntry, found, err)
+	}
+}
+
+func TestConcurrentReturnsRespectMaxIdleLimitPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	envUUID := "53000000-0000-0000-0000-000000000003"
+	key := SandboxPoolKey{
+		OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace,
+		EnvironmentUUID: envUUID, Template: "tpl_conc_ret", NetworkPolicyHash: "net_conc_ret",
+	}
+	seedReturning := func(idx int, provID string) string {
+		codeID := seedClaimCodeSession(t, ctx, database, idx, "claim", "idle")
+		execClaimTest(t, ctx, database, `UPDATE sessions SET status='idle' WHERE uuid=(SELECT session_uuid FROM code_sessions WHERE external_id=$1)`, codeID)
+		workUUID, sbxUUID := uuid.NewString(), uuid.NewString()
+		execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$3`, workUUID, "work_cr_"+sbxUUID[:8], codeID)
+		execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$3,$4,'e2b','tpl_conc_ret','creating','preparing' FROM code_sessions WHERE external_id=$5`, sbxUUID, "envsbx_cr_"+sbxUUID[:8], workUUID, "work_cr_"+sbxUUID[:8], codeID)
+		reserveTestPoolSlot(t, ctx, store, key, sbxUUID)
+		if _, err := store.RegisterLeasedPoolSandbox(ctx, key, provID, sbxUUID); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_cr_"+sbxUUID[:8], provID, SandboxPhaseIdleRunning, time.Now().UTC().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || !began {
+			t.Fatalf("BeginSandboxPoolReturn = (%t, %v)", began, err)
+		}
+		return sbxUUID
+	}
+	sbxA := seedReturning(271, "prov_cr_a")
+	sbxB := seedReturning(272, "prov_cr_b")
+	seedClaimCodeSession(t, ctx, database, 273, "claim", "running")
+	if pending, err := store.CountPendingCreatingSandboxesForKey(ctx, key); err != nil || pending != 0 {
+		t.Fatalf("running non-waiting session must not disable trimming: pending=%d err=%v", pending, err)
+	}
+
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	victimsCh := make(chan int, 2)
+	for _, id := range []string{sbxA, sbxB} {
+		go func(sbxID string) {
+			<-start
+			_, victims, ok, err := store.RetractAndReleaseSandboxToPool(ctx, claimTestOrganization, claimTestWorkspace, sbxID, 1)
+			if err == nil && !ok {
+				err = errors.New("return unexpectedly skipped")
+			}
+			victimsCh <- len(victims)
+			errs <- err
+		}(id)
+	}
+	close(start)
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent return err = %v", err)
+		}
+	}
+	totalVictims := (<-victimsCh) + (<-victimsCh)
+	var idleCount int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM environment_sandbox_pool WHERE organization_uuid=$1 AND workspace_uuid=$2 AND environment_uuid=$3 AND template=$4 AND network_policy_hash=$5 AND state='idle_paused'`,
+		key.OrganizationUUID, key.WorkspaceUUID, key.EnvironmentUUID, key.Template, key.NetworkPolicyHash).Scan(&idleCount); err != nil {
+		t.Fatal(err)
+	}
+	if idleCount != 1 || totalVictims != 1 {
+		t.Fatalf("concurrent returns with max_idle=1: idleCount=%d totalVictims=%d, want 1 and 1", idleCount, totalVictims)
+	}
+}

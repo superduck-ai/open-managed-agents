@@ -395,6 +395,33 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 	}
 }
 
+func TestPooledSandboxPreparationChecksArchivedOwnerImmediately(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	provider := &preparationTestProvider{ttl: time.Minute, expires: time.Now().Add(time.Minute)}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = provider.ttl
+	runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+	record := preparationTestSandbox(t, database, work)
+	poolEntryID := uuid.NewV4().String()
+	record.PoolEntryUUID = &poolEntryID
+	if _, err := database.SQLDB().ExecContext(t.Context(), `UPDATE sessions SET archived_at = NOW() WHERE uuid = $1`, work.SessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	_, stop, _, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture", true, time.Now())
+	if stop != nil {
+		stop()
+	}
+	if !errors.Is(err, db.ErrInvalidState) {
+		t.Fatalf("pooled startSandboxPreparation for archived session error = %v, want ErrInvalidState", err)
+	}
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if provider.renewals != 0 {
+		t.Fatalf("pooled archived preparation renewed provider %d times, want 0", provider.renewals)
+	}
+}
+
 func insertActiveCodeSessionForWork(t *testing.T, database *db.DB, work db.EnvironmentWork) {
 	t.Helper()
 	if _, err := database.SQLDB().ExecContext(t.Context(),

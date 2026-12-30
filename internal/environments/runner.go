@@ -543,14 +543,24 @@ func (r *Runner) buildSandboxPreparationStages(
 	preparation *managedAgentLaunchPreparation,
 	startManager, mountFilesystem func(context.Context) error,
 ) []runnerStage {
-	var stages []runnerStage
-	if !reusedFromPool {
-		stages = append(stages, runnerStage{name: "packages", run: func(ctx context.Context) error {
-			r.persistPackageSources(ctx, providerSandboxID)
+	packagesDone := make(chan struct{})
+	stages := []runnerStage{{name: "packages", run: func(ctx context.Context) error {
+		defer close(packagesDone)
+		r.persistPackageSources(ctx, providerSandboxID)
+		return nil
+	}}}
+	recordBaseline := func(stageCtx context.Context) error {
+		if reusedFromPool {
 			return nil
-		}})
+		}
+		select {
+		case <-packagesDone:
+		case <-stageCtx.Done():
+			return stageCtx.Err()
+		}
+		return r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool)
 	}
-	needInstall := r.managerArtifacts != nil && (preparation != nil || provisionPackages) && !reusedFromPool
+	needInstall := r.managerArtifacts != nil && (preparation != nil || provisionPackages)
 	if needInstall || !provisionPackages && (startManager != nil || !reusedFromPool) {
 		stageName := "manager_install"
 		if !needInstall && startManager != nil {
@@ -566,12 +576,12 @@ func (r *Runner) buildSandboxPreparationStages(
 				}
 			}
 			if startManager == nil {
-				return r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool)
+				return recordBaseline(stageCtx)
 			}
-			if needInstall {
+			if needInstall && !reusedFromPool {
 				baselineErrCh := make(chan error, 1)
 				go func() {
-					baselineErrCh <- r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool)
+					baselineErrCh <- recordBaseline(stageCtx)
 				}()
 				mgrErr := startManager(stageCtx)
 				if baselineErr := <-baselineErrCh; mgrErr == nil {
@@ -579,7 +589,7 @@ func (r *Runner) buildSandboxPreparationStages(
 				}
 				return mgrErr
 			}
-			if err := r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool); err != nil {
+			if err := recordBaseline(stageCtx); err != nil {
 				return err
 			}
 			return startManager(stageCtx)

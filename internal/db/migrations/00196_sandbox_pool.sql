@@ -43,6 +43,26 @@ CREATE INDEX IF NOT EXISTS environment_sandbox_pool_template_live_v1_idx
     WHERE state IN ('leased', 'idle_paused', 'draining');
 
 -- +goose Down
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF to_regclass('environment_sandbox_pool') IS NOT NULL AND EXISTS (
+        SELECT 1 FROM environment_sandbox_pool
+        WHERE state IN ('leased', 'idle_paused', 'draining')
+    ) THEN
+        RAISE EXCEPTION 'cannot roll back migration 00196 while live environment_sandbox_pool entries (leased, idle_paused, draining) remain; disable pool_enabled and drain the pool first';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM environment_sandboxes
+        WHERE pool_create_hash IS NOT NULL
+          AND state = 'creating'
+    ) THEN
+        RAISE EXCEPTION 'cannot roll back migration 00196 while active pool create reservations remain in environment_sandboxes';
+    END IF;
+END
+$$;
+-- +goose StatementEnd
+
 DROP TABLE IF EXISTS environment_sandbox_pool;
 
 ALTER TABLE environment_sandboxes

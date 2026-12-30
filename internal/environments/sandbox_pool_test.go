@@ -69,14 +69,18 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		"stop_pids_by_exe '*/environment-manager*' 1 0 || exit 11",
 		"list_stray_pids",
 		"readlink -f \"/proc/$pid/exe\"",
+		"read_mountinfo",
 		"sync -f \"$mp\"",
 		"mountpoint -q",
 		"fusermount -u",
 		"umount \"$@\"",
 		"umount \"$target\"",
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 0 1000 || exit 15",
+		"verify_cleanup_roots_safe",
 		"/mnt/memory /mnt/session /mnt/user-data /mnt/transcripts /run/ccr",
-		"clean_dir /root/.claude/skills\nwait \"$clean_bg_pid\"",
+		"clean_dir /root/.claude/skills",
+		"is_valid_sha256",
+		"pool_compute_baseline_digest",
 		"[ -f " + poolBaselineFilePath + " ] || exit 17",
 		"/home/user /tmp /var/tmp /dev/shm",
 		poolBaselineFilePath,
@@ -101,18 +105,21 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 			t.Fatalf("sanitize command must not contain %q: %s", forbidden, cmd)
 		}
 	}
-	syncIdx := strings.Index(cmd, "sync_writable_mounts\n")
+	syncIdx := strings.Index(cmd, "sync_writable_mounts || exit 19")
 	unmountVerifyIdx := strings.Index(cmd, "if has_rclone_mount; then")
 	rcloneKillIdx := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*' 0 1000")
-	if syncIdx >= unmountVerifyIdx || unmountVerifyIdx >= rcloneKillIdx {
-		t.Fatalf("sanitize order must be sync_writable_mounts -> mount verify -> rclone stop: %s", cmd)
+	verifySafeIdx := strings.Index(cmd, "\nverify_cleanup_roots_safe\n")
+	cleanStartIdx := strings.Index(cmd, "\nclean_dir /root .claude\n")
+	baselineStart := strings.Index(cmd, "[ -f "+poolBaselineFilePath+" ] || exit 17")
+	if syncIdx < 0 || syncIdx >= unmountVerifyIdx || unmountVerifyIdx >= rcloneKillIdx || rcloneKillIdx >= verifySafeIdx || verifySafeIdx >= cleanStartIdx || cleanStartIdx >= baselineStart {
+		t.Fatalf("sanitize order must be sync -> unmount -> rclone stop -> verify mounts/symlinks -> clean -> baseline: sync=%d unmount=%d rclone=%d safe=%d clean=%d baseline=%d",
+			syncIdx, unmountVerifyIdx, rcloneKillIdx, verifySafeIdx, cleanStartIdx, baselineStart)
 	}
 	strayIfEnd := strings.Index(cmd, "fi\n[ -z \"$(list_stray_pids)\" ] || exit 12")
-	baselineStart := strings.Index(cmd, "[ -f "+poolBaselineFilePath+" ] || exit 17")
-	if strayIfEnd < 0 || baselineStart <= strayIfEnd {
-		t.Fatalf("stray PID check must be unconditional and precede baseline launch: strayIfEnd=%d baselineStart=%d", strayIfEnd, baselineStart)
+	if strayIfEnd < 0 || syncIdx <= strayIfEnd {
+		t.Fatalf("stray PID check must be unconditional and precede unmount: strayIfEnd=%d syncIdx=%d", strayIfEnd, syncIdx)
 	}
-	snippet := poolBaselineDigestSnippet()
+	funcs := poolBaselineFunctionsForRoot("")
 	for _, want := range []string{
 		"/usr/local/lib",
 		"/usr/lib/node_modules",
@@ -120,15 +127,23 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		"/usr/lib/python3/site-packages",
 		"/usr/lib/python3.*/site-packages",
 		poolReadonlyPythonPath,
+		"/etc/environment",
+		"/etc/hosts",
+		"/etc/profile.d",
+		"/etc/ld.so.preload",
+		"/etc/ld.so.conf.d",
+		"/var/spool/cron",
+		"/etc/cron.d",
 		"%p|%y|%i|%m|%s|%T@|%C@|%l",
+		"readlink -f \"$_lnk\"",
 	} {
-		if !strings.Contains(snippet, want) {
-			t.Fatalf("baseline digest snippet missing %q: %s", want, snippet)
+		if !strings.Contains(funcs, want) {
+			t.Fatalf("baseline digest functions missing %q: %s", want, funcs)
 		}
 	}
-	for _, forbidden := range []string{"-maxdepth 1", "-maxdepth 2"} {
-		if strings.Contains(snippet, forbidden) {
-			t.Fatalf("baseline digest snippet must not use shallow %q: %s", forbidden, snippet)
+	for _, forbidden := range []string{"-maxdepth 1", "-maxdepth 2", "|| true"} {
+		if strings.Contains(funcs, forbidden) {
+			t.Fatalf("baseline digest functions must not contain %q: %s", forbidden, funcs)
 		}
 	}
 	umountIdx := strings.Index(cmd, "umount \"$target\"")
@@ -140,8 +155,8 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		t.Fatalf("sanitize command must check readonly preinstalled python mount with full fallback: %s", cmd)
 	}
 	baselineCmd := writePoolBaselineCommand()
-	if !strings.Contains(baselineCmd, "mount --bind "+poolReadonlyPythonPath) || !strings.Contains(baselineCmd, "mount -o remount,bind,ro "+poolReadonlyPythonPath) {
-		t.Fatalf("baseline command must bind-remount preinstalled python readonly: %s", baselineCmd)
+	if !strings.Contains(baselineCmd, "mount --bind "+poolReadonlyPythonPath) || !strings.Contains(baselineCmd, "mount -o remount,bind,ro "+poolReadonlyPythonPath) || !strings.Contains(baselineCmd, "is_valid_sha256 \"$digest\"") {
+		t.Fatalf("baseline command must bind-remount preinstalled python readonly and validate digest: %s", baselineCmd)
 	}
 }
 
@@ -194,7 +209,7 @@ func TestPoolLimiterPreservesReturnDuringProbe(t *testing.T) {
 	}
 }
 
-func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing.T) {
+func TestBuildSandboxPreparationStagesReappliesSourcesAndChecksManagerOnPoolReuse(t *testing.T) {
 	runner := &Runner{managerArtifacts: &managerArtifactSource{}}
 	reusedStages := runner.buildSandboxPreparationStages(
 		db.EnvironmentSandbox{},
@@ -209,8 +224,8 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 	for _, stage := range reusedStages {
 		reusedNames = append(reusedNames, stage.name)
 	}
-	if strings.Join(reusedNames, ",") != "manager_start,filestore" {
-		t.Fatalf("reused stages = %v, want [manager_start filestore]", reusedNames)
+	if strings.Join(reusedNames, ",") != "packages,manager_install,filestore" {
+		t.Fatalf("reused stages = %v, want [packages manager_install filestore]", reusedNames)
 	}
 	coldStages := runner.buildSandboxPreparationStages(
 		db.EnvironmentSandbox{},
@@ -227,6 +242,34 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 	}
 	if strings.Join(coldNames, ",") != "packages,manager_install,filestore" {
 		t.Fatalf("cold stages = %v, want [packages manager_install filestore]", coldNames)
+	}
+}
+
+func TestSandboxPoolKeyIncludesManagerVersionAndPreparesMetadata(t *testing.T) {
+	work := db.EnvironmentWork{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", EnvironmentUUID: "env-1"}
+	res := e2bruntime.Resolution{
+		Template:            "base",
+		AllowInternetAccess: true,
+		Metadata:            map[string]string{"environment_id": "env_1"},
+		Envs:                map[string]string{"ANTHROPIC_ENVIRONMENT_ID": "env_1", "ANTHROPIC_WORK_ID": "work_1"},
+	}
+	env := db.Environment{Config: []byte(`{"type":"cloud"}`)}
+	kNone := sandboxPoolKeyForManager(work, env, res, "")
+	kV1 := sandboxPoolKeyForManager(work, env, res, poolManagerIdentity(config.EnvironmentManagerArtifactConfig{URL: "https://cdn/em", Version: "1.0.0"}))
+	kV2 := sandboxPoolKeyForManager(work, env, res, poolManagerIdentity(config.EnvironmentManagerArtifactConfig{URL: "https://cdn/em", Version: "1.1.0"}))
+	if kV1.NetworkPolicyHash == kNone.NetworkPolicyHash || kV1.NetworkPolicyHash == kV2.NetworkPolicyHash {
+		t.Fatalf("manager version changes must isolate pool keys: none=%s v1=%s v2=%s", kNone.NetworkPolicyHash, kV1.NetworkPolicyHash, kV2.NetworkPolicyHash)
+	}
+
+	prepared := preparePooledResolution(res, "sbx-uuid-1")
+	if prepared.Metadata["oma_sandbox_uuid"] != "sbx-uuid-1" || prepared.Metadata["environment_id"] != "env_1" {
+		t.Fatalf("prepared metadata = %+v", prepared.Metadata)
+	}
+	if _, exists := prepared.Envs["ANTHROPIC_WORK_ID"]; exists {
+		t.Fatalf("prepared pooled envs retained ANTHROPIC_WORK_ID: %+v", prepared.Envs)
+	}
+	if _, exists := res.Metadata["oma_sandbox_uuid"]; exists {
+		t.Fatal("preparePooledResolution mutated original metadata map")
 	}
 }
 
@@ -516,15 +559,52 @@ func TestSandboxSanitizeShellExecutionBehaviors(t *testing.T) {
 	})
 }
 
-func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
-	sanitizeLine := `( IFS= read -r expected < __POOL_BASELINE_FILE__; [ "$(__POOL_BASELINE_DIGEST__)" = "$expected" ] ) & baseline_pid=$!`
-	if !strings.Contains(poolSanitizeScriptTemplate, sanitizeLine) {
-		t.Fatalf("pool_sanitize.sh missing expected baseline check line")
+func TestPoolBaselineAndFullSanitizeScriptEndToEnd(t *testing.T) {
+	type sanitizeFixture struct {
+		root          string
+		procDir       string
+		mountinfoFile string
+		baselineFile  string
+		shimDir       string
+		linkPath      string
+		linkTarget    string
+		unmountLog    string
 	}
 
-	newFixture := func(t *testing.T) (string, string, string) {
+	newFixture := func(t *testing.T) sanitizeFixture {
 		t.Helper()
-		root := t.TempDir()
+		base := t.TempDir()
+		root := filepath.Join(base, "rootfs")
+		procDir := filepath.Join(base, "proc")
+		shimDir := filepath.Join(base, "bin")
+		mountinfoFile := filepath.Join(base, "mountinfo")
+		unmountLog := filepath.Join(base, "unmount.log")
+		if err := os.MkdirAll(procDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(shimDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{
+			"root/.claude/skills",
+			"tmp",
+			"var/tmp",
+			"dev/shm",
+			"workspace",
+			"home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg",
+			"mnt/session/outputs",
+			"mnt/memory",
+			"run/ccr",
+			"etc/profile.d",
+			"etc/ld.so.conf.d",
+			"etc/cron.d",
+			"var/spool/cron",
+			"opt/linked_target",
+		} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
 		files := map[string]string{
 			"var/lib/dpkg/status": "Package: base\nStatus: install ok installed\n",
 			"usr/local/lib/python3.11/site-packages/demo_pkg/sub/module.py":                  "VALUE = 1\n",
@@ -532,6 +612,15 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 			"usr/lib/node_modules/@scope/pkg/node_modules/deep/index.js":                     "module.exports = 1;\n",
 			"usr/local/lib/node_modules/cli/dist/main.js":                                    "console.log('ok');\n",
 			"home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py": "CORE = 1\n",
+			"opt/linked_target/real_mod.py":                                                  "TARGET = 1\n",
+			"etc/environment":                                                                "PATH=/usr/local/bin:/usr/bin\n",
+			"etc/hosts":                                                                      "127.0.0.1 localhost\n",
+			"etc/profile.d/zz-oma-package-sources.sh":                                        "export PIP_INDEX_URL=https://pypi.example\n",
+			"workspace/session.txt":                                                          "tenant data\n",
+			"tmp/scratch.txt":                                                                "temp data\n",
+			"root/.npmrc":                                                                    "registry=https://npm.example\n",
+			"root/.claude/skills/skill.md":                                                   "skill\n",
+			"home/user/.local/user-pkg.txt":                                                  "user pkg\n",
 		}
 		for rel, content := range files {
 			full := filepath.Join(root, rel)
@@ -542,43 +631,201 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		linkTarget := filepath.Join(root, "opt/linked_target/real_mod.py")
 		linkPath := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/current.py")
-		if err := os.Symlink("module.py", linkPath); err != nil {
+		if err := os.Symlink(linkTarget, linkPath); err != nil {
 			t.Fatal(err)
 		}
 
 		baselineFile := filepath.Join(root, "run", "oma-pool-baseline.sha256")
-		if err := os.MkdirAll(filepath.Dir(baselineFile), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		digestSnippet := poolBaselineDigestSnippetForRoot(root)
-		recordScript := "set -eu\nprintf '%s\\n' \"$(" + digestSnippet + ")\" > " + shellQuote(baselineFile) + "\n"
-		if out, err := exec.Command("/bin/sh", "-c", recordScript).CombinedOutput(); err != nil {
+		recordCmd := writePoolBaselineCommandForRoot(root, baselineFile)
+		if out, err := exec.Command("/bin/sh", "-c", recordCmd).CombinedOutput(); err != nil {
 			t.Fatalf("record baseline failed: %v\n%s", err, string(out))
 		}
-		checkScript := "set -eu\n[ -f " + shellQuote(baselineFile) + " ] || exit 17\n" +
-			strings.NewReplacer(
-				"__POOL_BASELINE_FILE__", shellQuote(baselineFile),
-				"__POOL_BASELINE_DIGEST__", digestSnippet,
-			).Replace(sanitizeLine) + "\nwait \"$baseline_pid\" || exit 17\n"
-		return root, checkScript, linkPath
+
+		rcloneMount := filepath.Join(root, "mnt/session/outputs")
+		roPython := filepath.Join(root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))
+		devShm := filepath.Join(root, "dev/shm")
+		initialMountinfo := strings.Join([]string{
+			"10 1 0:10 / " + devShm + " rw,nosuid - tmpfs tmpfs rw",
+			"11 1 0:11 / " + roPython + " ro,relatime - ext4 /dev/vda ro",
+			"12 1 0:12 / " + rcloneMount + " rw,nosuid - fuse.rclone rclone rw",
+		}, "\n") + "\n"
+		if err := os.WriteFile(mountinfoFile, []byte(initialMountinfo), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		writeShim := func(name, body string) {
+			if err := os.WriteFile(filepath.Join(shimDir, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeShim("sync", "exit 0\n")
+		writeShim("mountpoint", "exit 1\n")
+		writeShim("umount", `
+set -eu
+[ -f `+shellQuote(filepath.Join(root, "workspace/session.txt"))+` ] || { echo "workspace deleted before umount" >&2; exit 99; }
+printf '%s\n' "$*" >> `+shellQuote(unmountLog)+`
+for target in "$@"; do
+  grep -v " $target " `+shellQuote(mountinfoFile)+` > `+shellQuote(mountinfoFile+".next")+` || true
+  mv -f `+shellQuote(mountinfoFile+".next")+` `+shellQuote(mountinfoFile)+`
+done
+exit 0
+`)
+
+		return sanitizeFixture{
+			root: root, procDir: procDir, mountinfoFile: mountinfoFile,
+			baselineFile: baselineFile, shimDir: shimDir,
+			linkPath: linkPath, linkTarget: linkTarget, unmountLog: unmountLog,
+		}
 	}
 
-	t.Run("unmodified nested dependency trees pass", func(t *testing.T) {
-		_, checkScript, _ := newFixture(t)
-		if out, err := exec.Command("/bin/sh", "-c", checkScript).CombinedOutput(); err != nil {
-			t.Fatalf("expected clean baseline to pass, got err=%v out=%s", err, string(out))
+	runSanitize := func(f sanitizeFixture) ([]byte, error) {
+		script := buildPoolSanitizeCommand(f.root, f.procDir, f.mountinfoFile, f.baselineFile)
+		cmd := exec.Command("/bin/sh", "-c", script)
+		cmd.Env = append(os.Environ(), "PATH="+f.shimDir+":"+os.Getenv("PATH"))
+		return cmd.CombinedOutput()
+	}
+
+	t.Run("full script unmounts before deleting, cleans session dirs, preserves ro python, and passes", func(t *testing.T) {
+		f := newFixture(t)
+		out, err := runSanitize(f)
+		if err != nil {
+			t.Fatalf("clean sanitize failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(f.unmountLog); err != nil {
+			t.Fatalf("expected umount shim to run before cleanup: %v", err)
+		}
+		for _, gone := range []string{
+			"workspace/session.txt",
+			"tmp/scratch.txt",
+			"root/.npmrc",
+			"root/.claude/skills/skill.md",
+			"home/user/.local/user-pkg.txt",
+		} {
+			if _, err := os.Stat(filepath.Join(f.root, gone)); !os.IsNotExist(err) {
+				t.Fatalf("expected %s to be deleted, stat err=%v", gone, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py")); err != nil {
+			t.Fatalf("ro python tree should be preserved: %v", err)
+		}
+	})
+
+	t.Run("symlinked cleanup root exits 20 without deleting target", func(t *testing.T) {
+		f := newFixture(t)
+		outside := t.TempDir()
+		precious := filepath.Join(outside, "precious.txt")
+		if err := os.WriteFile(precious, []byte("keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ws := filepath.Join(f.root, "workspace")
+		if err := os.RemoveAll(ws); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, ws); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.mountinfoFile, []byte("11 1 0:11 / "+filepath.Join(f.root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))+" ro,relatime - ext4 /dev/vda ro\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 20 {
+			t.Fatalf("symlinked root err = %v, want exit 20", err)
+		}
+		if _, err := os.Stat(precious); err != nil {
+			t.Fatalf("symlinked cleanup root deleted outside target: %v", err)
+		}
+	})
+
+	t.Run("unexpected active mount beneath cleanup root exits 19 without deleting files", func(t *testing.T) {
+		f := newFixture(t)
+		subDir := filepath.Join(f.root, "workspace/mounted")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		precious := filepath.Join(subDir, "durable.txt")
+		if err := os.WriteFile(precious, []byte("do not delete"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mi, err := os.ReadFile(f.mountinfoFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mi = append(mi, []byte("15 1 0:15 / "+subDir+" rw,relatime - ext4 /dev/vdb rw\n")...)
+		if err := os.WriteFile(f.mountinfoFile, mi, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("active mount under cleanup root err = %v, want exit 19", err)
+		}
+		if _, err := os.Stat(precious); err != nil {
+			t.Fatalf("active mount file was deleted: %v", err)
+		}
+	})
+
+	t.Run("unreadable mountinfo exits 19 without deleting files", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.Remove(f.mountinfoFile); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("missing mountinfo err = %v, want exit 19", err)
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "workspace/session.txt")); err != nil {
+			t.Fatalf("workspace deleted despite missing mountinfo: %v", err)
+		}
+	})
+
+	t.Run("writable required ro python mount exits 17", func(t *testing.T) {
+		f := newFixture(t)
+		roPython := filepath.Join(f.root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))
+		if err := os.WriteFile(f.mountinfoFile, []byte("11 1 0:11 / "+roPython+" rw,relatime - ext4 /dev/vda rw\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 17 {
+			t.Fatalf("writable ro python mount err = %v, want exit 17", err)
+		}
+	})
+
+	t.Run("unreadable subtree during baseline scan fails closed", func(t *testing.T) {
+		f := newFixture(t)
+		lockedDir := filepath.Join(f.root, "usr/local/lib/python3.11/site-packages/demo_pkg/locked")
+		if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(lockedDir, "secret.py"), []byte("x=1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+		if err := exec.Command("/bin/sh", "-c", writePoolBaselineCommandForRoot(f.root, f.baselineFile+".fail")).Run(); err == nil {
+			t.Fatal("baseline capture with unreadable subtree must fail closed")
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 17 {
+			t.Fatalf("sanitize with unreadable subtree err = %v, want exit 17", err)
 		}
 	})
 
 	mutations := []struct {
 		name   string
-		mutate func(t *testing.T, root, linkPath string)
+		mutate func(t *testing.T, f sanitizeFixture)
 	}{
 		{
 			name: "add nested file in python site-packages",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/poison.py")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/poison.py")
 				if err := os.WriteFile(target, []byte("import os\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -586,17 +833,17 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 		},
 		{
 			name: "modify nested file in python site-packages",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/module.py")
-				if err := os.WriteFile(target, []byte("VALUE = 2 # tampered\n"), 0o644); err != nil {
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/local/lib/python3.11/site-packages/demo_pkg/sub/module.py")
+				if err := os.WriteFile(target, []byte("VALUE = 2\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			},
 		},
 		{
 			name: "delete nested file in system python site-packages",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/lib/python3.12/site-packages/sys_pkg/nested/hook.py")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/lib/python3.12/site-packages/sys_pkg/nested/hook.py")
 				if err := os.Remove(target); err != nil {
 					t.Fatal(err)
 				}
@@ -604,8 +851,8 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 		},
 		{
 			name: "add nested file in deep node_modules",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/backdoor.js")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/backdoor.js")
 				if err := os.WriteFile(target, []byte("require('child_process');\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -613,8 +860,8 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 		},
 		{
 			name: "modify nested file in deep node_modules",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/index.js")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/lib/node_modules/@scope/pkg/node_modules/deep/index.js")
 				if err := os.WriteFile(target, []byte("module.exports = 999;\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -622,28 +869,60 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 		},
 		{
 			name: "delete nested file in local node_modules",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "usr/local/lib/node_modules/cli/dist/main.js")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "usr/local/lib/node_modules/cli/dist/main.js")
 				if err := os.Remove(target); err != nil {
 					t.Fatal(err)
 				}
 			},
 		},
 		{
-			name: "retarget symlink in python site-packages",
-			mutate: func(t *testing.T, _, linkPath string) {
-				if err := os.Remove(linkPath); err != nil {
+			name: "modify target file of unchanged symlink in site-packages",
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				if err := os.WriteFile(f.linkTarget, []byte("TARGET = 999\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink("other.py", linkPath); err != nil {
+			},
+		},
+		{
+			name: "broken symlink in site-packages",
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				if err := os.Remove(f.linkPath); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("/nonexistent/target.py", f.linkPath); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "modify /etc/environment",
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				if err := os.WriteFile(filepath.Join(f.root, "etc/environment"), []byte("EVIL=1\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "add /etc/ld.so.preload",
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				if err := os.WriteFile(filepath.Join(f.root, "etc/ld.so.preload"), []byte("/tmp/evil.so\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "add cron job in /etc/cron.d",
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				if err := os.WriteFile(filepath.Join(f.root, "etc/cron.d/backdoor"), []byte("* * * * * root id\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			},
 		},
 		{
 			name: "modify nested file in oma preinstalled python",
-			mutate: func(t *testing.T, root, _ string) {
-				target := filepath.Join(root, "home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py")
+			mutate: func(t *testing.T, f sanitizeFixture) {
+				target := filepath.Join(f.root, "home/user/.local/share/oma/python/lib/python3.11/site-packages/oma_pkg/core.py")
 				if err := os.WriteFile(target, []byte("CORE = 2\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
@@ -653,9 +932,9 @@ func TestPoolBaselineAndSanitizeRejectNestedDependencyDrift(t *testing.T) {
 
 	for _, tc := range mutations {
 		t.Run(tc.name, func(t *testing.T) {
-			root, checkScript, linkPath := newFixture(t)
-			tc.mutate(t, root, linkPath)
-			err := exec.Command("/bin/sh", "-c", checkScript).Run()
+			f := newFixture(t)
+			tc.mutate(t, f)
+			_, err := runSanitize(f)
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 17 {
 				t.Fatalf("expected drift %q to fail sanitize with exit 17, got err=%v", tc.name, err)
@@ -687,5 +966,47 @@ func TestRunSandboxPreparationStagesPooledReuseWithoutPrebuiltManager(t *testing
 	}
 	if len(provider.managerCommands) != 0 {
 		t.Fatalf("unexpected manager start without prebuilt launch: %d", len(provider.managerCommands))
+	}
+}
+
+type warmReuseSpyProvider struct {
+	rcloneTestProvider
+	commands []string
+}
+
+func (p *warmReuseSpyProvider) RunCommand(_ context.Context, _ string, req e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+	p.commands = append(p.commands, req.Command)
+	return e2bruntime.CommandResult{ExitCode: 0}, nil
+}
+
+func TestWarmPoolReuseReappliesConfiguredPackageSources(t *testing.T) {
+	provider := &warmReuseSpyProvider{}
+	var cfg config.Config
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	cfg.EnvironmentPackages.NPM.Registry = "https://npm.example.internal/"
+	runner := &Runner{provider: provider, cfg: cfg}
+
+	stages := runner.buildSandboxPreparationStages(
+		db.EnvironmentSandbox{UUID: "sbx-warm"},
+		"prov-warm-1",
+		false,
+		true,
+		&managedAgentLaunchPreparation{},
+		func(context.Context) error { return nil },
+		func(context.Context) error { return nil },
+	)
+	ctx, run := startRunnerRun(t.Context(), db.EnvironmentWork{ExternalID: "work_warm_pkg"})
+	defer run.end(ctx, nil)
+	if err := run.parallel(ctx, stages); err != nil {
+		t.Fatalf("run.parallel() error = %v", err)
+	}
+	foundNPM := false
+	for _, cmd := range provider.commands {
+		if strings.Contains(cmd, "https://npm.example.internal/") {
+			foundNPM = true
+		}
+	}
+	if !foundNPM {
+		t.Fatalf("warm pool reuse did not reapply configured npm package source; commands=%v", provider.commands)
 	}
 }

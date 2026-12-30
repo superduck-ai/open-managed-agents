@@ -396,11 +396,11 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 		}},
 		{"clear pool binding", mapperBuilderContract{
 			statement:         environmentSandboxMapperClearPoolBindingStatement,
-			bound:             buildEnvironmentSandboxMapperClearPoolBinding(yourbatis.DialectPostgres, params.OrganizationUUID, params.WorkspaceUUID, params.UUID),
+			bound:             buildEnvironmentSandboxMapperClearPoolBinding(yourbatis.DialectPostgres, params.OrganizationUUID, params.WorkspaceUUID, params.UUID, "pool-entry-1", "prov-1"),
 			wantID:            "EnvironmentSandboxMapper.ClearPoolBinding",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"SET pool_entry_uuid = NULL, provider_sandbox_id = NULL", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'creating'"},
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "poolEntryUUID", "providerSandboxID"},
+			wantSQLFragments:  []string{"SET pool_entry_uuid = NULL, provider_sandbox_id = NULL", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'creating'", "pool_entry_uuid = $4", "provider_sandbox_id = $5"},
 		}},
 	}
 	for _, test := range tests {

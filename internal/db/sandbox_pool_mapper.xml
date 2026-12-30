@@ -111,12 +111,14 @@
         FROM settled_sbx WHERE pool.uuid = settled_sbx.pool_uuid
         RETURNING <include refid="poolColumns"/>,
             settled_sbx.prev_state, settled_sbx.prev_phase_state, settled_sbx.prev_phase_started_at,
-            settled_sbx.prev_lease_expires_at, settled_sbx.prev_port_protected_until, settled_sbx.ts AS db_now,
-            (SELECT count(*) + 1 FROM environment_sandbox_pool peer
-             WHERE peer.organization_uuid = pool.organization_uuid AND peer.workspace_uuid = pool.workspace_uuid
-               AND peer.environment_uuid = pool.environment_uuid AND peer.template = pool.template
-               AND peer.network_policy_hash = pool.network_policy_hash AND peer.state = 'idle_paused') AS idle_count
+            settled_sbx.prev_lease_expires_at, settled_sbx.prev_port_protected_until, settled_sbx.ts AS db_now
     </update>
+
+    <select id="CountIdleForKey" result="scalar" resultType="int64">
+        SELECT count(*)
+        FROM environment_sandbox_pool pool
+        WHERE <include refid="poolKeyWhere"/> AND pool.state = 'idle_paused'
+    </select>
 
     <update id="LockCreates" result="exec">
         SELECT pg_advisory_xact_lock(hashtextextended('sandbox_pool:' || #{environmentUUID}, 0))
@@ -173,15 +175,42 @@
                 WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
                   AND environment_uuid = #{key.EnvironmentUUID} AND template = #{key.Template}
                   AND state = 'creating' AND provider_sandbox_id IS NULL
-            ) OR EXISTS (
+                  AND (pool_create_hash IS NULL OR pool_create_hash = #{key.NetworkPolicyHash})
+            ) THEN CAST(1 AS bigint)
+            ELSE CAST(0 AS bigint)
+        END AS total
+    </select>
+
+    <select id="CountActivePeerSessionsForEnv" result="scalar" resultType="int64">
+        SELECT CASE
+            WHEN EXISTS (
                 SELECT 1 FROM sessions
-                WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
-                  AND environment_uuid = #{key.EnvironmentUUID} AND deleted_at IS NULL
+                WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+                  AND environment_uuid = #{environmentUUID} AND deleted_at IS NULL
                   AND archived_at IS NULL AND status IN ('running', 'rescheduling')
             ) THEN CAST(1 AS bigint)
             ELSE CAST(0 AS bigint)
         END AS total
     </select>
+
+    <select id="ListStaleReservations" resultType="stalePoolReservationRow">
+        SELECT uuid, organization_uuid, workspace_uuid, environment_uuid, template, pool_create_hash, phase_started_at
+        FROM environment_sandboxes
+        WHERE state = 'creating' AND provider_sandbox_id IS NULL
+          AND pool_create_hash IS NOT NULL AND phase_started_at &lt;= #{cutoff}
+        ORDER BY phase_started_at ASC, uuid ASC
+        LIMIT #{limit}
+    </select>
+
+    <update id="RetireStaleReservation" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'failed', phase_state = 'terminal', pool_create_hash = NULL,
+            last_error = 'pool creation reservation expired',
+            stopped_at = COALESCE(stopped_at, NOW()), updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID} AND state = 'creating'
+          AND provider_sandbox_id IS NULL AND pool_create_hash IS NOT NULL
+    </update>
 
     <sql id="drainVictims">
         UPDATE environment_sandbox_pool pool SET state = 'draining', leased_sandbox_uuid = NULL, updated_at = NOW()

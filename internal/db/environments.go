@@ -530,11 +530,6 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 	return row.sandbox(), found, err
 }
 
-func (d *DB) ClearEnvironmentSandboxPoolBinding(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
-	rows, err := NewEnvironmentSandboxMapper(d.mapperDB).ClearPoolBinding(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-	return rows > 0, err
-}
-
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
 	_, err := d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, state, nil, providerSandboxID, lastError, stoppedAt)
 	return err

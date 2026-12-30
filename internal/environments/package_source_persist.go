@@ -23,9 +23,14 @@ oma_end='# <<< oma package sources <<<'
 oma_replace_block() {
   oma_file=$1
   mkdir -p "$(dirname "$oma_file")"
-  touch "$oma_file"
+  [ -e "$oma_file" ] || : > "$oma_file"
   awk -v begin="$oma_begin" -v end="$oma_end" '$0 == begin { skip = 1; next } $0 == end { skip = 0; next } !skip' "$oma_file" > "$oma_file.oma-tmp"
-  { cat "$oma_file.oma-tmp"; printf '%s\n' "$oma_begin"; printf '%s' "$2"; printf '%s\n' "$oma_end"; } > "$oma_file"
+  { cat "$oma_file.oma-tmp"; printf '%s\n' "$oma_begin"; printf '%s' "$2"; printf '%s\n' "$oma_end"; } > "$oma_file.oma-next"
+  if ! cmp -s "$oma_file" "$oma_file.oma-next" 2>/dev/null; then
+    mv -f "$oma_file.oma-next" "$oma_file"
+  else
+    rm -f "$oma_file.oma-next"
+  fi
   rm -f "$oma_file.oma-tmp"
 }
 oma_prepare_file() {

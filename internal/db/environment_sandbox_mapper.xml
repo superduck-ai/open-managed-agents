@@ -352,7 +352,9 @@
     <update id="ClearPoolBinding" result="rows">
         UPDATE environment_sandboxes
         SET pool_entry_uuid = NULL, provider_sandbox_id = NULL, updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID} AND state = 'creating'
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID} AND state = 'creating'
+          AND pool_entry_uuid = #{poolEntryUUID} AND provider_sandbox_id = #{providerSandboxID}
     </update>
 
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">

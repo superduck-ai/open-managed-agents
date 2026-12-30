@@ -131,7 +131,7 @@ type EnvironmentSandboxMapper interface {
 	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
 	StartPreparing(ctx context.Context, key SandboxPoolKey, sandboxUUID string) (int64, error)
 	BindPoolEntry(ctx context.Context, key SandboxPoolKey, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
-	ClearPoolBinding(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
+	ClearPoolBinding(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindByCodeSessionExternalIDAndStates(ctx context.Context, codeSessionExternalID string, sandboxStates, workerStatuses []string) (environmentSandboxMapperRow, error)
 	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) ([]sandboxPhaseSnapshotRow, error)

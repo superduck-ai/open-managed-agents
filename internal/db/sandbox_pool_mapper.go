@@ -47,7 +47,16 @@ type sandboxPoolReleaseRow struct {
 	PrevLeaseExpiresAt     *time.Time `db:"prev_lease_expires_at"`
 	PrevPortProtectedUntil *time.Time `db:"prev_port_protected_until"`
 	DBNow                  time.Time  `db:"db_now"`
-	IdleCount              int64      `db:"idle_count"`
+}
+
+type stalePoolReservationRow struct {
+	SandboxUUID       string    `db:"uuid"`
+	OrganizationUUID  string    `db:"organization_uuid"`
+	WorkspaceUUID     string    `db:"workspace_uuid"`
+	EnvironmentUUID   string    `db:"environment_uuid"`
+	Template          string    `db:"template"`
+	NetworkPolicyHash string    `db:"pool_create_hash"`
+	PhaseStartedAt    time.Time `db:"phase_started_at"`
 }
 
 type sandboxPoolUsageRow struct {
@@ -63,10 +72,14 @@ type SandboxPoolMapper interface {
 	InsertDraining(ctx context.Context, poolUUID string, key SandboxPoolKey, providerSandboxID string, now time.Time) (int64, error)
 	AcquireIdle(ctx context.Context, key SandboxPoolKey, sandboxUUID string) (sandboxPoolRow, error)
 	RetractAndReleaseBySandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (sandboxPoolReleaseRow, error)
+	CountIdleForKey(ctx context.Context, key SandboxPoolKey) (int64, error)
 	LockCreates(ctx context.Context, environmentUUID string) error
 	UsageForKey(ctx context.Context, key SandboxPoolKey) (sandboxPoolUsageRow, error)
 	ListPausedLeases(ctx context.Context, key SandboxPoolKey) ([]sandboxPoolRow, error)
 	CountPendingCreatingForKey(ctx context.Context, key SandboxPoolKey) (int64, error)
+	CountActivePeerSessionsForEnv(ctx context.Context, organizationUUID, workspaceUUID, environmentUUID string) (int64, error)
+	ListStaleReservations(ctx context.Context, cutoff time.Time, limit int) ([]stalePoolReservationRow, error)
+	RetireStaleReservation(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	ClaimExcessIdle(ctx context.Context, key SandboxPoolKey, limit int) ([]sandboxPoolRow, error)
 	ClaimExpiredIdle(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPoolRow, error)
 	ClaimOrphanedLeased(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPoolRow, error)

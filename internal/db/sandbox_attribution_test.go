@@ -23,7 +23,7 @@ func TestComputePhaseDeltaSplitsImplicitAutoPauseAtLeaseExpiry(t *testing.T) {
 	leaseExp := start.Add(20 * time.Second)
 	now := start.Add(120 * time.Second)
 
-	delta := computePhaseDelta("running", SandboxPhaseIdleRunning, start, &leaseExp, now)
+	delta := computePhaseDelta("running", SandboxPhaseIdleRunning, start, &leaseExp, nil, now)
 	if delta.IdleRunningMS != 20_000 || delta.PausedMS != 100_000 {
 		t.Fatalf("delta = %+v, want idle_running=20000 paused=100000", delta)
 	}
@@ -31,12 +31,12 @@ func TestComputePhaseDeltaSplitsImplicitAutoPauseAtLeaseExpiry(t *testing.T) {
 		t.Fatalf("total = %d, want 120000", delta.TotalMS())
 	}
 
-	toolDelta := computePhaseDelta("running", SandboxPhaseToolExecuting, start, &leaseExp, now)
+	toolDelta := computePhaseDelta("running", SandboxPhaseToolExecuting, start, &leaseExp, nil, now)
 	if toolDelta.ToolExecutingMS != 20_000 || toolDelta.PausedMS != 100_000 {
 		t.Fatalf("toolDelta = %+v, want tool_executing=20000 paused=100000", toolDelta)
 	}
 
-	portDelta := computePhaseDelta("running", SandboxPhasePortServing, start, &leaseExp, now)
+	portDelta := computePhaseDelta("running", SandboxPhasePortServing, start, &leaseExp, nil, now)
 	if portDelta.PortServingMS != 20_000 || portDelta.PausedMS != 100_000 {
 		t.Fatalf("portDelta = %+v, want port_serving=20000 paused=100000", portDelta)
 	}
@@ -58,7 +58,7 @@ func TestComputePhaseDeltaIgnoresTerminalStatesAndBackwardsClock(t *testing.T) {
 		{name: "clock behind start", state: "running", phase: SandboxPhaseIdleRunning, now: start.Add(-5 * time.Second)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if delta := computePhaseDelta(tc.state, tc.phase, start, nil, tc.now); delta.TotalMS() != 0 {
+			if delta := computePhaseDelta(tc.state, tc.phase, start, nil, nil, tc.now); delta.TotalMS() != 0 {
 				t.Fatalf("delta = %+v, want zero", delta)
 			}
 		})
@@ -317,4 +317,85 @@ func TestSettleSandboxPhaseRowTxIdleRenewalRespectsPortProtectedUntilBoundary(t 
 			}
 		})
 	}
+}
+
+func TestExpiredPortDeadlineSplitsAttributionAfterGeneralLeaseExtension(t *testing.T) {
+	t0 := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
+	t29 := t0.Add(29 * time.Second)
+	t30 := t0.Add(30 * time.Second)
+	t31 := t0.Add(31 * time.Second)
+	t59 := t0.Add(59 * time.Second)
+	t70 := t0.Add(70 * time.Second)
+
+	mapper := &recordingPhaseMapper{}
+	beforeRenew := environmentSandboxMapperRow{
+		OrganizationUUID:   "org-1",
+		WorkspaceUUID:      "ws-1",
+		UUID:               "sbx-port-split",
+		State:              "running",
+		PhaseState:         SandboxPhasePortServing,
+		PhaseStartedAt:     t0,
+		LeaseExpiresAt:     &t30,
+		PortProtectedUntil: &t30,
+	}
+	renewDelta, err := settleSandboxPhaseRowTx(context.Background(), mapper, beforeRenew, t29, SandboxPhaseTransition{
+		NextState:      "running",
+		NextPhase:      SandboxPhaseIdleRunning,
+		LeaseExpiresAt: &t59,
+	}, false)
+	if err != nil {
+		t.Fatalf("settleSandboxPhaseRowTx at t=29 error = %v", err)
+	}
+	if renewDelta.PortServingMS != 29_000 || renewDelta.IdleRunningMS != 0 || renewDelta.PausedMS != 0 {
+		t.Fatalf("t=0..29 delta = %+v, want port=29000 idle=0 paused=0", renewDelta)
+	}
+	if mapper.lastParams.PhaseState != SandboxPhasePortServing || mapper.lastParams.PortProtectedUntil != nil {
+		t.Fatalf("t=29 params = %+v, want phase=port_serving and nil port_protected_until update", mapper.lastParams)
+	}
+	if mapper.lastParams.LeaseExpiresAt == nil || !mapper.lastParams.LeaseExpiresAt.Equal(t59) {
+		t.Fatalf("t=29 lease_expires_at = %v, want %v", mapper.lastParams.LeaseExpiresAt, t59)
+	}
+
+	t.Run("pause at t=31 splits [29,30] port_serving and [30,31] idle_running", func(t *testing.T) {
+		snapshot := sandboxPhaseSnapshotRow{
+			PrevState:              "running",
+			PrevPhaseState:         SandboxPhasePortServing,
+			PrevPhaseStartedAt:     t29,
+			PrevLeaseExpiresAt:     &t59,
+			PrevPortProtectedUntil: &t30,
+			DBNow:                  t31,
+		}
+		delta := snapshot.delta()
+		if delta.PortServingMS != 1_000 || delta.IdleRunningMS != 1_000 || delta.PausedMS != 0 {
+			t.Fatalf("t=29..31 delta = %+v, want port=1000 idle=1000 paused=0", delta)
+		}
+	})
+
+	t.Run("running to general lease expiry at t=59 attributes [29,30] port and [30,59] idle", func(t *testing.T) {
+		delta := computePhaseDelta("running", SandboxPhasePortServing, t29, &t59, &t30, t59)
+		if delta.PortServingMS != 1_000 || delta.IdleRunningMS != 29_000 || delta.PausedMS != 0 {
+			t.Fatalf("t=29..59 delta = %+v, want port=1000 idle=29000 paused=0", delta)
+		}
+	})
+
+	t.Run("reconciliation at t=70 splits port [29,30], idle [30,59], and paused [59,70]", func(t *testing.T) {
+		delta := computePhaseDelta("running", SandboxPhasePortServing, t29, &t59, &t30, t70)
+		if delta.PortServingMS != 1_000 || delta.IdleRunningMS != 29_000 || delta.PausedMS != 11_000 {
+			t.Fatalf("t=29..70 delta = %+v, want port=1000 idle=29000 paused=11000", delta)
+		}
+	})
+
+	t.Run("interval starting after expired port deadline charges all running time to idle", func(t *testing.T) {
+		delta := computePhaseDelta("running", SandboxPhasePortServing, t31, &t59, &t30, t59)
+		if delta.PortServingMS != 0 || delta.IdleRunningMS != 28_000 || delta.PausedMS != 0 {
+			t.Fatalf("t=31..59 delta = %+v, want port=0 idle=28000 paused=0", delta)
+		}
+	})
+
+	t.Run("legacy row without port_protected_until falls back to lease_expires_at", func(t *testing.T) {
+		delta := computePhaseDelta("running", SandboxPhasePortServing, t29, &t59, nil, t70)
+		if delta.PortServingMS != 30_000 || delta.IdleRunningMS != 0 || delta.PausedMS != 11_000 {
+			t.Fatalf("legacy t=29..70 delta = %+v, want port=30000 idle=0 paused=11000", delta)
+		}
+	})
 }

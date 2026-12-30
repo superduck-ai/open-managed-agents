@@ -3,6 +3,8 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -182,6 +184,52 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 		var duplicateAbsent bool
 		if err := database.QueryRowContext(ctx, `SELECT to_regclass('sandbox_tool_calls_active_session_v1_idx') IS NULL`).Scan(&duplicateAbsent); err != nil || !duplicateAbsent {
 			t.Fatalf("不应存在重复活跃调用索引：absent=%t %v", duplicateAbsent, err)
+		}
+	})
+	t.Run("过期端口保护允许暂停并拆分归因", func(t *testing.T) {
+		mapper := NewEnvironmentSandboxMapper(store)
+		codeSessionID := idleID
+		params := environmentSandboxIdleTransitionParams{
+			CodeSessionUUID:  &codeSessionID,
+			OrganizationUUID: orgUUID,
+			WorkspaceUUID:    wsUUID,
+			SandboxUUID:      idleID,
+			AllowedStates:    []string{"running"},
+			NextState:        "paused",
+			NextPhase:        SandboxPhasePaused,
+		}
+
+		execMapperFixtureSQL(t, ctx, store, `
+			UPDATE environment_sandboxes
+			SET state = 'running', phase_state = 'port_serving', phase_started_at = NOW() - INTERVAL '1 second',
+			    port_protected_until = NOW() + INTERVAL '10 seconds', lease_expires_at = NOW() + INTERVAL '30 seconds',
+			    pause_pending_until = NULL
+			WHERE uuid = $1::uuid`, idleID)
+		if _, err := mapper.TransitionIdleSandboxAtomic(ctx, params); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("active port_protected_until must block pause: err=%v", err)
+		}
+
+		execMapperFixtureSQL(t, ctx, store, `
+			UPDATE environment_sandboxes
+			SET port_protected_until = NULL, lease_expires_at = NOW() + INTERVAL '30 seconds'
+			WHERE uuid = $1::uuid`, idleID)
+		if _, err := mapper.TransitionIdleSandboxAtomic(ctx, params); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("legacy null port_protected_until with live lease must block pause: err=%v", err)
+		}
+
+		execMapperFixtureSQL(t, ctx, store, `
+			UPDATE environment_sandboxes
+			SET phase_started_at = NOW() - INTERVAL '2 seconds',
+			    port_protected_until = NOW() - INTERVAL '1 second',
+			    lease_expires_at = NOW() + INTERVAL '28 seconds'
+			WHERE uuid = $1::uuid`, idleID)
+		snapshot, err := mapper.TransitionIdleSandboxAtomic(ctx, params)
+		if err != nil {
+			t.Fatalf("expired port_protected_until with live general lease must allow pause: err=%v", err)
+		}
+		delta := snapshot.delta()
+		if delta.PortServingMS <= 0 || delta.IdleRunningMS <= 0 || delta.PausedMS != 0 {
+			t.Fatalf("expired port pause delta = %+v, want positive port_serving and idle_running with paused=0", delta)
 		}
 	})
 }

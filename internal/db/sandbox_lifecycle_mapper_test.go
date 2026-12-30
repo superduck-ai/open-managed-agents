@@ -153,7 +153,7 @@ func TestEnvironmentSandboxMapperStateLockContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.MarkRunningAtomic",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"workspaceUUID", "externalID", "workspaceUUID", "externalID", "providerSandboxID", "providerSandboxID", "providerSandboxID", "initialPhase", "leaseExpiresAt"},
-			wantSQLFragments:  []string{"locked_session AS MATERIALIZED", "FOR NO KEY UPDATE OF s", "owner_session AS MATERIALIZED", "FOR NO KEY UPDATE OF work", "WHEN work.state = 'stopped' AND ls.env_type = 'cloud' THEN 'work_stopped'", "sbx.state = 'creating'", "updated_work AS", "provider_sandbox_id", "COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "sbx.state AS state", "settled.state AS prev_state", "settled.phase_state AS prev_phase_state", "settled.phase_started_at AS prev_phase_started_at", "settled.lease_expires_at AS prev_lease_expires_at", "settled.ts AS db_now"},
+			wantSQLFragments:  []string{"locked_session AS MATERIALIZED", "FOR NO KEY UPDATE OF s", "owner_session AS MATERIALIZED", "FOR NO KEY UPDATE OF work", "WHEN work.state = 'stopped' AND ls.env_type = 'cloud' THEN 'work_stopped'", "sbx.state = 'creating'", "updated_work AS", "provider_sandbox_id", "COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "sbx.state AS state", "settled.state AS prev_state", "settled.phase_state AS prev_phase_state", "settled.phase_started_at AS prev_phase_started_at", "settled.lease_expires_at AS prev_lease_expires_at", "settled.port_protected_until AS prev_port_protected_until", "settled.ts AS db_now"},
 		}},
 		{"lock by uuid uses clock_timestamp", mapperBuilderContract{
 			statement:         environmentSandboxMapperLockByUUIDStatement,
@@ -194,7 +194,7 @@ func TestEnvironmentSandboxMapperStateLockContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.TransitionIdleSandboxAtomic",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "state", "params.CodeSessionUUID", "params.NextState", "params.StopReason", "params.NextPhase"},
-			wantSQLFragments:  []string{"clock_timestamp()", "phase_state = 'port_serving'", "tc.code_session_uuid = $5", "eligible.state AS prev_state", "sbx.phase_started_at AS db_now"},
+			wantSQLFragments:  []string{"clock_timestamp()", "phase_state = 'port_serving'", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) IS NOT NULL", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) > clk.ts", "tc.code_session_uuid = $5", "eligible.state AS prev_state", "eligible.port_protected_until AS prev_port_protected_until", "sbx.phase_started_at AS db_now"},
 		}},
 		{"update phase with provider sandbox id", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdatePhaseStatement,

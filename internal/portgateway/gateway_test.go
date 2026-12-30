@@ -930,6 +930,7 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 	h.gateway.onRenewAttempt = func() { renewAttempts.Add(1) }
 
 	ext := &blockingExtender{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(ext.release)
 	burstDone := make(chan struct{})
 	h.gateway.sandboxes = ext
 	h.router.tunnel = &fakeTunnel{
@@ -939,6 +940,7 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 	}
 
 	reqCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	req := h.request(http.MethodGet, "").WithContext(reqCtx)
 	done := make(chan struct{})
 	go func() {
@@ -971,7 +973,6 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 	if calls := ext.calls.Load(); calls != 2 {
 		t.Fatalf("SetTimeout calls during 200-chunk burst = %d, want 2 (initial + single periodic)", calls)
 	}
-	close(ext.release)
 }
 
 func TestGatewaySecondLookupDatabaseTimeoutReturns503Not409(t *testing.T) {

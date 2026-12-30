@@ -96,16 +96,17 @@ type environmentSandboxIdleTransitionParams struct {
 }
 
 type sandboxStateTransitionRow struct {
-	State              string     `db:"state"`
-	PrevState          string     `db:"prev_state"`
-	PrevPhaseState     string     `db:"prev_phase_state"`
-	PrevPhaseStartedAt time.Time  `db:"prev_phase_started_at"`
-	PrevLeaseExpiresAt *time.Time `db:"prev_lease_expires_at"`
-	DBNow              time.Time  `db:"db_now"`
+	State                  string     `db:"state"`
+	PrevState              string     `db:"prev_state"`
+	PrevPhaseState         string     `db:"prev_phase_state"`
+	PrevPhaseStartedAt     time.Time  `db:"prev_phase_started_at"`
+	PrevLeaseExpiresAt     *time.Time `db:"prev_lease_expires_at"`
+	PrevPortProtectedUntil *time.Time `db:"prev_port_protected_until"`
+	DBNow                  time.Time  `db:"db_now"`
 }
 
 func (r sandboxStateTransitionRow) delta() SandboxPhaseDelta {
-	return computePhaseDelta(r.PrevState, r.PrevPhaseState, r.PrevPhaseStartedAt, r.PrevLeaseExpiresAt, r.DBNow)
+	return computePhaseDelta(r.PrevState, r.PrevPhaseState, r.PrevPhaseStartedAt, r.PrevLeaseExpiresAt, r.PrevPortProtectedUntil, r.DBNow)
 }
 
 type EnvironmentSandboxMapper interface {

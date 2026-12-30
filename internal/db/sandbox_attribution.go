@@ -58,15 +58,16 @@ type SandboxPhaseTransition struct {
 }
 
 type sandboxPhaseSnapshotRow struct {
-	PrevState          string     `db:"prev_state"`
-	PrevPhaseState     string     `db:"prev_phase_state"`
-	PrevPhaseStartedAt time.Time  `db:"prev_phase_started_at"`
-	PrevLeaseExpiresAt *time.Time `db:"prev_lease_expires_at"`
-	DBNow              time.Time  `db:"db_now"`
+	PrevState              string     `db:"prev_state"`
+	PrevPhaseState         string     `db:"prev_phase_state"`
+	PrevPhaseStartedAt     time.Time  `db:"prev_phase_started_at"`
+	PrevLeaseExpiresAt     *time.Time `db:"prev_lease_expires_at"`
+	PrevPortProtectedUntil *time.Time `db:"prev_port_protected_until"`
+	DBNow                  time.Time  `db:"db_now"`
 }
 
 func (r sandboxPhaseSnapshotRow) delta() SandboxPhaseDelta {
-	return computePhaseDelta(r.PrevState, r.PrevPhaseState, r.PrevPhaseStartedAt, r.PrevLeaseExpiresAt, r.DBNow)
+	return computePhaseDelta(r.PrevState, r.PrevPhaseState, r.PrevPhaseStartedAt, r.PrevLeaseExpiresAt, r.PrevPortProtectedUntil, r.DBNow)
 }
 
 func sandboxPhaseDeltas(rows []sandboxPhaseSnapshotRow) []SandboxPhaseDelta {
@@ -99,7 +100,7 @@ func phaseDeltaForBucket(phase string, elapsedMS int64) SandboxPhaseDelta {
 	}
 }
 
-func computePhaseDelta(prevState, prevPhase string, prevStartedAt time.Time, prevLeaseExpiresAt *time.Time, now time.Time) SandboxPhaseDelta {
+func computePhaseDelta(prevState, prevPhase string, prevStartedAt time.Time, prevLeaseExpiresAt, prevPortProtectedUntil *time.Time, now time.Time) SandboxPhaseDelta {
 	if prevState == "stopped" || prevState == "failed" || prevPhase == SandboxPhaseTerminal {
 		return SandboxPhaseDelta{}
 	}
@@ -109,16 +110,32 @@ func computePhaseDelta(prevState, prevPhase string, prevStartedAt time.Time, pre
 	if !now.After(prevStartedAt) {
 		return SandboxPhaseDelta{}
 	}
-	if (prevPhase == SandboxPhaseIdleRunning || prevPhase == SandboxPhaseToolExecuting || prevPhase == SandboxPhasePortServing) &&
-		prevLeaseExpiresAt != nil && !prevLeaseExpiresAt.After(now) {
-		if prevLeaseExpiresAt.After(prevStartedAt) {
-			delta := phaseDeltaForBucket(prevPhase, prevLeaseExpiresAt.Sub(prevStartedAt).Milliseconds())
-			delta.PausedMS = now.Sub(*prevLeaseExpiresAt).Milliseconds()
-			return delta
-		}
-		return SandboxPhaseDelta{PausedMS: now.Sub(prevStartedAt).Milliseconds()}
+	runningPhase := prevPhase == SandboxPhaseIdleRunning || prevPhase == SandboxPhaseToolExecuting || prevPhase == SandboxPhasePortServing
+	if !runningPhase {
+		return phaseDeltaForBucket(prevPhase, now.Sub(prevStartedAt).Milliseconds())
 	}
-	return phaseDeltaForBucket(prevPhase, now.Sub(prevStartedAt).Milliseconds())
+	runEnd := now
+	var pausedMS int64
+	if prevLeaseExpiresAt != nil && !prevLeaseExpiresAt.After(now) {
+		if !prevLeaseExpiresAt.After(prevStartedAt) {
+			return SandboxPhaseDelta{PausedMS: now.Sub(prevStartedAt).Milliseconds()}
+		}
+		runEnd = *prevLeaseExpiresAt
+		pausedMS = now.Sub(*prevLeaseExpiresAt).Milliseconds()
+	}
+	if prevPhase == SandboxPhasePortServing && prevPortProtectedUntil != nil && prevPortProtectedUntil.Before(runEnd) {
+		delta := SandboxPhaseDelta{PausedMS: pausedMS}
+		if prevPortProtectedUntil.After(prevStartedAt) {
+			delta.PortServingMS = prevPortProtectedUntil.Sub(prevStartedAt).Milliseconds()
+			delta.IdleRunningMS = runEnd.Sub(*prevPortProtectedUntil).Milliseconds()
+		} else {
+			delta.IdleRunningMS = runEnd.Sub(prevStartedAt).Milliseconds()
+		}
+		return delta
+	}
+	delta := phaseDeltaForBucket(prevPhase, runEnd.Sub(prevStartedAt).Milliseconds())
+	delta.PausedMS += pausedMS
+	return delta
 }
 
 func phaseForSandboxState(state string) string {
@@ -309,7 +326,7 @@ func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMappe
 	if requestedPhase == "" {
 		requestedPhase = phaseForSandboxState(nextState)
 	}
-	delta := computePhaseDelta(row.State, row.PhaseState, row.PhaseStartedAt, row.LeaseExpiresAt, now)
+	delta := computePhaseDelta(row.State, row.PhaseState, row.PhaseStartedAt, row.LeaseExpiresAt, row.PortProtectedUntil, now)
 	leaseExpiresAt := row.LeaseExpiresAt
 	if input.LeaseExpiresAt != nil {
 		if row.State == "running" && nextState == "running" && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(*input.LeaseExpiresAt) {

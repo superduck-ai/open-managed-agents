@@ -74,7 +74,7 @@
         ),
         target AS MATERIALIZED (
             SELECT sbx.uuid, sbx.organization_uuid, sbx.workspace_uuid, sbx.work_uuid, sbx.state, sbx.stop_reason,
-                sbx.phase_state, sbx.phase_started_at, sbx.lease_expires_at,
+                sbx.phase_state, sbx.phase_started_at, sbx.lease_expires_at, sbx.port_protected_until,
                 COALESCE(
                     (SELECT session_removal_reason FROM owner_session LIMIT 1),
                     CASE WHEN sbx.stop_reason IN ('session_archived', 'session_deleted') THEN sbx.stop_reason ELSE NULL END
@@ -86,7 +86,7 @@
         settled AS MATERIALIZED (
             SELECT target.uuid, target.organization_uuid, target.workspace_uuid, target.work_uuid,
                 target.state, target.phase_state, target.phase_started_at, target.lease_expires_at,
-                target.removal_reason, clk.ts AS ts
+                target.port_protected_until, target.removal_reason, clk.ts AS ts
             FROM target CROSS JOIN (SELECT clock_timestamp() AS ts) clk
         ),
         updated_work AS (
@@ -113,7 +113,8 @@
         WHERE sbx.organization_uuid = settled.organization_uuid AND sbx.workspace_uuid = settled.workspace_uuid AND sbx.uuid = settled.uuid
           AND settled.phase_state &lt;&gt; 'terminal'
         RETURNING sbx.state AS state, settled.state AS prev_state, settled.phase_state AS prev_phase_state,
-            settled.phase_started_at AS prev_phase_started_at, settled.lease_expires_at AS prev_lease_expires_at, settled.ts AS db_now
+            settled.phase_started_at AS prev_phase_started_at, settled.lease_expires_at AS prev_lease_expires_at,
+            settled.port_protected_until AS prev_port_protected_until, settled.ts AS db_now
     </update>
 
     <select id="LockIdleCodeSession" result="optional" resultType="string">
@@ -143,9 +144,10 @@
         ),
         eligible AS MATERIALIZED (
             SELECT sandbox.uuid, sandbox.organization_uuid, sandbox.workspace_uuid, sandbox.state,
-                   sandbox.phase_state, sandbox.phase_started_at, sandbox.lease_expires_at, clk.ts AS ts
+                   sandbox.phase_state, sandbox.phase_started_at, sandbox.lease_expires_at,
+                   sandbox.port_protected_until, clk.ts AS ts
             FROM sandbox CROSS JOIN (SELECT clock_timestamp() AS ts) clk
-            WHERE NOT (sandbox.phase_state = 'port_serving' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &gt; clk.ts)
+            WHERE NOT (sandbox.phase_state = 'port_serving' AND COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) IS NOT NULL AND COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) &gt; clk.ts)
               AND (sandbox.port_protected_until IS NULL OR sandbox.port_protected_until &lt;= clk.ts)
               AND NOT EXISTS (
                 SELECT 1 FROM sandbox_tool_calls tc
@@ -164,7 +166,8 @@
         FROM eligible
         WHERE sbx.organization_uuid = eligible.organization_uuid AND sbx.workspace_uuid = eligible.workspace_uuid AND sbx.uuid = eligible.uuid
         RETURNING eligible.state AS prev_state, eligible.phase_state AS prev_phase_state,
-            eligible.phase_started_at AS prev_phase_started_at, eligible.lease_expires_at AS prev_lease_expires_at, sbx.phase_started_at AS db_now
+            eligible.phase_started_at AS prev_phase_started_at, eligible.lease_expires_at AS prev_lease_expires_at,
+            eligible.port_protected_until AS prev_port_protected_until, sbx.phase_started_at AS db_now
     </update>
 
     <update id="FinishPause" result="rows">
@@ -215,7 +218,8 @@
         FROM eligible
         WHERE sbx.organization_uuid = eligible.organization_uuid AND sbx.workspace_uuid = eligible.workspace_uuid AND sbx.uuid = eligible.uuid
         RETURNING eligible.state AS prev_state, eligible.phase_state AS prev_phase_state,
-            eligible.phase_started_at AS prev_phase_started_at, eligible.lease_expires_at AS prev_lease_expires_at, sbx.phase_started_at AS db_now
+            eligible.phase_started_at AS prev_phase_started_at, eligible.lease_expires_at AS prev_lease_expires_at,
+            eligible.port_protected_until AS prev_port_protected_until, sbx.phase_started_at AS db_now
     </update>
 
     <select id="LockOwnerSession" result="optional" resultType="string">
@@ -231,7 +235,7 @@
     <update id="UpdateState" result="returning" resultType="sandboxStateTransitionRow">
         WITH target AS MATERIALIZED (
             SELECT sandbox.uuid, sandbox.state, sandbox.phase_state, sandbox.phase_started_at, sandbox.lease_expires_at,
-                sandbox.provider_sandbox_id, sandbox.created_at, CAST(#{params.State} AS text) AS requested_state,
+                sandbox.port_protected_until, sandbox.provider_sandbox_id, sandbox.created_at, CAST(#{params.State} AS text) AS requested_state,
                 CASE
                     WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
                     WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
@@ -296,6 +300,7 @@
                    AND resolved.phase_started_at = resolved.created_at
                 THEN resolved.ts ELSE resolved.phase_started_at END AS prev_phase_started_at,
             resolved.lease_expires_at AS prev_lease_expires_at,
+            resolved.port_protected_until AS prev_port_protected_until,
             resolved.ts AS db_now, sandbox.state AS state
     </update>
 
@@ -351,7 +356,7 @@
             SELECT sandbox.uuid AS sandbox_uuid, work.uuid AS work_uuid,
                 sandbox.state AS prev_state, sandbox.phase_state AS prev_phase_state,
                 sandbox.phase_started_at AS prev_phase_started_at, sandbox.lease_expires_at AS prev_lease_expires_at,
-                clk.ts AS db_now
+                sandbox.port_protected_until AS prev_port_protected_until, clk.ts AS db_now
             FROM code_sessions code_session
             JOIN environment_work work
               ON work.organization_uuid = code_session.organization_uuid AND work.workspace_uuid = code_session.workspace_uuid
@@ -378,7 +383,7 @@
                 last_error = #{params.LastError,sensitive=true}, stopped_at = COALESCE(stopped_at, target.db_now), updated_at = target.db_now
             FROM recovery_target target WHERE sbx.uuid = target.sandbox_uuid
             RETURNING target.work_uuid, target.prev_state, target.prev_phase_state,
-                      target.prev_phase_started_at, target.prev_lease_expires_at, target.db_now
+                      target.prev_phase_started_at, target.prev_lease_expires_at, target.prev_port_protected_until, target.db_now
         )
         UPDATE environment_work work
         SET state = 'queued', queued_at = NOW(), trace_parent = COALESCE(#{params.TraceParent}, work.trace_parent),
@@ -386,7 +391,8 @@
             heartbeat_ttl_seconds = NULL, updated_at = NOW()
         FROM failed_sandbox WHERE work.uuid = failed_sandbox.work_uuid
         RETURNING failed_sandbox.prev_state, failed_sandbox.prev_phase_state,
-                  failed_sandbox.prev_phase_started_at, failed_sandbox.prev_lease_expires_at, failed_sandbox.db_now
+                  failed_sandbox.prev_phase_started_at, failed_sandbox.prev_lease_expires_at,
+                  failed_sandbox.prev_port_protected_until, failed_sandbox.db_now
     </update>
 
     <select id="FindPendingForWork" result="optional" resultType="environmentSandboxMapperRow">

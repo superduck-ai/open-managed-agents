@@ -36,10 +36,11 @@
     <sql id="prevPhaseSnapshot">
         sandbox.state AS prev_state, sandbox.phase_state AS prev_phase_state,
         sandbox.phase_started_at AS prev_phase_started_at, sandbox.lease_expires_at AS prev_lease_expires_at,
-        clock_timestamp() AS db_now
+        sandbox.port_protected_until AS prev_port_protected_until, clock_timestamp() AS db_now
     </sql>
     <sql id="returningPhaseSnapshot">
-        targets.prev_state, targets.prev_phase_state, targets.prev_phase_started_at, targets.prev_lease_expires_at, targets.db_now
+        targets.prev_state, targets.prev_phase_state, targets.prev_phase_started_at, targets.prev_lease_expires_at,
+        targets.prev_port_protected_until, targets.db_now
     </sql>
     <select id="ListCandidates" resultType="sandboxLifecycleRow">
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>

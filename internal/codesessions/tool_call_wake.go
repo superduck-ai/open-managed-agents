@@ -8,14 +8,18 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-const toolCallWakeFlushTimeout = 2 * time.Second
+const (
+	toolCallWakeFlushTimeout = 2 * time.Second
+	toolCallWakeFallbackPoll = 200 * time.Millisecond
+)
 
 type toolCallWakeOptions struct {
 	wakeSubjects  []string
 	abortSubjects []string
 	wait          time.Duration
 	initialCheck  time.Duration
-	onSubscribed  func()
+	fallbackPoll  time.Duration
+	onSubscribed  func(subscribed bool)
 }
 
 func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
@@ -23,55 +27,100 @@ func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
 	return h
 }
 
+func (h *Handler) toolCallFallbackPollInterval() time.Duration {
+	if h.toolCallFallbackPoll > 0 {
+		return h.toolCallFallbackPoll
+	}
+	return toolCallWakeFallbackPoll
+}
+
 func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() bool, func()) {
-	next, closeWait := h.toolCallWakeWithOptions(ctx, toolCallWakeOptions{wakeSubjects: subjects, wait: wait})
+	next, closeWait, _ := h.toolCallWakeWithOptions(ctx, toolCallWakeOptions{
+		wakeSubjects: subjects,
+		wait:         wait,
+		fallbackPoll: h.toolCallFallbackPollInterval(),
+	})
 	return func() bool {
 		woke, _ := next()
 		return woke
 	}, closeWait
 }
 
-func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWakeOptions) (func() (bool, bool), func()) {
-	wake := make(chan struct{}, 1)
-	abort := make(chan struct{}, 1)
+func (h *Handler) subscribeToolCallWakeSubjects(ctx context.Context, opts toolCallWakeOptions, wake, abort chan struct{}) ([]*nats.Subscription, bool) {
+	if h.toolCallNotifications == nil || (len(opts.wakeSubjects) == 0 && len(opts.abortSubjects) == 0) {
+		return nil, false
+	}
 	var subscriptions []*nats.Subscription
-	if h.toolCallNotifications != nil {
-		subscribeTo := func(subjects []string, target chan struct{}) {
-			for _, subject := range subjects {
-				subscription, _ := h.toolCallNotifications.Subscribe(subject, func(*nats.Msg) {
-					select {
-					case target <- struct{}{}:
-					default:
-					}
-				})
-				if subscription != nil {
-					subscriptions = append(subscriptions, subscription)
+	allOK := true
+	subscribeTo := func(subjects []string, target chan struct{}) {
+		for _, subject := range subjects {
+			subscription, err := h.toolCallNotifications.Subscribe(subject, func(*nats.Msg) {
+				select {
+				case target <- struct{}{}:
+				default:
 				}
+			})
+			if err != nil || subscription == nil {
+				allOK = false
+				if h.logger != nil {
+					h.logger.WarnContext(ctx, "tool call wake subscribe failed", "subject", subject, "error", err)
+				}
+				continue
+			}
+			subscriptions = append(subscriptions, subscription)
+		}
+	}
+	subscribeTo(opts.wakeSubjects, wake)
+	subscribeTo(opts.abortSubjects, abort)
+	if allOK && len(subscriptions) > 0 {
+		flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
+		err := h.toolCallNotifications.FlushWithContext(flushCtx)
+		cancel()
+		if err != nil {
+			allOK = false
+			if h.logger != nil {
+				h.logger.WarnContext(ctx, "tool call wake flush failed", "error", err)
 			}
 		}
-		subscribeTo(opts.wakeSubjects, wake)
-		subscribeTo(opts.abortSubjects, abort)
-		if len(subscriptions) > 0 {
-			flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
-			_ = h.toolCallNotifications.FlushWithContext(flushCtx)
-			cancel()
-		}
 	}
+	if allOK && len(subscriptions) > 0 {
+		return subscriptions, true
+	}
+	for _, subscription := range subscriptions {
+		_ = subscription.Unsubscribe()
+	}
+	return nil, false
+}
+
+func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWakeOptions) (func() (bool, bool), func(), bool) {
+	wake := make(chan struct{}, 1)
+	abort := make(chan struct{}, 1)
+	subscriptions, subscribed := h.subscribeToolCallWakeSubjects(ctx, opts, wake, abort)
 	if opts.onSubscribed != nil {
-		opts.onSubscribed()
+		opts.onSubscribed(subscribed)
 	}
+	deadline := time.Now().Add(opts.wait)
 	timer := time.NewTimer(opts.wait)
 	var initialTimer *time.Timer
 	var initialCh <-chan time.Time
-	if opts.initialCheck > 0 && opts.initialCheck < opts.wait {
+	if subscribed && opts.initialCheck > 0 && opts.initialCheck < opts.wait {
 		initialTimer = time.NewTimer(opts.initialCheck)
 		initialCh = initialTimer.C
+	}
+	var pollTicker *time.Ticker
+	var pollCh <-chan time.Time
+	if !subscribed && opts.fallbackPoll > 0 && opts.fallbackPoll < opts.wait {
+		pollTicker = time.NewTicker(opts.fallbackPoll)
+		pollCh = pollTicker.C
 	}
 	next := func() (bool, bool) {
 		select {
 		case <-abort:
 			return false, true
 		default:
+		}
+		if ctx.Err() != nil || opts.wait <= 0 || !time.Now().Before(deadline) {
+			return false, false
 		}
 		select {
 		case <-ctx.Done():
@@ -89,6 +138,8 @@ func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWake
 		case <-initialCh:
 			initialCh = nil
 			return true, false
+		case <-pollCh:
+			return true, false
 		}
 	}
 	closeWait := func() {
@@ -96,11 +147,14 @@ func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWake
 		if initialTimer != nil {
 			initialTimer.Stop()
 		}
+		if pollTicker != nil {
+			pollTicker.Stop()
+		}
 		for _, subscription := range subscriptions {
 			_ = subscription.Unsubscribe()
 		}
 	}
-	return next, closeWait
+	return next, closeWait, subscribed
 }
 
 func (h *Handler) notifyToolCall(call db.SandboxToolCall) {

@@ -60,11 +60,10 @@ func TestEnvironmentRunnerMountsMemoryStoresAndWritesMarkdown(t *testing.T) {
 		"memory-root-mkdir",
 		"outputs-alias",
 		"rclone-config-write",
-		"rclone-config-chmod",
 		"rclone-start",
 		"rclone-ready",
-		"rclone-config-cleanup",
 		"memory-markdown-write",
+		"memory-root-protect",
 		"environment-manager",
 	}; !slices.Equal(got, want) {
 		t.Fatalf("sandbox operation order = %#v, want %#v", got, want)

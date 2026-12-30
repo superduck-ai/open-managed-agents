@@ -253,8 +253,32 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 	h.finishToolCall(w, r, call, err)
 }
 
+func (h *Handler) authenticateSandboxClaim(ctx context.Context, token string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
+	if h.authenticateSandboxClaimFunc != nil {
+		return h.authenticateSandboxClaimFunc(ctx, token)
+	}
+	return h.service.authenticateSandboxClaim(ctx, token)
+}
+
+func (h *Handler) claimSandboxToolCalls(ctx context.Context, scope db.SandboxToolCallScope, maxCalls int) ([]db.SandboxToolCall, error) {
+	if h.claimSandboxToolCallsFunc != nil {
+		return h.claimSandboxToolCallsFunc(ctx, scope, maxCalls)
+	}
+	return h.db.ClaimSandboxToolCalls(ctx, scope, maxCalls)
+}
+
+func (h *Handler) touchSandboxToolCallReady(ctx context.Context, scope db.SandboxToolCallScope) error {
+	if h.touchSandboxToolCallReadyFunc != nil {
+		return h.touchSandboxToolCallReadyFunc(ctx, scope)
+	}
+	if h.db == nil {
+		return nil
+	}
+	return h.db.TouchSandboxToolCallReady(ctx, scope)
+}
+
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
-	claims, authResult, err := h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
+	claims, authResult, err := h.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
@@ -275,28 +299,33 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
 	wait := toolCallWait(r, "block_ms")
-	skipInitialClaim := authResult.SandboxState == "creating" && h.toolCallNotifications != nil && wait > 0
+	wantSkipInitialClaim := authResult.SandboxState == "creating" && h.toolCallNotifications != nil && wait > 0
 	var initialCheck time.Duration
-	if skipInitialClaim {
+	if wantSkipInitialClaim {
 		initialCheck = 200 * time.Millisecond
 	}
-	var onSubscribed func()
+	var onSubscribed func(bool)
 	if authResult.SandboxState == "creating" {
-		onSubscribed = func() {
-			if h.notifySandboxToolCallReady(scope.SandboxUUID) {
+		onSubscribed = func(subscribed bool) {
+			if subscribed && h.notifySandboxToolCallReady(scope.SandboxUUID) {
 				h.scheduleDelayedToolCallReadyTouch(scope)
-			} else if h.db != nil {
-				_ = h.db.TouchSandboxToolCallReady(r.Context(), scope)
+				return
+			}
+			_ = h.touchSandboxToolCallReady(r.Context(), scope)
+			if !subscribed {
+				h.notifySandboxToolCallReady(scope.SandboxUUID)
 			}
 		}
 	}
-	next, closeWait := h.toolCallWakeWithOptions(streamCtx, toolCallWakeOptions{
+	next, closeWait, subscribed := h.toolCallWakeWithOptions(streamCtx, toolCallWakeOptions{
 		wakeSubjects: []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"},
 		wait:         wait,
 		initialCheck: initialCheck,
+		fallbackPoll: h.toolCallFallbackPollInterval(),
 		onSubscribed: onSubscribed,
 	})
 	defer closeWait()
+	skipInitialClaim := wantSkipInitialClaim && subscribed
 	expired := false
 	for {
 		if skipInitialClaim {
@@ -307,7 +336,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		calls, err := h.db.ClaimSandboxToolCalls(r.Context(), scope, maxCalls)
+		calls, err := h.claimSandboxToolCalls(r.Context(), scope, maxCalls)
 		if errors.Is(err, db.ErrToolCallSandboxPreparing) {
 			err = nil
 		}

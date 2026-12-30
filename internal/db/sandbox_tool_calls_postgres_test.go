@@ -232,6 +232,47 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 	}
 }
 
+func TestMarkBrainSandboxRunningPreservesDurableToolCallReadyWhenDelayedTouchHeldBack(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	codeID := seedClaimCodeSession(t, ctx, database, 94, "claim", "idle")
+	work, sandbox := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_wake',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, work, codeID)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,'sandbox_fast_wake',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_wake','e2b','test','provider-fast-wake','creating' FROM code_sessions WHERE external_id=$3`, sandbox, work, codeID)
+	scope := SandboxToolCallScope{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, CodeSessionID: codeID, SandboxUUID: sandbox}
+	readyAt := func() *time.Time {
+		var ready *time.Time
+		if err := database.QueryRowContext(ctx, `SELECT tool_call_ready_at FROM environment_sandboxes WHERE uuid=$1`, sandbox).Scan(&ready); err != nil {
+			t.Fatal(err)
+		}
+		return ready
+	}
+
+	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
+		t.Fatalf("MarkBrainSandboxRunning: %v", err)
+	}
+	firstReady := readyAt()
+	if firstReady == nil {
+		t.Fatal("MarkBrainSandboxRunning did not persist tool_call_ready_at when delayed touch was held back")
+	}
+	if ready, err := store.IsSandboxToolCallReady(ctx, claimTestOrganization, claimTestWorkspace, sandbox); err != nil || !ready {
+		t.Fatalf("IsSandboxToolCallReady() = (%t, %v), want (true, nil)", ready, err)
+	}
+	if err := store.TouchSandboxToolCallReady(ctx, scope); err != nil {
+		t.Fatalf("late TouchSandboxToolCallReady: %v", err)
+	}
+	if afterLateTouch := readyAt(); afterLateTouch == nil || !afterLateTouch.Equal(*firstReady) {
+		t.Fatalf("tool_call_ready_at changed after late touch: got=%v want=%v", afterLateTouch, firstReady)
+	}
+	earlier := firstReady.Add(-time.Minute).UTC()
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='creating', tool_call_ready_at=$2 WHERE uuid=$1`, sandbox, earlier)
+	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
+		t.Fatalf("MarkBrainSandboxRunning preserving existing ready timestamp: %v", err)
+	}
+	if preserved := readyAt(); preserved == nil || !preserved.Equal(earlier) {
+		t.Fatalf("MarkBrainSandboxRunning overwrote existing tool_call_ready_at: got=%v want=%v", preserved, earlier)
+	}
+}
+
 func TestSandboxToolCallMaintenanceSplitsWorkAcrossInstances(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeID := seedClaimCodeSession(t, ctx, database, 93, "claim", "idle")

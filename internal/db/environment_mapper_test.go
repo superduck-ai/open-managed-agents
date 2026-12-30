@@ -323,7 +323,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 	params := environmentSandboxMapperTestWriteParams(now)
 	stateParams := environmentSandboxStateParams{
 		WorkspaceUUID: params.WorkspaceUUID, ExternalID: params.ExternalID, State: "running",
-		ProviderSandboxID: params.ProviderSandboxID, LastError: params.LastError, StoppedAt: &now,
+		ProviderSandboxID: params.ProviderSandboxID, LastError: params.LastError, StoppedAt: &now, ToolCallReadyAt: &now,
 	}
 	recoveryParams := environmentSandboxRecoveryParams{
 		CodeSessionExternalID: "codesession_test",
@@ -351,9 +351,13 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentSandboxMapperUpdateState(yourbatis.DialectPostgres, stateParams),
 			wantID:    "EnvironmentSandboxMapper.UpdateState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
-				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt", "params.ToolCallReadyAt",
 			},
-			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived"},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived",
+				"COALESCE(sandbox.tool_call_ready_at, $7)",
+			},
 		}},
 		{"claim stopping", mapperBuilderContract{
 			statement: environmentSandboxMapperClaimStoppingStatement,

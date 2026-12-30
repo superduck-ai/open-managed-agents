@@ -89,6 +89,7 @@
             provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, sandbox.provider_sandbox_id),
             last_error = #{params.LastError,sensitive=true},
             stopped_at = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN sandbox.stopped_at ELSE COALESCE(#{params.StoppedAt}, sandbox.stopped_at) END,
+            tool_call_ready_at = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN sandbox.tool_call_ready_at ELSE COALESCE(sandbox.tool_call_ready_at, #{params.ToolCallReadyAt}) END,
             updated_at = NOW()
         FROM target WHERE sandbox.uuid = target.uuid
             AND (sandbox.state &lt;&gt; 'stopped' OR sandbox.stop_reason IS DISTINCT FROM 'session_archived')

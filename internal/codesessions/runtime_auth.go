@@ -16,7 +16,7 @@ func (h *Handler) authorizeRuntimeSession(w http.ResponseWriter, r *http.Request
 		return SessionCredentialClaims{}, "", false
 	}
 	claims, err := h.service.authorizeRuntimeCredential(r.Context(), token, "")
-	if errors.Is(err, errRuntimeCredentialInvalid) || errors.Is(err, errRuntimeCredentialUnavailable) {
+	if errors.Is(err, errRuntimeCredentialInvalid) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid code session token"))
 		return SessionCredentialClaims{}, "", false
 	}

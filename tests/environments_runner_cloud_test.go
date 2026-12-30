@@ -278,8 +278,11 @@ func TestEnvironmentRunnerLaunchesManagedAgentCloudSession(t *testing.T) {
 	if len(provider.rcloneLaunches) != 1 {
 		t.Fatalf("rclone launches = %d, want 1", len(provider.rcloneLaunches))
 	}
-	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-config-chmod", "rclone-start", "rclone-ready", "rclone-config-cleanup", "environment-manager"}; !slices.Equal(got, want) {
+	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-start", "rclone-ready", "environment-manager"}; !slices.Equal(got, want) {
 		t.Fatalf("sandbox operation order = %#v, want %#v", got, want)
+	}
+	if !strings.Contains(provider.rcloneLaunches[0].command, "chmod 0600 '/tmp/rclone-mount-config.json'") {
+		t.Fatalf("rclone start command missing chmod 0600: %q", provider.rcloneLaunches[0].command)
 	}
 	if len(provider.writes) != 1 || provider.writes[0].path != "/tmp/rclone-mount-config.json" {
 		t.Fatalf("rclone config writes = %#v, want one config file", provider.writes)
@@ -721,7 +724,7 @@ func TestEnvironmentRunnerKillsSandboxWhenRcloneReadyFails(t *testing.T) {
 	if !processed {
 		t.Fatal("runner did not process queued session work")
 	}
-	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-config-chmod", "rclone-start", "rclone-ready", "rclone-config-cleanup"}; !slices.Equal(got, want) {
+	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-start", "rclone-ready", "rclone-config-cleanup"}; !slices.Equal(got, want) {
 		t.Fatalf("sandbox operation order = %#v, want %#v", got, want)
 	}
 	if len(provider.launches) != 0 {
@@ -1447,10 +1450,14 @@ func (p *recordingRunnerProvider) RunCommand(_ context.Context, sandboxID string
 		operation = "command:provision"
 	case strings.HasPrefix(request.Command, "mkdir -p ") && strings.Contains(request.Command, "/mnt/memory"):
 		operation = "memory-root-mkdir"
+	case strings.HasPrefix(request.Command, "mount -o remount,bind,ro ") && strings.Contains(request.Command, "/mnt/memory"):
+		operation = "memory-root-protect"
 	case strings.HasPrefix(request.Command, "mkdir -p ") && strings.Contains(request.Command, "/mnt/session/outputs"):
 		operation = "outputs-alias"
 	case strings.HasPrefix(request.Command, "chmod 0600 "):
 		operation = "rclone-config-chmod"
+	case strings.Contains(request.Command, "/tmp/rclone-mounts/ready"):
+		operation = "rclone-ready"
 	case strings.HasPrefix(request.Command, "rm -f ") && strings.Contains(request.Command, "rclone-mount-config.json"):
 		operation = "rclone-config-cleanup"
 	}
@@ -1468,6 +1475,9 @@ func (p *recordingRunnerProvider) RunCommand(_ context.Context, sandboxID string
 		}, nil
 	}
 	if operation == p.failOperation {
+		if p.beforeRunFailure != nil {
+			p.beforeRunFailure()
+		}
 		return e2bruntime.CommandResult{}, p.runCommandFailure
 	}
 	return e2bruntime.CommandResult{}, nil

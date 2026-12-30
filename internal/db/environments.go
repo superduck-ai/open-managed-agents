@@ -506,15 +506,30 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 }
 
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
+	return d.updateEnvironmentSandboxState(ctx, environmentSandboxStateParams{
+		WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
+		ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
+	})
+}
+
+func (d *DB) MarkBrainSandboxRunning(ctx context.Context, workspaceUUID, externalID, providerSandboxID string) error {
+	now := time.Now().UTC()
+	return d.updateEnvironmentSandboxState(ctx, environmentSandboxStateParams{
+		WorkspaceUUID:     workspaceUUID,
+		ExternalID:        externalID,
+		State:             "running",
+		ProviderSandboxID: &providerSandboxID,
+		ToolCallReadyAt:   &now,
+	})
+}
+
+func (d *DB) updateEnvironmentSandboxState(ctx context.Context, params environmentSandboxStateParams) error {
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+		if _, _, err := mapper.LockOwnerSession(ctx, params.WorkspaceUUID, params.ExternalID); err != nil {
 			return err
 		}
-		return mapper.UpdateState(ctx, environmentSandboxStateParams{
-			WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
-			ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
-		})
+		return mapper.UpdateState(ctx, params)
 	})
 }
 

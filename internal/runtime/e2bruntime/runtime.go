@@ -271,6 +271,10 @@ func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeo
 	return p.resumeSandbox(ctx, sandboxID, timeout, time.Now(), 0, false)
 }
 
+func (p *E2BProvider) needsLeaseRefresh(startedAt time.Time, reqStartedAt time.Time, timeout time.Duration, now time.Time) bool {
+	return startedAt.Before(reqStartedAt) || !startedAt.Add(p.handleTTL(timeout)).After(now)
+}
+
 func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration, reqStartedAt time.Time, expectedEpoch uint64, checkEpoch bool) error {
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
@@ -279,7 +283,7 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 	if err != nil {
 		return classifySandboxError(err)
 	}
-	needsRefresh := connected.startedAt.Before(reqStartedAt) || !connected.startedAt.Add(p.handleTTL(timeout)).After(time.Now())
+	needsRefresh := p.needsLeaseRefresh(connected.startedAt, reqStartedAt, timeout, time.Now())
 	if timeout != p.sandboxTimeout() || needsRefresh {
 		renewStartedAt := time.Now()
 		if err := connected.sandbox.SetTimeout(ctx, durationToPositiveMs(timeout), nil); err != nil {
@@ -290,19 +294,19 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 			if !needsRefresh {
 				return classifySandboxError(err)
 			}
-			return p.reconnectAfterStaleLease(ctx, sandboxID, timeout, connected.epoch)
+			return p.reconnectAfterStaleLease(ctx, sandboxID, timeout, renewStartedAt, connected.epoch)
 		}
-		p.handles.refreshOrPut(sandboxID, connected.sandbox, connected.epoch, p.handleTTL(timeout), renewStartedAt)
+		p.handles.refresh(sandboxID, connected.sandbox, p.handleTTL(timeout), renewStartedAt)
 	}
 	return nil
 }
 
-func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID string, timeout time.Duration, expectedEpoch uint64) error {
+func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID string, timeout time.Duration, reqStartedAt time.Time, expectedEpoch uint64) error {
 	fresh, err := p.connectFreshWithOptions(ctx, sandboxID, expectedEpoch, true)
 	if err != nil {
 		return classifySandboxError(err)
 	}
-	if timeout != p.sandboxTimeout() {
+	if timeout != p.sandboxTimeout() || p.needsLeaseRefresh(fresh.startedAt, reqStartedAt, timeout, time.Now()) {
 		renewStartedAt := time.Now()
 		if err := fresh.sandbox.SetTimeout(ctx, durationToPositiveMs(timeout), nil); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -311,7 +315,7 @@ func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID st
 			p.handles.evictHandle(sandboxID, fresh.sandbox)
 			return classifySandboxError(err)
 		}
-		p.handles.refreshOrPut(sandboxID, fresh.sandbox, fresh.epoch, p.handleTTL(timeout), renewStartedAt)
+		p.handles.refresh(sandboxID, fresh.sandbox, p.handleTTL(timeout), renewStartedAt)
 	}
 	return nil
 }
@@ -745,14 +749,14 @@ func (p *E2BProvider) connectFreshWithOptions(ctx context.Context, sandboxID str
 	if err := ctx.Err(); err != nil {
 		return connectedSandbox{}, err
 	}
-	if checkEpoch && !p.handles.matchesEpoch(sandboxID, expectedEpoch) {
+	if checkEpoch && p.handles.invalidatedSince(sandboxID, expectedEpoch) {
 		return connectedSandbox{}, errStaleSandboxConnect
 	}
 	resultCh := p.connects.DoChan(sandboxID, func() (any, error) {
 		var token uint64
 		if checkEpoch {
 			var ok bool
-			token, ok = p.handles.beginConnectIfEpoch(sandboxID, expectedEpoch)
+			token, ok = p.handles.beginConnectIfNotInvalidated(sandboxID, expectedEpoch)
 			if !ok {
 				return nil, errStaleSandboxConnect
 			}
@@ -790,6 +794,12 @@ func (p *E2BProvider) connectFreshWithOptions(ctx context.Context, sandboxID str
 			return connectedSandbox{}, res.Err
 		}
 		connected, _ := res.Val.(connectedSandbox)
+		if p.handles.invalidatedSince(sandboxID, connected.epoch) {
+			return connectedSandbox{}, errStaleSandboxConnect
+		}
+		if checkEpoch && p.handles.invalidatedSince(sandboxID, expectedEpoch) {
+			return connectedSandbox{}, errStaleSandboxConnect
+		}
 		return connected, nil
 	}
 }

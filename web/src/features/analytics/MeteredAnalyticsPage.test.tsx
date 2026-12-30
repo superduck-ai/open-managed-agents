@@ -312,7 +312,7 @@ test('未配置运行时单价时提示', async () => {
   }) as typeof fetch;
   mount(true);
   expect(await screen.findByText('Runtime price is not configured')).toBeTruthy();
-  expect(screen.getByText('Not configured')).toBeTruthy();
+  expect(await screen.findByText('Not configured')).toBeTruthy();
 });
 
 test('默认工作区沿用控制台 ID 并显示本地化名称', async () => {

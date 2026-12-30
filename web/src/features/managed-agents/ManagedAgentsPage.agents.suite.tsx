@@ -1968,7 +1968,7 @@ export function registerManagedAgentsAgentsTests() {
 
     expect(within(dialog).getByRole('tab', { name: 'YAML' }).getAttribute('aria-selected')).toBe('true');
     expect(within(dialog).getByRole('button', { name: 'Copy code' })).toBeTruthy();
-    const configTextbox = within(dialog).getByRole('textbox', { name: 'Agent config YAML' });
+    const configTextbox = await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(configTextbox.closest('.cm-editor')?.className).toContain('cm-editor');
     expect(dialog.textContent).toContain('name: Editable agent');
 
@@ -2100,6 +2100,7 @@ export function registerManagedAgentsAgentsTests() {
     fireEvent.click(within(dialog).getByRole('tab', { name: 'JSON' }));
     expect(within(dialog).getByRole('tab', { name: 'JSON' }).getAttribute('aria-selected')).toBe('true');
 
+    await within(dialog).findByRole('textbox', { name: 'Agent config JSON' });
     setAgentConfigEditorValue(dialog, '{', 'Agent config JSON');
 
     expect(within(dialog).getByText(/JSON is not valid/i)).toBeTruthy();
@@ -2308,6 +2309,7 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(dialog).getByRole('tab', { name: 'Raw' }).getAttribute('aria-selected')).toBe('true');
     expect(within(dialog).getByRole('tab', { name: 'Rendered' }).getAttribute('aria-disabled')).toBe('true');
     expect(within(dialog).getByText(/cannot be edited safely in Rendered mode/i)).toBeTruthy();
+    await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(dialog.textContent).toContain('future_toolset_20269999');
   });
 

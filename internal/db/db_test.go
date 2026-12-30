@@ -187,6 +187,24 @@ func TestDBPoolConfigValidation(t *testing.T) {
 			wantErr:  "pool_min_conns (6) exceeds pool_max_conns (4)",
 		},
 		{
+			name:     "negative pool_min_conns rejected",
+			dsn:      "postgres://user:pass@localhost:5432/oma?pool_min_conns=-1",
+			defaults: serverDBPoolDefaults,
+			wantErr:  "pool_min_conns (-1) must be >= 0",
+		},
+		{
+			name:     "negative pool_min_idle_conns rejected",
+			dsn:      "postgres://user:pass@localhost:5432/oma?pool_min_idle_conns=-1",
+			defaults: serverDBPoolDefaults,
+			wantErr:  "pool_min_idle_conns (-1) must be >= 0",
+		},
+		{
+			name:     "both negative minima rejected",
+			dsn:      "postgres://user:pass@localhost:5432/oma?pool_min_conns=-1&pool_min_idle_conns=-1",
+			defaults: serverDBPoolDefaults,
+			wantErr:  "pool_min_conns (-1) must be >= 0",
+		},
+		{
 			name:     "explicit pool_min_idle_conns exceeds pool_max_conns",
 			dsn:      "postgres://user:pass@localhost:5432/oma?pool_max_conns=4&pool_min_idle_conns=5",
 			defaults: serverDBPoolDefaults,

@@ -20,7 +20,7 @@ func ChangeMember(ctx context.Context, database *db.DB, principal auth.Principal
 		if workspace.ArchivedAt != nil {
 			return ErrDenied
 		}
-		if err := authorizeMemberChange(ctx, tx, principal, workspace.ExternalID); err != nil {
+		if err := authorizeMemberChange(ctx, tx, principal, workspace); err != nil {
 			return err
 		}
 		if workspace.IsDefault {
@@ -39,11 +39,11 @@ func ChangeMember(ctx context.Context, database *db.DB, principal auth.Principal
 	return result, err
 }
 
-func authorizeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, principal auth.Principal, workspaceID string) error {
+func authorizeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, principal auth.Principal, workspace db.AdminWorkspace) error {
 	if principal.UserExternalID == "" && !principal.PlatformOrganizationAdmin(principal.OrganizationUUID) {
 		return ErrDenied
 	}
-	_, access, err := New(tx).ResolvePrincipal(ctx, principal, workspaceID)
+	access, err := New(tx).ResolvePrincipalWorkspace(ctx, principal, workspace)
 	if err != nil {
 		return err
 	}

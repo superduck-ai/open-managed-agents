@@ -519,3 +519,35 @@ func TestFormatConsoleAPIKeyOmitsMissingCreatorProfile(t *testing.T) {
 		t.Fatalf("created_by unexpectedly contains email: %#v", createdBy)
 	}
 }
+
+func TestMatchedPrincipalWorkspaceScopeSkipsUUIDShapedExternalID(t *testing.T) {
+	workspaceAUUID := "02000000-0000-4000-8000-000000000002"
+	workspaceBUUID := "03000000-0000-4000-8000-000000000003"
+	principal := auth.Principal{
+		OrganizationUUID:    "01000000-0000-4000-8000-000000000001",
+		WorkspaceUUID:       workspaceBUUID,
+		WorkspaceExternalID: workspaceAUUID,
+		WorkspaceAccess:     auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
+	}
+	if _, matched := matchedPrincipalWorkspaceScope(principal, workspaceAUUID); matched {
+		t.Fatal("matchedPrincipalWorkspaceScope unexpectedly shortcutted UUID-shaped external_id differing from WorkspaceUUID")
+	}
+	scope, matched := matchedPrincipalWorkspaceScope(principal, workspaceBUUID)
+	if !matched || scope.UUID != workspaceBUUID {
+		t.Fatalf("matchedPrincipalWorkspaceScope(WorkspaceUUID) = (%+v, %t), want UUID %s", scope, matched, workspaceBUUID)
+	}
+}
+
+func TestResolveConsoleWorkspaceRequestRejectsNonDefaultRowForDefaultPath(t *testing.T) {
+	store := &consoleAPIKeyScopeStore{
+		workspaces: []ConsoleWorkspace{
+			{UUID: "00000000-0000-4000-8000-000000000009", ExternalID: "default", IsDefault: false},
+		},
+	}
+	req := consoleWorkspaceAPIKeyTestRequest("default")
+	rec := httptest.NewRecorder()
+	scope, ok := ResolveConsoleWorkspaceRequest(rec, req, store)
+	if ok || rec.Code != http.StatusNotFound {
+		t.Fatalf("ResolveConsoleWorkspaceRequest(default) = (%+v, %t, status=%d), want (false, 404)", scope, ok, rec.Code)
+	}
+}

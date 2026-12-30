@@ -187,11 +187,13 @@ func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config
 		poolCfg.MaxConns = defaults.maxConns
 	}
 	if !hasPoolParam(databaseURL, "pool_min_conns") {
-		if poolCfg.MaxConns > 0 {
-			poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
-		} else {
-			poolCfg.MinConns = defaults.minConns
-		}
+		poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
+	}
+	if poolCfg.MinConns < 0 {
+		return nil, fmt.Errorf("invalid database pool config: pool_min_conns (%d) must be >= 0", poolCfg.MinConns)
+	}
+	if poolCfg.MinIdleConns < 0 {
+		return nil, fmt.Errorf("invalid database pool config: pool_min_idle_conns (%d) must be >= 0", poolCfg.MinIdleConns)
 	}
 	if poolCfg.MinConns > poolCfg.MaxConns {
 		return nil, fmt.Errorf("invalid database pool config: pool_min_conns (%d) exceeds pool_max_conns (%d)", poolCfg.MinConns, poolCfg.MaxConns)

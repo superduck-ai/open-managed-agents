@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -547,6 +548,10 @@ func resolveSingleConsoleWorkspaceScope(
 		internalError(w, "failed to load workspaces")
 		return WorkspaceScope{}, false
 	}
+	if workspaceReference == defaultConsoleWorkspaceID && !workspace.IsDefault {
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
+		return WorkspaceScope{}, false
+	}
 	if workspace.OrganizationUUID != orgUUID || workspace.ArchivedAt != nil || !authenticated {
 		workspaceAccessDenied(w)
 		return WorkspaceScope{}, false
@@ -572,15 +577,26 @@ func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference
 		}
 		return WorkspaceScope{}, false
 	}
-	if workspaceReference == principal.WorkspaceUUID ||
-		(principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID) {
-		displayID := principal.WorkspaceExternalID
-		if displayID == "" {
-			displayID = principal.WorkspaceUUID
-		}
-		return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: displayID}, true
+	if workspaceReference == principal.WorkspaceUUID {
+		return principalWorkspaceScope(principal), true
+	}
+	if principal.WorkspaceExternalID != "" && workspaceReference == principal.WorkspaceExternalID && !isUUIDWorkspaceReference(workspaceReference) {
+		return principalWorkspaceScope(principal), true
 	}
 	return WorkspaceScope{}, false
+}
+
+func principalWorkspaceScope(principal auth.Principal) WorkspaceScope {
+	displayID := principal.WorkspaceExternalID
+	if displayID == "" {
+		displayID = principal.WorkspaceUUID
+	}
+	return WorkspaceScope{UUID: principal.WorkspaceUUID, DisplayID: displayID}
+}
+
+func isUUIDWorkspaceReference(value string) bool {
+	parsed, err := uuid.Parse(value)
+	return err == nil && parsed != uuid.Nil()
 }
 
 func parseConsoleAPIKeyExpiresAt(raw *string) (*time.Time, error) {

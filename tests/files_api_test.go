@@ -1134,7 +1134,7 @@ func newTestAppWithSecrets(t *testing.T, override *config.Config, store storage.
 	if override != nil {
 		cfg = *override
 	}
-	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
+	database, err := db.OpenServer(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}

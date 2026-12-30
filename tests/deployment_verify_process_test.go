@@ -52,7 +52,7 @@ func TestDeploymentVerificationProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	database, err := db.Open(t.Context(), cfg, logger)
+	database, err := db.OpenServer(t.Context(), cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}

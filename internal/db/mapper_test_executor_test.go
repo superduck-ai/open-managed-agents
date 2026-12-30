@@ -122,7 +122,6 @@ func newMapperTestExecutor(t *testing.T, response mapperTestResponse) *mapperTes
 type mapperSequenceExecutor struct {
 	steps      []*mapperTestExecutor
 	statements []string
-	bounds     []yourbatis.BoundSQL
 }
 
 func newMapperSequenceExecutor(t *testing.T, responses ...mapperTestResponse) *mapperSequenceExecutor {
@@ -145,7 +144,6 @@ func (executor *mapperSequenceExecutor) Query(
 ) (*sql.Rows, error) {
 	index := len(executor.statements)
 	executor.statements = append(executor.statements, statement.ID)
-	executor.bounds = append(executor.bounds, bound)
 	if index >= len(executor.steps) {
 		return nil, errors.New("unexpected extra mapper query")
 	}
@@ -159,7 +157,6 @@ func (executor *mapperSequenceExecutor) Exec(
 ) (sql.Result, error) {
 	index := len(executor.statements)
 	executor.statements = append(executor.statements, statement.ID)
-	executor.bounds = append(executor.bounds, bound)
 	if index >= len(executor.steps) {
 		return nil, errors.New("unexpected extra mapper exec")
 	}

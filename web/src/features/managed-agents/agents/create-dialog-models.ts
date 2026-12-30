@@ -1,4 +1,4 @@
-import { consoleApi } from '../../../shared/api/client';
+import { consoleApi, getConsoleRequestContext } from '../../../shared/api/client';
 import { type AgentModelOption } from './create-dialog-model';
 import { parseModelEffort } from './model-effort-parse';
 
@@ -20,19 +20,18 @@ export async function listCreateAgentModels(
   if (workspaceId) {
     headers['X-Workspace-ID'] = workspaceId;
   }
+  const activeContext = getConsoleRequestContext();
+  const context = {
+    ...activeContext,
+    ...(organizationUuid !== undefined ? { organizationUuid } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+  };
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const response = await consoleApi<ModelsResponse>('/v1/models?limit=1000', {
     headers,
     signal: requestSignal,
-    ...(organizationUuid !== undefined || workspaceId
-      ? {
-          context: {
-            ...(organizationUuid !== undefined ? { organizationUuid } : {}),
-            ...(workspaceId ? { workspaceId } : {}),
-          },
-        }
-      : {}),
+    context,
   });
   return (response.data ?? []).flatMap((model): AgentModelOption[] => {
     if (!model.id) {

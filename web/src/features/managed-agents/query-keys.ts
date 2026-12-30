@@ -26,8 +26,12 @@ export const DEFAULT_SESSIONS_LIST_FILTERS: ManagedEntityListFilters = {
   statuses: ['running', 'idle', 'rescheduling'],
 };
 
-export function quickstartModelsQueryKey(accountId: string | undefined, workspaceId: string) {
-  return ['agent-quickstart', 'models', accountId, workspaceId] as const;
+export function quickstartModelsQueryKey(
+  accountId: string | undefined,
+  orgUuid: string | undefined,
+  workspaceId: string,
+) {
+  return ['agent-quickstart', 'models', accountId, orgUuid ?? '', workspaceId] as const;
 }
 
 export function managedEntitiesScopePrefix(orgUuid: string, workspaceId: string, section: ManagedEntitySection) {

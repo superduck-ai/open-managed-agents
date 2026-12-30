@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { QueryClient } from '@tanstack/react-query';
 import { cancelScopeRequests, getScopeSignal, setConsoleRequestContext } from '../shared/api/client';
+import { listCreateAgentModels } from '../features/managed-agents/agents/create-dialog-models';
+import { quickstartModelsQueryKey } from '../features/managed-agents/query-keys';
 import { prefetchRouteDataForHref, resetRoutePreloadCacheForTest } from './route-preload';
 import { prefetchRouteData } from './route-data-prefetch';
 import {
@@ -258,6 +260,42 @@ describe('sidebar hover and focus route data prefetch', () => {
       expect(sentRequests).toHaveLength(1);
       expect(sentRequests[0].org).toBe('org_b');
       expect(sentRequests[0].workspace).toBe('ws_b');
+    } finally {
+      globalThis.fetch = baseFetch;
+    }
+  });
+
+  test('cold model load preserves active X-Organization-UUID and shares org-scoped cache key with hover prefetch', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/ws_b/agent-quickstart');
+    setConsoleRequestContext({ organizationUuid: 'org_b', workspaceId: 'ws_b' });
+    const capturedHeaders: Array<{ org: string | null; workspace: string | null }> = [];
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      capturedHeaders.push({
+        org: headers.get('x-organization-uuid'),
+        workspace: headers.get('x-workspace-id'),
+      });
+      return jsonResponse({ data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }], has_more: false });
+    }) as typeof fetch;
+
+    try {
+      const coldModels = await listCreateAgentModels('ws_b');
+      expect(coldModels).toHaveLength(1);
+      expect(capturedHeaders).toEqual([{ org: 'org_b', workspace: 'ws_b' }]);
+
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      await prefetchRouteData('/workspaces/ws_b/agent-quickstart', {
+        queryClient,
+        account: { uuid: 'acct_managed_agents_test', email_address: 'managed-agents-test@example.com' },
+        orgUuid: 'org_b',
+        workspaceId: 'ws_b',
+      });
+      expect(queryClient.getQueryData(quickstartModelsQueryKey('acct_managed_agents_test', 'org_b', 'ws_b'))).toEqual([
+        { id: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6' },
+      ]);
+      expect(capturedHeaders).toHaveLength(2);
+      expect(capturedHeaders[1]).toEqual({ org: 'org_b', workspace: 'ws_b' });
     } finally {
       globalThis.fetch = baseFetch;
     }

@@ -50,6 +50,25 @@ export function loadBuilderRuntime(): Promise<BuilderRuntime> {
 const BUILDER_CATALOG_STALE_TIME_MS = 60_000;
 const PENDING_BUILDER_MODEL = '__pending__';
 
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (cause) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(cause);
+      },
+    );
+  });
+}
+
 type BuilderInput = {
   accountId: string;
   workspaceId: string;
@@ -85,6 +104,7 @@ export function useBuilder(input: BuilderInput) {
   const [vaultsLoading, setVaultsLoading] = useState(false);
   const [vaultsError, setVaultsError] = useState('');
   const [loadingMoreEnvironments, setLoadingMoreEnvironments] = useState(false);
+  const loadMoreController = useRef<AbortController | null>(null);
   const testEvents = useRef('');
   const queryClient = useQueryClient();
   const catalogKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
@@ -106,7 +126,7 @@ export function useBuilder(input: BuilderInput) {
   async function ensureModels(signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (modelsRef.current.length > 0) return modelsRef.current;
-    const loaded = (await input.ensureModels?.()) ?? [];
+    const loaded = input.ensureModels ? await raceAbort(input.ensureModels(), signal) : [];
     signal?.throwIfAborted();
     if (loaded.length > 0) {
       modelsRef.current = loaded;
@@ -116,16 +136,19 @@ export function useBuilder(input: BuilderInput) {
   async function ensureCatalog(signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (catalogDataRef.current) return catalogDataRef.current;
-    const loaded = await queryClient.fetchQuery({
-      queryKey: catalogKey,
-      queryFn: async ({ signal: querySignal }) => {
-        const combinedSignal = signal ? AbortSignal.any([querySignal, signal]) : querySignal;
-        const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-        combinedSignal.throwIfAborted();
-        return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, combinedSignal);
-      },
-      staleTime: BUILDER_CATALOG_STALE_TIME_MS,
-    });
+    const loaded = await raceAbort(
+      queryClient.fetchQuery({
+        queryKey: catalogKey,
+        queryFn: async ({ signal: querySignal }) => {
+          const combinedSignal = signal ? AbortSignal.any([querySignal, signal]) : querySignal;
+          const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
+          combinedSignal.throwIfAborted();
+          return runtime.loadBuilderCatalog(input.orgUuid, input.workspaceId, combinedSignal);
+        },
+        staleTime: BUILDER_CATALOG_STALE_TIME_MS,
+      }),
+      signal,
+    );
     signal?.throwIfAborted();
     catalogDataRef.current = loaded;
     return loaded;
@@ -144,8 +167,14 @@ export function useBuilder(input: BuilderInput) {
     return () => {
       mounted.current = false;
       controller.current?.abort();
+      loadMoreController.current?.abort();
     };
   }, []);
+  useEffect(() => {
+    return () => {
+      loadMoreController.current?.abort();
+    };
+  }, [input.workspaceId]);
   useEffect(() => {
     if (!catalog.data || !['pick_vault', 'select_vault'].includes(state.gate?.name ?? '')) return;
     const vaultController = new AbortController();
@@ -563,12 +592,19 @@ export function useBuilder(input: BuilderInput) {
   const loadMoreEnvironments = async () => {
     const currentCatalog = catalogDataRef.current;
     if (!currentCatalog?.environmentsNextPage || loadingMoreEnvironments) return;
+    loadMoreController.current?.abort();
+    const pageController = new AbortController();
+    loadMoreController.current = pageController;
     setLoadingMoreEnvironments(true);
     try {
-      const runtime = resolvedBuilderRuntime ?? (await loadBuilderRuntime());
-      if (!mounted.current) return;
-      const page = await runtime.loadBuilderEnvironmentsPage(input.workspaceId, currentCatalog.environmentsNextPage);
-      if (!mounted.current) return;
+      const runtime = resolvedBuilderRuntime ?? (await raceAbort(loadBuilderRuntime(), pageController.signal));
+      if (!mounted.current || pageController.signal.aborted) return;
+      const page = await runtime.loadBuilderEnvironmentsPage(
+        input.workspaceId,
+        currentCatalog.environmentsNextPage,
+        pageController.signal,
+      );
+      if (!mounted.current || pageController.signal.aborted) return;
       queryClient.setQueryData<typeof currentCatalog>(catalogKey, (previous) => {
         if (!previous) return previous;
         const seen = new Set(previous.environments.map((item) => item.id));
@@ -583,8 +619,13 @@ export function useBuilder(input: BuilderInput) {
         return next;
       });
     } catch (cause) {
-      if (mounted.current && (cause as Error).name !== 'AbortError') setError(errorMessage(cause));
+      if (mounted.current && !pageController.signal.aborted && (cause as Error).name !== 'AbortError') {
+        setError(errorMessage(cause));
+      }
     } finally {
+      if (loadMoreController.current === pageController) {
+        loadMoreController.current = null;
+      }
       if (mounted.current) setLoadingMoreEnvironments(false);
     }
   };

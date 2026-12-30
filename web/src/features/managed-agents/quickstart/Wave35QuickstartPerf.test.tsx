@@ -4,7 +4,7 @@ import { loadCachedModule } from '../../../app/lazy-route';
 import { managedSectionLoaders } from '../../../app/route-preload';
 import { blankAgentTemplate, createDialogAgentConfig } from '../agentConfig';
 import { listCreateAgentSkills } from '../agents/create-dialog-api';
-import { recoverBuilderOperation } from './builder/api';
+import { BuilderOperationNotFoundError, recoverBuilderOperation } from './builder/api';
 import { builderStorageKey, newBuilderState } from './builder/model';
 import {
   fireEvent,
@@ -538,4 +538,309 @@ test('builder environment picker keeps initial load to 1 page of 50 and loads pa
   expect(await screen.findByRole('button', { name: /Env Page 2 Item 51/ })).toBeTruthy();
   expect(envPagesFetched).toBe(2);
   expect(screen.queryByRole('button', { name: 'Load more environments' })).toBeNull();
+});
+
+test('clicking Stop exits loading state immediately even while a shared provider request remains hung', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
+      return await new Promise<Response>(() => {});
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  renderManagedAgentsPage('quickstart');
+  const textbox = await screen.findByRole('textbox', { name: 'Builder message' });
+  fireEvent.change(textbox, { target: { value: 'Build a monitor agent' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }));
+
+  const stopButton = await screen.findByRole('button', { name: 'Stop' });
+  fireEvent.click(stopButton);
+
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+  expect(screen.getByRole('button', { name: 'Send', exact: true })).toBeTruthy();
+});
+
+test('unmounting aborts an in-flight Load more environments request', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  let pageTwoSignal: AbortSignal | null | undefined;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/environments?')) {
+      const parsed = new URL(url, 'https://oma.duck.ai');
+      if (!parsed.searchParams.get('page')) {
+        return jsonResponse({
+          data: [
+            {
+              id: 'env_1',
+              type: 'environment',
+              name: 'Env Page 1',
+              archived_at: null,
+              config: { type: 'cloud' },
+            },
+          ],
+          next_page: 'env_page_2',
+        });
+      }
+      pageTwoSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return await new Promise<Response>((_resolve, reject) => {
+        pageTwoSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+          once: true,
+        });
+      });
+    }
+    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(url)) {
+      return jsonResponse([
+        {
+          id: 'provider',
+          slug: 'provider',
+          api_backend: 'messages',
+          models: [{ id: 'claude-sonnet-4-6' }],
+        },
+      ]);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const storageKey = builderStorageKey('acct_managed_agents_test', 'default');
+  const gateTool = { id: 'tool_pick_env_abort', name: 'pick_environment', input: {} };
+  const initialState = newBuilderState(
+    createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'),
+  );
+  window.sessionStorage.setItem(
+    storageKey,
+    JSON.stringify({
+      ...initialState,
+      initialized: true,
+      agent: { id: 'agent_1', name: 'Saved Agent', version: 1 },
+      savedConfig: initialState.config,
+      gate: gateTool,
+      queue: [gateTool],
+      messages: [{ role: 'assistant', content: [{ type: 'tool_use', ...gateTool }] }],
+    }),
+  );
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  const view = renderManagedAgentsPage('quickstart');
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+  const loadMoreButton = await screen.findByRole('button', { name: 'Load more environments' });
+  fireEvent.click(loadMoreButton);
+
+  await waitFor(() => expect(Boolean(pageTwoSignal)).toBe(true));
+  view.unmount();
+  expect(pageTwoSignal?.aborted).toBe(true);
+});
+
+test('recoverBuilderOperation recovers a page-11 session and refuses abandonment on an incomplete session scan', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/sessions?')) {
+      const parsed = new URL(url, 'https://oma.duck.ai');
+      const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+      if (pageNum < 11) {
+        return jsonResponse({
+          data: [{ id: `sess_p_${pageNum}`, type: 'session', metadata: {} }],
+          next_page: String(pageNum + 1),
+        });
+      }
+      return jsonResponse({
+        data: [{ id: 'sess_page_11', type: 'session', metadata: { quickstart_operation_id: 'op_sess_11' } }],
+        next_page: null,
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const baseState = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
+  const recovered = await recoverBuilderOperation(
+    {
+      ...baseState,
+      agent: { id: 'agent_1', name: 'Agent 1', version: 1 },
+      operation: { id: 'op_sess_11', kind: 'session', toolId: 'tool_sess' },
+    },
+    'default',
+  );
+  expect(recovered.sessionID).toBe('sess_page_11');
+  expect(recovered.operation).toBeNull();
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/sessions?')) {
+      const parsed = new URL(url, 'https://oma.duck.ai');
+      const pageNum = Number(parsed.searchParams.get('page') ?? '1');
+      return jsonResponse({
+        data: [{ id: `sess_cap_${pageNum}`, type: 'session', metadata: {} }],
+        next_page: String(pageNum + 1),
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  let caughtError: unknown;
+  try {
+    await recoverBuilderOperation(
+      {
+        ...baseState,
+        agent: { id: 'agent_1', name: 'Agent 1', version: 1 },
+        operation: { id: 'op_missing_sess', kind: 'session', toolId: 'tool_sess' },
+      },
+      'default',
+    );
+  } catch (error) {
+    caughtError = error;
+  }
+  expect(caughtError).toBeInstanceOf(Error);
+  expect(caughtError instanceof BuilderOperationNotFoundError).toBe(false);
+});
+
+test('manual wizard direct ID lookup surfaces HTTP 500 error with Retry recovery, does not restart when env lookup resolves, and aborts on unmount', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  const savedAgent = {
+    id: 'agent_deep_500',
+    type: 'agent',
+    name: 'Deep Agent',
+    version: 1,
+    description: 'Deep agent desc',
+    model: 'claude-sonnet-4-6',
+    system: 'Be helpful.',
+    mcp_servers: [],
+    tools: [],
+    skills: [],
+    metadata: {},
+    created_at: '2026-12-30T00:00:00Z',
+    updated_at: '2026-12-30T00:00:00Z',
+    archived_at: null,
+  };
+  const savedEnv = {
+    id: 'env_deep_11',
+    type: 'environment',
+    name: 'Deep Env',
+    archived_at: null,
+    config: { type: 'cloud' },
+  };
+  let agentLookupAttempts = 0;
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/agents/agent_deep_500')) {
+      agentLookupAttempts += 1;
+      if (agentLookupAttempts === 1) {
+        return jsonResponse({ error: { message: 'Temporary lookup outage' } }, 500);
+      }
+      return jsonResponse(savedAgent);
+    }
+    if (method === 'GET' && url.startsWith('/v1/environments/env_deep_11')) {
+      return jsonResponse(savedEnv);
+    }
+    if (method === 'GET' && url.startsWith('/v1/agents?')) {
+      const pageNum = Number(new URL(url, 'https://oma.duck.ai').searchParams.get('page') ?? '1');
+      return jsonResponse({
+        data: [{ ...savedAgent, id: `agent_p_${pageNum}`, name: `Agent ${pageNum}` }],
+        next_page: String(pageNum + 1),
+      });
+    }
+    if (method === 'GET' && url.startsWith('/v1/environments?')) {
+      const pageNum = Number(new URL(url, 'https://oma.duck.ai').searchParams.get('page') ?? '1');
+      return jsonResponse({
+        data: [{ ...savedEnv, id: `env_p_${pageNum}`, name: `Env ${pageNum}` }],
+        next_page: String(pageNum + 1),
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const storageKey = 'oma-quickstart-v1:acct_managed_agents_test:default';
+  const savedProgress = {
+    version: 1,
+    step: 2,
+    scenarioID: 'hello',
+    agentID: 'agent_deep_500',
+    environmentID: 'env_deep_11',
+    environmentName: 'Deep Env',
+    sessionID: '',
+    sessionBinding: '',
+    unconfirmedMessage: '',
+    pending: null,
+    drafts: {
+      hello: {
+        name: 'Deep Agent',
+        description: 'Deep agent desc',
+        modelID: 'claude-sonnet-4-6',
+        system: 'Be helpful.',
+      },
+    },
+  };
+  queryClient.setQueryData([storageKey], savedProgress);
+
+  await loadCachedModule(managedSectionLoaders.quickstart);
+  const firstView = renderManagedAgentsPage('quickstart', 'en', { queryClient });
+
+  expect((await screen.findByRole('alert')).textContent).toContain('Temporary lookup outage');
+  expect(agentLookupAttempts).toBe(1);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  await waitFor(() => expect(agentLookupAttempts).toBe(2));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  firstView.unmount();
+
+  let abortTestLookups = 0;
+  let capturedAgentSignal: AbortSignal | null | undefined;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    if (method === 'GET' && url.startsWith('/v1/agents/agent_deep_500')) {
+      abortTestLookups += 1;
+      capturedAgentSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return await new Promise<Response>((_resolve, reject) => {
+        capturedAgentSignal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+          once: true,
+        });
+      });
+    }
+    if (method === 'GET' && url.startsWith('/v1/environments/env_deep_11')) {
+      return jsonResponse(savedEnv);
+    }
+    if (method === 'GET' && url.startsWith('/v1/agents?')) {
+      const pageNum = Number(new URL(url, 'https://oma.duck.ai').searchParams.get('page') ?? '1');
+      return jsonResponse({
+        data: [{ ...savedAgent, id: `agent_p_${pageNum}`, name: `Agent ${pageNum}` }],
+        next_page: String(pageNum + 1),
+      });
+    }
+    if (method === 'GET' && url.startsWith('/v1/environments?')) {
+      const pageNum = Number(new URL(url, 'https://oma.duck.ai').searchParams.get('page') ?? '1');
+      return jsonResponse({
+        data: [{ ...savedEnv, id: `env_p_${pageNum}`, name: `Env ${pageNum}` }],
+        next_page: String(pageNum + 1),
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const secondClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  secondClient.setQueryData([storageKey], savedProgress);
+  const secondView = renderManagedAgentsPage('quickstart', 'en', { queryClient: secondClient });
+  await waitFor(() => expect(abortTestLookups).toBe(1));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(abortTestLookups).toBe(1);
+  secondView.unmount();
+  expect(capturedAgentSignal?.aborted).toBe(true);
 });

@@ -89,7 +89,7 @@ async function prefetchQuickstartModelsRoute(scope: ResolvedScope) {
   ]);
   if (!scope.isScopeActive()) return;
   await scope.queryClient.prefetchQuery({
-    queryKey: queryKeys.quickstartModelsQueryKey(scope.account?.uuid, scope.workspaceId),
+    queryKey: queryKeys.quickstartModelsQueryKey(scope.account?.uuid, scope.orgKey, scope.workspaceId),
     queryFn: ({ signal }) => {
       if (!scope.isScopeActive()) throw new DOMException('Aborted', 'AbortError');
       return modelsApi.listCreateAgentModels(

@@ -394,9 +394,10 @@ export const anthropicBetaApi = {
         { organizationUuid, workspaceId },
       );
     },
-    retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId)),
+    retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string, signal?: AbortSignal) {
+      return sdkCall(
+        () => getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId, signal)),
+        { workspaceId },
       ) as Promise<T>;
     },
     update<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {

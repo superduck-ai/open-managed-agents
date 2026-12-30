@@ -299,8 +299,12 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
     return { ...invalidateBuilderTest(state, true), ...savedBuilderAgent(saved), operation: null };
   }
   if (operation.kind === 'session') {
-    const found = await findQuickstartSession(operation.id, workspaceId, state.agent?.id ?? '', signal);
-    const session = requireUniqueResult(found, 'No unique saved session found yet. Check again before retrying.');
+    const scan = await findQuickstartSession(operation.id, workspaceId, state.agent?.id ?? '', signal);
+    const session = requireUniqueResult(
+      scan.matches,
+      'No unique saved session found yet. Check again before retrying.',
+      scan.incomplete,
+    );
     return {
       ...state,
       sessionID: session.id,

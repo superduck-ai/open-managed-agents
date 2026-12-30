@@ -190,25 +190,14 @@ export function warmRouteForHref(href: string, context?: RouteDataPrefetchContex
   prefetchRouteDataForHref(href, context);
 }
 
-export function prefetchCoreSidebarRoutes() {
-  if (shouldSkipIdlePrefetch()) {
-    return;
-  }
-  for (const href of CORE_SIDEBAR_PREFETCH_HREFS) {
-    preloadRouteForHref(href);
-  }
-}
-
 export function scheduleIdleSidebarPrefetch(options?: number | IdleSidebarPrefetchOptions): () => void {
-  if (typeof window === 'undefined' || shouldSkipIdlePrefetch()) {
-    return () => undefined;
-  }
-  const resolved: IdleSidebarPrefetchOptions =
-    typeof options === 'number' ? { settleDelayMs: options } : (options ?? {});
-  const settleDelayMs = resolved.settleDelayMs ?? DEFAULT_IDLE_SETTLE_DELAY_MS;
-  const staggerDelayMs = resolved.staggerDelayMs ?? DEFAULT_IDLE_STAGGER_DELAY_MS;
-  const idleTimeoutMs = resolved.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-  const waitForLoad = resolved.waitForLoad ?? true;
+  if (typeof window === 'undefined' || shouldSkipIdlePrefetch()) return () => undefined;
+  const {
+    settleDelayMs = DEFAULT_IDLE_SETTLE_DELAY_MS,
+    staggerDelayMs = DEFAULT_IDLE_STAGGER_DELAY_MS,
+    idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+    waitForLoad = true,
+  } = typeof options === 'number' ? { settleDelayMs: options } : (options ?? {});
 
   let cancelled = false;
   let timerId: number | undefined;
@@ -220,27 +209,19 @@ export function scheduleIdleSidebarPrefetch(options?: number | IdleSidebarPrefet
     cancelIdleCallback?: (id: number) => void;
   };
 
-  const scheduleNext = () => {
-    if (cancelled || nextIndex >= CORE_SIDEBAR_PREFETCH_HREFS.length || shouldSkipIdlePrefetch()) {
-      return;
+  const runNext = () => {
+    idleId = undefined;
+    if (cancelled || shouldSkipIdlePrefetch()) return;
+    const href = CORE_SIDEBAR_PREFETCH_HREFS[nextIndex++];
+    if (href) preloadRouteForHref(href);
+    if (nextIndex < CORE_SIDEBAR_PREFETCH_HREFS.length) {
+      timerId = window.setTimeout(scheduleNext, staggerDelayMs);
     }
-    const runNext = () => {
-      idleId = undefined;
-      if (cancelled || shouldSkipIdlePrefetch()) {
-        return;
-      }
-      const href = CORE_SIDEBAR_PREFETCH_HREFS[nextIndex];
-      nextIndex += 1;
-      if (href) {
-        preloadRouteForHref(href);
-      }
-      if (nextIndex < CORE_SIDEBAR_PREFETCH_HREFS.length) {
-        timerId = window.setTimeout(() => {
-          timerId = undefined;
-          scheduleNext();
-        }, staggerDelayMs);
-      }
-    };
+  };
+
+  const scheduleNext = () => {
+    timerId = undefined;
+    if (cancelled || nextIndex >= CORE_SIDEBAR_PREFETCH_HREFS.length || shouldSkipIdlePrefetch()) return;
     if (typeof win.requestIdleCallback === 'function') {
       idleId = win.requestIdleCallback(runNext, { timeout: idleTimeoutMs });
     } else {
@@ -249,38 +230,18 @@ export function scheduleIdleSidebarPrefetch(options?: number | IdleSidebarPrefet
   };
 
   const startSettleTimer = () => {
-    if (cancelled) return;
-    timerId = window.setTimeout(() => {
-      timerId = undefined;
-      scheduleNext();
-    }, settleDelayMs);
+    if (!cancelled) timerId = window.setTimeout(scheduleNext, settleDelayMs);
   };
 
-  let loadListener: (() => void) | undefined;
-  if (waitForLoad && typeof document !== 'undefined' && document.readyState !== 'complete') {
-    loadListener = () => {
-      loadListener = undefined;
-      startSettleTimer();
-    };
-    window.addEventListener('load', loadListener, { once: true });
-  } else {
-    startSettleTimer();
-  }
+  const awaitingLoad = waitForLoad && typeof document !== 'undefined' && document.readyState !== 'complete';
+  if (awaitingLoad) window.addEventListener('load', startSettleTimer, { once: true });
+  else startSettleTimer();
 
   return () => {
     cancelled = true;
-    if (loadListener) {
-      window.removeEventListener('load', loadListener);
-      loadListener = undefined;
-    }
-    if (timerId !== undefined) {
-      window.clearTimeout(timerId);
-      timerId = undefined;
-    }
-    if (idleId !== undefined) {
-      win.cancelIdleCallback?.(idleId);
-      idleId = undefined;
-    }
+    if (awaitingLoad) window.removeEventListener('load', startSettleTimer);
+    if (timerId !== undefined) window.clearTimeout(timerId);
+    if (idleId !== undefined) win.cancelIdleCallback?.(idleId);
   };
 }
 

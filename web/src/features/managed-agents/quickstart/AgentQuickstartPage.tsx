@@ -8,7 +8,7 @@ import { useAuth } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { navigateSpa } from '../../../shared/navigation/spa-navigation';
 import { useWorkspace } from '../../../shared/workspaces/context';
-import { isModelConfigurationUnavailable } from '../../../shared/api/client';
+import { getConsoleRequestContext, isModelConfigurationUnavailable } from '../../../shared/api/client';
 import { Button } from '../../../shared/ui/button';
 import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
@@ -30,13 +30,14 @@ export function AgentQuickstartPage() {
   const { msg } = useI18n();
   const { account } = useAuth();
   const queryClient = useQueryClient();
+  const resolvedOrgUuid = orgUuid || getConsoleRequestContext().organizationUuid || '';
   const modelsKey = useMemo(
-    () => quickstartModelsQueryKey(account?.uuid, activeWorkspaceId),
-    [account?.uuid, activeWorkspaceId],
+    () => quickstartModelsQueryKey(account?.uuid, resolvedOrgUuid, activeWorkspaceId),
+    [account?.uuid, resolvedOrgUuid, activeWorkspaceId],
   );
   const models = useQuery({
     queryKey: modelsKey,
-    queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal),
+    queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal, resolvedOrgUuid || undefined),
     staleTime: QUICKSTART_MODELS_STALE_TIME_MS,
     retry: false,
   });
@@ -44,11 +45,12 @@ export function AgentQuickstartPage() {
     if (models.data?.length) return models.data.map((model) => model.id);
     const loaded = await queryClient.fetchQuery({
       queryKey: modelsKey,
-      queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, undefined, signal),
+      queryFn: ({ signal }) =>
+        listCreateAgentModels(activeWorkspaceId, undefined, signal, resolvedOrgUuid || undefined),
       staleTime: QUICKSTART_MODELS_STALE_TIME_MS,
     });
     return loaded.map((model) => model.id);
-  }, [models.data, queryClient, modelsKey, activeWorkspaceId]);
+  }, [models.data, queryClient, modelsKey, activeWorkspaceId, resolvedOrgUuid]);
   if (isModelConfigurationUnavailable(models.error) || (models.isSuccess && !models.data.length)) {
     return (
       <div className="flex min-h-96 items-center justify-center">

@@ -191,12 +191,12 @@ export function archiveAgent(agentId: string, workspaceId: string) {
   return anthropicBetaApi.agents.archive<AgentApiResponse>(agentId, workspaceId);
 }
 
-export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null) {
+export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null, signal?: AbortSignal) {
   const params: Record<string, number> = {};
   if (version) {
     params.version = version;
   }
-  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId);
+  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId, signal);
 }
 
 export function listAgentVersions(agentId: string, workspaceId: string) {

@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import type { Locale } from '../../../shared/i18n';
 import type { AgentModelOption } from '../agents/create-dialog-model';
@@ -30,6 +30,169 @@ import {
   type QuickstartProgress,
 } from './progress';
 
+function useSavedResourceLookup<T extends AgentApiResponse | EnvironmentApiResponse>({
+  enabled,
+  workspaceId,
+  resourceId,
+  revision,
+  fetchById,
+  onFound,
+  onMissing,
+}: {
+  enabled: boolean;
+  workspaceId: string;
+  resourceId: string;
+  revision: number;
+  fetchById: (id: string, signal: AbortSignal) => Promise<T>;
+  onFound: (item: T) => void;
+  onMissing: () => void;
+}) {
+  const [pending, setPending] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
+  const fetchRef = useRef(fetchById);
+  fetchRef.current = fetchById;
+  const onFoundRef = useRef(onFound);
+  onFoundRef.current = onFound;
+  const onMissingRef = useRef(onMissing);
+  onMissingRef.current = onMissing;
+
+  useEffect(() => {
+    if (!enabled || !resourceId) {
+      setPending(false);
+      setLookupError(null);
+      return;
+    }
+    const lookupController = new AbortController();
+    let active = true;
+    setPending(true);
+    setLookupError(null);
+    void fetchRef
+      .current(resourceId, lookupController.signal)
+      .then((found) => {
+        if (!active || lookupController.signal.aborted) return;
+        setPending(false);
+        if (!found.archived_at) onFoundRef.current(found);
+        else onMissingRef.current();
+      })
+      .catch((cause) => {
+        if (!active || lookupController.signal.aborted) return;
+        setPending(false);
+        const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
+        if (status === 404) onMissingRef.current();
+        else setLookupError(errorMessage(cause));
+      });
+    return () => {
+      active = false;
+      lookupController.abort();
+    };
+  }, [enabled, resourceId, revision, workspaceId]);
+
+  return { pending, error: lookupError, clearError: () => setLookupError(null) };
+}
+
+type QuickstartResourcesData = Awaited<ReturnType<typeof loadQuickstartResources>>;
+
+function useSavedResourceRestore({
+  workspaceID,
+  resourcesData,
+  progress,
+  current,
+  agents,
+  activeEnvironments,
+  restoreFailedText,
+  addResource,
+  update,
+  setError,
+}: {
+  workspaceID: string;
+  resourcesData: QuickstartResourcesData | undefined;
+  progress: QuickstartProgress;
+  current: { current: QuickstartProgress };
+  agents: AgentApiResponse[];
+  activeEnvironments: EnvironmentApiResponse[];
+  restoreFailedText: string;
+  addResource: (item: AgentApiResponse | EnvironmentApiResponse) => void;
+  update: (change: (value: QuickstartProgress) => QuickstartProgress) => void;
+  setError: (message: string | null) => void;
+}) {
+  const [lookupRevision, setLookupRevision] = useState(0);
+  const savedAgentId = progress.agentID && progress.agentID !== 'new' ? progress.agentID : '';
+  const hasSavedAgent = Boolean(savedAgentId && agents.some((item) => item.id === savedAgentId));
+  const savedEnvironmentId = progress.environmentID && progress.environmentID !== 'new' ? progress.environmentID : '';
+  const hasSavedEnvironment = Boolean(
+    savedEnvironmentId && activeEnvironments.some((item) => item.id === savedEnvironmentId),
+  );
+  const needDirectAgentLookup = Boolean(
+    resourcesData && savedAgentId && !hasSavedAgent && resourcesData.agentsTruncated,
+  );
+  const needDirectEnvLookup = Boolean(
+    resourcesData && savedEnvironmentId && !hasSavedEnvironment && resourcesData.environmentsTruncated,
+  );
+
+  useEffect(() => {
+    if (!resourcesData) return;
+    if (!current.current.environmentID) {
+      const active = resourcesData.environments.filter((item) => !item.archived_at);
+      const preferred = active.find((item) => item.name === 'Default') ?? (active.length === 1 ? active[0] : undefined);
+      if (preferred) update((value) => ({ ...value, environmentID: preferred.id }));
+    }
+    if (savedAgentId && !hasSavedAgent && !resourcesData.agentsTruncated) {
+      update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
+      setError(restoreFailedText);
+    }
+    if (savedEnvironmentId && !hasSavedEnvironment && !resourcesData.environmentsTruncated) {
+      update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
+      setError(restoreFailedText);
+    }
+  }, [
+    current,
+    hasSavedAgent,
+    hasSavedEnvironment,
+    resourcesData,
+    restoreFailedText,
+    savedAgentId,
+    savedEnvironmentId,
+    setError,
+    update,
+  ]);
+
+  const agentLookup = useSavedResourceLookup({
+    enabled: needDirectAgentLookup,
+    workspaceId: workspaceID,
+    resourceId: savedAgentId,
+    revision: lookupRevision,
+    fetchById: (id, signal) => retrieveAgent(id, workspaceID, undefined, signal),
+    onFound: addResource,
+    onMissing: () => {
+      update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
+      setError(restoreFailedText);
+    },
+  });
+
+  const envLookup = useSavedResourceLookup({
+    enabled: needDirectEnvLookup,
+    workspaceId: workspaceID,
+    resourceId: savedEnvironmentId,
+    revision: lookupRevision,
+    fetchById: (id, signal) => anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id, workspaceID, signal),
+    onFound: addResource,
+    onMissing: () => {
+      update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
+      setError(restoreFailedText);
+    },
+  });
+
+  return {
+    restoringSavedResource: agentLookup.pending || envLookup.pending,
+    restoreError: agentLookup.error || envLookup.error,
+    retryRestore: () => {
+      agentLookup.clearError();
+      envLookup.clearError();
+      setLookupRevision((value) => value + 1);
+    },
+  };
+}
+
 export function useQuickstartWizard(
   workspaceID: string,
   accountID: string,
@@ -40,7 +203,10 @@ export function useQuickstartWizard(
   const storageKey = `oma-quickstart-v1:${accountID}:${workspaceID}`;
   const text = quickstartCopy(locale);
   const client = useQueryClient();
-  const resourceKey = ['quickstart-resources', accountID, workspaceID];
+  const resourceKey = useMemo(
+    () => ['quickstart-resources', accountID, workspaceID] as const,
+    [accountID, workspaceID],
+  );
   const resources = useQuery({
     queryKey: resourceKey,
     queryFn: ({ signal }) => loadQuickstartResources(workspaceID, signal),
@@ -129,83 +295,18 @@ export function useQuickstartWizard(
     [client, resourceKey],
   );
 
-  useEffect(() => {
-    const data = resources.data;
-    if (!data) return;
-    if (!current.current.environmentID) {
-      const active = data.environments.filter((item) => !item.archived_at);
-      const preferred = active.find((item) => item.name === 'Default') ?? (active.length === 1 ? active[0] : undefined);
-      if (preferred) update((value) => ({ ...value, environmentID: preferred.id }));
-    }
-    const savedAgentId = current.current.agentID;
-    const savedEnvironmentId = current.current.environmentID;
-    const missingAgent =
-      Boolean(savedAgentId && savedAgentId !== 'new') && !data.agents.some((item) => item.id === savedAgentId);
-    const missingEnvironment =
-      Boolean(savedEnvironmentId && savedEnvironmentId !== 'new') &&
-      !data.environments.some((item) => item.id === savedEnvironmentId && !item.archived_at);
-
-    if (missingAgent && !data.agentsTruncated) {
-      update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
-      setError(text.restoreFailed);
-    }
-    if (missingEnvironment && !data.environmentsTruncated) {
-      update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
-      setError(text.restoreFailed);
-    }
-
-    const needDirectAgentLookup = missingAgent && data.agentsTruncated;
-    const needDirectEnvLookup = missingEnvironment && data.environmentsTruncated;
-    if (!needDirectAgentLookup && !needDirectEnvLookup) return;
-
-    const lookupController = new AbortController();
-    let active = true;
-    if (needDirectAgentLookup) {
-      void retrieveAgent(savedAgentId, workspaceID)
-        .then((found) => {
-          if (!active || lookupController.signal.aborted) return;
-          if (!found.archived_at) {
-            addResource(found);
-          } else {
-            update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
-            setError(text.restoreFailed);
-          }
-        })
-        .catch((cause) => {
-          if (!active || lookupController.signal.aborted) return;
-          const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
-          if (status === 404) {
-            update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
-            setError(text.restoreFailed);
-          }
-        });
-    }
-    if (needDirectEnvLookup) {
-      void anthropicBetaApi.environments
-        .retrieve<EnvironmentApiResponse>(savedEnvironmentId, workspaceID, lookupController.signal)
-        .then((found) => {
-          if (!active || lookupController.signal.aborted) return;
-          if (!found.archived_at) {
-            addResource(found);
-          } else {
-            update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
-            setError(text.restoreFailed);
-          }
-        })
-        .catch((cause) => {
-          if (!active || lookupController.signal.aborted) return;
-          const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
-          if (status === 404) {
-            update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
-            setError(text.restoreFailed);
-          }
-        });
-    }
-    return () => {
-      active = false;
-      lookupController.abort();
-    };
-  }, [addResource, resources.data, text.restoreFailed, update, workspaceID]);
+  const restoreState = useSavedResourceRestore({
+    workspaceID,
+    resourcesData: resources.data,
+    progress,
+    current,
+    agents,
+    activeEnvironments,
+    restoreFailedText: text.restoreFailed,
+    addResource,
+    update,
+    setError,
+  });
 
   const defaultAgent = progress.step === 1 && !progress.agentID ? candidates[0] : undefined;
   useEffect(() => {
@@ -284,7 +385,9 @@ export function useQuickstartWizard(
       if (pending.kind === 'session') {
         const loaded = await loadQuickstartResources(workspaceID);
         client.setQueryData(resourceKey, loaded);
-        results = await findQuickstartSession(pending.id, workspaceID, current.current.agentID);
+        const scan = await findQuickstartSession(pending.id, workspaceID, current.current.agentID);
+        results = scan.matches;
+        truncated = scan.incomplete;
       } else {
         const scan = await findQuickstartOperationResources(pending.kind, pending.id, workspaceID);
         results = scan.matches;
@@ -371,6 +474,7 @@ export function useQuickstartWizard(
     namedEnvironment,
     busy,
     error,
+    ...restoreState,
     storageAvailable,
     saveAgent,
     saveEnvironment,

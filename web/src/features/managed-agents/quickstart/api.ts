@@ -193,8 +193,8 @@ export async function findQuickstartSession(
   workspaceID: string,
   agentID: string,
   signal?: AbortSignal,
-) {
-  const sessions = await allPages<SessionApiResponse>(
+): Promise<{ matches: SessionApiResponse[]; incomplete: boolean }> {
+  const scan = await allPagesWithMeta<SessionApiResponse>(
     async (page) => {
       const result = await listManagedEntities(
         'sessions',
@@ -205,7 +205,10 @@ export async function findQuickstartSession(
       );
       return { ...result, data: result.data.filter((item): item is SessionApiResponse => item.type === 'session') };
     },
-    { signal, maxPages: QUICKSTART_MAX_SCAN_PAGES },
+    { signal, maxPages: QUICKSTART_RECOVERY_MAX_PAGES },
   );
-  return sessions.filter((session) => session.metadata?.quickstart_operation_id === operationID);
+  return {
+    matches: scan.items.filter((session) => session.metadata?.quickstart_operation_id === operationID),
+    incomplete: scan.hasMore,
+  };
 }

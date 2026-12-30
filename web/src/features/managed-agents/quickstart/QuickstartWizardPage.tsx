@@ -12,6 +12,62 @@ import { useQuickstartWizard } from './useQuickstartWizard';
 import { quickstartBinding } from './model';
 import { QuickstartIntegration } from './QuickstartIntegration';
 
+function WizardStatusBanner({
+  wizard,
+  text,
+}: {
+  wizard: ReturnType<typeof useQuickstartWizard>;
+  text: ReturnType<typeof quickstartCopy>;
+}) {
+  const errorText =
+    wizard.error ?? wizard.restoreError ?? (wizard.resources.error ? errorMessage(wizard.resources.error) : null);
+  const canRetry = wizard.resources.isError || Boolean(wizard.restoreError);
+  const handleRetry = () => {
+    if (wizard.resources.isError) void wizard.resources.refetch();
+    if (wizard.restoreError) wizard.retryRestore();
+  };
+  return (
+    <div className="max-h-24 shrink-0 overflow-y-auto">
+      {(wizard.resources.isPending || wizard.restoringSavedResource) && wizard.progress.step !== 0 && (
+        <p role="status" className="mt-6 text-sm text-muted-foreground">
+          {text.restore}
+        </p>
+      )}
+      {errorText && (
+        <div className="mt-6 space-y-3">
+          <ManagedErrorAlert>{errorText}</ManagedErrorAlert>
+          {canRetry && (
+            <Button variant="outline" onClick={handleRetry}>
+              {text.retry}
+            </Button>
+          )}
+        </div>
+      )}
+      {!wizard.storageAvailable && (
+        <p role="status" className="mt-4 text-sm text-muted-foreground">
+          {text.storage}
+        </p>
+      )}
+      {wizard.progress.pending && !wizard.busy && (
+        <div className="mt-6 space-y-3 rounded-lg border-[0.5px] border-border p-4">
+          <p className="text-sm text-muted-foreground">{text.unknown}</p>
+          <Button disabled={wizard.busy} onClick={() => void wizard.recover()}>
+            {text.recover}
+          </Button>
+          {wizard.canAbandonPending && (
+            <div className="space-y-2">
+              <p className="text-sm text-muted-foreground">{text.abandonHint}</p>
+              <Button variant="outline" onClick={wizard.abandonPending}>
+                {text.abandon}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function QuickstartWizardPage({
   workspaceID,
   accountID,
@@ -70,44 +126,7 @@ export function QuickstartWizardPage({
             </ol>
           </nav>
         )}
-        <div className="max-h-24 shrink-0 overflow-y-auto">
-          {wizard.resources.isPending && wizard.progress.step !== 0 && (
-            <p role="status" className="mt-6 text-sm text-muted-foreground">
-              {text.restore}
-            </p>
-          )}
-          {(wizard.error || wizard.resources.error) && (
-            <div className="mt-6 space-y-3">
-              <ManagedErrorAlert>{wizard.error ?? errorMessage(wizard.resources.error)}</ManagedErrorAlert>
-              {wizard.resources.isError && (
-                <Button variant="outline" onClick={() => void wizard.resources.refetch()}>
-                  {text.retry}
-                </Button>
-              )}
-            </div>
-          )}
-          {!wizard.storageAvailable && (
-            <p role="status" className="mt-4 text-sm text-muted-foreground">
-              {text.storage}
-            </p>
-          )}
-          {wizard.progress.pending && !wizard.busy && (
-            <div className="mt-6 space-y-3 rounded-lg border-[0.5px] border-border p-4">
-              <p className="text-sm text-muted-foreground">{text.unknown}</p>
-              <Button disabled={wizard.busy} onClick={() => void wizard.recover()}>
-                {text.recover}
-              </Button>
-              {wizard.canAbandonPending && (
-                <div className="space-y-2">
-                  <p className="text-sm text-muted-foreground">{text.abandonHint}</p>
-                  <Button variant="outline" onClick={wizard.abandonPending}>
-                    {text.abandon}
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+        <WizardStatusBanner wizard={wizard} text={text} />
         {wizard.progress.step === 0 && (
           <QuickstartStart
             wizard={wizard}

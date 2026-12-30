@@ -205,6 +205,15 @@ Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base
 | `TelemetryExportConfig`   | `telemetry_export`   | OTel 导出投递 worker 开关、并发、超时、重试、失败窗口和开发用地址策略；队列为 `nats.telemetry_export_stream` |
 | `BootstrapConfig`         | `bootstrap`          | 本地默认身份和需要 seed 的 API keys                                                      |
 
+### PostgreSQL 连接池默认值
+
+`database.url` 在 `internal/db` 启动阶段解析为进程级唯一 `pgxpool`（Yourbatis `database/sql` 包装层与 River 监听复用该连接池）：
+
+- 未在 DSN（URL 查询参数或 libpq key-value）显式设置 `pool_max_conns` 时，单实例默认最大连接数为 `40`（`defaultDBPoolMaxConns=40`）。
+- 未显式设置 `pool_min_conns` 时，默认最小常驻连接数为 `4`（`defaultDBPoolMinConns=4`）；若显式 `pool_max_conns` 小于 `4`（且大于 `0`），则自动钳制为 `min(4, pool_max_conns)`。
+- 显式传入 `pool_max_conns` 或 `pool_min_conns` 时严格按 DSN 值生效；显式设置 `pool_min_conns=0` 可完全关闭常驻预热连接。
+- 多实例部署规划 PostgreSQL `max_connections` 预算时，应按每实例连接上限（默认 `40`）乘以实例数并预留迁移与运维余量。
+
 ### S3 兼容对象存储
 
 `internal/storage` 使用 AWS SDK for Go v2 连接 S3 兼容服务。`storage.Client` 只读取 `storage.s3` 中显式配置的 endpoint、region 和静态 access key/secret，不启用 AWS 默认凭据链或 AWS 服务发现；配置中的 `bucket` 是应用默认 bucket，而不是固定在 client 上的连接属性。调用方通过 `Client.ForBucket(name)` 派生共享底层连接的轻量 `ObjectStore`，因此同一 endpoint、region 和凭证可以访问多个 bucket。无 scheme 的 endpoint 按 HTTP 处理；自定义 endpoint 通过 SDK 的 `BaseEndpoint` 注入，endpoint path 不参与对象路径。endpoint 不接受 URL userinfo，凭据必须通过独立的 access key/secret 配置项提供。`force_path_style` 直接控制 path-style 寻址，默认本地 MinIO 保持开启。

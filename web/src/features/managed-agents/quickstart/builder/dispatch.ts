@@ -27,6 +27,7 @@ type ToolContext = {
   catalog: BuilderCatalog;
   models: string[];
   workspaceId: string;
+  signal?: AbortSignal;
 };
 function savedResources(state: BuilderState) {
   if (!state.agent || !state.environment) throw new Error('Save the agent and choose an environment first.');
@@ -38,7 +39,7 @@ function beforeTest(state: BuilderState) {
 async function vaultOptions(context: ToolContext) {
   const servers = authenticationServers(context.state.savedConfig ?? context.state.config, context.catalog);
   if (!servers.length) throw new Error('No configured MCP server needs credentials. Skip the vault flow.');
-  return loadBuilderVaults(context.workspaceId, servers);
+  return loadBuilderVaults(context.workspaceId, servers, context.signal);
 }
 const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> | PreparedTool> = {
   ask_user_questions: () => ({ gate: true }),
@@ -53,11 +54,11 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       return { result: 'Configuration is unchanged; no new version was created.', patch: { config } };
     return { gate: true, patch: { config } };
   },
-  list_agents: async ({ workspaceId }) => ({
-    result: builderAgentSummaries(await loadQuickstartAgents(workspaceId)),
+  list_agents: async ({ workspaceId, signal }) => ({
+    result: builderAgentSummaries(await loadQuickstartAgents(workspaceId, signal)),
   }),
-  read_agent: async ({ tool, workspaceId }) => {
-    const agent = await retrieveAgent(String(tool.input.agent_id), workspaceId);
+  read_agent: async ({ tool, workspaceId, signal }) => {
+    const agent = await retrieveAgent(String(tool.input.agent_id), workspaceId, undefined, signal);
     if (agent.archived_at) throw new Error('This agent is archived.');
     return {
       result: {
@@ -91,7 +92,7 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
     if (!state.agent) throw new Error('Save the agent first.');
     return { gate: true };
   },
-  create_environment: async ({ state, tool, workspaceId }) => {
+  create_environment: async ({ state, tool, workspaceId, signal }) => {
     beforeTest(state);
     if (!state.agent) throw new Error('Save the agent first.');
     const input = environmentInputSchema.parse(tool.input);
@@ -100,7 +101,7 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       assertEnvironmentPackages(input.config, requirements);
       return { gate: true };
     }
-    const environment = await selectBuilderEnvironment(input.reuse_environment_id, workspaceId, requirements);
+    const environment = await selectBuilderEnvironment(input.reuse_environment_id, workspaceId, requirements, signal);
     return {
       result: { ...environment, runtime_verified: false, selected: true },
       patch: { ...invalidateBuilderTest(state), environment },
@@ -126,7 +127,7 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       throw new Error('No configured service requires a vault.');
     return { gate: true };
   },
-  create_vault_credential: async ({ state, tool, catalog, workspaceId }) => {
+  create_vault_credential: async ({ state, tool, catalog, workspaceId, signal }) => {
     beforeTest(state);
     if (!state.vaults.some((vault) => vault.id === tool.input.vault_id))
       throw new Error('Choose this vault before adding its credential.');
@@ -137,12 +138,13 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       { ...state, skippedServers: state.skippedServers.filter((url) => url !== server.url) },
       catalog,
       workspaceId,
+      signal,
     );
     return missing.some((item) => item.url === server.url)
       ? { gate: true }
       : { result: `Credentials already cover ${server.name}.` };
   },
-  agent_ready: async ({ state, tool, catalog, workspaceId }) => {
+  agent_ready: async ({ state, tool, catalog, workspaceId, signal }) => {
     savedResources(state);
     if (stableStringify(state.config) !== stableStringify(state.savedConfig))
       throw new Error('Save or discard the proposed agent changes before testing.');
@@ -150,8 +152,9 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       state.environment!.id,
       workspaceId,
       requiredEnvironmentPackages(state.savedConfig ?? state.config),
+      signal,
     );
-    const missing = await missingBuilderCredentials(state, catalog, workspaceId);
+    const missing = await missingBuilderCredentials(state, catalog, workspaceId, signal);
     if (missing.length)
       throw new Error(
         `Choose a vault and authorize or explicitly skip these services: ${missing.map((server) => server.name).join(', ')}`,

@@ -86,18 +86,22 @@ export function credentialCovers(credential: VaultCredentialApiResponse, url: st
   const auth = credentialAuthSchema.safeParse(credential.auth);
   return !credential.archived_at && auth.success && auth.data.mcp_server_url === url;
 }
-export async function loadBuilderVaults(workspaceId: string, servers: Array<{ name: string; url: string }>) {
+export async function loadBuilderVaults(
+  workspaceId: string,
+  servers: Array<{ name: string; url: string }>,
+  signal?: AbortSignal,
+) {
   try {
     const vaults = await allPages<VaultApiResponse>(async (page) => {
-      const response = await listManagedEntities('credential-vaults', workspaceId, page);
+      const response = await listManagedEntities('credential-vaults', workspaceId, page, undefined, undefined, signal);
       return {
         ...response,
         data: response.data.filter((item): item is VaultApiResponse => item.type === 'vault' && !item.archived_at),
       };
-    });
+    }, signal);
     return await Promise.all(
       vaults.map(async (vault) => {
-        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page));
+        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), signal);
         return {
           id: vault.id,
           name: vault.display_name,
@@ -108,16 +112,24 @@ export async function loadBuilderVaults(workspaceId: string, servers: Array<{ na
       }),
     );
   } catch (cause) {
+    if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
-export async function missingBuilderCredentials(state: BuilderState, catalog: BuilderCatalog, workspaceId: string) {
+export async function missingBuilderCredentials(
+  state: BuilderState,
+  catalog: BuilderCatalog,
+  workspaceId: string,
+  signal?: AbortSignal,
+) {
   const servers = authenticationServers(state.savedConfig ?? state.config, catalog);
   if (!servers.length) return [];
   try {
     const credentials = (
       await Promise.all(
-        state.vaults.map((vault) => allPages((page) => listVaultCredentials(vault.id, workspaceId, page))),
+        state.vaults.map((vault) =>
+          allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), signal),
+        ),
       )
     ).flat();
     return servers.filter(
@@ -126,6 +138,7 @@ export async function missingBuilderCredentials(state: BuilderState, catalog: Bu
         !credentials.some((credential) => credentialCovers(credential, server.url)),
     );
   } catch (cause) {
+    if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
@@ -167,8 +180,11 @@ export async function selectBuilderEnvironment(
   id: string,
   workspaceId: string,
   requirements: EnvironmentPackages = { type: 'packages' },
+  signal?: AbortSignal,
 ) {
-  const environment = await anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id, workspaceId);
+  signal?.throwIfAborted();
+  const environment = await anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id, workspaceId, signal);
+  signal?.throwIfAborted();
   if (environment.archived_at) throw new Error('This environment is archived. Choose an active environment.');
   assertEnvironmentPackages(environment.config, requirements);
   return { id: environment.id, name: environment.name };

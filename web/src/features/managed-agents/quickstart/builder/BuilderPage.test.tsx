@@ -2038,3 +2038,112 @@ test('resuming pick_vault gates confirmation until catalog and vault choices res
   ) as { vaults: Array<{ id: string; name: string }> };
   expect(saved.vaults).toEqual([{ id: 'vault_saved', name: 'Saved Vault' }]);
 });
+
+test('stopping during list_agents page 1 aborts its signal and makes zero page-2 requests', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  setup([toolStream('list_agents', {}), toolStream('offer_next_step', {})]);
+  const baseFetch = globalThis.fetch;
+  let agentListCount = 0;
+  let toolPageOneSignal: AbortSignal | null | undefined;
+  let pageTwoCount = 0;
+  let resolveToolPageOne: ((response: Response) => void) | null = null;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/agents?') && (!init?.method || init.method === 'GET')) {
+      agentListCount += 1;
+      if (url.includes('page=agents_page_2')) {
+        pageTwoCount += 1;
+        return jsonResponse({ data: [], next_page: null });
+      }
+      if (agentListCount === 1) {
+        return jsonResponse({ data: [], next_page: null });
+      }
+      toolPageOneSignal = init?.signal;
+      return new Promise<Response>((resolve) => {
+        resolveToolPageOne = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  renderManagedAgentsPage('quickstart');
+  await waitFor(() => expect(agentListCount).toBe(1));
+
+  const input = await screen.findByRole('textbox', { name: 'Builder message' });
+  fireEvent.change(input, { target: { value: 'List my agents first' } });
+  fireEvent.submit(input.closest('form')!);
+
+  await waitFor(() => expect(resolveToolPageOne).not.toBeNull());
+  expect(toolPageOneSignal?.aborted).toBe(false);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+  expect(toolPageOneSignal?.aborted).toBe(true);
+
+  resolveToolPageOne?.(
+    jsonResponse({
+      data: [{ id: 'agent_page1', type: 'agent', name: 'Page 1 Agent', version: 1, archived_at: null }],
+      next_page: 'agents_page_2',
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  expect(pageTwoCount).toBe(0);
+});
+
+test('stopping during delayed pick_environment lookup neither persists the environment nor clears the gate', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  const api = setup([toolStream('offer_next_step', {})]);
+  const baseFetch = globalThis.fetch;
+  let lookupSignal: AbortSignal | null | undefined;
+  let resolveEnvironmentLookup: ((response: Response) => void) | null = null;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
+      return jsonResponse({
+        data: [{ id: 'env_a', type: 'environment', name: 'Env A', archived_at: null, config: { type: 'cloud' } }],
+        next_page: null,
+      });
+    }
+    if (url.startsWith('/v1/environments/env_a?') && (!init?.method || init.method === 'GET')) {
+      lookupSignal = init?.signal;
+      return new Promise<Response>((resolve) => {
+        resolveEnvironmentLookup = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+
+  const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
+  state.initialized = true;
+  state.agent = { id: 'agent_saved', name: 'Saved Agent', version: 1 };
+  state.savedConfig = state.config;
+  state.step = 'environment';
+  state.gate = { id: 'pick_env_abort', name: 'pick_environment', input: {} };
+  state.queue = [state.gate];
+  window.sessionStorage.setItem(builderStorageKey('acct_managed_agents_test', 'default'), JSON.stringify(state));
+
+  renderManagedAgentsPage('quickstart');
+  fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+  const envButton = await screen.findByRole('button', { name: /Env A/ });
+  fireEvent.click(envButton);
+
+  await waitFor(() => expect(resolveEnvironmentLookup).not.toBeNull());
+  expect(lookupSignal?.aborted).toBe(false);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+  expect(lookupSignal?.aborted).toBe(true);
+
+  resolveEnvironmentLookup?.(
+    jsonResponse({ id: 'env_a', type: 'environment', name: 'Env A', archived_at: null, config: { type: 'cloud' } }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const saved = JSON.parse(
+    window.sessionStorage.getItem(builderStorageKey('acct_managed_agents_test', 'default'))!,
+  ) as { environment: { id: string } | null; gate: { id: string; name: string } | null };
+  expect(saved.environment).toBeNull();
+  expect(saved.gate?.id).toBe('pick_env_abort');
+  expect(api.calls).toHaveLength(0);
+});

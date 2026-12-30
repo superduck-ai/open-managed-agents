@@ -185,10 +185,11 @@ export function useBuilder(input: BuilderInput) {
   useEffect(() => {
     if (!catalog.data || !activeVaultGateKey) return;
     let active = true;
+    const vaultController = new AbortController();
     setVaultsLoading(true);
     setVaultsError('');
     const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data);
-    void loadBuilderVaults(input.workspaceId, servers)
+    void loadBuilderVaults(input.workspaceId, servers, vaultController.signal)
       .then((options) => {
         if (active) {
           setVaults(options);
@@ -197,13 +198,14 @@ export function useBuilder(input: BuilderInput) {
         }
       })
       .catch((cause) => {
-        if (active) {
+        if (active && !vaultController.signal.aborted && (cause as Error)?.name !== 'AbortError') {
           setVaultsError(errorMessage(cause));
           setVaultsLoading(false);
         }
       });
     return () => {
       active = false;
+      vaultController.abort();
     };
   }, [activeVaultGateKey, catalog.data, input.workspaceId]);
   function update(change: (value: BuilderState) => BuilderState) {
@@ -244,6 +246,7 @@ export function useBuilder(input: BuilderInput) {
           catalog: loadedCatalog,
           models: input.models,
           workspaceId: input.workspaceId,
+          signal: action?.signal,
         }),
         action?.signal,
       );
@@ -447,6 +450,7 @@ export function useBuilder(input: BuilderInput) {
           catalog: loadedCatalog,
           models: input.models,
           workspaceId: input.workspaceId,
+          signal: action?.signal,
         }),
         action?.signal,
       );
@@ -510,13 +514,19 @@ export function useBuilder(input: BuilderInput) {
     });
   const selectEnvironment = (id: string) =>
     run(async () => {
+      const action = controller.current;
       const tool = current.current.gate;
-      if (!tool) return;
-      const environment = await selectBuilderEnvironment(
-        id,
-        input.workspaceId,
-        requiredEnvironmentPackages(current.current.savedConfig ?? current.current.config),
+      if (!tool || !isActionActive(action)) return;
+      const environment = await awaitWithAbort(
+        selectBuilderEnvironment(
+          id,
+          input.workspaceId,
+          requiredEnvironmentPackages(current.current.savedConfig ?? current.current.config),
+          action?.signal,
+        ),
+        action?.signal,
       );
+      if (!isActionActive(action) || current.current.gate?.id !== tool.id) return;
       await completeAwaitingTool(
         tool,
         { ...environment, runtime_verified: false, selected: true },

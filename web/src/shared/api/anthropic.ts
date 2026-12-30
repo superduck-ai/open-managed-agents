@@ -406,9 +406,9 @@ export const anthropicBetaApi = {
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
       return sdkList<T>((p, o) => getAnthropicClient().beta.agents.list(p, o), params, workspaceId, signal);
     },
-    retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string) {
+    retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(() =>
-        getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId)),
+        getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId, signal)),
       ) as Promise<T>;
     },
     update<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
@@ -511,9 +511,9 @@ export const anthropicBetaApi = {
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
       return sdkList<T>((p, o) => getAnthropicClient().beta.environments.list(p, o), params, workspaceId, signal);
     },
-    retrieve<T>(environmentId: string, workspaceId?: string) {
+    retrieve<T>(environmentId: string, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(() =>
-        getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId)),
+        getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId, signal)),
       ) as Promise<T>;
     },
     update<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
@@ -661,9 +661,9 @@ export const anthropicBetaApi = {
           getAnthropicClient().beta.vaults.credentials.create(vaultId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
-      list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
+      list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
         return sdkPage<T>(() =>
-          getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId)),
+          getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId, signal)),
         );
       },
       retrieve<T>(vaultId: string, credentialId: string, workspaceId?: string) {

@@ -184,12 +184,12 @@ export function archiveAgent(agentId: string, workspaceId: string) {
   return anthropicBetaApi.agents.archive<AgentApiResponse>(agentId, workspaceId);
 }
 
-export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null) {
+export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null, signal?: AbortSignal) {
   const params: Record<string, number> = {};
   if (version) {
     params.version = version;
   }
-  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId);
+  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId, signal);
 }
 
 export function listAgentVersions(agentId: string, workspaceId: string) {
@@ -1614,11 +1614,12 @@ export async function quickstartStreamError(response: Response) {
   return new Error(response.statusText || `Request failed with status ${response.status}`);
 }
 
-export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string) {
+export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string, signal?: AbortSignal) {
   return anthropicBetaApi.vaults.credentials.list<VaultCredentialApiResponse>(
     vaultId,
     { limit: 50, include_archived: false, ...(page ? { page } : {}) },
     workspaceId,
+    signal,
   ) as Promise<PageResponse<VaultCredentialApiResponse>>;
 }
 

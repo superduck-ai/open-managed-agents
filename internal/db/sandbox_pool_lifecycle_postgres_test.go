@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -443,27 +444,30 @@ func TestCountPendingCreatingSandboxesForKeyDetectsMultiSessionConcurrencyPostgr
 	}
 
 	firstCode := seedClaimCodeSession(t, ctx, database, 261, "claim", "running")
-	got, err := store.CountPendingCreatingSandboxesForKey(ctx, key)
+	got, err := store.CountActivePeerSessionsForEnv(ctx, claimTestOrganization, claimTestWorkspace, envUUID)
 	if err != nil || got != 1 {
-		t.Fatalf("single running session demand count = (%d, %v), want (1, nil)", got, err)
+		t.Fatalf("single running session peer count = (%d, %v), want (1, nil)", got, err)
+	}
+	if pending, err := store.CountPendingCreatingSandboxesForKey(ctx, key); err != nil || pending != 0 {
+		t.Fatalf("running session without creating sandbox pending count = (%d, %v), want (0, nil)", pending, err)
 	}
 
 	execClaimTest(t, ctx, database, `UPDATE sessions SET status = 'idle' WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE external_id = $1)`, firstCode)
-	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	got, err = store.CountActivePeerSessionsForEnv(ctx, claimTestOrganization, claimTestWorkspace, envUUID)
 	if err != nil || got != 0 {
-		t.Fatalf("after all sessions idle count = (%d, %v), want (0, nil)", got, err)
+		t.Fatalf("after all sessions idle peer count = (%d, %v), want (0, nil)", got, err)
 	}
 
 	secondCode := seedClaimCodeSession(t, ctx, database, 262, "claim", "running")
-	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	got, err = store.CountActivePeerSessionsForEnv(ctx, claimTestOrganization, claimTestWorkspace, envUUID)
 	if err != nil || got != 1 {
-		t.Fatalf("with another running session count = (%d, %v), want (1, nil)", got, err)
+		t.Fatalf("with another running session peer count = (%d, %v), want (1, nil)", got, err)
 	}
 
 	execClaimTest(t, ctx, database, `UPDATE sessions SET status = 'idle' WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE external_id = $1)`, secondCode)
-	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	got, err = store.CountActivePeerSessionsForEnv(ctx, claimTestOrganization, claimTestWorkspace, envUUID)
 	if err != nil || got != 0 {
-		t.Fatalf("after second session idle count = (%d, %v), want (0, nil)", got, err)
+		t.Fatalf("after second session idle peer count = (%d, %v), want (0, nil)", got, err)
 	}
 
 	workUUID, pendingSbxUUID := uuid.NewString(), uuid.NewString()
@@ -472,6 +476,11 @@ func TestCountPendingCreatingSandboxesForKeyDetectsMultiSessionConcurrencyPostgr
 	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
 	if err != nil || got != 1 {
 		t.Fatalf("pending creating sandbox count = (%d, %v), want (1, nil)", got, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET pool_create_hash = $1 WHERE uuid = $2`, key.NetworkPolicyHash, pendingSbxUUID)
+	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	if err != nil || got != 0 {
+		t.Fatalf("reserved creating sandbox must not count as unbound waiter = (%d, %v), want (0, nil)", got, err)
 	}
 }
 
@@ -967,5 +976,88 @@ func TestConcurrentReturnsRespectMaxIdleLimitPostgres(t *testing.T) {
 	}
 	if idleCount != 1 || totalVictims != 1 {
 		t.Fatalf("concurrent returns with max_idle=1: idleCount=%d totalVictims=%d, want 1 and 1", idleCount, totalVictims)
+	}
+}
+
+func TestListAndRetireFailedUncertainPoolReservationPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	codeID := seedClaimCodeSession(t, ctx, database, 281, "claim", "running")
+	workUUID, sbxUUID := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fail_res',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, codeID)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,pool_create_hash) SELECT $1,'envsbx_fail_res',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fail_res','e2b','tpl_fail_res','failed','terminal','hash_fail_res' FROM code_sessions WHERE external_id=$3`, sbxUUID, workUUID, codeID)
+
+	found, err := store.ListStalePoolReservations(ctx, time.Now().UTC().Add(-3*time.Minute), 50)
+	if err != nil {
+		t.Fatalf("ListStalePoolReservations() error = %v", err)
+	}
+	matched := false
+	for _, res := range found {
+		if res.SandboxUUID == sbxUUID && res.NetworkPolicyHash == "hash_fail_res" {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatalf("expected failed reservation with pool_create_hash in ListStalePoolReservations, got %+v", found)
+	}
+	retired, err := store.RetireStalePoolReservation(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID)
+	if err != nil || !retired {
+		t.Fatalf("RetireStalePoolReservation() = (%t, %v), want (true, nil)", retired, err)
+	}
+	var remainingHash sql.NullString
+	if err := database.QueryRowContext(ctx, `SELECT pool_create_hash FROM environment_sandboxes WHERE uuid=$1`, sbxUUID).Scan(&remainingHash); err != nil || remainingHash.Valid {
+		t.Fatalf("pool_create_hash after retire = %+v err=%v, want NULL", remainingHash, err)
+	}
+}
+
+func TestMigration00196RollbackGuardPostgres(t *testing.T) {
+	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if address == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, migrations := newIsolatedMigrationTestDatabase(t, address)
+	if _, err := migrations.UpTo(ctx, 196); err != nil {
+		t.Fatal(err)
+	}
+	orgID, wsID, envID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	for _, state := range []string{"leased", "idle_paused", "draining"} {
+		provID := "prov-rb-" + state
+		if _, err := database.ExecContext(ctx, `INSERT INTO environment_sandbox_pool(organization_uuid,workspace_uuid,environment_uuid,template,network_policy_hash,provider_sandbox_id,state) VALUES($1,$2,$3,'tpl-rb','hash-rb',$4,$5)`,
+			orgID, wsID, envID, provID, state); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := migrations.DownTo(ctx, 195); err == nil {
+			t.Fatalf("migration 00196 down unexpectedly succeeded with live %s pool entry", state)
+		}
+		var surviving int
+		if err := database.QueryRowContext(ctx, `SELECT count(*) FROM environment_sandbox_pool WHERE provider_sandbox_id=$1`, provID).Scan(&surviving); err != nil || surviving != 1 {
+			t.Fatalf("live %s pool entry did not survive refused rollback: count=%d err=%v", state, surviving, err)
+		}
+		if _, err := database.ExecContext(ctx, `UPDATE environment_sandbox_pool SET state='destroyed', destroyed_at=NOW() WHERE provider_sandbox_id=$1`, provID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sbxState := range []string{"creating", "failed"} {
+		sbxID := uuid.NewString()
+		if _, err := database.ExecContext(ctx, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,provider,template,state,phase_state,pool_create_hash) VALUES($1,$2,$3,$4,$5,'env_rb','e2b','tpl-rb',$6,'preparing','hash-rb')`,
+			sbxID, "envsbx_rb_"+sbxState, orgID, wsID, envID, sbxState); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := migrations.DownTo(ctx, 195); err == nil {
+			t.Fatalf("migration 00196 down unexpectedly succeeded with unresolved %s pool reservation", sbxState)
+		}
+		var hash sql.NullString
+		if err := database.QueryRowContext(ctx, `SELECT pool_create_hash FROM environment_sandboxes WHERE uuid=$1`, sbxID).Scan(&hash); err != nil || !hash.Valid {
+			t.Fatalf("reservation %s did not survive refused rollback: hash=%+v err=%v", sbxState, hash, err)
+		}
+		if _, err := database.ExecContext(ctx, `UPDATE environment_sandboxes SET pool_create_hash=NULL WHERE uuid=$1`, sbxID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := migrations.DownTo(ctx, 195); err != nil {
+		t.Fatalf("migration 00196 down after draining all live entries and reservations failed: %v", err)
+	}
+	var exists bool
+	if err := database.QueryRowContext(ctx, `SELECT to_regclass('environment_sandbox_pool') IS NOT NULL`).Scan(&exists); err != nil || exists {
+		t.Fatalf("environment_sandbox_pool still exists after rollback: exists=%t err=%v", exists, err)
 	}
 }

@@ -422,6 +422,70 @@ func TestPooledSandboxPreparationChecksArchivedOwnerImmediately(t *testing.T) {
 	}
 }
 
+func TestCancelledPoolWaiterTrimsExcessIdleAfterFailurePostgres(t *testing.T) {
+	database := preparationTestDatabase(t)
+	workA := preparationTestWork(t, database)
+	env := db.Environment{
+		UUID:             workA.EnvironmentUUID,
+		ExternalID:       workA.EnvironmentExternalID,
+		OrganizationUUID: workA.OrganizationUUID,
+		WorkspaceUUID:    workA.WorkspaceUUID,
+		Config:           []byte(`{"type":"cloud"}`),
+	}
+	res := e2bruntime.Resolution{Template: "fixture", Timeout: time.Minute, AllowInternetAccess: true}
+	poolKey := sandboxPoolKeyFor(workA, env, res)
+	provider := &preparationTestProvider{ttl: time.Minute, expires: time.Now().Add(time.Minute)}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = time.Minute
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	cfg.SandboxLifecycle.Enabled = true
+	cfg.SandboxLifecycle.IdlePauseEnabled = true
+	cfg.SandboxLifecycle.PoolEnabled = true
+	cfg.SandboxLifecycle.PoolMaxIdlePerEnv = 1
+	runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+
+	waiterRecord := createPreparationRecord(t, database, workA, nil)
+	_, leave := runner.pool.join(poolKey)
+	for _, provID := range []string{"prov-trim-1", "prov-trim-2"} {
+		sbx := createPreparationRecord(t, database, workA, nil)
+		if ok, _, err := database.TryReservePoolCreate(t.Context(), poolKey, sbx.UUID, 5, 2); err != nil || !ok {
+			t.Fatalf("reserve %s: %t %v", provID, ok, err)
+		}
+		if _, err := database.RegisterLeasedPoolSandbox(t.Context(), poolKey, provID, sbx.UUID); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.MarkEnvironmentSandboxRunningWithPhase(t.Context(), sbx.WorkspaceUUID, sbx.ExternalID, provID, db.SandboxPhaseIdleRunning, time.Now().UTC().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		sbx, err := database.GetEnvironmentSandboxByUUID(t.Context(), sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if released, err := runner.ReleaseSandboxToPool(t.Context(), sbx); err != nil || !released {
+			t.Fatalf("ReleaseSandboxToPool(%s) = (%t, %v)", provID, released, err)
+		}
+	}
+	var idleBefore int
+	if err := database.SQLDB().QueryRowContext(t.Context(), `SELECT count(*) FROM environment_sandbox_pool WHERE state='idle_paused'`).Scan(&idleBefore); err != nil || idleBefore != 2 {
+		t.Fatalf("idleBefore = %d err=%v, want 2 while waiter active", idleBefore, err)
+	}
+
+	leave()
+	runner.failCreatedSandbox(t.Context(), waiterRecord, &workA, "", context.Canceled)
+	runner.trimExcessIdleForKey(t.Context(), poolKey)
+
+	var idleAfter int
+	if err := database.SQLDB().QueryRowContext(t.Context(), `SELECT count(*) FROM environment_sandbox_pool WHERE state='idle_paused'`).Scan(&idleAfter); err != nil || idleAfter != 1 {
+		t.Fatalf("idleAfter = %d err=%v, want 1 after cancelled waiter retired", idleAfter, err)
+	}
+	provider.mu.Lock()
+	kills := slices.Clone(provider.kills)
+	provider.mu.Unlock()
+	if len(kills) != 1 {
+		t.Fatalf("kills after waiter cancel trim = %v, want 1 excess idle killed", kills)
+	}
+}
+
 func insertActiveCodeSessionForWork(t *testing.T, database *db.DB, work db.EnvironmentWork) {
 	t.Helper()
 	if _, err := database.SQLDB().ExecContext(t.Context(),

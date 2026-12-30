@@ -175,7 +175,7 @@
                 WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
                   AND environment_uuid = #{key.EnvironmentUUID} AND template = #{key.Template}
                   AND state = 'creating' AND provider_sandbox_id IS NULL
-                  AND (pool_create_hash IS NULL OR pool_create_hash = #{key.NetworkPolicyHash})
+                  AND pool_create_hash IS NULL
             ) THEN CAST(1 AS bigint)
             ELSE CAST(0 AS bigint)
         END AS total
@@ -196,20 +196,25 @@
     <select id="ListStaleReservations" resultType="stalePoolReservationRow">
         SELECT uuid, organization_uuid, workspace_uuid, environment_uuid, template, pool_create_hash, phase_started_at
         FROM environment_sandboxes
-        WHERE state = 'creating' AND provider_sandbox_id IS NULL
-          AND pool_create_hash IS NOT NULL AND phase_started_at &lt;= #{cutoff}
+        WHERE provider_sandbox_id IS NULL
+          AND pool_create_hash IS NOT NULL
+          AND (state IN ('failed', 'stopped') OR (state = 'creating' AND phase_started_at &lt;= #{cutoff}))
         ORDER BY phase_started_at ASC, uuid ASC
         LIMIT #{limit}
     </select>
 
     <update id="RetireStaleReservation" result="rows">
         UPDATE environment_sandboxes
-        SET state = 'failed', phase_state = 'terminal', pool_create_hash = NULL,
-            last_error = 'pool creation reservation expired',
-            stopped_at = COALESCE(stopped_at, NOW()), updated_at = NOW()
+        SET state = CASE WHEN state = 'creating' THEN 'failed' ELSE state END,
+            phase_state = 'terminal',
+            pool_create_hash = NULL,
+            last_error = COALESCE(last_error, 'pool creation reservation expired'),
+            stopped_at = COALESCE(stopped_at, NOW()),
+            updated_at = NOW()
         WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID} AND state = 'creating'
+          AND uuid = #{sandboxUUID}
           AND provider_sandbox_id IS NULL AND pool_create_hash IS NOT NULL
+          AND state IN ('creating', 'failed', 'stopped')
     </update>
 
     <sql id="drainVictims">

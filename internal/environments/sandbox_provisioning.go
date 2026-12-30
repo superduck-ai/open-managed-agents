@@ -112,13 +112,6 @@ func provisionSessionSandboxWithRetry(maxAttempts int, attempt func() (db.Enviro
 	return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
 }
 
-func translateJoinRenewalResult(sandbox db.EnvironmentSandbox, renewedAt time.Time, err error) (db.EnvironmentSandbox, time.Time, bool, error) {
-	if errors.Is(err, db.ErrSandboxNotRunning) {
-		return db.EnvironmentSandbox{}, time.Time{}, true, nil
-	}
-	return sandbox, renewedAt, false, err
-}
-
 func isRecoverablePoolStopReason(reason *string) bool {
 	if reason == nil {
 		return false

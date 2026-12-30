@@ -74,24 +74,36 @@ fi
 [ -z "$(list_stray_pids)" ] || exit 12
 read_mountinfo() {
   [ -r __POOL_MOUNTINFO__ ] || return 1
-  awk '{
-    sep = 0
-    for (i = 7; i <= NF; i++) {
-      if ($i == "-") { sep = i; break }
+  awk '
+    NF == 0 { exit 1 }
+    {
+      if (NF < 10) exit 1
+      if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+:[0-9]+$/) exit 1
+      if ($4 == "" || $5 == "" || $6 == "") exit 1
+      sep = 0
+      for (i = 7; i <= NF; i++) {
+        if ($i == "-") { sep = i; break }
+      }
+      if (sep == 0 || NF < sep + 3) exit 1
+      fstype = $(sep + 1)
+      source = $(sep + 2)
+      super_opts = $(sep + 3)
+      if (fstype == "" || source == "" || super_opts == "") exit 1
+      count++
+      printf "%s\t%s\t%s\n", $5, fstype, $6
     }
-    if (sep == 0 || sep + 1 > NF) exit 1
-    printf "%s\t%s\t%s\n", $5, $(sep + 1), $6
-  }' __POOL_MOUNTINFO__
+    END { if (count < 1) exit 1 }
+  ' __POOL_MOUNTINFO__
 }
 tab=$(printf '\t')
 sync_writable_mounts() {
   _rows=$(read_mountinfo) || return 1
-  [ -n "$_rows" ] || return 0
+  [ -n "$_rows" ] || return 1
   _rc=0
   _tmp=$(mktemp) || return 1
-  printf '%s\n' "$_rows" > "$_tmp"
+  printf '%s\n' "$_rows" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
   while IFS="$tab" read -r mp fstype opts; do
-    [ -n "$mp" ] || continue
+    [ -n "$mp" ] || { _rc=1; break; }
     case "$fstype" in
       fuse.rclone*)
         case ",$opts," in *,ro,*) ;; *) sync -f "$mp" || { _rc=1; break; } ;; esac
@@ -113,10 +125,11 @@ unmount_strict() {
 }
 rclone_mounts() {
   _rows=$(read_mountinfo) || return 1
-  [ -n "$_rows" ] || return 0
+  [ -n "$_rows" ] || return 1
   _tmp=$(mktemp) || return 1
-  printf '%s\n' "$_rows" > "$_tmp"
+  printf '%s\n' "$_rows" > "$_tmp" || { rm -f -- "$_tmp"; return 1; }
   while IFS="$tab" read -r mp fstype _; do
+    [ -n "$mp" ] || { rm -f -- "$_tmp"; return 1; }
     case "$fstype" in fuse.rclone*) printf '%s\n' "$mp" ;; esac
   done < "$_tmp"
   rm -f -- "$_tmp"
@@ -128,7 +141,7 @@ has_rclone_mount() {
 _rclone_list=$(rclone_mounts) || exit 19
 if [ -n "$_rclone_list" ]; then
   _tmp_um=$(mktemp) || exit 19
-  printf '%s\n' "$_rclone_list" > "$_tmp_um"
+  printf '%s\n' "$_rclone_list" > "$_tmp_um" || { rm -f -- "$_tmp_um"; exit 19; }
   set --
   while IFS= read -r mp; do [ -n "$mp" ] && set -- "$@" "$mp"; done < "$_tmp_um"
   if [ "$#" -gt 0 ] && ! umount "$@" 2>/dev/null; then
@@ -142,7 +155,7 @@ fi
 if has_rclone_mount; then
   _rclone_list=$(rclone_mounts) || exit 19
   _tmp_um=$(mktemp) || exit 19
-  printf '%s\n' "$_rclone_list" > "$_tmp_um"
+  printf '%s\n' "$_rclone_list" > "$_tmp_um" || { rm -f -- "$_tmp_um"; exit 19; }
   while IFS= read -r mp; do
     [ -n "$mp" ] || continue
     unmount_strict "$mp" || { rm -f -- "$_tmp_um"; exit 14; }
@@ -157,11 +170,14 @@ verify_cleanup_roots_safe() {
     [ ! -L "$p" ] || exit 20
   done
   _rows=$(read_mountinfo) || exit 19
+  [ -n "$_rows" ] || exit 19
   _tmp_mi=$(mktemp) || exit 19
-  printf '%s\n' "$_rows" > "$_tmp_mi"
+  printf '%s\n' "$_rows" > "$_tmp_mi" || { rm -f -- "$_tmp_mi"; exit 19; }
   py_ro=0
+  _seen=0
   while IFS="$tab" read -r mp fstype opts; do
-    [ -n "$mp" ] || continue
+    [ -n "$mp" ] || { rm -f -- "$_tmp_mi"; exit 19; }
+    _seen=1
     if [ "$mp" = "__POOL_READONLY_PYTHON__" ]; then
       case ",$opts," in
         *,ro,*) py_ro=1; continue ;;
@@ -183,6 +199,7 @@ verify_cleanup_roots_safe() {
     done
   done < "$_tmp_mi"
   rm -f -- "$_tmp_mi"
+  [ "$_seen" = "1" ] || exit 19
   if [ -d __POOL_READONLY_PYTHON__ ] && [ "$py_ro" != "1" ]; then
     exit 17
   fi

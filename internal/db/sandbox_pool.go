@@ -220,6 +220,10 @@ func (d *DB) TrimExcessIdlePooledSandboxes(ctx context.Context, key SandboxPoolK
 		if err := poolMapper.LockCreates(ctx, key.EnvironmentUUID); err != nil {
 			return err
 		}
+		pending, err := poolMapper.CountPendingCreatingForKey(ctx, key)
+		if err != nil || pending > 0 {
+			return err
+		}
 		idleCount, err := poolMapper.CountIdleForKey(ctx, key)
 		if err != nil || int(idleCount) <= maxIdlePerKey {
 			return err

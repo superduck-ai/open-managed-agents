@@ -382,7 +382,13 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	provisioned, err := r.provisionOrAcquireProviderSandbox(ctx, &record, env, work, resolution, preparation != nil && preparation.Poolable)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, "", err)
+		if provisioned.poolKey.EnvironmentUUID != "" {
+			r.trimExcessIdleForKey(ctx, provisioned.poolKey)
+		}
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
+	}
+	if provisioned.poolKey.EnvironmentUUID != "" {
+		r.trimExcessIdleForKey(ctx, provisioned.poolKey)
 	}
 	providerSandboxID := provisioned.providerSandboxID
 	reusedFromPool := provisioned.reusedFromPool
@@ -568,8 +574,14 @@ func (r *Runner) buildSandboxPreparationStages(
 		}
 		stages = append(stages, runnerStage{name: stageName, run: func(stageCtx context.Context) error {
 			if needInstall {
-				if err := r.installEnvironmentManager(stageCtx, providerSandboxID); err != nil {
-					return err
+				var installErr error
+				if reusedFromPool {
+					installErr = r.verifyWarmEnvironmentManager(stageCtx, providerSandboxID)
+				} else {
+					installErr = r.installEnvironmentManager(stageCtx, providerSandboxID)
+				}
+				if installErr != nil {
+					return installErr
 				}
 				if provisionPackages {
 					return nil

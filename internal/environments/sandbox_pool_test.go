@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -270,31 +272,6 @@ func TestSandboxPoolKeyIncludesManagerVersionAndPreparesMetadata(t *testing.T) {
 	}
 	if _, exists := res.Metadata["oma_sandbox_uuid"]; exists {
 		t.Fatal("preparePooledResolution mutated original metadata map")
-	}
-}
-
-func TestKeepSandboxPreparationLeaseSkipInitialRenewsOnTick(t *testing.T) {
-	var calls atomic.Int32
-	leaseCtx, stop, err := keepSandboxPreparationLeaseWithMode(t.Context(), 90*time.Millisecond, true, func(context.Context) error {
-		calls.Add(1)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("keepSandboxPreparationLeaseWithMode: %v", err)
-	}
-	defer stop()
-	if got := calls.Load(); got != 0 {
-		t.Fatalf("initial sync calls = %d, want 0", got)
-	}
-	deadline := time.Now().Add(500 * time.Millisecond)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if calls.Load() == 0 {
-		t.Fatal("expected periodic lease renewal after ttl/3")
-	}
-	if leaseCtx.Err() != nil {
-		t.Fatalf("unexpected lease cancel: %v", leaseCtx.Err())
 	}
 }
 
@@ -782,6 +759,42 @@ exit 0
 		}
 	})
 
+	t.Run("empty mountinfo exits 19 without deleting files", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.RemoveAll(filepath.Join(f.root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.mountinfoFile, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("empty mountinfo err = %v, want exit 19", err)
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "workspace/session.txt")); err != nil {
+			t.Fatalf("workspace deleted despite empty mountinfo: %v", err)
+		}
+	})
+
+	t.Run("truncated mountinfo line ending at - ext4 exits 19 without deleting files", func(t *testing.T) {
+		f := newFixture(t)
+		if err := os.RemoveAll(filepath.Join(f.root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.mountinfoFile, []byte("11 1 0:11 / / rw,relatime - ext4\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runSanitize(f)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 19 {
+			t.Fatalf("truncated mountinfo err = %v, want exit 19", err)
+		}
+		if _, err := os.Stat(filepath.Join(f.root, "workspace/session.txt")); err != nil {
+			t.Fatalf("workspace deleted despite truncated mountinfo: %v", err)
+		}
+	})
+
 	t.Run("writable required ro python mount exits 17", func(t *testing.T) {
 		f := newFixture(t)
 		roPython := filepath.Join(f.root, strings.TrimPrefix(poolReadonlyPythonPath, "/"))
@@ -795,26 +808,25 @@ exit 0
 		}
 	})
 
-	t.Run("unreadable subtree during baseline scan fails closed", func(t *testing.T) {
+	t.Run("failing find traversal during baseline scan fails closed regardless of user privileges", func(t *testing.T) {
 		f := newFixture(t)
-		lockedDir := filepath.Join(f.root, "usr/local/lib/python3.11/site-packages/demo_pkg/locked")
-		if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+		realFind, err := exec.LookPath("find")
+		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(lockedDir, "secret.py"), []byte("x=1\n"), 0o644); err != nil {
+		failingFind := "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in */usr/local/lib*) echo 'find: permission denied' >&2; exit 1 ;; esac; done\nexec " + shellQuote(realFind) + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(f.shimDir, "find"), []byte(failingFind), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(lockedDir, 0o000); err != nil {
-			t.Fatal(err)
+		captureCmd := exec.Command("/bin/sh", "-c", writePoolBaselineCommandForRoot(f.root, f.baselineFile+".fail"))
+		captureCmd.Env = append(os.Environ(), "PATH="+f.shimDir+":"+os.Getenv("PATH"))
+		if err := captureCmd.Run(); err == nil {
+			t.Fatal("baseline capture with failing find traversal must fail closed")
 		}
-		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
-		if err := exec.Command("/bin/sh", "-c", writePoolBaselineCommandForRoot(f.root, f.baselineFile+".fail")).Run(); err == nil {
-			t.Fatal("baseline capture with unreadable subtree must fail closed")
-		}
-		_, err := runSanitize(f)
+		_, err = runSanitize(f)
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 17 {
-			t.Fatalf("sanitize with unreadable subtree err = %v, want exit 17", err)
+			t.Fatalf("sanitize with failing find traversal err = %v, want exit 17", err)
 		}
 	})
 
@@ -1009,4 +1021,122 @@ func TestWarmPoolReuseReappliesConfiguredPackageSources(t *testing.T) {
 	if !foundNPM {
 		t.Fatalf("warm pool reuse did not reapply configured npm package source; commands=%v", provider.commands)
 	}
+}
+
+func TestPackageSourceWarmReapplicationPreservesBaselineFingerprint(t *testing.T) {
+	root := t.TempDir()
+	profileDir := filepath.Join(root, "etc/profile.d")
+	if err := os.MkdirAll(profileDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	profileFile := filepath.Join(profileDir, "zz-oma-package-sources.sh")
+	envFile := filepath.Join(root, "etc/environment")
+	homeDir := filepath.Join(root, "home/user")
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	sources := config.EnvironmentPackageConfig{
+		Go:  config.GoRegistryConfig{Proxy: "https://goproxy.example.internal"},
+		PIP: config.PIPRegistryConfig{IndexURL: "https://pypi.example.internal/simple/"},
+		NPM: config.NPMRegistryConfig{Registry: "https://npm.example.internal/"},
+	}
+	rawScript := packageSourcePersistScript(sources)
+	patchedScript := strings.NewReplacer(
+		packageSourceProfile, shellQuote(profileFile),
+		"/etc/environment", shellQuote(envFile),
+		"/etc/pip.conf", filepath.Join(root, "tmp/pip.conf"),
+	).Replace(rawScript)
+
+	runPersist := func(t *testing.T) {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", "-c", patchedScript)
+		cmd.Env = append(os.Environ(), "HOME="+homeDir, "NPM_CONFIG_USERCONFIG="+filepath.Join(homeDir, ".npmrc"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("persist script failed: %v\n%s", err, string(out))
+		}
+	}
+
+	runPersist(t)
+	baselineFile := filepath.Join(root, "run/oma-pool-baseline.sha256")
+	if out, err := exec.Command("/bin/sh", "-c", writePoolBaselineCommandForRoot(root, baselineFile)).CombinedOutput(); err != nil {
+		t.Fatalf("record cold baseline failed: %v\n%s", err, string(out))
+	}
+	expectedBytes, err := os.ReadFile(baselineFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := strings.TrimSpace(string(expectedBytes))
+
+	for round := 1; round <= 2; round++ {
+		if err := os.Remove(filepath.Join(homeDir, ".npmrc")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Millisecond)
+		runPersist(t)
+		if _, err := os.Stat(filepath.Join(homeDir, ".npmrc")); err != nil {
+			t.Fatalf("warm round %d did not recreate home .npmrc: %v", round, err)
+		}
+		checkCmd := "set -eu\n" + poolBaselineFunctionsForRoot(root) + "\npool_compute_baseline_digest\n"
+		out, err := exec.Command("/bin/sh", "-c", checkCmd).CombinedOutput()
+		if err != nil {
+			t.Fatalf("warm round %d baseline compute failed: %v\n%s", round, err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != expected {
+			t.Fatalf("warm round %d baseline drifted after unchanged package source reapplication: got=%s want=%s", round, got, expected)
+		}
+	}
+}
+
+type versionlessWarmManagerProvider struct {
+	rcloneTestProvider
+	commands   []string
+	writeCount int
+	verifyErr  error
+}
+
+func (p *versionlessWarmManagerProvider) WriteFileFrom(_ context.Context, _ string, _ string, _ io.Reader) error {
+	p.writeCount++
+	return nil
+}
+
+func (p *versionlessWarmManagerProvider) RunCommand(_ context.Context, _ string, req e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+	p.commands = append(p.commands, req.Command)
+	if p.verifyErr != nil {
+		return e2bruntime.CommandResult{ExitCode: 1, Stderr: []byte("mismatch")}, nil
+	}
+	return e2bruntime.CommandResult{ExitCode: 0}, nil
+}
+
+func TestVersionlessManagerArtifactWarmHitVerifiesWithoutOverwriting(t *testing.T) {
+	binaryPath := filepath.Join(t.TempDir(), "environment-manager")
+	if err := os.WriteFile(binaryPath, []byte("fake-manager-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	artifacts := newManagerArtifactSource(config.EnvironmentManagerArtifactConfig{Path: binaryPath}, nil, nil)
+
+	t.Run("matching checksum and symlink skips upload and overwrite", func(t *testing.T) {
+		provider := &versionlessWarmManagerProvider{}
+		runner := &Runner{provider: provider, managerArtifacts: artifacts, logger: slog.New(slog.DiscardHandler)}
+		if err := runner.verifyWarmEnvironmentManager(t.Context(), "prov-warm-ok"); err != nil {
+			t.Fatalf("verifyWarmEnvironmentManager() error = %v", err)
+		}
+		if provider.writeCount != 0 {
+			t.Fatalf("warm verify uploaded manager %d times, want 0", provider.writeCount)
+		}
+		if len(provider.commands) != 1 || !strings.Contains(provider.commands[0], "readlink -f") || !strings.Contains(provider.commands[0], "sha256sum") || strings.Contains(provider.commands[0], "mv -f") || strings.Contains(provider.commands[0], "ln -s") {
+			t.Fatalf("unexpected warm verify commands: %v", provider.commands)
+		}
+	})
+
+	t.Run("mismatched warm machine fails cleanly instead of mutating binary", func(t *testing.T) {
+		provider := &versionlessWarmManagerProvider{verifyErr: errors.New("checksum mismatch")}
+		runner := &Runner{provider: provider, managerArtifacts: artifacts, logger: slog.New(slog.DiscardHandler)}
+		if err := runner.verifyWarmEnvironmentManager(t.Context(), "prov-warm-bad"); !errors.Is(err, errEnvironmentManagerInstall) {
+			t.Fatalf("verifyWarmEnvironmentManager() error = %v, want errEnvironmentManagerInstall", err)
+		}
+		if provider.writeCount != 0 {
+			t.Fatalf("mismatched warm verify uploaded manager %d times, want 0", provider.writeCount)
+		}
+	})
 }

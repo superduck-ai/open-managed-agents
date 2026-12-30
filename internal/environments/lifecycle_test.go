@@ -299,11 +299,21 @@ func (s *fakePoolSweepStore) MarkPoolSandboxDestroyedByProviderID(_ context.Cont
 type fakePoolSweepProvider struct {
 	bySandboxUUID map[string][]string
 	findErr       error
+	findDelay     time.Duration
 	failKillIDs   map[string]bool
 	killed        []string
 }
 
-func (p *fakePoolSweepProvider) FindSandboxesByMetadata(_ context.Context, metadata map[string]string) ([]string, error) {
+func (p *fakePoolSweepProvider) FindSandboxesByMetadata(ctx context.Context, metadata map[string]string) ([]string, error) {
+	if p.findDelay > 0 {
+		timer := time.NewTimer(p.findDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	if p.findErr != nil {
 		return nil, p.findErr
 	}
@@ -317,21 +327,25 @@ func (p *fakePoolSweepProvider) Kill(_ context.Context, sandboxID string) error 
 	return nil
 }
 
-func TestReclaimPooledSandboxesReconcilesStaleReservationAfterCrash(t *testing.T) {
+func TestReclaimPooledSandboxesReconcilesStaleAndFailedReservationsIntoDrainQueue(t *testing.T) {
 	lifecycle := NewSandboxLifecycle(nil, nil, config.SandboxLifecycleConfig{
 		Enabled: true, DryRun: false, PoolEnabled: true, PoolIdleTTL: time.Minute,
 	}, slog.New(slog.DiscardHandler))
 
+	now := time.Now().UTC()
 	store := &fakePoolSweepStore{
+		draining: []db.SandboxPoolEntry{
+			{ProviderSandboxID: "prov-old-backlog", State: "draining", UpdatedAt: now.Add(-2 * time.Minute)},
+		},
 		reservations: []db.StalePoolReservation{
-			{SandboxUUID: "sbx-crashed-ok", OrganizationUUID: "org", WorkspaceUUID: "ws", EnvironmentUUID: "env", Template: "tpl", NetworkPolicyHash: "h1"},
-			{SandboxUUID: "sbx-crashed-kill-fail", OrganizationUUID: "org", WorkspaceUUID: "ws", EnvironmentUUID: "env", Template: "tpl", NetworkPolicyHash: "h1"},
+			{SandboxUUID: "sbx-crashed-creating", OrganizationUUID: "org", WorkspaceUUID: "ws", EnvironmentUUID: "env", Template: "tpl", NetworkPolicyHash: "h1"},
+			{SandboxUUID: "sbx-timedout-failed", OrganizationUUID: "org", WorkspaceUUID: "ws", EnvironmentUUID: "env", Template: "tpl", NetworkPolicyHash: "h1"},
 		},
 	}
 	provider := &fakePoolSweepProvider{
 		bySandboxUUID: map[string][]string{
-			"sbx-crashed-ok":        {"prov-orphan-1"},
-			"sbx-crashed-kill-fail": {"prov-orphan-2"},
+			"sbx-crashed-creating": {"prov-orphan-1"},
+			"sbx-timedout-failed":  {"prov-orphan-2"},
 		},
 		failKillIDs: map[string]bool{"prov-orphan-2": true},
 	}
@@ -339,14 +353,15 @@ func TestReclaimPooledSandboxesReconcilesStaleReservationAfterCrash(t *testing.T
 	if err := lifecycle.reclaimPooledSandboxesWith(t.Context(), store, provider); err != nil {
 		t.Fatalf("reclaimPooledSandboxesWith() error = %v", err)
 	}
-	if !slices.Equal(store.retired, []string{"sbx-crashed-ok", "sbx-crashed-kill-fail"}) {
-		t.Fatalf("retired = %v, want both reservations retired after kill or drain handoff", store.retired)
+	if !slices.Equal(store.retired, []string{"sbx-crashed-creating", "sbx-timedout-failed"}) {
+		t.Fatalf("retired = %v, want both reservations retired after enqueueing to draining", store.retired)
 	}
-	if !slices.Equal(store.recordedOrphans, []string{"prov-orphan-2"}) {
-		t.Fatalf("recordedOrphans = %v, want [prov-orphan-2]", store.recordedOrphans)
+	if !slices.Equal(store.recordedOrphans, []string{"prov-orphan-1", "prov-orphan-2"}) {
+		t.Fatalf("recordedOrphans = %v, want both discovered VMs enqueued into draining", store.recordedOrphans)
 	}
-	if !slices.Contains(provider.killed, "prov-orphan-1") || !slices.Contains(provider.killed, "prov-orphan-2") {
-		t.Fatalf("killed = %v, want both orphaned provider VMs attempted", provider.killed)
+	wantOrder := []string{"prov-old-backlog", "prov-orphan-1", "prov-orphan-2"}
+	if !slices.Equal(provider.killed, wantOrder) {
+		t.Fatalf("kill order = %v, want %v (older backlog first, each entry attempted once)", provider.killed, wantOrder)
 	}
 
 	storeErr := &fakePoolSweepStore{
@@ -361,39 +376,47 @@ func TestReclaimPooledSandboxesReconcilesStaleReservationAfterCrash(t *testing.T
 	}
 }
 
-func TestReclaimPooledSandboxesDrainsOldFailuresBeforeNewBatchWithoutHotLoop(t *testing.T) {
+func TestReclaimPooledSandboxesSlowLookupDoesNotStarveOlderDrainAndNeverDoubleRetries(t *testing.T) {
 	lifecycle := NewSandboxLifecycle(nil, nil, config.SandboxLifecycleConfig{
 		Enabled: true, DryRun: false, PoolEnabled: true, PoolIdleTTL: time.Minute,
 	}, slog.New(slog.DiscardHandler))
 
 	now := time.Now().UTC()
 	store := &fakePoolSweepStore{
+		reservations: []db.StalePoolReservation{
+			{SandboxUUID: "sbx-slow-lookup", OrganizationUUID: "org", WorkspaceUUID: "ws", EnvironmentUUID: "env", Template: "tpl", NetworkPolicyHash: "h1"},
+		},
 		draining: []db.SandboxPoolEntry{
 			{ProviderSandboxID: "prov-old-retry", State: "draining", UpdatedAt: now.Add(-2 * time.Minute)},
 		},
 		orphansToClaim: []db.SandboxPoolEntry{
-			{ProviderSandboxID: "prov-new-orphan", State: "draining", UpdatedAt: now},
+			{ProviderSandboxID: "prov-new-fast-fail", State: "draining", UpdatedAt: now},
 		},
 		expiredToClaim: []db.SandboxPoolEntry{
 			{ProviderSandboxID: "prov-new-expired", State: "draining", UpdatedAt: now.Add(time.Millisecond)},
 		},
 	}
 	provider := &fakePoolSweepProvider{
-		failKillIDs: map[string]bool{"prov-new-orphan": true},
+		bySandboxUUID: map[string][]string{"sbx-slow-lookup": {"prov-never-reached"}},
+		findDelay:     200 * time.Millisecond,
+		failKillIDs:   map[string]bool{"prov-new-fast-fail": true},
 	}
 
-	if err := lifecycle.reclaimPooledSandboxesWith(t.Context(), store, provider); err != nil {
-		t.Fatalf("reclaimPooledSandboxesWith() error = %v", err)
+	if err := lifecycle.reclaimPooledSandboxesWithBudgets(t.Context(), store, provider, 2*time.Second, 30*time.Millisecond); err != nil {
+		t.Fatalf("reclaimPooledSandboxesWithBudgets() error = %v", err)
 	}
 	if store.listDrainingCnt != 1 {
-		t.Fatalf("ListDraining calls = %d, want 1 single oldest-first batch", store.listDrainingCnt)
+		t.Fatalf("ListDraining calls = %d, want 1", store.listDrainingCnt)
 	}
-	wantOrder := []string{"prov-old-retry", "prov-new-orphan", "prov-new-expired"}
+	if len(store.retired) != 0 {
+		t.Fatalf("slow timed-out reservation must not retire: %v", store.retired)
+	}
+	wantOrder := []string{"prov-old-retry", "prov-new-fast-fail", "prov-new-expired"}
 	if !slices.Equal(provider.killed, wantOrder) {
-		t.Fatalf("kill order = %v, want %v (old retry first, failed new entry not hot-looped)", provider.killed, wantOrder)
+		t.Fatalf("kill order = %v, want %v (older retry ran despite slow lookup, fast failure not retried twice)", provider.killed, wantOrder)
 	}
-	if !slices.Equal(store.touched, []string{"prov-new-orphan"}) {
-		t.Fatalf("touched = %v, want [prov-new-orphan]", store.touched)
+	if !slices.Equal(store.touched, []string{"prov-new-fast-fail"}) {
+		t.Fatalf("touched = %v, want [prov-new-fast-fail]", store.touched)
 	}
 	if !slices.Equal(store.destroyed, []string{"prov-old-retry", "prov-new-expired"}) {
 		t.Fatalf("destroyed = %v, want [prov-old-retry prov-new-expired]", store.destroyed)

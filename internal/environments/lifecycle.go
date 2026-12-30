@@ -168,8 +168,9 @@ type sandboxSweepWorker struct {
 }
 
 const (
-	poolSweepBudget      = 45 * time.Second
-	poolSweepKillTimeout = 10 * time.Second
+	poolSweepBudget          = 45 * time.Second
+	poolSweepReconcileBudget = 15 * time.Second
+	poolSweepKillTimeout     = 10 * time.Second
 )
 
 func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweepArgs]) error {
@@ -225,44 +226,41 @@ func (l *SandboxLifecycle) destroyPooledEntriesWith(ctx context.Context, store p
 	}
 }
 
-func (l *SandboxLifecycle) reconcileStalePoolReservations(ctx context.Context, store poolSweepStore, provider poolSweepProvider) {
-	reservations, err := store.ListStalePoolReservations(ctx, time.Now().UTC().Add(-stalePoolReservationGrace), lifecycleBatchSize)
+func (l *SandboxLifecycle) reconcileStalePoolReservations(ctx context.Context, store poolSweepStore, provider poolSweepProvider, budget time.Duration) {
+	reconcileCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	reservations, err := store.ListStalePoolReservations(reconcileCtx, time.Now().UTC().Add(-stalePoolReservationGrace), lifecycleBatchSize)
 	if err != nil {
-		l.logger.WarnContext(ctx, "list stale pool reservations", "error", err)
+		l.logger.WarnContext(reconcileCtx, "list stale pool reservations", "error", err)
 		return
 	}
 	for _, res := range reservations {
-		if ctx.Err() != nil {
+		if reconcileCtx.Err() != nil {
 			return
 		}
-		lookupCtx, cancel := context.WithTimeout(ctx, poolSweepKillTimeout)
+		lookupCtx, lookupCancel := context.WithTimeout(reconcileCtx, poolSweepKillTimeout)
 		providerIDs, findErr := provider.FindSandboxesByMetadata(lookupCtx, map[string]string{"oma_sandbox_uuid": res.SandboxUUID})
-		cancel()
+		lookupCancel()
 		if findErr != nil {
-			l.logger.WarnContext(ctx, "reconcile stale pool reservation lookup failed", "sandbox_id", res.SandboxUUID, "error", findErr)
+			l.logger.WarnContext(reconcileCtx, "reconcile stale pool reservation lookup failed", "sandbox_id", res.SandboxUUID, "error", findErr)
 			continue
 		}
-		allHandled := true
+		allEnqueued := true
 		for _, providerID := range providerIDs {
-			killCtx, killCancel := context.WithTimeout(ctx, poolSweepKillTimeout)
-			killErr := provider.Kill(killCtx, providerID)
-			killCancel()
-			if killErr != nil {
-				drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				drainErr := store.RecordOrphanDrainingPoolSandbox(drainCtx, res.PoolKey(), providerID)
-				drainCancel()
-				if drainErr != nil {
-					l.logger.WarnContext(ctx, "record stale pool reservation orphan for drain", "sandbox_id", res.SandboxUUID, "provider_sandbox_id", providerID, "error", errors.Join(killErr, drainErr))
-					allHandled = false
-				}
+			drainCtx, drainCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			drainErr := store.RecordOrphanDrainingPoolSandbox(drainCtx, res.PoolKey(), providerID)
+			drainCancel()
+			if drainErr != nil {
+				l.logger.WarnContext(reconcileCtx, "enqueue stale pool reservation orphan for drain", "sandbox_id", res.SandboxUUID, "provider_sandbox_id", providerID, "error", drainErr)
+				allEnqueued = false
 			}
 		}
-		if !allHandled {
+		if !allEnqueued {
 			continue
 		}
 		retireCtx, retireCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		if _, retireErr := store.RetireStalePoolReservation(retireCtx, res.OrganizationUUID, res.WorkspaceUUID, res.SandboxUUID); retireErr != nil {
-			l.logger.WarnContext(ctx, "retire stale pool reservation", "sandbox_id", res.SandboxUUID, "error", retireErr)
+			l.logger.WarnContext(reconcileCtx, "retire stale pool reservation", "sandbox_id", res.SandboxUUID, "error", retireErr)
 		}
 		retireCancel()
 	}
@@ -273,14 +271,18 @@ func (l *SandboxLifecycle) reclaimPooledSandboxes(ctx context.Context) error {
 }
 
 func (l *SandboxLifecycle) reclaimPooledSandboxesWith(ctx context.Context, store poolSweepStore, provider poolSweepProvider) error {
-	sweepCtx, cancel := context.WithTimeout(ctx, poolSweepBudget)
+	return l.reclaimPooledSandboxesWithBudgets(ctx, store, provider, poolSweepBudget, poolSweepReconcileBudget)
+}
+
+func (l *SandboxLifecycle) reclaimPooledSandboxesWithBudgets(ctx context.Context, store poolSweepStore, provider poolSweepProvider, sweepBudget, reconcileBudget time.Duration) error {
+	sweepCtx, cancel := context.WithTimeout(ctx, sweepBudget)
 	defer cancel()
 	if !l.cfg.DryRun && (l.cfg.IdlePauseEnabled || l.cfg.PoolEnabled) {
 		if _, err := store.ReconcileExpiredRunningSandboxes(sweepCtx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
 			l.logger.WarnContext(sweepCtx, "reconcile expired running sandboxes", "error", err)
 		}
 	}
-	l.reconcileStalePoolReservations(sweepCtx, store, provider)
+	l.reconcileStalePoolReservations(sweepCtx, store, provider, reconcileBudget)
 	if sweepCtx.Err() != nil {
 		return sweepCtx.Err()
 	}

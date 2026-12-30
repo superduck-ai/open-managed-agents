@@ -478,14 +478,11 @@ func (r *Runner) hasPoolReturnDemand(ctx context.Context, key db.SandboxPoolKey)
 }
 
 func (r *Runner) trimExcessIdleForKey(ctx context.Context, key db.SandboxPoolKey) {
-	if r == nil || r.db == nil || r.provider == nil || r.pool.hasWaiters(key) {
+	if r == nil || r.db == nil || r.provider == nil || key.EnvironmentUUID == "" || r.pool.hasWaiters(key) {
 		return
 	}
 	trimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), poolKillTimeout)
 	defer cancel()
-	if r.hasPendingCreating(trimCtx, key) {
-		return
-	}
 	victims, err := r.db.TrimExcessIdlePooledSandboxes(trimCtx, key, r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv)
 	if err != nil {
 		return
@@ -535,6 +532,7 @@ type provisionedSandboxResult struct {
 	providerSandboxID string
 	reusedFromPool    bool
 	leaseStartedAt    time.Time
+	poolKey           db.SandboxPoolKey
 }
 
 func (r *Runner) tryPoolSlot(ctx context.Context, key db.SandboxPoolKey, sandboxUUID string) (db.SandboxPoolEntry, bool, error) {
@@ -587,19 +585,20 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 			return r.tryPoolSlot(ctx, key, record.UUID)
 		})
 		if err != nil {
-			r.trimExcessIdleForKey(ctx, key)
-			return provisionedSandboxResult{}, err
+			return provisionedSandboxResult{poolKey: key}, err
 		}
 		if entry.UUID == "" {
 			defer r.notifyPoolReturned(key)
-			return r.createPooledSandbox(ctx, record, env, work, resolution, key)
+			res, createErr := r.createPooledSandbox(ctx, record, env, work, resolution, key)
+			res.poolKey = key
+			return res, createErr
 		}
 		renewStartedAt := time.Now().UTC()
 		err = r.provider.SetTimeout(ctx, entry.ProviderSandboxID, r.sandboxTimeout())
 		if err == nil {
 			sandboxAttributionMetrics.Get().poolAcquires.Add(ctx, 1, metric.WithAttributes(telemetry.AttrOutcome.String("reused")))
 			record.PoolEntryUUID = &entry.UUID
-			return provisionedSandboxResult{providerSandboxID: entry.ProviderSandboxID, reusedFromPool: true, leaseStartedAt: renewStartedAt}, nil
+			return provisionedSandboxResult{providerSandboxID: entry.ProviderSandboxID, reusedFromPool: true, leaseStartedAt: renewStartedAt, poolKey: key}, nil
 		}
 		missing := errors.Is(err, sandboxruntime.ErrSandboxNotFound)
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -609,7 +608,7 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 			r.notifyPoolReturned(key)
 		}
 		if !missing || retireErr != nil {
-			return provisionedSandboxResult{}, errors.Join(err, retireErr)
+			return provisionedSandboxResult{poolKey: key}, errors.Join(err, retireErr)
 		}
 	}
 }

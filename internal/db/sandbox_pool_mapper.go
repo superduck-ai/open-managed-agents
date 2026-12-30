@@ -26,23 +26,23 @@ type sandboxPoolRow struct {
 }
 
 type sandboxPoolReleaseRow struct {
-	UUID               string     `db:"uuid"`
-	OrganizationUUID   string     `db:"organization_uuid"`
-	WorkspaceUUID      string     `db:"workspace_uuid"`
-	EnvironmentUUID    string     `db:"environment_uuid"`
-	Template           string     `db:"template"`
-	NetworkPolicyHash  string     `db:"network_policy_hash"`
-	ProviderSandboxID  string     `db:"provider_sandbox_id"`
-	State              string     `db:"state"`
-	LeasedSandboxUUID  *string    `db:"leased_sandbox_uuid"`
-	LeaseCount         int64      `db:"lease_count"`
-	LastLeasedAt       time.Time  `db:"last_leased_at"`
-	LastReleasedAt     *time.Time `db:"last_released_at"`
-	CreatedAt          time.Time  `db:"created_at"`
-	UpdatedAt          time.Time  `db:"updated_at"`
-	DestroyedAt        *time.Time `db:"destroyed_at"`
-	PrevState          string     `db:"prev_state"`
-	PrevPhaseState     string     `db:"prev_phase_state"`
+	UUID                   string     `db:"uuid"`
+	OrganizationUUID       string     `db:"organization_uuid"`
+	WorkspaceUUID          string     `db:"workspace_uuid"`
+	EnvironmentUUID        string     `db:"environment_uuid"`
+	Template               string     `db:"template"`
+	NetworkPolicyHash      string     `db:"network_policy_hash"`
+	ProviderSandboxID      string     `db:"provider_sandbox_id"`
+	State                  string     `db:"state"`
+	LeasedSandboxUUID      *string    `db:"leased_sandbox_uuid"`
+	LeaseCount             int64      `db:"lease_count"`
+	LastLeasedAt           time.Time  `db:"last_leased_at"`
+	LastReleasedAt         *time.Time `db:"last_released_at"`
+	CreatedAt              time.Time  `db:"created_at"`
+	UpdatedAt              time.Time  `db:"updated_at"`
+	DestroyedAt            *time.Time `db:"destroyed_at"`
+	PrevState              string     `db:"prev_state"`
+	PrevPhaseState         string     `db:"prev_phase_state"`
 	PrevPhaseStartedAt     time.Time  `db:"prev_phase_started_at"`
 	PrevLeaseExpiresAt     *time.Time `db:"prev_lease_expires_at"`
 	PrevPortProtectedUntil *time.Time `db:"prev_port_protected_until"`

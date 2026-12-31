@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	pathpkg "path"
 	"strings"
 	"sync/atomic"
@@ -256,6 +257,34 @@ func (p *E2BProvider) invalidateAndDrain(ctx context.Context, sandboxID string) 
 	}
 }
 
+func (p *E2BProvider) controlClient() (*e2bapi.ApiClient, error) {
+	connOpts := ConnectionOptsFromConfig(p.cfg)
+	cfg := e2b.NewConnectionConfig(&connOpts)
+	client, err := e2bapi.NewApiClient(&e2bapi.ClientConfig{
+		ApiKey:           cfg.ApiKey,
+		AccessToken:      cfg.AccessToken,
+		Domain:           cfg.Domain,
+		ApiUrl:           cfg.ApiUrl,
+		RequestTimeoutMs: cfg.RequestTimeoutMs,
+		Headers:          cfg.Headers,
+		Proxy:            cfg.Proxy,
+	}, e2bapi.WithRequireApiKey())
+	if err != nil {
+		return nil, err
+	}
+	client.HttpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client, nil
+}
+
+func responseStatusCode(resp *http.Response) int {
+	if resp == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
+
 func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 	ctx, finish := observeProviderCall(ctx, "pause", sandboxID)
 	defer func() { finish(err) }()
@@ -270,25 +299,39 @@ func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 		return err
 	}
 	defer endLifecycle()
-	paused, err := e2b.Pause(ctx, sandboxID, p.apiOpts())
+	client, err := p.controlClient()
 	if err != nil {
-		return classifySandboxError(err)
+		return err
 	}
-	if paused {
+	escapedID := url.PathEscape(sandboxID)
+	resp, err := client.Post(ctx, "/sandboxes/"+escapedID+"/pause", struct{}{}, nil)
+	if err == nil {
+		if resp == nil || resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("pause sandbox %q: unexpected HTTP status %d", sandboxID, responseStatusCode(resp))
+		}
 		return nil
 	}
-	info, err := e2b.GetInfo(ctx, sandboxID, p.apiOpts())
-	if err != nil {
+	var notFound *e2bapi.NotFoundError
+	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
+		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
+	}
+	var apiErr *e2bapi.ApiError
+	if resp == nil || resp.StatusCode != http.StatusConflict || !errors.As(err, &apiErr) {
 		return classifySandboxError(err)
 	}
-	if info == nil || info.SandboxID != sandboxID || info.State != e2b.SandboxState("paused") {
-		gotID := ""
-		state := e2b.SandboxState("")
-		if info != nil {
-			gotID = info.SandboxID
-			state = info.State
+	var info e2bapi.SandboxResponse
+	infoResp, err := client.Get(ctx, "/sandboxes/"+escapedID, &info)
+	if err != nil {
+		if infoResp != nil && infoResp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
+			return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
 		}
-		return fmt.Errorf("pause sandbox conflict: sandbox %q state is %q", gotID, state)
+		return classifySandboxError(err)
+	}
+	if infoResp == nil || infoResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("pause sandbox conflict: unexpected sandbox info HTTP status %d", responseStatusCode(infoResp))
+	}
+	if info.SandboxID != sandboxID || !strings.EqualFold(info.State, "paused") {
+		return fmt.Errorf("pause sandbox conflict: sandbox %q state is %q", info.SandboxID, info.State)
 	}
 	return nil
 }
@@ -307,9 +350,22 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 		return err
 	}
 	defer endLifecycle()
-	_, err = e2b.Kill(ctx, sandboxID, p.apiOpts())
-	if err == nil || isSandboxNotFoundError(err) {
+	client, err := p.controlClient()
+	if err != nil {
+		return err
+	}
+	resp, err := client.Delete(ctx, "/sandboxes/"+url.PathEscape(sandboxID), nil)
+	if err == nil {
+		if resp == nil || resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("kill sandbox %q: unexpected HTTP status %d", sandboxID, responseStatusCode(resp))
+		}
 		p.handles.clearUncertain(sandboxID)
+		return nil
+	}
+	var notFound *e2bapi.NotFoundError
+	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
+		p.handles.clearUncertain(sandboxID)
+		return nil
 	}
 	return err
 }

@@ -270,20 +270,10 @@ func (c *sandboxHandleCache) uncertainConnectError(sandboxID string, now time.Ti
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneExpiredUncertainLocked(now)
-	slot := c.uncertain[sandboxID]
-	if slot == nil || slot.err == nil {
-		return nil
+	if slot := c.uncertain[sandboxID]; slot != nil {
+		return slot.err
 	}
-	if !slot.expiresAt.After(now) {
-		slot.err = nil
-		slot.recordedAtToken = 0
-		slot.expiresAt = time.Time{}
-		if slot.activeDispatched == 0 {
-			delete(c.uncertain, sandboxID)
-		}
-		return nil
-	}
-	return slot.err
+	return nil
 }
 
 func (c *sandboxHandleCache) abortConnect(sandboxID string, flight *connectFlight) {

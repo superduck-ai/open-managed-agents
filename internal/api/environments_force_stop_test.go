@@ -679,3 +679,100 @@ func TestEnvironmentWorkForceStopRetriesUnconfirmedFailedSandbox(t *testing.T) {
 		}
 	})
 }
+
+func TestEnvironmentWorkForceStopRejectsUnconfirmedControlResponses(t *testing.T) {
+	modes := []string{
+		"delete_redirect",
+		"delete_202",
+		"delete_200",
+		"pause_redirect",
+		"pause_202",
+		"pause_200",
+		"pause_409_info_redirect",
+		"pause_409_info_202",
+	}
+	for _, mode := range modes {
+		t.Run(mode, func(t *testing.T) {
+			var deletes, connects, pauses, otherHits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/connect"):
+					connects.Add(1)
+					w.WriteHeader(http.StatusGatewayTimeout)
+				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
+					deletes.Add(1)
+					switch mode {
+					case "delete_202":
+						w.WriteHeader(http.StatusAccepted)
+					case "delete_200":
+						w.WriteHeader(http.StatusOK)
+					default:
+						w.Header().Set("Location", "/other")
+						w.WriteHeader(http.StatusFound)
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_force/pause":
+					pauses.Add(1)
+					switch mode {
+					case "pause_202":
+						w.WriteHeader(http.StatusAccepted)
+					case "pause_200":
+						w.WriteHeader(http.StatusOK)
+					case "pause_redirect":
+						w.Header().Set("Location", "/other")
+						w.WriteHeader(http.StatusFound)
+					case "pause_409_info_redirect", "pause_409_info_202":
+						w.WriteHeader(http.StatusConflict)
+					default:
+						w.WriteHeader(http.StatusNoContent)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/sandboxes/sbx_force":
+					if mode == "pause_409_info_redirect" {
+						w.Header().Set("Location", "/other")
+						w.WriteHeader(http.StatusFound)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_force","state":"paused"}`)
+				case r.URL.Path == "/other":
+					otherHits.Add(1)
+					if mode == "delete_redirect" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_force","state":"paused"}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			stubState := &forceStopStubState{sandboxState: "failed"}
+			_, provider, sendForceStop := newForceStopTestServer(t, srv.URL, stubState, true)
+			ctx := t.Context()
+			if strings.HasPrefix(mode, "pause_") {
+				if err := provider.Pause(ctx, "sbx_force"); err == nil || otherHits.Load() != 0 {
+					t.Fatalf("mode=%s Pause()=(%v, otherHits=%d), want error and 0 redirect follows", mode, err, otherHits.Load())
+				}
+				return
+			}
+			if err := provider.SetTimeout(ctx, "sbx_force", 0); err == nil {
+				t.Fatal("initial 504 SetTimeout() succeeded, want error")
+			}
+			if err := provider.Pause(ctx, "sbx_force"); err == nil || pauses.Load() != 0 {
+				t.Fatalf("guard Pause()=(%v, pauses=%d), want error/0", err, pauses.Load())
+			}
+			first, retry := sendForceStop(), sendForceStop()
+			pauseErr := provider.Pause(ctx, "sbx_force")
+			if first.Code == http.StatusOK || retry.Code == http.StatusOK || pauseErr == nil || stubState.getSandboxState() != "stopping" || deletes.Load() != 2 || pauses.Load() != 0 || otherHits.Load() != 0 || connects.Load() != 1 {
+				t.Fatalf(
+					"mode=%s stop=%d retry=%d state=%q connects=%d deletes=%d pauses=%d otherHits=%d pauseErr=%v",
+					mode, first.Code, retry.Code, stubState.getSandboxState(), connects.Load(), deletes.Load(), pauses.Load(), otherHits.Load(), pauseErr,
+				)
+			}
+		})
+	}
+}

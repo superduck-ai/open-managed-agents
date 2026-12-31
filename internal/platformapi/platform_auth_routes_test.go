@@ -50,7 +50,7 @@ func (emailLoginStoreStub) FindBootstrapUserContext(context.Context, string) (st
 	return "", "", errors.New("unexpected bootstrap lookup")
 }
 
-func (emailLoginStoreStub) GetBootstrapUser(context.Context, string) (*UserRecord, error) {
+func (emailLoginStoreStub) GetBootstrapUserByUUID(context.Context, string) (*UserRecord, error) {
 	return nil, errors.New("unexpected bootstrap lookup")
 }
 
@@ -68,7 +68,7 @@ func (successfulEmailLoginStoreStub) FindBootstrapUserContext(context.Context, s
 	return "user_existing", "org-existing", nil
 }
 
-func (successfulEmailLoginStoreStub) GetBootstrapUser(context.Context, string) (*UserRecord, error) {
+func (successfulEmailLoginStoreStub) GetBootstrapUserByUUID(context.Context, string) (*UserRecord, error) {
 	return &UserRecord{UUID: "user-uuid", ExternalID: "user_existing", Email: "user@example.com"}, nil
 }
 

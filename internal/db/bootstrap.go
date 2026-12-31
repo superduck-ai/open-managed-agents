@@ -30,6 +30,25 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 	if err != nil {
 		return nil, mapNoRows(err)
 	}
+	return row.userRecord(), nil
+}
+
+func (d *DB) GetBootstrapUserByUUID(ctx context.Context, userUUID string) (*platform.UserRecord, error) {
+	if d == nil || d.mapperDB == nil {
+		return nil, platform.ErrNotFound
+	}
+	userUUID = strings.TrimSpace(userUUID)
+	if userUUID == "" {
+		return nil, platform.ErrNotFound
+	}
+	row, err := NewConsoleUserMapper(d.mapperDB).FindBootstrapUserByUUID(ctx, userUUID)
+	if err != nil {
+		return nil, mapNoRows(err)
+	}
+	return row.userRecord(), nil
+}
+
+func (row bootstrapUserRow) userRecord() *platform.UserRecord {
 	return &platform.UserRecord{
 		UUID:          row.UUID,
 		ExternalID:    row.ExternalID,
@@ -40,7 +59,7 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 		AgeIsVerified: row.AgeIsVerified,
 		Settings:      map[string]any{},
 		CreatedAt:     row.CreatedAt,
-	}, nil
+	}
 }
 
 func (d *DB) GetPlatformOrganization(ctx context.Context, orgUUID string) (*platform.OrganizationRecord, error) {

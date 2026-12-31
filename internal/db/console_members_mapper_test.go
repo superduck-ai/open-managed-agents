@@ -82,6 +82,15 @@ func TestConsoleMemberMapperBuilders(t *testing.T) {
 			wantArgumentNames: []string{"params.OrgUUID", "params.UserID", "params.UserID", "params.UserUUID", "params.OrgUUID"},
 			wantSQLFragments:  []string{"WITH target_user", "UPDATE workspace_members wm", "wm.organization_uuid = $5"},
 		},
+		{
+			statement:         consoleUserMapperFindBootstrapUserByUUIDStatement,
+			bound:             buildConsoleUserMapperFindBootstrapUserByUUID(yourbatis.DialectPostgres, userUUID),
+			wantID:            "ConsoleUserMapper.FindBootstrapUserByUUID",
+			wantKind:          yourbatis.StatementSelect,
+			wantArgumentNames: []string{"userUUID"},
+			wantSQLFragments:  []string{"FROM users u", "WHERE u.uuid = $1"},
+			wantSQLAbsent:     []string{"external_id =", "LIMIT 1"},
+		},
 	}
 
 	for _, contract := range contracts {

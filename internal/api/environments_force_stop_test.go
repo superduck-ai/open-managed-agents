@@ -810,4 +810,23 @@ func TestEnvironmentWorkForceStopNormalizesTrailingSlashAPIURL(t *testing.T) {
 			}
 		})
 	}
+
+	for _, raw := range []string{"/", "///"} {
+		t.Run("slash_only_"+raw, func(t *testing.T) {
+			var fallbackDeletes atomic.Int32
+			fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fallbackDeletes.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer fallbackSrv.Close()
+
+			t.Setenv("E2B_API_URL", fallbackSrv.URL+"/other")
+			state := &forceStopStubState{sandboxState: "running"}
+			_, _, sendForceStop := newForceStopTestServer(t, raw, state, true)
+			first, retry := sendForceStop(), sendForceStop()
+			if first.Code != http.StatusInternalServerError || retry.Code != http.StatusInternalServerError || state.getSandboxState() != "stopping" || fallbackDeletes.Load() != 0 {
+				t.Fatalf("raw=%q first=%d retry=%d state=%q fallbackDeletes=%d, want 500/500/stopping/0", raw, first.Code, retry.Code, state.getSandboxState(), fallbackDeletes.Load())
+			}
+		})
+	}
 }

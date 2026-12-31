@@ -100,7 +100,10 @@ func normalizeAPIURL(apiURL string) string {
 	if apiURL == "" {
 		apiURL = strings.TrimSpace(os.Getenv("E2B_API_URL"))
 	}
-	return strings.TrimRight(apiURL, "/")
+	if base := strings.TrimRight(apiURL, "/"); base != "" {
+		return base
+	}
+	return apiURL
 }
 
 func ConnectionOptsFromConfig(cfg config.E2BConfig) e2b.ConnectionOpts {
@@ -272,7 +275,7 @@ func (p *E2BProvider) controlClient() (*e2bapi.ApiClient, error) {
 		ApiKey:           cfg.ApiKey,
 		AccessToken:      cfg.AccessToken,
 		Domain:           cfg.Domain,
-		ApiUrl:           strings.TrimRight(cfg.ApiUrl, "/"),
+		ApiUrl:           cfg.ApiUrl,
 		RequestTimeoutMs: cfg.RequestTimeoutMs,
 		Headers:          cfg.Headers,
 		Proxy:            cfg.Proxy,

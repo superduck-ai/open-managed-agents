@@ -17,6 +17,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
+
+	e2b "github.com/superduck-ai/e2b-go-sdk"
 )
 
 func TestConnectionOptsFromConfigMapsAllFields(t *testing.T) {
@@ -475,6 +477,40 @@ func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
 			}
 			if redirected.Load() != 0 {
 				t.Fatalf("redirected = %d, want 0", redirected.Load())
+			}
+		})
+	}
+
+	slashCases := []struct {
+		name     string
+		cfgURL   string
+		envURL   string
+		wantBase string
+	}{
+		{name: "explicit_slash_with_env", cfgURL: "/", envURL: "https://fallback.example.test/api", wantBase: "/"},
+		{name: "explicit_multi_slash_no_env", cfgURL: "///", envURL: "", wantBase: "///"},
+		{name: "explicit_padded_slash", cfgURL: " / ", envURL: "https://fallback.example.test/api", wantBase: " / "},
+		{name: "env_slash_only", cfgURL: "", envURL: "/", wantBase: "/"},
+		{name: "env_multi_slash_only", cfgURL: "", envURL: "///", wantBase: "///"},
+		{name: "env_padded_slash_only", cfgURL: "", envURL: " / ", wantBase: "/"},
+	}
+	for _, tc := range slashCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("E2B_API_URL", tc.envURL)
+			cfg := config.E2BConfig{
+				APIKey: "e2b_0000000000000000000000000000000000000000",
+				APIURL: tc.cfgURL,
+				Domain: "custom.example.test",
+				Debug:  true,
+			}
+			connOpts := ConnectionOptsFromConfig(cfg)
+			resolved := e2b.NewConnectionConfig(&connOpts)
+			client, err := NewProvider(cfg).controlClient()
+			if err != nil {
+				t.Fatalf("controlClient() error = %v", err)
+			}
+			if resolved.ApiUrl != tc.wantBase || client.BaseUrl != tc.wantBase {
+				t.Fatalf("resolved=%q control=%q, want %q", resolved.ApiUrl, client.BaseUrl, tc.wantBase)
 			}
 		})
 	}

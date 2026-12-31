@@ -111,3 +111,28 @@ test('a lazy view forwards render errors to the host boundary', async () => {
   expect(await screen.findByText('broken render')).toBeTruthy();
   expect(screen.queryByRole('alert')).toBeNull();
 });
+
+test('lazyExport renders a visible non-blank skeleton fallback while a lazy route chunk is pending', async () => {
+  let resolveChunk: ((mod: { SkillsView: () => ReactNode }) => void) | null = null;
+  const LazySkillsView = lazyExport(
+    () =>
+      new Promise<{ SkillsView: () => ReactNode }>((resolve) => {
+        resolveChunk = resolve;
+      }),
+    'SkillsView',
+  );
+  render(
+    <I18nProvider initialLocale="en">
+      <main>
+        <LazySkillsView />
+      </main>
+    </I18nProvider>,
+  );
+  const status = screen.getByRole('status');
+  expect(status.getAttribute('aria-busy')).toBe('true');
+  expect(status.textContent?.trim()).toBe('Loading…');
+  expect(status.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThanOrEqual(4);
+  resolveChunk?.({ SkillsView: () => <h1>Skills</h1> });
+  expect(await screen.findByRole('heading', { name: 'Skills' })).toBeTruthy();
+  expect(screen.queryByRole('status')).toBeNull();
+});

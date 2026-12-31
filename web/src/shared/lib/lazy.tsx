@@ -11,8 +11,26 @@ import {
 import { useRouter } from '@tanstack/react-router';
 import { useI18n } from '../i18n';
 import { Button } from '../ui/button';
+import { Skeleton } from '../ui/skeleton';
 
 type LazyFn = (props: never) => ReactNode;
+
+export function LazyViewFallback() {
+  const { locale } = useI18n();
+  return (
+    <div aria-busy="true" role="status" className="min-h-96 space-y-6">
+      <div className="space-y-2">
+        <Skeleton className="h-7 w-44" />
+        <p className="text-sm text-muted-foreground">{locale === 'zh-CN' ? '正在加载…' : 'Loading…'}</p>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <Skeleton className="h-32 w-full rounded-xl" />
+        <Skeleton className="h-32 w-full rounded-xl" />
+        <Skeleton className="h-32 w-full rounded-xl" />
+      </div>
+    </div>
+  );
+}
 
 function LazyErrorFallback({ onRetry }: { onRetry: () => void }) {
   const { locale, msg } = useI18n();
@@ -44,9 +62,7 @@ type ViewProps<F> = F extends (props: infer P) => ReactNode ? P & object : objec
 export function lazyExport<K extends string, M extends Record<K, LazyFn>>(
   load: () => Promise<M>,
   key: K,
-  fallback: ReactElement | null | ((props: Readonly<ViewProps<M[K]>>) => ReactElement | null) = (
-    <div className="min-h-96" />
-  ),
+  fallback: ReactElement | null | ((props: Readonly<ViewProps<M[K]>>) => ReactElement | null) = <LazyViewFallback />,
 ) {
   type Props = ViewProps<M[K]>;
   let cached: ComponentType<object> | null = null;

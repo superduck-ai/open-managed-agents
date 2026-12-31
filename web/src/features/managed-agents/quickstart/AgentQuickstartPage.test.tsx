@@ -638,9 +638,79 @@ test('unmounting manual quickstart aborts in-flight environment requests', async
   expect(envSignal?.aborted).toBe(true);
 });
 
+test.each([
+  { position: 500, archivedAt: null },
+  { position: 500, archivedAt: '2026-10-01T00:00:00Z' },
+  { position: 501, archivedAt: null },
+  { position: 501, archivedAt: '2026-10-01T00:00:00Z' },
+])(
+  'creating an environment handles exact match at search position $position without posting (archived=$archivedAt)',
+  async ({ position, archivedAt }) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+    const api = mockAgentsApi([]);
+    const baseFetch = globalThis.fetch;
+    const rows = Array.from({ length: position }, (_, index) =>
+      index === position - 1
+        ? {
+            id: `env_exact_${position}`,
+            type: 'environment',
+            name: 'Taken name',
+            archived_at: archivedAt,
+            config: { type: 'cloud', networking: { type: 'unrestricted' } },
+          }
+        : {
+            id: `env_other_${index}`,
+            type: 'environment',
+            name: `Taken name ${index}`,
+            archived_at: null,
+            config: { type: 'cloud' },
+          },
+    );
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
+        const parsed = new URL(url, 'https://oma.duck.ai');
+        const includeArchived = parsed.searchParams.get('include_archived') === 'true';
+        const search = (parsed.searchParams.get('search') ?? '').toLowerCase();
+        const offset = Number(parsed.searchParams.get('page') ?? '0');
+        const filtered = rows.filter(
+          (item) => (includeArchived || !item.archived_at) && (!search || item.name.toLowerCase().includes(search)),
+        );
+        const slice = filtered.slice(offset, offset + 50);
+        const next = offset + 50 < filtered.length ? String(offset + 50) : null;
+        return jsonResponse({ data: slice, next_page: next });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+    renderManagedAgentsPage('quickstart');
+    await startAgentConfiguration();
+    fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
+    await screen.findByRole('heading', { name: 'Configure the runtime environment' });
+    fireEvent.click(screen.getByRole('radio', { name: 'Create a new environment' }));
+    fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: 'Taken name' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
+    if (archivedAt) {
+      expect(
+        await screen.findByText(
+          'An archived environment already uses this name. Choose another name or manage the existing environment.',
+        ),
+      ).toBeTruthy();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create and continue' }).disabled).toBe(true);
+    } else {
+      await screen.findByRole('heading', { name: 'Run your first conversation' });
+      expect(codeBlockContaining('/v1/sessions?').textContent).toContain(`env_exact_${position}`);
+    }
+    expect(
+      api.requests.filter((request) => request.method === 'POST' && request.url.includes('/environments')),
+    ).toHaveLength(0);
+  },
+);
+
 test('saved environment 503 preserves step 3 binding and pending message until Retry succeeds', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
   mockAgentsApi([{ id: 'agent_saved', name: 'Hello World Agent', system: 'Saved prompt.', version: 1 }]);
+  installSessionRuntime();
+  const binding = 'agent_saved:1:env_later_503';
   window.sessionStorage.setItem(
     'oma-quickstart-v1:acct_managed_agents_test:default',
     JSON.stringify({
@@ -658,8 +728,8 @@ test('saved environment 503 preserves step 3 binding and pending message until R
       agentID: 'agent_saved',
       environmentID: 'env_later_503',
       environmentName: '',
-      sessionID: '',
-      sessionBinding: '',
+      sessionID: 'sesn_saved_503',
+      sessionBinding: binding,
       pending: null,
       unconfirmedMessage: 'Keep my unsent prompt',
     }),
@@ -689,6 +759,16 @@ test('saved environment 503 preserves step 3 binding and pending message until R
         config: { type: 'cloud', networking: { type: 'unrestricted' } },
       });
     }
+    if (url.startsWith('/v1/sessions/sesn_saved_503?') && (!init?.method || init.method === 'GET')) {
+      return jsonResponse({
+        id: 'sesn_saved_503',
+        type: 'session',
+        status: 'idle',
+        agent: { id: 'agent_saved', version: 1 },
+        environment_id: 'env_later_503',
+        metadata: {},
+      });
+    }
     return baseFetch(input, init);
   }) as typeof fetch;
   renderManagedAgentsPage('quickstart');
@@ -698,10 +778,14 @@ test('saved environment 503 preserves step 3 binding and pending message until R
   expect(await screen.findByRole('heading', { name: 'Run your first conversation' })).toBeTruthy();
   expect(retrieveAttempts).toBe(2);
   expect(codeBlockContaining('/v1/sessions?').textContent).toContain('env_later_503');
+  const composer = await screen.findByDisplayValue('Keep my unsent prompt');
+  expect(composer).toBeTruthy();
   const stored = JSON.parse(
     window.sessionStorage.getItem('oma-quickstart-v1:acct_managed_agents_test:default') ?? '{}',
   );
   expect(stored.environmentID).toBe('env_later_503');
+  expect(stored.sessionID).toBe('sesn_saved_503');
+  expect(stored.sessionBinding).toBe(binding);
   expect(stored.unconfirmedMessage).toBe('Keep my unsent prompt');
 });
 

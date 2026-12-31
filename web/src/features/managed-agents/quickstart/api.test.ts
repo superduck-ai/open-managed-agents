@@ -97,6 +97,39 @@ test('findQuickstartEnvironmentByName matches exact trimmed name including archi
   });
 });
 
+test.each([
+  { position: 500, archivedAt: null },
+  { position: 500, archivedAt: '2026-10-01T00:00:00Z' },
+  { position: 501, archivedAt: null },
+  { position: 501, archivedAt: '2026-10-01T00:00:00Z' },
+])(
+  'findQuickstartEnvironmentByName finds exact match at position $position (archived=$archivedAt)',
+  async ({ position, archivedAt }) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+    mockAgentsApi([]);
+    const total = position;
+    const rows = Array.from({ length: total }, (_, index) =>
+      index === position - 1
+        ? { id: `env_pos_${position}`, type: 'environment', name: 'Taken name', archived_at: archivedAt }
+        : { id: `env_prefix_${index}`, type: 'environment', name: `Taken name ${index}`, archived_at: null },
+    );
+    const seenPages: Array<string | null> = [];
+    globalThis.fetch = (async (input) => {
+      const url = new URL(String(input), 'https://oma.duck.ai');
+      const cursor = url.searchParams.get('page');
+      seenPages.push(cursor);
+      const offset = cursor ? Number(cursor) : 0;
+      const slice = rows.slice(offset, offset + 50);
+      const next = offset + 50 < rows.length ? String(offset + 50) : null;
+      return jsonResponse({ data: slice, next_page: next });
+    }) as typeof fetch;
+    const match = await findQuickstartEnvironmentByName(' Taken name ', 'default');
+    expect(match?.id).toBe(`env_pos_${position}`);
+    expect(match?.archived_at).toBe(archivedAt);
+    expect(seenPages).toHaveLength(Math.ceil(position / 50));
+  },
+);
+
 test('findQuickstartEnvironment continues from initialPage without refetching page one', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
   mockAgentsApi([]);
@@ -111,7 +144,7 @@ test('findQuickstartEnvironment continues from initialPage without refetching pa
       next_page: null,
     });
   }) as typeof fetch;
-  const matches = await findQuickstartEnvironment('op_1', 'default', undefined, {
+  const matches = await findQuickstartEnvironment('op_1', 'default', {
     environments: [],
     nextPage: 'p2',
   });

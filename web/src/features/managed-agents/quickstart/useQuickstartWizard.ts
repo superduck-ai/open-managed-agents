@@ -374,10 +374,15 @@ export function useQuickstartWizard(
         pending.kind === 'session'
           ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID, controller.signal)
           : pending.kind === 'environment'
-            ? await findQuickstartEnvironment(pending.id, workspaceID, controller.signal, {
-                environments: loaded.environments,
-                nextPage: loaded.environmentsNextPage,
-              })
+            ? await findQuickstartEnvironment(
+                pending.id,
+                workspaceID,
+                {
+                  environments: loaded.environments,
+                  nextPage: loaded.environmentsNextPage,
+                },
+                controller.signal,
+              )
             : loaded.agents.filter((item) => item.metadata?.quickstart_operation_id === pending.id);
       if (isActionAborted(controller)) return;
       if (results.length !== 1) {

@@ -506,4 +506,18 @@ func TestGetBootstrapUserIdentifierCollisionPostgreSQL(t *testing.T) {
 			t.Fatalf("GetBootstrapUser(user_a_plain) = (%+v, %v)", gotA, err)
 		}
 	})
+
+	t.Run("GetBootstrapUserByUUID resolves exact User A under collision without ambiguity", func(t *testing.T) {
+		gotA, err := store.GetBootstrapUserByUUID(ctx, userAUUID)
+		if err != nil || gotA == nil || gotA.UUID != userAUUID || gotA.ExternalID != "user_a_plain" || gotA.Email != "a@example.org" {
+			t.Fatalf("GetBootstrapUserByUUID(userAUUID) = (%+v, %v)", gotA, err)
+		}
+		gotTrimmed, err := store.GetBootstrapUserByUUID(ctx, "  "+userAUUID+"  ")
+		if err != nil || gotTrimmed == nil || gotTrimmed.UUID != userAUUID || gotTrimmed.ExternalID != "user_a_plain" {
+			t.Fatalf("GetBootstrapUserByUUID(trimmed userAUUID) = (%+v, %v)", gotTrimmed, err)
+		}
+		if _, err := store.GetBootstrapUserByUUID(ctx, "77777777-7777-4777-8777-777777777777"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetBootstrapUserByUUID(missing) error = %v, want ErrNotFound", err)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"reflect"
@@ -256,6 +257,122 @@ func TestFindBootstrapUserByIdentifierFallback(t *testing.T) {
 		wantStatements := []string{"ConsoleUserMapper.FindBootstrapUserByExternalID"}
 		if !reflect.DeepEqual(executor.statements, wantStatements) {
 			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
+		}
+	})
+}
+
+type recordingQuery struct {
+	sql  string
+	args []any
+}
+
+type recordingMapperConnector struct {
+	response mapperTestResponse
+	queries  *[]recordingQuery
+}
+
+func (c recordingMapperConnector) Connect(context.Context) (driver.Conn, error) {
+	return &recordingMapperConn{response: c.response, queries: c.queries}, nil
+}
+
+func (recordingMapperConnector) Driver() driver.Driver {
+	return mapperTestDriver{}
+}
+
+type recordingMapperConn struct {
+	response mapperTestResponse
+	queries  *[]recordingQuery
+}
+
+func (*recordingMapperConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not supported")
+}
+
+func (*recordingMapperConn) Close() error { return nil }
+
+func (*recordingMapperConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not supported")
+}
+
+func (c *recordingMapperConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	values := make([]any, len(args))
+	for i, arg := range args {
+		values[i] = arg.Value
+	}
+	*c.queries = append(*c.queries, recordingQuery{sql: query, args: values})
+	if c.response.queryErr != nil {
+		return nil, c.response.queryErr
+	}
+	return &mapperTestRows{
+		columns: c.response.columns,
+		rows:    c.response.rows,
+	}, nil
+}
+
+func newRecordingBootstrapStore(t *testing.T, response mapperTestResponse) (*DB, *[]recordingQuery) {
+	t.Helper()
+	var queries []recordingQuery
+	sqlDB := sql.OpenDB(recordingMapperConnector{response: response, queries: &queries})
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("close recording db: %v", err)
+		}
+	})
+	return &DB{mapperDB: yourbatis.NewDB(sqlDB, yourbatis.DialectPostgres)}, &queries
+}
+
+func TestGetBootstrapUserByUUID(t *testing.T) {
+	createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
+	columns := []string{"uuid", "external_id", "email", "full_name", "display_name", "is_verified", "age_is_verified", "created_at"}
+	userUUID := "22222222-2222-4222-8222-222222222222"
+
+	t.Run("single FindBootstrapUserByUUID query with trimming and zero ByExternalID call", func(t *testing.T) {
+		store, queries := newRecordingBootstrapStore(t, mapperTestResponse{
+			columns: columns,
+			rows: [][]driver.Value{{
+				userUUID, "user_one", "one@example.com", "User One", "User One", true, true, createdAt,
+			}},
+		})
+		got, err := store.GetBootstrapUserByUUID(context.Background(), "  "+userUUID+"  ")
+		if err != nil {
+			t.Fatalf("GetBootstrapUserByUUID() error = %v", err)
+		}
+		if got == nil || got.UUID != userUUID || got.ExternalID != "user_one" || got.Email != "one@example.com" || !got.IsVerified || !got.AgeIsVerified {
+			t.Fatalf("GetBootstrapUserByUUID() = %+v", got)
+		}
+		if len(*queries) != 1 {
+			t.Fatalf("query count = %d, want 1: %+v", len(*queries), *queries)
+		}
+		q := (*queries)[0]
+		if !containsMapperSQL(q.sql, "WHERE u.uuid = $1") || containsMapperSQL(q.sql, "u.external_id =") {
+			t.Fatalf("unexpected SQL: %q", q.sql)
+		}
+		if !reflect.DeepEqual(q.args, []any{userUUID}) {
+			t.Fatalf("args = %#v, want [%q]", q.args, userUUID)
+		}
+	})
+
+	t.Run("no rows maps to ErrNotFound", func(t *testing.T) {
+		store, queries := newRecordingBootstrapStore(t, mapperTestResponse{columns: columns})
+		if _, err := store.GetBootstrapUserByUUID(context.Background(), userUUID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetBootstrapUserByUUID(missing) error = %v, want ErrNotFound", err)
+		}
+		if len(*queries) != 1 {
+			t.Fatalf("query count = %d, want 1", len(*queries))
+		}
+	})
+
+	t.Run("empty input or nil db returns ErrNotFound without querying", func(t *testing.T) {
+		store, queries := newRecordingBootstrapStore(t, mapperTestResponse{columns: columns})
+		if _, err := store.GetBootstrapUserByUUID(context.Background(), "   "); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetBootstrapUserByUUID(blank) error = %v, want ErrNotFound", err)
+		}
+		if len(*queries) != 0 {
+			t.Fatalf("query count = %d, want 0", len(*queries))
+		}
+		var nilStore *DB
+		if _, err := nilStore.GetBootstrapUserByUUID(context.Background(), userUUID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("nil DB GetBootstrapUserByUUID() error = %v, want ErrNotFound", err)
 		}
 	})
 }

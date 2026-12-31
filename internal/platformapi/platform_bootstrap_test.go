@@ -115,7 +115,7 @@ type sessionBootstrapStore struct {
 	orgGetCalls int
 }
 
-func (s *sessionBootstrapStore) GetBootstrapUser(_ context.Context, id string) (*UserRecord, error) {
+func (s *sessionBootstrapStore) GetBootstrapUserByUUID(_ context.Context, id string) (*UserRecord, error) {
 	return &UserRecord{UUID: id, Email: "数据库显示邮箱"}, nil
 }
 

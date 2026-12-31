@@ -22,14 +22,36 @@ func (d *DB) FindBootstrapUserContext(ctx context.Context, preferredOrgUUID stri
 }
 
 func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*platform.UserRecord, error) {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(userExternalID) == "" {
+	if d == nil || d.mapperDB == nil {
 		return nil, platform.ErrNotFound
 	}
 	userExternalID = strings.TrimSpace(userExternalID)
+	if userExternalID == "" {
+		return nil, platform.ErrNotFound
+	}
 	row, err := findBootstrapUserByIdentifier(ctx, d.mapperDB, userExternalID)
 	if err != nil {
 		return nil, mapNoRows(err)
 	}
+	return row.userRecord(), nil
+}
+
+func (d *DB) GetBootstrapUserByUUID(ctx context.Context, userUUID string) (*platform.UserRecord, error) {
+	if d == nil || d.mapperDB == nil {
+		return nil, platform.ErrNotFound
+	}
+	userUUID = strings.TrimSpace(userUUID)
+	if userUUID == "" {
+		return nil, platform.ErrNotFound
+	}
+	row, err := NewConsoleUserMapper(d.mapperDB).FindBootstrapUserByUUID(ctx, userUUID)
+	if err != nil {
+		return nil, mapNoRows(err)
+	}
+	return row.userRecord(), nil
+}
+
+func (row bootstrapUserRow) userRecord() *platform.UserRecord {
 	return &platform.UserRecord{
 		UUID:          row.UUID,
 		ExternalID:    row.ExternalID,
@@ -40,7 +62,7 @@ func (d *DB) GetBootstrapUser(ctx context.Context, userExternalID string) (*plat
 		AgeIsVerified: row.AgeIsVerified,
 		Settings:      map[string]any{},
 		CreatedAt:     row.CreatedAt,
-	}, nil
+	}
 }
 
 func findBootstrapUserByIdentifier(ctx context.Context, executor yourbatis.Executor, identifier string) (bootstrapUserRow, error) {

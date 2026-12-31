@@ -128,12 +128,5 @@ func (s *Service) ResolvePrincipalWorkspace(ctx context.Context, principal auth.
 	if principal.UserExternalID == "" {
 		return auth.WorkspaceAccess{}, ErrDenied
 	}
-	user, err := s.store.GetAdminUser(ctx, principal.OrganizationUUID, principal.UserExternalID)
-	if err != nil {
-		return auth.WorkspaceAccess{}, accessError(err)
-	}
-	if user.OrganizationUUID != principal.OrganizationUUID {
-		return auth.WorkspaceAccess{}, ErrDenied
-	}
-	return s.resolveAccessForUserWorkspace(ctx, principal.OrganizationUUID, user, workspace)
+	return s.ResolveWorkspace(ctx, principal.OrganizationUUID, principal.UserExternalID, workspace)
 }

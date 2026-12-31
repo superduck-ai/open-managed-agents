@@ -49,7 +49,7 @@ func TestPerfSessionsOverviewAndListIndexesMigrationPostgres(t *testing.T) {
 	query := WorkspaceOverviewQuery{OrganizationUUID: orgUUID, WorkspaceUUID: wsUUID, Start: now.Add(-time.Hour), End: now.Add(time.Hour), Timezone: "UTC"}
 	dbHandle := &DB{mapperDB: store}
 
-	runMigrationCycle(t, ctx, database, provider, 192, indexes, func(t *testing.T) {
+	runMigrationCycle(t, ctx, database, provider, 191, 192, indexes, func(t *testing.T) {
 		execMapperFixtureSQL(t, ctx, store, `ANALYZE sessions, session_events, deployments, environments`)
 		assertExplainUsesIndexes(t, ctx, database, buildWorkspaceOverviewMapperLoadOverview(yourbatis.DialectPostgres, query), "session_events_workspace_session_failures_v2_idx")
 		overview, err := dbHandle.LoadWorkspaceOverview(ctx, query)
@@ -119,7 +119,7 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 	query := WorkspaceOverviewQuery{OrganizationUUID: orgUUID, WorkspaceUUID: wsUUID, Start: now.Add(-2 * time.Hour), End: now.Add(time.Hour), Timezone: "UTC"}
 	dbHandle := &DB{mapperDB: store}
 
-	runMigrationCycle(t, ctx, database, provider, 193, indexes, func(t *testing.T) {
+	runMigrationCycle(t, ctx, database, provider, 192, 196, indexes, func(t *testing.T) {
 		execMapperFixtureSQL(t, ctx, store, `VACUUM ANALYZE sessions, session_events, agents`)
 		overviewBound := buildWorkspaceOverviewMapperLoadOverview(yourbatis.DialectPostgres, query)
 		wantOverviewIndexes := []string{"sessions_workspace_overview_v1_idx", "session_events_workspace_failures_window_v1_idx", "sessions_uuid_key"}
@@ -205,33 +205,256 @@ func seedInvalidIndex(t *testing.T, ctx context.Context, database *sql.DB, creat
 	}
 }
 
-func runMigrationCycle(t *testing.T, ctx context.Context, database *sql.DB, provider *goose.Provider, version int64, indexes []string, verify func(*testing.T)) {
+func runMigrationCycle(t *testing.T, ctx context.Context, database *sql.DB, provider *goose.Provider, downToVersion, upToVersion int64, indexes []string, verify func(*testing.T)) {
 	t.Helper()
 	for _, stage := range []string{"recover invalid index on initial upgrade", "re-upgrade after rollback"} {
 		t.Run(stage, func(t *testing.T) {
-			if _, err := provider.UpTo(ctx, version); err != nil {
+			if _, err := provider.UpTo(ctx, upToVersion); err != nil {
 				t.Fatal(err)
 			}
 			for _, name := range indexes {
-				var valid bool
-				if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
-					t.Fatalf("index %s invalid: valid=%t err=%v", name, valid, err)
-				}
+				assertIndexValidity(t, ctx, database, name, true)
 			}
 			verify(t)
-			if results, err := provider.UpTo(ctx, version); err != nil || len(results) != 0 {
-				t.Fatalf("re-applying migration %d should be no-op: results=%d err=%v", version, len(results), err)
+			if results, err := provider.UpTo(ctx, upToVersion); err != nil || len(results) != 0 {
+				t.Fatalf("re-applying migrations through %d should be no-op: results=%d err=%v", upToVersion, len(results), err)
 			}
-			if _, err := provider.Down(ctx); err != nil {
+			if _, err := provider.DownTo(ctx, downToVersion); err != nil {
 				t.Fatal(err)
 			}
 			for _, name := range indexes {
-				var removed bool
-				if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, name).Scan(&removed); err != nil || !removed {
-					t.Fatalf("rollback did not remove %s: removed=%t err=%v", name, removed, err)
-				}
+				assertIndexAbsent(t, ctx, database, name)
 			}
 		})
+	}
+}
+
+func TestPerfSplitMigrations193To196UpgradeStatesPostgres(t *testing.T) {
+	migration192Indexes := []string{
+		"session_events_workspace_session_failures_v2_idx",
+		"session_events_session_public_order_v1_idx",
+		"deployments_workspace_agent_external_created_v1_idx",
+		"environments_workspace_archived_created_v1_idx",
+	}
+	splitIndexes := []string{
+		"sessions_workspace_overview_v1_idx",
+		"session_events_workspace_failures_window_v1_idx",
+		"sessions_workspace_active_updated_v1_idx",
+		"sessions_workspace_active_created_v1_idx",
+	}
+
+	t.Run("scenario_a_uat_residual_invalid_indexes", func(t *testing.T) {
+		ctx, database, provider, store := setupPerfMigrationTest(t, 192)
+		seedDuplicateWorkspaceSessionsForInvalidIndexes(t, ctx, store)
+
+		if _, err := database.ExecContext(ctx, `
+			CREATE INDEX CONCURRENTLY IF NOT EXISTS session_events_workspace_failures_window_v1_idx
+				ON session_events (workspace_uuid, organization_uuid, created_at, session_uuid)
+				WHERE deleted_at IS NULL
+				  AND (
+					  (event_type = 'session.status_idle' AND payload->'stop_reason'->>'type' = 'retries_exhausted')
+					  OR (event_type = 'session.error' AND payload->'error'->'retry_status'->>'type' IN ('exhausted', 'terminal'))
+				  )`); err != nil {
+			t.Fatalf("seed valid failure window index: %v", err)
+		}
+		for _, idx := range []string{
+			"sessions_workspace_overview_v1_idx",
+			"sessions_workspace_active_updated_v1_idx",
+			"sessions_workspace_active_created_v1_idx",
+		} {
+			seedInvalidIndex(t, ctx, database, `CREATE UNIQUE INDEX CONCURRENTLY `+idx+` ON sessions (workspace_uuid)`, idx)
+		}
+
+		assertGooseVersion(t, ctx, database, provider, 192)
+		assertIndexValidity(t, ctx, database, "session_events_workspace_failures_window_v1_idx", true)
+		assertIndexValidity(t, ctx, database, "sessions_workspace_overview_v1_idx", false)
+		assertIndexValidity(t, ctx, database, "sessions_workspace_active_updated_v1_idx", false)
+		assertIndexValidity(t, ctx, database, "sessions_workspace_active_created_v1_idx", false)
+
+		if err := runGooseMigrations(ctx, database); err != nil {
+			t.Fatalf("runGooseMigrations() from UAT residual state: %v", err)
+		}
+
+		assertGooseVersion(t, ctx, database, provider, 196)
+		assertGooseVersionsApplied(t, ctx, database, 193, 194, 195, 196)
+		assertSplit193To196IndexDefinitions(t, ctx, database)
+	})
+
+	t.Run("scenario_b_fat_combined_00193_already_applied", func(t *testing.T) {
+		ctx, database, provider, _ := setupPerfMigrationTest(t, 192)
+		legacy00193Statements := []string{
+			`DROP INDEX CONCURRENTLY IF EXISTS sessions_workspace_overview_v1_idx`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_workspace_overview_v1_idx
+				ON sessions (workspace_uuid, organization_uuid, created_at)
+				INCLUDE (uuid, agent_uuid, agent_external_id)
+				WHERE deleted_at IS NULL`,
+			`DROP INDEX CONCURRENTLY IF EXISTS session_events_workspace_failures_window_v1_idx`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS session_events_workspace_failures_window_v1_idx
+				ON session_events (workspace_uuid, organization_uuid, created_at, session_uuid)
+				WHERE deleted_at IS NULL
+				  AND (
+					  (event_type = 'session.status_idle' AND payload->'stop_reason'->>'type' = 'retries_exhausted')
+					  OR (event_type = 'session.error' AND payload->'error'->'retry_status'->>'type' IN ('exhausted', 'terminal'))
+				  )`,
+			`DROP INDEX CONCURRENTLY IF EXISTS sessions_workspace_active_updated_v1_idx`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_workspace_active_updated_v1_idx
+				ON sessions (workspace_uuid, updated_at DESC, uuid DESC)
+				WHERE deleted_at IS NULL AND archived_at IS NULL`,
+			`DROP INDEX CONCURRENTLY IF EXISTS sessions_workspace_active_created_v1_idx`,
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS sessions_workspace_active_created_v1_idx
+				ON sessions (workspace_uuid, created_at DESC, uuid DESC)
+				WHERE deleted_at IS NULL AND archived_at IS NULL`,
+		}
+		for _, stmt := range legacy00193Statements {
+			if _, err := database.ExecContext(ctx, stmt); err != nil {
+				t.Fatalf("apply legacy combined 00193 statement: %v", err)
+			}
+		}
+		if _, err := database.ExecContext(ctx, `INSERT INTO goose_db_version (version_id, is_applied) VALUES (193, true)`); err != nil {
+			t.Fatalf("record legacy 00193 version: %v", err)
+		}
+
+		assertGooseVersion(t, ctx, database, provider, 193)
+		assertSplit193To196IndexDefinitions(t, ctx, database)
+
+		if err := runGooseMigrations(ctx, database); err != nil {
+			t.Fatalf("runGooseMigrations() from FAT v193 state: %v", err)
+		}
+
+		assertGooseVersion(t, ctx, database, provider, 196)
+		assertGooseVersionsApplied(t, ctx, database, 193, 194, 195, 196)
+		assertSplit193To196IndexDefinitions(t, ctx, database)
+
+		if err := runGooseMigrations(ctx, database); err != nil {
+			t.Fatalf("idempotent re-run of runGooseMigrations(): %v", err)
+		}
+		assertGooseVersion(t, ctx, database, provider, 196)
+	})
+
+	t.Run("scenario_c_pro_fresh_upgrade_and_rollback_symmetry", func(t *testing.T) {
+		ctx, database, provider, _ := setupPerfMigrationTest(t, 191)
+		assertGooseVersion(t, ctx, database, provider, 191)
+		for _, name := range append(append([]string{}, migration192Indexes...), splitIndexes...) {
+			assertIndexAbsent(t, ctx, database, name)
+		}
+
+		if err := runGooseMigrations(ctx, database); err != nil {
+			t.Fatalf("runGooseMigrations() from v191 fresh state: %v", err)
+		}
+
+		assertGooseVersion(t, ctx, database, provider, 196)
+		assertGooseVersionsApplied(t, ctx, database, 192, 193, 194, 195, 196)
+		for _, name := range migration192Indexes {
+			assertIndexValidity(t, ctx, database, name, true)
+		}
+		assertSplit193To196IndexDefinitions(t, ctx, database)
+
+		if _, err := provider.DownTo(ctx, 192); err != nil {
+			t.Fatalf("provider.DownTo(192): %v", err)
+		}
+		assertGooseVersion(t, ctx, database, provider, 192)
+		for _, name := range splitIndexes {
+			assertIndexAbsent(t, ctx, database, name)
+		}
+		for _, name := range migration192Indexes {
+			assertIndexValidity(t, ctx, database, name, true)
+		}
+
+		if err := runGooseMigrations(ctx, database); err != nil {
+			t.Fatalf("re-upgrade runGooseMigrations() after rollback: %v", err)
+		}
+		assertGooseVersion(t, ctx, database, provider, 196)
+		for _, name := range migration192Indexes {
+			assertIndexValidity(t, ctx, database, name, true)
+		}
+		assertSplit193To196IndexDefinitions(t, ctx, database)
+	})
+}
+
+func seedDuplicateWorkspaceSessionsForInvalidIndexes(t *testing.T, ctx context.Context, store *yourbatis.DB) {
+	t.Helper()
+	const (
+		orgUUID   = "94000000-0000-0000-0000-000000000001"
+		wsUUID    = "94000000-0000-0000-0000-000000000002"
+		envUUID   = "94000000-0000-0000-0000-000000000003"
+		agentUUID = "94000000-0000-0000-0000-000000000004"
+		keyUUID   = "94000000-0000-0000-0000-000000000005"
+	)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	execMapperFixtureSQL(t, ctx, store, `
+		INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, created_at, updated_at)
+		SELECT md5('split-s-' || n)::uuid, 'sesn_split_' || n, $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'env_split', $5::uuid, 'agent_split', 1, '{}'::jsonb, $6::timestamptz, $6::timestamptz
+		FROM generate_series(1, 2) n`, orgUUID, wsUUID, keyUUID, envUUID, agentUUID, now)
+}
+
+func assertIndexValidity(t *testing.T, ctx context.Context, database *sql.DB, indexName string, wantValid bool) {
+	t.Helper()
+	var valid bool
+	if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, indexName).Scan(&valid); err != nil {
+		t.Fatalf("inspect index %s validity: %v", indexName, err)
+	}
+	if valid != wantValid {
+		t.Fatalf("index %s indisvalid = %t, want %t", indexName, valid, wantValid)
+	}
+}
+
+func assertIndexAbsent(t *testing.T, ctx context.Context, database *sql.DB, indexName string) {
+	t.Helper()
+	var removed bool
+	if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, indexName).Scan(&removed); err != nil || !removed {
+		t.Fatalf("expected index %s to be absent: removed=%t err=%v", indexName, removed, err)
+	}
+}
+
+func assertGooseVersion(t *testing.T, ctx context.Context, database *sql.DB, provider *goose.Provider, want int64) {
+	t.Helper()
+	gotProvider, err := provider.GetDBVersion(ctx)
+	if err != nil {
+		t.Fatalf("provider.GetDBVersion(): %v", err)
+	}
+	if gotProvider != want {
+		t.Fatalf("provider.GetDBVersion() = %d, want %d", gotProvider, want)
+	}
+	var gotSQL int64
+	if err := database.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_id), 0) FROM goose_db_version WHERE is_applied`).Scan(&gotSQL); err != nil {
+		t.Fatalf("query goose_db_version max applied: %v", err)
+	}
+	if gotSQL != want {
+		t.Fatalf("goose_db_version max applied = %d, want %d", gotSQL, want)
+	}
+}
+
+func assertGooseVersionsApplied(t *testing.T, ctx context.Context, database *sql.DB, versions ...int64) {
+	t.Helper()
+	for _, version := range versions {
+		var applied bool
+		if err := database.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM goose_db_version WHERE version_id = $1 AND is_applied)`, version).Scan(&applied); err != nil || !applied {
+			t.Fatalf("goose_db_version version %d applied = (%t, %v), want true", version, applied, err)
+		}
+	}
+}
+
+func assertSplit193To196IndexDefinitions(t *testing.T, ctx context.Context, database *sql.DB) {
+	t.Helper()
+	var schema string
+	if err := database.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatalf("query current_schema(): %v", err)
+	}
+	expected := map[string]string{
+		"sessions_workspace_overview_v1_idx":              "CREATE INDEX sessions_workspace_overview_v1_idx ON " + schema + ".sessions USING btree (workspace_uuid, organization_uuid, created_at) INCLUDE (uuid, agent_uuid, agent_external_id) WHERE (deleted_at IS NULL)",
+		"session_events_workspace_failures_window_v1_idx": "CREATE INDEX session_events_workspace_failures_window_v1_idx ON " + schema + ".session_events USING btree (workspace_uuid, organization_uuid, created_at, session_uuid) WHERE ((deleted_at IS NULL) AND (((event_type = 'session.status_idle'::text) AND (((payload -> 'stop_reason'::text) ->> 'type'::text) = 'retries_exhausted'::text)) OR ((event_type = 'session.error'::text) AND ((((payload -> 'error'::text) -> 'retry_status'::text) ->> 'type'::text) = ANY (ARRAY['exhausted'::text, 'terminal'::text])))))",
+		"sessions_workspace_active_updated_v1_idx":        "CREATE INDEX sessions_workspace_active_updated_v1_idx ON " + schema + ".sessions USING btree (workspace_uuid, updated_at DESC, uuid DESC) WHERE ((deleted_at IS NULL) AND (archived_at IS NULL))",
+		"sessions_workspace_active_created_v1_idx":        "CREATE INDEX sessions_workspace_active_created_v1_idx ON " + schema + ".sessions USING btree (workspace_uuid, created_at DESC, uuid DESC) WHERE ((deleted_at IS NULL) AND (archived_at IS NULL))",
+	}
+	for name, wantDef := range expected {
+		assertIndexValidity(t, ctx, database, name, true)
+		var gotDef string
+		if err := database.QueryRowContext(ctx, `SELECT pg_get_indexdef($1::regclass)`, name).Scan(&gotDef); err != nil {
+			t.Fatalf("pg_get_indexdef(%s): %v", name, err)
+		}
+		if gotDef != wantDef {
+			t.Fatalf("pg_get_indexdef(%s) =\n  %s\nwant:\n  %s", name, gotDef, wantDef)
+		}
 	}
 }
 

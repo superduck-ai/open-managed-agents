@@ -101,3 +101,47 @@ func TestSessionResourceMigrationsPreserveMainHistory(t *testing.T) {
 		t.Fatalf("migration history 00036-00055 = %v, want %v", actual, expected)
 	}
 }
+
+func TestSplitPerfIndexMigrations00193To00196AreSingleIndexNoTx(t *testing.T) {
+	cases := []struct {
+		file  string
+		index string
+	}{
+		{file: "migrations/00193_perf_overview_and_active_session_indexes.sql", index: "sessions_workspace_overview_v1_idx"},
+		{file: "migrations/00194_perf_session_events_failures_window_index.sql", index: "session_events_workspace_failures_window_v1_idx"},
+		{file: "migrations/00195_perf_sessions_active_updated_index.sql", index: "sessions_workspace_active_updated_v1_idx"},
+		{file: "migrations/00196_perf_sessions_active_created_index.sql", index: "sessions_workspace_active_created_v1_idx"},
+	}
+
+	for _, tc := range cases {
+		raw, err := fs.ReadFile(embeddedMigrations, tc.file)
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.file, err)
+		}
+		text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+		if !strings.HasPrefix(text, "-- +goose NO TRANSACTION\n") {
+			t.Fatalf("%s must start with -- +goose NO TRANSACTION", tc.file)
+		}
+		upAndDown := strings.Split(text, "-- +goose Down\n")
+		if len(upAndDown) != 2 {
+			t.Fatalf("%s must have exactly one -- +goose Down section", tc.file)
+		}
+		upSQL, downSQL := upAndDown[0], upAndDown[1]
+		if got := strings.Count(upSQL, "DROP INDEX CONCURRENTLY IF EXISTS "); got != 1 {
+			t.Fatalf("%s Up DROP INDEX CONCURRENTLY count = %d, want 1", tc.file, got)
+		}
+		if got := strings.Count(upSQL, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "); got != 1 {
+			t.Fatalf("%s Up CREATE INDEX CONCURRENTLY count = %d, want 1", tc.file, got)
+		}
+		if !strings.Contains(upSQL, "DROP INDEX CONCURRENTLY IF EXISTS "+tc.index+";") ||
+			!strings.Contains(upSQL, "CREATE INDEX CONCURRENTLY IF NOT EXISTS "+tc.index+"\n") {
+			t.Fatalf("%s Up does not manage expected index %s", tc.file, tc.index)
+		}
+		if got := strings.Count(downSQL, "DROP INDEX CONCURRENTLY IF EXISTS "); got != 1 {
+			t.Fatalf("%s Down DROP INDEX CONCURRENTLY count = %d, want 1", tc.file, got)
+		}
+		if strings.TrimSuffix(downSQL, "\n") != "DROP INDEX CONCURRENTLY IF EXISTS "+tc.index+";" {
+			t.Fatalf("%s Down = %q, want symmetric single-index drop for %s", tc.file, downSQL, tc.index)
+		}
+	}
+}

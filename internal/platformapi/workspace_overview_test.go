@@ -156,8 +156,23 @@ func TestWorkspaceOverview(t *testing.T) {
 
 		plainRec := httptest.NewRecorder()
 		router.ServeHTTP(plainRec, makeReq(""))
-		if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" {
-			t.Fatalf("plain status=%d encoding=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"))
+		if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" || !strings.Contains(plainRec.Header().Get("Vary"), "Accept-Encoding") {
+			t.Fatalf("plain status=%d encoding=%q vary=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"), plainRec.Header().Get("Vary"))
+		}
+
+		for _, header := range []string{"gzip;q=0, identity;q=1", "notgzip", "deflate"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, makeReq(header))
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "" || !strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding") {
+				t.Fatalf("accept-encoding=%q status=%d encoding=%q vary=%q", header, rec.Code, rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
+			}
+			var report workspaceOverview
+			if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+				t.Fatalf("accept-encoding=%q plain JSON unmarshal failed: %v", header, err)
+			}
+			if report.ActiveAgentCount != 111 {
+				t.Fatalf("accept-encoding=%q active_agent_count=%d, want 111", header, report.ActiveAgentCount)
+			}
 		}
 
 		gzipRec := httptest.NewRecorder()

@@ -55,7 +55,7 @@
                    s2.snapshot_name
             FROM missing_agents m
             LEFT JOIN LATERAL (
-                SELECT NULLIF(s.agent_snapshot-&gt;&gt;'name', '') AS snapshot_name
+                SELECT MAX(NULLIF(s.agent_snapshot-&gt;&gt;'name', '')) AS snapshot_name
                 FROM sessions s
                 WHERE s.workspace_uuid = #{query.WorkspaceUUID}
                   AND s.organization_uuid = #{query.OrganizationUUID}
@@ -63,8 +63,6 @@
                   AND s.deleted_at IS NULL
                   AND s.agent_external_id = m.agent_id
                   AND s.agent_uuid IS NOT DISTINCT FROM m.agent_uuid
-                ORDER BY s.uuid DESC
-                LIMIT 1
             ) s2 ON TRUE
         ),
         buckets AS (

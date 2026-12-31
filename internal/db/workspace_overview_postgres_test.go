@@ -103,9 +103,12 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 		{"98000000-0000-0000-0000-000000000020", other, "agent_193", `{"name":""}`, earlier},
 		{"98000000-0000-0000-0000-000000000021", other, "agent_193", `{"name":"old_tracker"}`, later},
 		{"98000000-0000-0000-0000-000000000022", other, "agent_193", `{"name":"tracker"}`, nextDay},
+		{"98000000-0000-0000-0000-000000000029", other, "agent_193", `{"name":""}`, nextDay},
 		{"98000000-0000-0000-0000-000000000023", other, "agent_empty_latest", `{"name":"stale"}`, earlier},
 		{"98000000-0000-0000-0000-000000000024", other, "agent_empty_latest", `{"name":""}`, later},
 		{"98000000-0000-0000-0000-000000000025", archivedAgent, "agent_archived", `{"name":"Old Snapshot"}`, later},
+		{"98000000-0000-0000-0000-000000000026", other, "agent_tie_alpha", `{"name":"Alpha"}`, later},
+		{"98000000-0000-0000-0000-000000000027", other, "agent_tie_alpha", `{"name":""}`, later},
 	} {
 		if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES($1,$2,$3,$4,$5,$6,$7,NULL)`, row.id, org, ws, row.agentUUID, row.agentID, row.snapshot, row.created); err != nil {
 			t.Fatal(err)
@@ -118,7 +121,7 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 	if overview.AgentCount != 1 {
 		t.Fatalf("overview.AgentCount = %d, want 1 (archived excluded)", overview.AgentCount)
 	}
-	var missingRows, emptyLatestRows, archivedRows []WorkspaceOverviewBucket
+	var missingRows, emptyLatestRows, archivedRows, tieAlphaRows []WorkspaceOverviewBucket
 	for _, bucket := range overview.Buckets {
 		switch bucket.AgentID {
 		case "agent_193":
@@ -127,12 +130,17 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 			emptyLatestRows = append(emptyLatestRows, bucket)
 		case "agent_archived":
 			archivedRows = append(archivedRows, bucket)
+		case "agent_tie_alpha":
+			tieAlphaRows = append(tieAlphaRows, bucket)
 		}
 	}
 	if len(missingRows) != 2 ||
 		missingRows[0].Date != "2026-11-06" || missingRows[0].AgentName != "tracker" || missingRows[0].SessionCount != 2 || !missingRows[0].LastRunAt.Equal(later) ||
-		missingRows[1].Date != "2026-11-07" || missingRows[1].AgentName != "tracker" || missingRows[1].SessionCount != 1 || !missingRows[1].LastRunAt.Equal(nextDay) {
-		t.Fatalf("missing-agent buckets = %+v, want 2 daily buckets using latest name tracker", missingRows)
+		missingRows[1].Date != "2026-11-07" || missingRows[1].AgentName != "tracker" || missingRows[1].SessionCount != 2 || !missingRows[1].LastRunAt.Equal(nextDay) {
+		t.Fatalf("missing-agent buckets = %+v, want 2 daily buckets using latest name tracker even on equal-timestamp UUID tie", missingRows)
+	}
+	if len(tieAlphaRows) != 1 || tieAlphaRows[0].AgentName != "Alpha" || tieAlphaRows[0].SessionCount != 2 {
+		t.Fatalf("equal-timestamp tie alpha buckets = %+v, want Alpha", tieAlphaRows)
 	}
 	if len(emptyLatestRows) != 1 || emptyLatestRows[0].AgentName != "agent_empty_latest" || emptyLatestRows[0].SessionCount != 2 || !emptyLatestRows[0].LastRunAt.Equal(later) {
 		t.Fatalf("empty-latest buckets = %+v, want fallback to agent_empty_latest", emptyLatestRows)

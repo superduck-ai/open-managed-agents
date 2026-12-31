@@ -47,6 +47,7 @@ func TestWorkspaceOverviewMapper(t *testing.T) {
 			"missing_agents AS",
 			"missing_names AS",
 			"LEFT JOIN LATERAL",
+			"MAX(NULLIF(s.agent_snapshot->>'name', '')) AS snapshot_name",
 			"a.archived_at IS NULL",
 			"w.organization_uuid = $14",
 			"LEFT JOIN buckets b ON TRUE",

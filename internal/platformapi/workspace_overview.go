@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -45,7 +45,15 @@ type workspaceOverview struct {
 }
 
 func RegisterWorkspaceOverviewRoute(r chi.Router, store workspaceOverviewStore) {
-	r.With(middleware.Compress(gzip.BestSpeed, "application/json")).Get("/workspaces/{workspaceId}/overview", handleWorkspaceOverview(store))
+	handler := handleWorkspaceOverview(store)
+	if wrapper, err := gzhttp.NewWrapper(
+		gzhttp.EnableZstd(false),
+		gzhttp.ContentTypes([]string{"application/json"}),
+		gzhttp.CompressionLevel(gzip.BestSpeed),
+	); err == nil {
+		handler = wrapper(handler)
+	}
+	r.Get("/workspaces/{workspaceId}/overview", handler)
 }
 
 func handleWorkspaceOverview(store workspaceOverviewStore) http.HandlerFunc {

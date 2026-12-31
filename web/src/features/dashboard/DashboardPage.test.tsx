@@ -356,6 +356,13 @@ describe('Files page', () => {
     expect(uploadRequest?.headers.get('x-workspace-id')).toBe('default');
   });
 
+  test('renders FilesPage synchronously on first mount without a lazy blank fallback', () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/files');
+    mockFilesList(() => ({ data: [], has_more: false }));
+    renderFilesPage();
+    expect(screen.getByRole('heading', { name: 'Files' })).toBeTruthy();
+  });
+
   test('returns to the first page and refreshes successful files after a partial upload failure', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/files');
     let uploaded = false;

@@ -1911,8 +1911,8 @@ for (const restored of [false, true]) {
 test('builder entry renders immediately and aborts pending catalog on unmount', async () => {
   const { signals, resolve } = pendingCatalog();
   const view = renderManagedAgentsPage('quickstart');
-  await screen.findByRole('heading', { name: 'What would you like to build?' });
-  expect(screen.getByRole('textbox', { name: 'Builder message' })).toBeTruthy();
+  expect(await screen.findByRole('textbox', { name: 'Builder message' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
   await waitFor(() => expect(signals).toHaveLength(1));
   expect(signals[0].aborted).toBe(false);
   view.unmount();

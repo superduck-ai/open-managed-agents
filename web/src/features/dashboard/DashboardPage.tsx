@@ -7,11 +7,11 @@ import {
   WorkbenchPage,
 } from './feature-pages';
 import { DashboardHome } from './home';
+import { FilesPage } from './files';
 import { RetiredConsolePage } from './RetiredConsolePage';
 import { currentSkillId } from './model';
 
 const BatchesPage = lazyExport(() => import('./batches'), 'BatchesPage');
-const FilesPage = lazyExport(() => import('./files'), 'FilesPage');
 const WorkspaceApiKeysContent = lazyExport(() => import('../settings/WorkspaceApiKeysPage'), 'WorkspaceApiKeysContent');
 const WorkspaceWebhooksContent = lazyExport(
   () => import('../settings/WorkspaceWebhooksPage'),

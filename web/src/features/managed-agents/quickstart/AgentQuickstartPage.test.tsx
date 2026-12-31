@@ -849,6 +849,29 @@ test('manual environment recovery reuses refreshed page 1 and aborts follow-up p
   expect(pageTwoSignal?.aborted).toBe(true);
 });
 
+test('quickstart renders heading, mode switch, and loading status synchronously while models are pending', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const baseFetch = globalThis.fetch;
+  let resolveModels: ((response: Response) => void) | null = null;
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/v1/models')) {
+      return new Promise<Response>((resolve) => {
+        resolveModels = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  const view = renderManagedAgentsPage('quickstart');
+  expect(await screen.findByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  expect(screen.getByRole('tab', { name: 'Build with chat' })).toBeTruthy();
+  expect(screen.getByRole('tab', { name: 'Manual setup' })).toBeTruthy();
+  expect(screen.getByRole('status').textContent).toBe('Loading quickstart…');
+  expect(resolveModels).not.toBeNull();
+  view.unmount();
+  resolveModels?.(jsonResponse({ data: [], has_more: false }));
+});
+
 test('manual quickstart lazy fallback preserves page heading, mode switch, and loading status', () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
   const header = (

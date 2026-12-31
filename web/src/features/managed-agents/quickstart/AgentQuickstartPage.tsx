@@ -15,8 +15,9 @@ import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-api';
 
-export function QuickstartWizardFallback({ startHeader }: { startHeader?: ReactNode }) {
+export function QuickstartWizardFallback({ startHeader, label }: { startHeader?: ReactNode; label?: string }) {
   const { locale } = useI18n();
+  const statusLabel = label ?? (locale === 'zh-CN' ? '正在加载手动配置…' : 'Loading manual setup…');
   return (
     <>
       {startHeader}
@@ -25,7 +26,7 @@ export function QuickstartWizardFallback({ startHeader }: { startHeader?: ReactN
         className="mx-auto flex min-h-96 w-full max-w-[880px] flex-1 items-start justify-center pt-8"
       >
         <p role="status" className="text-sm text-muted-foreground">
-          {locale === 'zh-CN' ? '正在加载手动配置…' : 'Loading manual setup…'}
+          {statusLabel}
         </p>
       </section>
     </>
@@ -38,16 +39,71 @@ const QuickstartWizardPage = lazyExport(
   (props) => <QuickstartWizardFallback startHeader={props.startHeader} />,
 );
 
+function useQuickstartModeHeader() {
+  const { locale } = useI18n();
+  const router = useRouter();
+  const [navigationKey, setNavigationKey] = useState(0);
+  const [mode, setMode] = useState(() =>
+    new URLSearchParams(window.location.search).get('mode') === 'api' ? 'api' : 'chat',
+  );
+  useEffect(
+    () =>
+      router.subscribe('onBeforeNavigate', ({ toLocation }) => {
+        if (!/^(?:\/quickstart|\/workspaces\/[^/]+\/agent-quickstart)\/?$/.test(toLocation.pathname)) return;
+        setNavigationKey((value) => value + 1);
+        setMode(new URLSearchParams(toLocation.searchStr).get('mode') === 'api' ? 'api' : 'chat');
+      }),
+    [router],
+  );
+  const startHeader = (
+    <header className="mx-auto flex w-full max-w-[880px] shrink-0 flex-col items-center gap-[clamp(1rem,2.5dvh,1.5rem)] pt-[clamp(1.5rem,4.5dvh,4rem)]">
+      <h1 id="quickstart-start-title" className="text-center text-2xl font-semibold">
+        {locale === 'zh-CN' ? '你想构建什么？' : 'What would you like to build?'}
+      </h1>
+      <Tabs
+        className="items-center shrink-0"
+        value={mode}
+        onValueChange={(value) => {
+          setMode(String(value));
+          const url = new URL(window.location.href);
+          url.searchParams.set('mode', String(value));
+          window.history.replaceState(window.history.state, '', url);
+        }}
+      >
+        <TabsList aria-label={locale === 'zh-CN' ? '创建方式' : 'Build method'}>
+          <TabsTrigger className="px-4" value="chat">
+            {locale === 'zh-CN' ? '对话构建' : 'Build with chat'}
+          </TabsTrigger>
+          <TabsTrigger className="px-4" value="api">
+            {locale === 'zh-CN' ? '手动配置' : 'Manual setup'}
+          </TabsTrigger>
+        </TabsList>
+      </Tabs>
+    </header>
+  );
+  return { locale, mode, navigationKey, startHeader };
+}
+
 export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();
   const { msg } = useI18n();
   const { account } = useAuth();
+  const { locale, mode, navigationKey, startHeader } = useQuickstartModeHeader();
   const models = useQuery({
     queryKey: ['agent-quickstart', 'models', account?.uuid, activeWorkspaceId],
     queryFn: ({ signal }) => listCreateAgentModels(activeWorkspaceId, signal),
     retry: false,
   });
-  if (models.isPending) return <section aria-busy="true" className="min-h-96" />;
+  if (models.isPending) {
+    return (
+      <div className="mx-auto flex h-full min-h-0 w-full min-w-0 flex-1 flex-col gap-[clamp(1rem,3dvh,1.5rem)]">
+        <QuickstartWizardFallback
+          startHeader={startHeader}
+          label={locale === 'zh-CN' ? '正在加载快速开始…' : 'Loading quickstart…'}
+        />
+      </div>
+    );
+  }
   if (isModelConfigurationUnavailable(models.error) || (!models.isError && !models.data?.length)) {
     return (
       <div className="flex min-h-96 items-center justify-center">
@@ -72,6 +128,9 @@ export function AgentQuickstartPage() {
       workspaceId={activeWorkspaceId}
       orgUuid={orgUuid ?? ''}
       models={models.data}
+      mode={mode}
+      navigationKey={navigationKey}
+      startHeader={startHeader}
     />
   );
 }
@@ -81,56 +140,18 @@ function QuickstartModes({
   workspaceId,
   orgUuid,
   models,
+  mode,
+  navigationKey,
+  startHeader,
 }: {
   accountId: string;
   workspaceId: string;
   orgUuid: string;
   models: AgentModelOption[];
+  mode: string;
+  navigationKey: number;
+  startHeader: ReactNode;
 }) {
-  const { locale } = useI18n();
-  const router = useRouter();
-  const [navigationKey, setNavigationKey] = useState(0);
-  const [mode, setMode] = useState(() =>
-    new URLSearchParams(window.location.search).get('mode') === 'api' ? 'api' : 'chat',
-  );
-  useEffect(
-    () =>
-      router.subscribe('onBeforeNavigate', ({ toLocation }) => {
-        if (!/^(?:\/quickstart|\/workspaces\/[^/]+\/agent-quickstart)\/?$/.test(toLocation.pathname)) return;
-        setNavigationKey((value) => value + 1);
-        setMode(new URLSearchParams(toLocation.searchStr).get('mode') === 'api' ? 'api' : 'chat');
-      }),
-    [router],
-  );
-  const modeControl = (
-    <Tabs
-      className="items-center shrink-0"
-      value={mode}
-      onValueChange={(value) => {
-        setMode(String(value));
-        const url = new URL(window.location.href);
-        url.searchParams.set('mode', String(value));
-        window.history.replaceState(window.history.state, '', url);
-      }}
-    >
-      <TabsList aria-label={locale === 'zh-CN' ? '创建方式' : 'Build method'}>
-        <TabsTrigger className="px-4" value="chat">
-          {locale === 'zh-CN' ? '对话构建' : 'Build with chat'}
-        </TabsTrigger>
-        <TabsTrigger className="px-4" value="api">
-          {locale === 'zh-CN' ? '手动配置' : 'Manual setup'}
-        </TabsTrigger>
-      </TabsList>
-    </Tabs>
-  );
-  const startHeader = (
-    <header className="mx-auto flex w-full max-w-[880px] shrink-0 flex-col items-center gap-[clamp(1rem,2.5dvh,1.5rem)] pt-[clamp(1.5rem,4.5dvh,4rem)]">
-      <h1 id="quickstart-start-title" className="text-center text-2xl font-semibold">
-        {locale === 'zh-CN' ? '你想构建什么？' : 'What would you like to build?'}
-      </h1>
-      {modeControl}
-    </header>
-  );
   return (
     <div className="mx-auto flex h-full min-h-0 w-full min-w-0 flex-1 flex-col gap-[clamp(1rem,3dvh,1.5rem)]">
       {mode === 'chat' ? (

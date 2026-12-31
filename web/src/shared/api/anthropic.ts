@@ -59,6 +59,10 @@ function loadAnthropicSdk() {
   return sdkModulePromise;
 }
 
+export function preloadAnthropicSdk() {
+  return loadAnthropicSdk();
+}
+
 export function setAnthropicSdkLoaderForTest(loader: SdkLoader | null) {
   sdkLoader = loader ?? defaultSdkLoader;
   sdkModulePromise = null;

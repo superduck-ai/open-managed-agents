@@ -8,6 +8,7 @@ import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/works
 
 const testingLibrary = await import('@testing-library/react');
 const { ConsoleShell } = await import('./ConsoleLayout');
+const { setConsoleRoutePrefetchersForTest } = await import('./navigationPrefetch');
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
@@ -801,4 +802,40 @@ test.each([
   const container = screen.getByText('Quickstart route content').parentElement;
   expect(container?.classList.contains('console-quickstart-content')).toBe(true);
   expect(container?.parentElement?.classList.contains('console-quickstart-inset')).toBe(true);
+});
+
+test('sidebar links prefetch lazy chunks on pointer enter and focus and recover silently after failure', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/dashboard');
+  let quickstartCalls = 0;
+  let skillsCalls = 0;
+  setConsoleRoutePrefetchersForTest({
+    '/agent-quickstart': async () => {
+      quickstartCalls += 1;
+      if (quickstartCalls === 1) throw new Error('transient network failure');
+    },
+    '/skills': async () => {
+      skillsCalls += 1;
+    },
+  });
+  try {
+    renderWithWorkspaces(
+      <ConsoleShell currentPath="/workspaces/default/dashboard" account={testAccount()} onLogout={() => undefined}>
+        <div>Dashboard content</div>
+      </ConsoleShell>,
+    );
+    const quickstartLink = screen.getByRole('link', { name: 'Quickstart' });
+    fireEvent.pointerEnter(quickstartLink);
+    await waitFor(() => expect(quickstartCalls).toBe(1));
+    fireEvent.focus(quickstartLink);
+    await waitFor(() => expect(quickstartCalls).toBe(2));
+    fireEvent.pointerEnter(quickstartLink);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(quickstartCalls).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    const skillsLink = await screen.findByRole('link', { name: 'Skills' });
+    fireEvent.focus(skillsLink);
+    await waitFor(() => expect(skillsCalls).toBe(1));
+  } finally {
+    setConsoleRoutePrefetchersForTest(null);
+  }
 });

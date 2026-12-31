@@ -15,8 +15,12 @@ func TestMemoryMountReadsBypassDiskCacheRetainingWriteBuffering(t *testing.T) {
 	}
 	for i, mount := range config.Mounts {
 		if i < 5 {
-			if mount.VFSCacheMode != "full" {
-				t.Fatalf("fixed mount changed cache policy: %+v", mount)
+			wantMode := "full"
+			if mount.Source == "/uploads" {
+				wantMode = "writes"
+			}
+			if mount.VFSCacheMode != wantMode {
+				t.Fatalf("fixed mount %s cache policy = %q, want %q: %+v", mount.Source, mount.VFSCacheMode, wantMode, mount)
 			}
 			continue
 		}

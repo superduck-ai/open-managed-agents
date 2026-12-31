@@ -36,17 +36,6 @@ func ValidateAllowedHost(entry string) error {
 	return err
 }
 
-// ValidateBareHostPattern reuses the public allowlist grammar at provider
-// boundaries so internal package/MCP host expansion cannot smuggle ports or
-// IPv6 literals into E2B AllowOut.
-func ValidateBareHostPattern(entry string) error {
-	_, err := parseAllowedHost(entry)
-	return err
-}
-
-// AllowsHost reports whether host:port matches any allowed_hosts entry using
-// Environment networking hostname/wildcard semantics. An empty list never matches.
-// Invalid entries fail closed.
 func AllowsHost(allowedHosts []string, host string, port string) (bool, error) {
 	entries, err := parseConfigAllowedHosts(allowedHosts)
 	if err != nil {

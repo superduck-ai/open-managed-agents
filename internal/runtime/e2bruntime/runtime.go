@@ -529,7 +529,7 @@ func resolveNetwork(raw json.RawMessage, work *db.EnvironmentWork, packageHosts 
 	}
 	hosts = collections.UniqueTrimmedStrings(hosts)
 	for _, host := range hosts {
-		if err := networkpolicy.ValidateBareHostPattern(host); err != nil {
+		if err := networkpolicy.ValidateAllowedHost(host); err != nil {
 			return nil, false, fmt.Errorf("invalid E2B AllowOut host: %w", err)
 		}
 	}

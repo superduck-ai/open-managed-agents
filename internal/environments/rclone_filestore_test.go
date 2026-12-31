@@ -31,13 +31,14 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 	wantSources := []string{"/outputs", "/uploads", "/transcripts", "/tool_results", "/skills"}
 	wantDestinations := []string{"/mnt/user-data/outputs", "/mnt/session/uploads", "/mnt/transcripts", "/mnt/user-data/tool_results", "/root/.claude/skills"}
 	wantCaches := []float64{3600, 1, 10, 3, 60}
+	wantCacheModes := []string{"full", "writes", "full", "full", "full"}
 	for index, mount := range got.Mounts[:4] {
 		if mount.Source != wantSources[index] || mount.Destination != wantDestinations[index] || mount.CacheDurationSeconds != wantCaches[index] {
 			t.Fatalf("mount %d = %+v", index, mount)
 		}
 		if mount.FilesystemID != filesystemID || mount.UID != 999 || mount.GID != 1000 ||
 			mount.DirectoryPermissions != "0755" || mount.FilePermissions != "0644" ||
-			mount.VFSCacheMode != "full" || mount.VFSCacheMaxSize != "1G" {
+			mount.VFSCacheMode != wantCacheModes[index] || mount.VFSCacheMaxSize != "1G" {
 			t.Fatalf("mount %d has unexpected fixed settings: %+v", index, mount)
 		}
 		wantReadonly := index != 0

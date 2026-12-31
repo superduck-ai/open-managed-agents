@@ -1011,12 +1011,15 @@ func normalizeNetworking(raw json.RawMessage) (map[string]any, error) {
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, errors.New("config.networking must be an object or null")
 	}
-	networkType := rawStringOrEmpty(fields["type"])
-	if networkType == "" {
-		networkType = "unrestricted"
+	networkType, err := parseOptionalNetworkType(fields["type"])
+	if err != nil {
+		return nil, err
 	}
 	switch networkType {
 	case "unrestricted":
+		if err := validateUnrestrictedAllowedHosts(fields["allowed_hosts"]); err != nil {
+			return nil, err
+		}
 		return map[string]any{"type": "unrestricted"}, nil
 	case "limited":
 		hosts := []string{}
@@ -1049,6 +1052,34 @@ func normalizeNetworking(raw json.RawMessage) (map[string]any, error) {
 	default:
 		return nil, errors.New("config.networking.type must be unrestricted or limited")
 	}
+}
+
+func parseOptionalNetworkType(raw json.RawMessage) (string, error) {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return "unrestricted", nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", errors.New("config.networking.type must be a string")
+	}
+	if strings.TrimSpace(value) == "" {
+		return "", errors.New("config.networking.type must be unrestricted or limited")
+	}
+	return value, nil
+}
+
+func validateUnrestrictedAllowedHosts(raw json.RawMessage) error {
+	if len(raw) == 0 || isJSONNull(raw) {
+		return nil
+	}
+	values, err := stringArray(raw, "config.networking.allowed_hosts")
+	if err != nil {
+		return err
+	}
+	if len(values) > 0 {
+		return errors.New("config.networking.allowed_hosts is only allowed when config.networking.type is limited")
+	}
+	return nil
 }
 
 func normalizeMetadata(raw json.RawMessage) (json.RawMessage, error) {

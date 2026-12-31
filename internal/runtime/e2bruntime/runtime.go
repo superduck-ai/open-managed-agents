@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	pathpkg "path"
 	"strings"
 	"sync/atomic"
@@ -95,6 +96,13 @@ func NewProvider(cfg config.E2BConfig, packageHosts ...string) *E2BProvider {
 	return &E2BProvider{cfg: cfg, packageHosts: append([]string(nil), packageHosts...)}
 }
 
+func normalizeAPIURL(apiURL string) string {
+	if apiURL == "" {
+		apiURL = strings.TrimSpace(os.Getenv("E2B_API_URL"))
+	}
+	return strings.TrimRight(apiURL, "/")
+}
+
 func ConnectionOptsFromConfig(cfg config.E2BConfig) e2b.ConnectionOpts {
 	requestTimeoutMs := int(cfg.RequestTimeout / time.Millisecond)
 	debug := cfg.Debug
@@ -102,7 +110,7 @@ func ConnectionOptsFromConfig(cfg config.E2BConfig) e2b.ConnectionOpts {
 		ApiKey:           cfg.APIKey,
 		AccessToken:      cfg.AccessToken,
 		Domain:           cfg.Domain,
-		ApiUrl:           cfg.APIURL,
+		ApiUrl:           normalizeAPIURL(cfg.APIURL),
 		SandboxUrl:       cfg.SandboxURL,
 		Debug:            &debug,
 		RequestTimeoutMs: &requestTimeoutMs,
@@ -181,7 +189,7 @@ func (p *E2BProvider) apiOpts() *e2b.SandboxApiOpts {
 	requestTimeoutMs := int(p.cfg.RequestTimeout / time.Millisecond)
 	debug := p.cfg.Debug
 	opts := &e2b.SandboxApiOpts{
-		ApiKey: p.cfg.APIKey, Domain: p.cfg.Domain, ApiUrl: p.cfg.APIURL, Debug: &debug, RequestTimeoutMs: &requestTimeoutMs,
+		ApiKey: p.cfg.APIKey, Domain: p.cfg.Domain, ApiUrl: normalizeAPIURL(p.cfg.APIURL), Debug: &debug, RequestTimeoutMs: &requestTimeoutMs,
 	}
 	if p.cfg.AccessToken != "" {
 		opts.Headers = map[string]string{"Authorization": "Bearer " + p.cfg.AccessToken}
@@ -264,7 +272,7 @@ func (p *E2BProvider) controlClient() (*e2bapi.ApiClient, error) {
 		ApiKey:           cfg.ApiKey,
 		AccessToken:      cfg.AccessToken,
 		Domain:           cfg.Domain,
-		ApiUrl:           cfg.ApiUrl,
+		ApiUrl:           strings.TrimRight(cfg.ApiUrl, "/"),
 		RequestTimeoutMs: cfg.RequestTimeoutMs,
 		Headers:          cfg.Headers,
 		Proxy:            cfg.Proxy,

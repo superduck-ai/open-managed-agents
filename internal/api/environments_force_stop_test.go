@@ -776,3 +776,38 @@ func TestEnvironmentWorkForceStopRejectsUnconfirmedControlResponses(t *testing.T
 		})
 	}
 }
+
+func TestEnvironmentWorkForceStopNormalizesTrailingSlashAPIURL(t *testing.T) {
+	for _, status := range []int{http.StatusPermanentRedirect, http.StatusNotFound} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var hits, malformed atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api//sandboxes/sbx_force":
+					malformed.Add(1)
+					if status == http.StatusPermanentRedirect {
+						w.Header().Set("Location", "/api/sandboxes/sbx_force")
+					}
+					w.WriteHeader(status)
+				case "/api/sandboxes/sbx_force":
+					if r.Method != http.MethodDelete {
+						t.Errorf("method = %s, want DELETE", r.Method)
+					}
+					hits.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected path %q", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			state := &forceStopStubState{sandboxState: "running"}
+			_, _, sendForceStop := newForceStopTestServer(t, srv.URL+"/api/", state, true)
+			first, retry := sendForceStop(), sendForceStop()
+			if first.Code != http.StatusOK || retry.Code != http.StatusOK || state.getSandboxState() != "stopped" || malformed.Load() != 0 || hits.Load() != 1 {
+				t.Fatalf("status=%d first=%d retry=%d state=%q malformed=%d hits=%d, want 200/200/stopped/0/1", status, first.Code, retry.Code, state.getSandboxState(), malformed.Load(), hits.Load())
+			}
+		})
+	}
+}

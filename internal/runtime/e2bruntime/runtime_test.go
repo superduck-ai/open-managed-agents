@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -372,5 +373,109 @@ func TestNeedsParentMkdirSkipsStandardSystemDirectories(t *testing.T) {
 		if !needsParentMkdir(need) {
 			t.Fatalf("needsParentMkdir(%q) = false, want true", need)
 		}
+	}
+}
+
+func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
+	cases := []struct {
+		name       string
+		prefix     string
+		suffix     string
+		useEnv     bool
+		envValue   string
+		sandboxURL string
+	}{
+		{name: "explicit_single_slash", prefix: "/api", suffix: "/", sandboxURL: "https://envd.example.test/raw/"},
+		{name: "explicit_multi_slash", prefix: "/api", suffix: "///", sandboxURL: "https://envd.example.test/raw/"},
+		{name: "explicit_root_slash", prefix: "", suffix: "/", sandboxURL: "https://envd.example.test/"},
+		{name: "explicit_overrides_env", prefix: "/api", suffix: "/", envValue: "https://unused.example.test/bad/", sandboxURL: "https://envd.example.test/raw/"},
+		{name: "env_fallback_trailing_slash", prefix: "/api", suffix: "/", useEnv: true, sandboxURL: "https://envd.example.test/raw/"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var doubled, connects, pauses, deletes, redirected atomic.Int32
+			var forceRedirect atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "//") {
+					doubled.Add(1)
+					w.Header().Set("Location", strings.ReplaceAll(r.URL.Path, "//", "/"))
+					w.WriteHeader(http.StatusPermanentRedirect)
+					return
+				}
+				if forceRedirect.Load() {
+					w.Header().Set("Location", "/other")
+					w.WriteHeader(http.StatusFound)
+					return
+				}
+				switch r.URL.Path {
+				case tc.prefix + "/sandboxes/id/connect":
+					connects.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = fmt.Fprint(w, `{"sandboxID":"id","envdURL":"http://127.0.0.1:1"}`)
+				case tc.prefix + "/sandboxes/id/pause":
+					pauses.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case tc.prefix + "/sandboxes/id":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case "/other":
+					redirected.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected path %q", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				SandboxURL:     tc.sandboxURL,
+				RequestTimeout: time.Second,
+			}
+			endpoint := srv.URL + tc.prefix + tc.suffix
+			if tc.useEnv {
+				t.Setenv("E2B_API_URL", endpoint)
+			} else {
+				cfg.APIURL = endpoint
+				if tc.envValue != "" {
+					t.Setenv("E2B_API_URL", tc.envValue)
+				}
+			}
+
+			opts := ConnectionOptsFromConfig(cfg)
+			if opts.SandboxUrl != tc.sandboxURL {
+				t.Fatalf("SandboxUrl = %q, want untouched %q", opts.SandboxUrl, tc.sandboxURL)
+			}
+			if got := opts.ApiUrl; got != srv.URL+tc.prefix {
+				t.Fatalf("ApiUrl = %q, want %q", got, srv.URL+tc.prefix)
+			}
+
+			if err := NewProvider(cfg).SetTimeout(t.Context(), "id", 0); err != nil {
+				t.Fatalf("Connect/SetTimeout error = %v", err)
+			}
+			if err := NewProvider(cfg).Pause(t.Context(), "id"); err != nil {
+				t.Fatalf("Pause error = %v", err)
+			}
+			if err := NewProvider(cfg).Kill(t.Context(), "id"); err != nil {
+				t.Fatalf("Kill error = %v", err)
+			}
+			if doubled.Load() != 0 || connects.Load() != 1 || pauses.Load() != 1 || deletes.Load() != 1 {
+				t.Fatalf("doubled=%d connects=%d pauses=%d deletes=%d, want 0/1/1/1", doubled.Load(), connects.Load(), pauses.Load(), deletes.Load())
+			}
+
+			forceRedirect.Store(true)
+			if err := NewProvider(cfg).Pause(t.Context(), "id"); err == nil {
+				t.Fatal("Pause() followed explicit redirect, want error")
+			}
+			if err := NewProvider(cfg).Kill(t.Context(), "id"); err == nil {
+				t.Fatal("Kill() followed explicit redirect, want error")
+			}
+			if redirected.Load() != 0 {
+				t.Fatalf("redirected = %d, want 0", redirected.Load())
+			}
+		})
 	}
 }

@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import type { QuickstartSessionEvent, SessionApiResponse } from '../types';
 import {
   sessionEventType,

@@ -6,9 +6,9 @@ import { AgentQuickstartPage } from './quickstart/AgentQuickstartPage';
 import { DreamingPage, ManagedResourcePage, resourceConfigs } from './resources/ManagedResources';
 import { type ManagedAgentSection } from './types';
 import { currentPathname, managedWorkspaceIdFromPath } from './utils';
-import { AgentCreatePage } from './agents/AgentCreatePage';
 import { isAgentCreateLocation } from './agents/creation-route';
 
+const AgentCreatePage = lazyExport(() => import('./agents/AgentCreatePage'), 'AgentCreatePage');
 const ObservabilityPage = lazyExport(() => import('../observability/ObservabilityPage'), 'ObservabilityPage');
 
 export function ManagedAgentsPage({ section }: { section: ManagedAgentSection }) {

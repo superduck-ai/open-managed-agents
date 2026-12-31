@@ -3,13 +3,9 @@ import {
   requiredEnvironmentPackages,
   type EnvironmentPackages,
 } from './environmentRequirements';
-import { z } from 'zod';
-import { loadBuilderCapabilities, builderCapabilityDirectory } from './capabilities';
-import { fetchMcpDirectoryServers } from '../../agents/tools/api';
+import * as z from 'zod';
 import { errorMessage } from '../../utils';
 import { anthropicBetaApi } from '../../../../shared/api/anthropic';
-import { listOrganizationLLMProviders } from '../../../llm-providers/api';
-import { listCreateAgentSkills } from '../../agents/create-dialog-api';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { buildAgentUpdateInput } from '../../agentConfig';
 import { createAgent, updateAgentDetail, retrieveAgent, listManagedEntities, listVaultCredentials } from '../../api';
@@ -21,41 +17,12 @@ import type {
   VaultCredentialApiResponse,
   DeploymentApiResponse,
 } from '../../types';
-import {
-  allPages,
-  loadQuickstartAgents,
-  loadQuickstartEnvironmentsPage,
-  findQuickstartSession,
-  createQuickstartSession,
-} from '../api';
+import { allPages, loadQuickstartAgents, findQuickstartSession, createQuickstartSession } from '../api';
+import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
 import { environmentInputSchema, validatedDeployment } from './tools';
 import { invalidateBuilderTest, builderTestBinding, type BuilderState, type BuilderTool } from './model';
 
-export async function loadBuilderCatalog(orgUuid: string, workspaceId: string, signal?: AbortSignal) {
-  signal?.throwIfAborted();
-  const [agents, environmentsPage, skills, providers] = await Promise.all([
-    loadQuickstartAgents(workspaceId, signal),
-    loadQuickstartEnvironmentsPage(workspaceId, undefined, signal),
-    listCreateAgentSkills(workspaceId, signal),
-    listOrganizationLLMProviders(orgUuid, signal),
-  ]);
-  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, agents, signal);
-  const metadata = capabilities.length ? await fetchMcpDirectoryServers(signal).catch(() => []) : [];
-  signal?.throwIfAborted();
-  const directory = builderCapabilityDirectory(capabilities, metadata);
-  return {
-    agents,
-    environments: environmentsPage.environments,
-    environmentsNextPage: environmentsPage.nextPage,
-    capabilities,
-    directory,
-    skills,
-    providers,
-  };
-}
-export type BuilderCatalog = Omit<Awaited<ReturnType<typeof loadBuilderCatalog>>, 'environmentsNextPage'> & {
-  environmentsNextPage?: string | null;
-};
+export { loadBuilderCatalog, type BuilderCatalog };
 export function builderBackend(model: string, catalog: BuilderCatalog) {
   const qualified = catalog.providers.find((provider) =>
     provider.models.some((item) => model === `${provider.id}/${item.id}` || model === `${provider.slug}/${item.id}`),
@@ -238,7 +205,7 @@ export async function prepareBuilderDeployment(
     workspaceId,
     requiredEnvironmentPackages(state.savedConfig ?? state.config),
   );
-  const input = validatedDeployment(tool);
+  const input = await validatedDeployment(tool);
   const agent = state.agent;
   const environmentId = state.environment.id;
   const vaultIds = state.vaults.map((vault) => vault.id);

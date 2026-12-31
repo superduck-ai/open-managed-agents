@@ -76,6 +76,6 @@ Enter 发送当前内容，Shift+Enter 换行；输入法组合期间和重复�
 
 最终页桌面左应用调用、右完整对话，各自使用剩余高度并内部滚动；860px 以下上下排列，在线测试优先，正文滚动而操作栏保持可见。窄屏对话区 380px，桌面对话标题与 composer 固定，消息内部滚动。密钥入口采用有边框、图标和跳转标记的按钮链接。三个 API 请求使用独立边框、圆角和间距，展开后标题与正文有水平分隔，一次展开一个请求。所有页面使用语义主题令牌。
 
-主要回归入口是 `quickstart/AgentQuickstartPage.test.tsx`，覆盖失败恢复、同名选择、同次向导草稿/刷新重置及旧存储清理、环境分页与归档名称、真实请求示例、延迟 Session 创建、订阅先于投递、完成判断、连续对话、不确定发送恢复、工具批准/拒绝后的延迟状态保护与刷新重置、可读加载错误和工具/中断接口。`quickstart/api.test.ts` 验证 Session 恢复的 Agent 过滤、分页和精确操作标记匹配；`ConsoleLayout.test.tsx` 验证两个入口及尾部斜杠共享有界布局。`quickstart/progress.test.ts` 验证旧进度清理、三类未确认创建和消息恢复记录的释放。现有模型权限门控测试保留，Session 数据 hook 与 stream loop 测试继续验证共享历史能力。
+主要回归入口是 `quickstart/AgentQuickstartPage.test.tsx`，覆盖失败恢复、同名选择、同次向导草稿/刷新重置及旧存储清理、有界单页活跃环境加载（`limit=50`、`include_archived=false`）与显式加载更多、已保存环境按 ID 精确回查、卸载中止请求与归档名称提示、真实请求示例、延迟 Session 创建、订阅先于投递、完成判断、连续对话、不确定发送恢复、工具批准/拒绝后的延迟状态保护与刷新重置、可读加载错误和工具/中断接口。`quickstart/api.test.ts` 验证有界环境读取、单条环境回查与 Session 恢复的 Agent 过滤、分页和精确操作标记匹配；`ConsoleLayout.test.tsx` 验证两个入口及尾部斜杠共享有界布局。`quickstart/progress.test.ts` 验证旧进度清理、三类未确认创建和消息恢复记录的释放。现有模型权限门控测试保留，Session 数据 hook 与 stream loop 测试继续验证共享历史能力。
 
 UI 验收需重启前端并在浏览器检查宽屏、窄屏、明暗主题、键盘和内部滚动。相关后端链路使用 verify-be 的 chat roundtrip、tools、reliability、public；这些场景使用真实 Worker 和本地依赖、脚本化上游模型，不代表外部云分配、实际模型质量或浏览器通过。

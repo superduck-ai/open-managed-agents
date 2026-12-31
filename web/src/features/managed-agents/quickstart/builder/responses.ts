@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { postJsonSseStream } from '../../../../shared/api/streaming';
 import { quickstartStreamError } from '../../api';
 import { toRecord } from '../../utils';

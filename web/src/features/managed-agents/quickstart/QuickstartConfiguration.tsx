@@ -11,6 +11,7 @@ import { Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '..
 import { RadioGroup, RadioGroupItem } from '../../../shared/ui/radio-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
 import type { AgentModelOption } from '../agents/create-dialog-model';
+import { ManagedErrorAlert } from '../components/common';
 import { environmentFormValues } from '../environments/model';
 import { quickstartEnvironmentBody } from './api';
 import { quickstartCopy } from './copy';
@@ -345,6 +346,17 @@ export function QuickstartEnvironment({ wizard, workspaceID }: { wizard: Quickst
             {text.newEnvironment}
           </FieldLabel>
         </RadioGroup>
+        {wizard.moreEnvironmentsError && <ManagedErrorAlert>{wizard.moreEnvironmentsError}</ManagedErrorAlert>}
+        {wizard.hasMoreEnvironments && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={disabled || wizard.loadingMoreEnvironments}
+            onClick={wizard.loadMoreEnvironments}
+          >
+            {wizard.loadingMoreEnvironments ? text.loadingMoreEnvironments : text.loadMoreEnvironments}
+          </Button>
+        )}
         {progress.environmentID === 'new' && <QuickstartEnvironmentName wizard={wizard} disabled={disabled} />}
         {!valid && !namedEnvironment?.archived_at && (
           <p className="text-sm text-muted-foreground">{text.environmentRequired}</p>

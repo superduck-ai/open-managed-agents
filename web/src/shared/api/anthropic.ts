@@ -1,4 +1,5 @@
-import Anthropic, { APIError, type Uploadable } from '@anthropic-ai/sdk';
+import type Anthropic from '@anthropic-ai/sdk';
+import type { APIError, Uploadable } from '@anthropic-ai/sdk';
 import { getConsoleRequestContext, getScopeSignal, reportApiAuthFailure, type ApiError } from './client';
 
 type AnthropicHeaderValue = string | null;
@@ -34,6 +35,19 @@ export type AnthropicPageResponse<T> = {
 
 let cachedClient: Anthropic | null = null;
 let cachedBaseURL = '';
+let testClientOverride = false;
+let sdkModulePromise: Promise<typeof import('@anthropic-ai/sdk')> | null = null;
+let sdkApiErrorCtor: typeof APIError | null = null;
+
+function loadAnthropicSdk() {
+  if (!sdkModulePromise) {
+    sdkModulePromise = import('@anthropic-ai/sdk').then((mod) => {
+      sdkApiErrorCtor = mod.APIError;
+      return mod;
+    });
+  }
+  return sdkModulePromise;
+}
 
 export function anthropicBaseURL() {
   if (typeof window !== 'undefined' && window.location.origin) {
@@ -61,14 +75,19 @@ function anthropicFetch(input: RequestInfo | URL, init?: RequestInit) {
   return fetch(input, init);
 }
 
-export function getAnthropicClient() {
+export async function getAnthropicClient() {
   const baseURL = anthropicBaseURL();
-  if (cachedClient && cachedBaseURL === baseURL) {
+  if (cachedClient && (testClientOverride || cachedBaseURL === baseURL)) {
+    return cachedClient;
+  }
+
+  const { default: AnthropicClient } = await loadAnthropicSdk();
+  if (cachedClient && (testClientOverride || cachedBaseURL === baseURL)) {
     return cachedClient;
   }
 
   cachedBaseURL = baseURL;
-  cachedClient = new Anthropic({
+  cachedClient = new AnthropicClient({
     baseURL,
     apiKey: null,
     authToken: null,
@@ -91,6 +110,7 @@ export function getAnthropicClient() {
 
 export function setAnthropicClientForTest(client: Anthropic | null) {
   cachedClient = client;
+  testClientOverride = client !== null;
   cachedBaseURL = client ? cachedBaseURL : '';
 }
 
@@ -153,25 +173,33 @@ function finiteCount(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 }
 
-async function sdkCall<T>(operation: () => Promise<T>, requestSignal?: AbortSignal): Promise<T> {
+function isSdkApiError(error: unknown): error is APIError {
+  return Boolean(sdkApiErrorCtor && error instanceof sdkApiErrorCtor);
+}
+
+async function sdkCall<T>(operation: (client: Anthropic) => Promise<T>, requestSignal?: AbortSignal): Promise<T> {
   const signal = getScopeSignal();
   const context = getConsoleRequestContext();
   requestSignal?.throwIfAborted();
+  signal.throwIfAborted();
   try {
-    const result = await operation();
+    const client = await getAnthropicClient();
+    requestSignal?.throwIfAborted();
+    signal.throwIfAborted();
+    const result = await operation(client);
     requestSignal?.throwIfAborted();
     signal.throwIfAborted();
     return result;
   } catch (error) {
     requestSignal?.throwIfAborted();
     signal.throwIfAborted();
-    if (error instanceof APIError) reportApiAuthFailure(error.status, context);
+    if (isSdkApiError(error) && error.status !== undefined) reportApiAuthFailure(error.status, context);
     throw normalizeSdkError(error);
   }
 }
 
 function normalizeSdkError(error: unknown) {
-  if (!(error instanceof APIError)) {
+  if (!isSdkApiError(error)) {
     return error;
   }
 
@@ -205,23 +233,27 @@ function sdkParams(params: Record<string, unknown>) {
   return params as never;
 }
 
-async function sdkPage<T>(operation: () => Promise<unknown>, signal?: AbortSignal) {
+async function sdkPage<T>(operation: (client: Anthropic) => Promise<unknown>, signal?: AbortSignal) {
   return toPlainPage<T>((await sdkCall(operation, signal)) as PageLike<T>);
 }
 
 function sdkList<T>(
-  list: (params: Record<string, unknown>, options: ReturnType<typeof requestOptions>) => Promise<unknown>,
+  list: (
+    client: Anthropic,
+    params: Record<string, unknown>,
+    options: ReturnType<typeof requestOptions>,
+  ) => Promise<unknown>,
   params: Record<string, unknown>,
   workspaceId?: string,
   signal?: AbortSignal,
 ) {
-  return sdkPage<T>(() => list(params, requestOptions(workspaceId, signal)), signal);
+  return sdkPage<T>((client) => list(client, params, requestOptions(workspaceId, signal)), signal);
 }
 
 export const anthropicApi = {
   models: {
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().models.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.models.list(p, o), params, workspaceId, signal);
     },
   },
 };
@@ -229,8 +261,8 @@ export const anthropicApi = {
 export const anthropicBetaApi = {
   files: {
     download(fileId: string, workspaceId?: string, signal?: AbortSignal) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.files.download(
+      return sdkCall((client) =>
+        client.beta.files.download(
           fileId,
           {},
           {
@@ -241,100 +273,88 @@ export const anthropicBetaApi = {
       );
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkPage<T>(() =>
-        getAnthropicClient().beta.files.list(params, {
+      return sdkPage<T>((client) =>
+        client.beta.files.list(params, {
           ...requestOptions(workspaceId),
           ...(signal ? { signal: AbortSignal.any([signal, getScopeSignal()]) } : {}),
         }),
       );
     },
     retrieveMetadata<T>(fileId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.files.retrieveMetadata(fileId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.files.retrieveMetadata(fileId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     upload<T>(file: Uploadable, workspaceId?: string) {
-      return sdkCall(() => getAnthropicClient().beta.files.upload({ file }, requestOptions(workspaceId))) as Promise<T>;
+      return sdkCall((client) => client.beta.files.upload({ file }, requestOptions(workspaceId))) as Promise<T>;
     },
     delete<T>(fileId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.files.delete(fileId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.files.delete(fileId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
   },
   messageBatches: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.messages.batches.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.messages.batches.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.messages.batches.list(params, requestOptions(workspaceId)));
+      return sdkPage<T>((client) => client.beta.messages.batches.list(params, requestOptions(workspaceId)));
     },
     retrieve<T>(batchId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.messages.batches.retrieve(batchId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.messages.batches.retrieve(batchId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     cancel<T>(batchId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.messages.batches.cancel(batchId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.messages.batches.cancel(batchId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     delete<T>(batchId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.messages.batches.delete(batchId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.messages.batches.delete(batchId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
   },
   skills: {
     create<T>(params: { display_title?: string | null; files?: Uploadable[] | null }, workspaceId?: string) {
-      return sdkCall(() => getAnthropicClient().beta.skills.create(params, requestOptions(workspaceId))) as Promise<T>;
+      return sdkCall((client) => client.beta.skills.create(params, requestOptions(workspaceId))) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.skills.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.skills.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(skillId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.skills.retrieve(skillId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.skills.retrieve(skillId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     delete<T>(skillId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.skills.delete(skillId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.skills.delete(skillId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     versions: {
       create<T>(skillId: string, params: { files?: Uploadable[] | null }, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.skills.versions.create(skillId, params, requestOptions(workspaceId)),
+        return sdkCall((client) =>
+          client.beta.skills.versions.create(skillId, params, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       list<T>(skillId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.skills.versions.list(skillId, params, requestOptions(workspaceId)),
-        );
+        return sdkPage<T>((client) => client.beta.skills.versions.list(skillId, params, requestOptions(workspaceId)));
       },
       retrieve<T>(skillId: string, version: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.skills.versions.retrieve(
-            version,
-            { skill_id: skillId },
-            requestOptions(workspaceId),
-          ),
+        return sdkCall((client) =>
+          client.beta.skills.versions.retrieve(version, { skill_id: skillId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       delete<T>(skillId: string, version: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.skills.versions.delete(version, { skill_id: skillId }, requestOptions(workspaceId)),
+        return sdkCall((client) =>
+          client.beta.skills.versions.delete(version, { skill_id: skillId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
     },
   },
   channels: {
     authorization<T>(workspaceId: string, id?: string, body?: { name: string }) {
-      return sdkCall(() =>
-        getAnthropicClient().request<T>({
+      return sdkCall((client) =>
+        client.request<T>({
           path: `/v1/channels/authorizations${id ? `/${encodeURIComponent(id)}` : ''}`,
           method: body ? 'post' : 'get',
           query: { beta: true },
@@ -345,8 +365,8 @@ export const anthropicBetaApi = {
       );
     },
     checkCredentials(workspaceId: string, body: { app_id: string; app_secret: string }) {
-      return sdkCall(() =>
-        getAnthropicClient().request<{ ok: boolean }>({
+      return sdkCall((client) =>
+        client.request<{ ok: boolean }>({
           path: '/v1/channels/credentials/check',
           method: 'post',
           query: { beta: true },
@@ -357,8 +377,8 @@ export const anthropicBetaApi = {
       );
     },
     qr<T>(workspaceId: string, channelId: string, agentId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().request<T>({
+      return sdkCall((client) =>
+        client.request<T>({
           path: `/v1/channels/${encodeURIComponent(channelId)}/qr`,
           method: 'get',
           query: { beta: true, ...(agentId ? { agent_id: agentId } : {}) },
@@ -368,8 +388,8 @@ export const anthropicBetaApi = {
       );
     },
     list<T>(workspaceId: string) {
-      return sdkCall(() =>
-        getAnthropicClient().request<T>({
+      return sdkCall((client) =>
+        client.request<T>({
           path: '/v1/channels',
           method: 'get',
           query: { beta: true },
@@ -387,8 +407,8 @@ export const anthropicBetaApi = {
       method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',
       body?: unknown,
     ) {
-      return sdkCall(() =>
-        getAnthropicClient().request<T>({
+      return sdkCall((client) =>
+        client.request<T>({
           path: `/v1/agents/${encodeURIComponent(agentId)}/channels${suffix}`,
           method: ({ GET: 'get', POST: 'post', PATCH: 'patch', DELETE: 'delete' } as const)[method],
           query: { beta: true },
@@ -399,82 +419,74 @@ export const anthropicBetaApi = {
       );
     },
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.agents.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.agents.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.agents.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.agents.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(agentId: string, params: Record<string, unknown> = {}, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(
-        () => getAnthropicClient().beta.agents.retrieve(agentId, params, requestOptions(workspaceId, signal)),
+        (client) => client.beta.agents.retrieve(agentId, params, requestOptions(workspaceId, signal)),
         signal,
       ) as Promise<T>;
     },
     update<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.agents.update(agentId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.agents.update(agentId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(agentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.agents.archive(agentId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.agents.archive(agentId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     versions: {
       list<T>(agentId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.agents.versions.list(agentId, params, requestOptions(workspaceId)),
-        );
+        return sdkPage<T>((client) => client.beta.agents.versions.list(agentId, params, requestOptions(workspaceId)));
       },
     },
   },
   sessions: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.sessions.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.sessions.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.sessions.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.sessions.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(sessionId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.sessions.retrieve(sessionId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.sessions.retrieve(sessionId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     update<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.sessions.update(sessionId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.sessions.update(sessionId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(sessionId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.sessions.archive(sessionId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.sessions.archive(sessionId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     delete<T>(sessionId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.sessions.delete(sessionId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.sessions.delete(sessionId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     events: {
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.sessions.events.list(sessionId, params, requestOptions(workspaceId)),
-        );
+        return sdkPage<T>((client) => client.beta.sessions.events.list(sessionId, params, requestOptions(workspaceId)));
       },
       send<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.sessions.events.send(sessionId, sdkParams(params), requestOptions(workspaceId)),
+        return sdkCall((client) =>
+          client.beta.sessions.events.send(sessionId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
     },
     resources: {
       update<T>(sessionId: string, resourceId: string, authorizationToken: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.sessions.resources.update(
+        return sdkCall((client) =>
+          client.beta.sessions.resources.update(
             resourceId,
             {
               session_id: sessionId,
@@ -485,58 +497,58 @@ export const anthropicBetaApi = {
         ) as Promise<T>;
       },
       add<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.sessions.resources.add(sessionId, sdkParams(params), requestOptions(workspaceId)),
+        return sdkCall((client) =>
+          client.beta.sessions.resources.add(sessionId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.sessions.resources.list(sessionId, params, requestOptions(workspaceId)),
+        return sdkPage<T>((client) =>
+          client.beta.sessions.resources.list(sessionId, params, requestOptions(workspaceId)),
         );
       },
     },
     threads: {
       list<T>(sessionId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.sessions.threads.list(sessionId, params, requestOptions(workspaceId)),
+        return sdkPage<T>((client) =>
+          client.beta.sessions.threads.list(sessionId, params, requestOptions(workspaceId)),
         );
       },
     },
   },
   environments: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.environments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.environments.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.environments.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(environmentId: string, workspaceId?: string, signal?: AbortSignal) {
       return sdkCall(
-        () => getAnthropicClient().beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId, signal)),
+        (client) => client.beta.environments.retrieve(environmentId, {}, requestOptions(workspaceId, signal)),
         signal,
       ) as Promise<T>;
     },
     update<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.environments.update(environmentId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.environments.update(environmentId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(environmentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.environments.archive(environmentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.environments.archive(environmentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     delete<T>(environmentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.environments.delete(environmentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.environments.delete(environmentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     prebuild: {
       retrieve<T>(environmentId: string, workspaceId: string, signal?: AbortSignal) {
-        return sdkCall(() =>
-          getAnthropicClient().get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
+        return sdkCall((client) =>
+          client.get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
             ...requestOptions(workspaceId),
             query: { beta: true },
             signal,
@@ -544,16 +556,16 @@ export const anthropicBetaApi = {
         );
       },
       start(environmentId: string, workspaceId: string) {
-        return sdkCall(() =>
-          getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
+        return sdkCall((client) =>
+          client.post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild`, {
             ...requestOptions(workspaceId),
             query: { beta: true },
           }),
         );
       },
       cancel(environmentId: string, workspaceId: string, body: { job_id: string }) {
-        return sdkCall(() =>
-          getAnthropicClient().post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/cancel`, {
+        return sdkCall((client) =>
+          client.post<void>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/cancel`, {
             ...requestOptions(workspaceId),
             query: { beta: true },
             body,
@@ -566,8 +578,8 @@ export const anthropicBetaApi = {
         params: { stage: string; job_id: string; cursor: string },
         signal?: AbortSignal,
       ) {
-        return sdkCall(() =>
-          getAnthropicClient().get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/logs`, {
+        return sdkCall((client) =>
+          client.get<T>(`/v1/environments/${encodeURIComponent(environmentId)}/prebuild/logs`, {
             ...requestOptions(workspaceId),
             query: { beta: true, ...params },
             signal,
@@ -577,110 +589,100 @@ export const anthropicBetaApi = {
     },
     work: {
       list<T>(environmentId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.environments.work.list(environmentId, params, requestOptions(workspaceId)),
+        return sdkPage<T>((client) =>
+          client.beta.environments.work.list(environmentId, params, requestOptions(workspaceId)),
         );
       },
     },
   },
   deployments: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.deployments.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.deployments.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(deploymentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.retrieve(deploymentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.retrieve(deploymentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     update<T>(deploymentId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.update(deploymentId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.update(deploymentId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(deploymentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.archive(deploymentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.archive(deploymentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     run<T>(deploymentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.run(deploymentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.run(deploymentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     pause<T>(deploymentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.pause(deploymentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.pause(deploymentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     unpause<T>(deploymentId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.deployments.unpause(deploymentId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.deployments.unpause(deploymentId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
   },
   deploymentRuns: {
     list<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkPage<T>(() => getAnthropicClient().beta.deploymentRuns.list(params, requestOptions(workspaceId)));
+      return sdkPage<T>((client) => client.beta.deploymentRuns.list(params, requestOptions(workspaceId)));
     },
   },
   vaults: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.vaults.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.vaults.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.vaults.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.vaults.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(vaultId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.vaults.retrieve(vaultId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.vaults.retrieve(vaultId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     update<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.vaults.update(vaultId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.vaults.update(vaultId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(vaultId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.vaults.archive(vaultId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.vaults.archive(vaultId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     delete<T>(vaultId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.vaults.delete(vaultId, {}, requestOptions(workspaceId)),
-      ) as Promise<T>;
+      return sdkCall((client) => client.beta.vaults.delete(vaultId, {}, requestOptions(workspaceId))) as Promise<T>;
     },
     credentials: {
       create<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.vaults.credentials.create(vaultId, sdkParams(params), requestOptions(workspaceId)),
+        return sdkCall((client) =>
+          client.beta.vaults.credentials.create(vaultId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       list<T>(vaultId: string, params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
         return sdkPage<T>(
-          () => getAnthropicClient().beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId, signal)),
+          (client) => client.beta.vaults.credentials.list(vaultId, params, requestOptions(workspaceId, signal)),
           signal,
         );
       },
       retrieve<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.vaults.credentials.retrieve(
-            credentialId,
-            { vault_id: vaultId },
-            requestOptions(workspaceId),
-          ),
+        return sdkCall((client) =>
+          client.beta.vaults.credentials.retrieve(credentialId, { vault_id: vaultId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       update<T>(vaultId: string, credentialId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.vaults.credentials.update(
+        return sdkCall((client) =>
+          client.beta.vaults.credentials.update(
             credentialId,
             sdkParams({ vault_id: vaultId, ...params }),
             requestOptions(workspaceId),
@@ -688,72 +690,60 @@ export const anthropicBetaApi = {
         ) as Promise<T>;
       },
       archive<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.vaults.credentials.archive(
-            credentialId,
-            { vault_id: vaultId },
-            requestOptions(workspaceId),
-          ),
+        return sdkCall((client) =>
+          client.beta.vaults.credentials.archive(credentialId, { vault_id: vaultId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       delete<T>(vaultId: string, credentialId: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.vaults.credentials.delete(
-            credentialId,
-            { vault_id: vaultId },
-            requestOptions(workspaceId),
-          ),
+        return sdkCall((client) =>
+          client.beta.vaults.credentials.delete(credentialId, { vault_id: vaultId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
     },
   },
   memoryStores: {
     create<T>(params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.memoryStores.create(sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.memoryStores.create(sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
-      return sdkList<T>((p, o) => getAnthropicClient().beta.memoryStores.list(p, o), params, workspaceId, signal);
+      return sdkList<T>((client, p, o) => client.beta.memoryStores.list(p, o), params, workspaceId, signal);
     },
     retrieve<T>(memoryStoreId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.memoryStores.retrieve(memoryStoreId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.memoryStores.retrieve(memoryStoreId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     update<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.memoryStores.update(memoryStoreId, sdkParams(params), requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.memoryStores.update(memoryStoreId, sdkParams(params), requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     archive<T>(memoryStoreId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.memoryStores.archive(memoryStoreId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.memoryStores.archive(memoryStoreId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     delete<T>(memoryStoreId: string, workspaceId?: string) {
-      return sdkCall(() =>
-        getAnthropicClient().beta.memoryStores.delete(memoryStoreId, {}, requestOptions(workspaceId)),
+      return sdkCall((client) =>
+        client.beta.memoryStores.delete(memoryStoreId, {}, requestOptions(workspaceId)),
       ) as Promise<T>;
     },
     memories: {
       create<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.memoryStores.memories.create(
-            memoryStoreId,
-            sdkParams(params),
-            requestOptions(workspaceId),
-          ),
+        return sdkCall((client) =>
+          client.beta.memoryStores.memories.create(memoryStoreId, sdkParams(params), requestOptions(workspaceId)),
         ) as Promise<T>;
       },
       list<T>(memoryStoreId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkPage<T>(() =>
-          getAnthropicClient().beta.memoryStores.memories.list(memoryStoreId, params, requestOptions(workspaceId)),
+        return sdkPage<T>((client) =>
+          client.beta.memoryStores.memories.list(memoryStoreId, params, requestOptions(workspaceId)),
         );
       },
       retrieve<T>(memoryStoreId: string, memoryId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.memoryStores.memories.retrieve(
+        return sdkCall((client) =>
+          client.beta.memoryStores.memories.retrieve(
             memoryId,
             sdkParams({ memory_store_id: memoryStoreId, ...params }),
             requestOptions(workspaceId),
@@ -761,8 +751,8 @@ export const anthropicBetaApi = {
         ) as Promise<T>;
       },
       update<T>(memoryStoreId: string, memoryId: string, params: Record<string, unknown>, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.memoryStores.memories.update(
+        return sdkCall((client) =>
+          client.beta.memoryStores.memories.update(
             memoryId,
             sdkParams({ memory_store_id: memoryStoreId, ...params }),
             requestOptions(workspaceId),
@@ -770,8 +760,8 @@ export const anthropicBetaApi = {
         ) as Promise<T>;
       },
       delete<T>(memoryStoreId: string, memoryId: string, workspaceId?: string) {
-        return sdkCall(() =>
-          getAnthropicClient().beta.memoryStores.memories.delete(
+        return sdkCall((client) =>
+          client.beta.memoryStores.memories.delete(
             memoryId,
             { memory_store_id: memoryStoreId },
             requestOptions(workspaceId),

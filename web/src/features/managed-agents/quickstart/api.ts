@@ -44,25 +44,52 @@ export async function loadQuickstartEnvironmentsPage(workspaceID: string, page?:
   };
 }
 
+export async function retrieveQuickstartEnvironment(
+  environmentID: string,
+  workspaceID: string,
+  signal?: AbortSignal,
+): Promise<EnvironmentApiResponse | null> {
+  signal?.throwIfAborted();
+  try {
+    const environment = await anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(
+      environmentID,
+      workspaceID,
+      signal,
+    );
+    signal?.throwIfAborted();
+    return environment.archived_at ? null : environment;
+  } catch (cause) {
+    if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
+    const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
+    if (status === 404) return null;
+    throw cause;
+  }
+}
+
 export async function loadQuickstartResources(workspaceID: string, signal?: AbortSignal) {
-  const [agents, environments] = await Promise.all([
+  const [agents, environmentsPage] = await Promise.all([
     loadQuickstartAgents(workspaceID, signal),
-    allPages<EnvironmentApiResponse>(async (page) => {
-      const result = await listManagedEntities(
-        'environments',
-        workspaceID,
-        page,
-        { includeArchived: true },
-        100,
-        signal,
-      );
-      return {
-        ...result,
-        data: result.data.filter((item): item is EnvironmentApiResponse => item.type === 'environment'),
-      };
-    }, signal),
+    loadQuickstartEnvironmentsPage(workspaceID, undefined, signal),
   ]);
-  return { agents, environments };
+  return {
+    agents,
+    environments: environmentsPage.environments,
+    environmentsNextPage: environmentsPage.nextPage,
+  };
+}
+
+export async function findQuickstartEnvironment(operationID: string, workspaceID: string, signal?: AbortSignal) {
+  const matches: EnvironmentApiResponse[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | null = null;
+  do {
+    const page = await loadQuickstartEnvironmentsPage(workspaceID, cursor, signal);
+    matches.push(...page.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID));
+    cursor = page.nextPage ?? null;
+    if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return matches;
 }
 
 export function quickstartEnvironmentBody(name: string) {

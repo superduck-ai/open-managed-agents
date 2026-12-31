@@ -1,8 +1,8 @@
 import { type ServerSentEvent } from '../../shared/api/streaming';
 import { useI18n } from '../../shared/i18n';
 import { type ComponentType, type MutableRefObject, type ReactNode, type RefObject } from 'react';
-import { z } from 'zod';
-import { agentEditConfigSchema } from './agentConfig';
+import type * as z from 'zod';
+import type { agentEditConfigSchema } from './agentConfig';
 import { type AgentModelDraft } from './agents/model-effort';
 
 export type AgentModelInput = AgentModelDraft;

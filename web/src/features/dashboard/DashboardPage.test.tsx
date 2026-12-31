@@ -16,7 +16,9 @@ import { defaultWorkspace, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { consoleResourceListLimit } from '../../shared/console-list';
 import { resetTestDom } from '../../test/setup';
-import { BatchesPage, DashboardPage, FilesPage } from './DashboardPage';
+import { BatchesPage } from './batches';
+import { DashboardPage } from './DashboardPage';
+import { FilesPage } from './files';
 import { SkillsPage } from '../skills/WorkspaceSkillsPage';
 
 const testingLibrary = await import('@testing-library/react');

@@ -1,5 +1,5 @@
 import { buildQuickstartToolResultMessage, toolResultBlock } from '../chatModel';
-import { z } from 'zod';
+import * as z from 'zod';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import type { CreateAgentInput } from '../../types';
 import { stableStringify } from '../quickstartContext';

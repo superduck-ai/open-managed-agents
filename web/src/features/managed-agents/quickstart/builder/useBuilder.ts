@@ -1,28 +1,11 @@
-import { optimizeBuilderPrompt } from './optimizePrompt';
 import { requiredEnvironmentPackages } from './environmentRequirements';
-import {
-  quickstartChatReplyToolResult,
-  quickstartTurnMessages,
-  type QuickstartToolExecutionResult,
-} from '../chatModel';
+import { quickstartChatReplyToolResult, type QuickstartToolExecutionResult } from '../chatModel';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useI18n } from '../../../../shared/i18n';
-import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
+import { useI18n, type Locale } from '../../../../shared/i18n';
 import type { CreateAgentInput } from '../../types';
 import { errorMessage } from '../../utils';
-import {
-  BuilderOperationNotFoundError,
-  BuilderCredentialReadError,
-  authenticationServers,
-  loadBuilderVaults,
-  builderBackend,
-  loadBuilderCatalog,
-  recoverBuilderOperation,
-  selectBuilderEnvironment,
-  missingBuilderCredentials,
-  type BuilderCatalog,
-} from './api';
+import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
 import { loadQuickstartEnvironmentsPage } from '../api';
 import {
   builderStorageKey,
@@ -36,15 +19,33 @@ import {
   type BuilderState,
   type BuilderTool,
 } from './model';
-import { prepareBuilderTool, type BuilderVaultOption } from './dispatch';
-import { streamBuilderTurn } from './protocol';
-import {
-  BuilderVersionConflictError,
-  operationKind,
-  prepareBuilderMutation,
-  reloadBuilderAgent,
-  savedBuilderOperationResult,
-} from './mutations';
+import type { BuilderVaultOption } from './dispatch';
+
+function blankBuilderConfig(locale: Locale, modelID = ''): CreateAgentInput {
+  const zh = locale === 'zh-CN';
+  return {
+    name: zh ? '未命名 Agent' : 'Untitled agent',
+    description: zh ? '内置核心工具集的空白起点，可按需自行配置。' : 'A blank starting point with the core toolset.',
+    model: modelID,
+    system: zh
+      ? '你是一个通用 Agent：可以检索资料、写代码、跑命令，并用已连接的工具把用户任务认真完成。'
+      : "You are a general-purpose agent that can research, write code, run commands, and use connected tools to complete the user's task end to end.",
+    mcp_servers: [],
+    tools: [
+      {
+        type: 'agent_toolset_20260401',
+        configs: [
+          {
+            name: 'ask_user_question',
+            enabled: false,
+            permission_policy: { type: 'always_allow' },
+          },
+        ],
+      },
+    ],
+    skills: [],
+  };
+}
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
 
@@ -65,10 +66,7 @@ export function useBuilder(input: BuilderInput) {
   const catalogQueryKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
   const [saved, setState] = useState(() => loadBuilderState(key));
   const model = input.models[0];
-  const state = useMemo(
-    () => saved ?? newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, model)),
-    [saved, locale, model],
-  );
+  const state = useMemo(() => saved ?? newBuilderState(blankBuilderConfig(locale, model)), [saved, locale, model]);
   const current = useRef(state);
   useLayoutEffect(() => {
     if (!saved) current.current = state;
@@ -127,8 +125,11 @@ export function useBuilder(input: BuilderInput) {
     const vaultController = new AbortController();
     setVaultsLoading(true);
     setVaultsError('');
-    const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data);
-    void loadBuilderVaults(input.workspaceId, servers, vaultController.signal)
+    void import('./api')
+      .then(({ authenticationServers, loadBuilderVaults }) => {
+        const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data!);
+        return loadBuilderVaults(input.workspaceId, servers, vaultController.signal);
+      })
       .then((options) => {
         if (active) {
           setVaults(options);
@@ -179,7 +180,8 @@ export function useBuilder(input: BuilderInput) {
       }
     }
   }
-  function prepareTool(tool: BuilderTool, catalog: BuilderCatalog, signal?: AbortSignal) {
+  async function prepareTool(tool: BuilderTool, catalog: BuilderCatalog, signal?: AbortSignal) {
+    const { prepareBuilderTool } = await awaitWithAbort(import('./dispatch'), signal);
     return awaitWithAbort(
       prepareBuilderTool({
         state: current.current,
@@ -207,7 +209,7 @@ export function useBuilder(input: BuilderInput) {
       };
     } catch (cause) {
       if ((cause as Error).name === 'AbortError' || !isActionActive(action)) return null;
-      if (cause instanceof BuilderCredentialReadError) {
+      if ((cause as Error).name === 'BuilderCredentialReadError') {
         update((value) => ({ ...value, gate: call, readError: errorMessage(cause) }));
         return null;
       }
@@ -233,7 +235,11 @@ export function useBuilder(input: BuilderInput) {
     let toolCalls = current.current.queue;
     if (!toolCalls.length) {
       const value = current.current;
-      const { builderSystem, builderTools } = await awaitWithAbort(import('./prompt'), action?.signal);
+      const [{ builderSystem, builderTools }, { builderBackend }, { streamBuilderTurn }, { quickstartTurnMessages }] =
+        await awaitWithAbort(
+          Promise.all([import('./prompt'), import('./api'), import('./protocol'), import('../chatModel')]),
+          action?.signal,
+        );
       if (!isActionActive(action) || current.current.operation || current.current.gate) return;
       const baseMessages = quickstartTurnMessages(value.messages, {
         step: value.step,
@@ -306,8 +312,19 @@ export function useBuilder(input: BuilderInput) {
     );
   }
   async function write(tool: BuilderTool) {
-    const operation = { id: crypto.randomUUID(), kind: operationKind(tool), toolId: tool.id };
     const action = controller.current;
+    const [
+      {
+        BuilderVersionConflictError,
+        operationKind,
+        prepareBuilderMutation,
+        reloadBuilderAgent,
+        savedBuilderOperationResult,
+      },
+      { authenticationServers },
+    ] = await awaitWithAbort(Promise.all([import('./mutations'), import('./api')]), action?.signal);
+    if (!isCurrentWrite(action, tool)) return;
+    const operation = { id: crypto.randomUUID(), kind: operationKind(tool), toolId: tool.id };
     try {
       const sendMutation = await prepareBuilderMutation(
         current.current,
@@ -423,6 +440,10 @@ export function useBuilder(input: BuilderInput) {
     run(async () => {
       const tool = current.current.queue.find((item) => item.id === current.current.operation?.toolId);
       setUnmatchedOperationId('');
+      const [
+        { BuilderOperationNotFoundError, recoverBuilderOperation },
+        { operationKind, savedBuilderOperationResult },
+      ] = await Promise.all([import('./api'), import('./mutations')]);
       const recovered = await recoverBuilderOperation(current.current, input.workspaceId).catch((cause) => {
         if (mounted.current && cause instanceof BuilderOperationNotFoundError)
           setUnmatchedOperationId(current.current.operation?.id ?? '');
@@ -449,6 +470,8 @@ export function useBuilder(input: BuilderInput) {
       const action = controller.current;
       const tool = current.current.gate;
       if (!tool || !isActionActive(action)) return;
+      const { selectBuilderEnvironment } = await awaitWithAbort(import('./api'), action?.signal);
+      if (!isActionActive(action) || current.current.gate?.id !== tool.id) return;
       const environment = await awaitWithAbort(
         selectBuilderEnvironment(
           id,
@@ -470,6 +493,7 @@ export function useBuilder(input: BuilderInput) {
       if (!catalog.data) return;
       const tool = current.current.gate;
       if (!tool) return;
+      const { authenticationServers, missingBuilderCredentials } = await import('./api');
       const server = authenticationServers(current.current.savedConfig ?? current.current.config, catalog.data).find(
         (item) => item.name === tool.input.mcp_server_name,
       );
@@ -548,7 +572,7 @@ export function useBuilder(input: BuilderInput) {
       }),
     update,
     optimizePrompt: async (text: string, signal: AbortSignal) => {
-      const available = await catalog.refetch();
+      const [available, { optimizeBuilderPrompt }] = await Promise.all([catalog.refetch(), import('./optimizePrompt')]);
       if (!available.data || available.error)
         throw new Error(
           locale === 'zh-CN' ? '无法读取工作区能力，请重试。' : 'Unable to load workspace capabilities. Retry.',
@@ -561,7 +585,7 @@ export function useBuilder(input: BuilderInput) {
     startTemplate,
     restart: () => {
       if (current.current.operation || current.current.unconfirmedMessage || lock.current) return false;
-      update(() => newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])));
+      update(() => newBuilderState(blankBuilderConfig(locale, input.models[0])));
       return true;
     },
     recover,

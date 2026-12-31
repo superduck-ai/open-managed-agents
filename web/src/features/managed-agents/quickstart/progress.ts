@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import type { QuickstartDraft, QuickstartScenarioID } from './model';
 
 const draftSchema = z.object({ name: z.string(), description: z.string(), modelID: z.string(), system: z.string() });

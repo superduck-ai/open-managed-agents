@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { loadAgentMcpToolCatalogs } from '../../agents/tools/api';
 import { configuredAgentToolPermission, type McpDirectoryServer } from '../../agents/tools/model';
 import type { AgentApiResponse, CreateAgentInput } from '../../types';

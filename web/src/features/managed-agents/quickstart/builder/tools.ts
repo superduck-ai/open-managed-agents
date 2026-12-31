@@ -1,10 +1,9 @@
 import { builderActionSystem } from './capabilities';
 import { environmentPackagesSchema, environmentPackagesMetadataKey } from './environmentRequirements';
 import { builderFileDeliverySystem } from './fileDelivery';
-import { z } from 'zod';
+import * as z from 'zod';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { quickstartBuildAgentConfigInput } from '../../agentConfig';
-import { previewSchedule } from '../../resources/deployment-schedule';
 import type { BuilderState, BuilderTool } from './model';
 
 const empty = z.object({}).strict();
@@ -108,10 +107,15 @@ export function proposedAgentConfig(tool: BuilderTool, state: BuilderState, mode
     throw new Error('Builder metadata allows at most 15 keys plus quickstart_operation_id.');
   return createAgentDraftSchema.parse(config);
 }
-export function validatedDeployment(tool: BuilderTool) {
+export function parseDeploymentInput(tool: BuilderTool) {
   const input = deploymentInputSchema.parse(tool.input);
   const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
-  if (previewSchedule(input.cron_expression, timezone).error)
-    throw new Error('Invalid deployment schedule or timezone.');
   return { ...input, timezone };
+}
+export async function validatedDeployment(tool: BuilderTool) {
+  const input = parseDeploymentInput(tool);
+  const { previewSchedule } = await import('../../resources/deployment-schedule-preview');
+  if (previewSchedule(input.cron_expression, input.timezone).error)
+    throw new Error('Invalid deployment schedule or timezone.');
+  return input;
 }

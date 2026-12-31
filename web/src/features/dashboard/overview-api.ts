@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import { consoleApi } from '@/shared/api/client';
 
 const overviewAgentSchema = z.object({

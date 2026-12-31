@@ -1,13 +1,27 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { fileURLToPath, URL } from 'node:url';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import { harnessPlugin } from './harness-plugin';
 
 const backendTarget = process.env.VITE_API_PROXY_TARGET ?? 'http://127.0.0.1:38080';
+const zodLocalesIndex = fileURLToPath(new URL('./node_modules/zod/v4/locales/index.js', import.meta.url));
+const zodEnLocale = fileURLToPath(new URL('./node_modules/zod/v4/locales/en.js', import.meta.url));
+
+function pruneUnusedZodLocales(): Plugin {
+  return {
+    name: 'prune-unused-zod-locales',
+    load(id) {
+      if (id === zodLocalesIndex) {
+        return `export { default as en } from ${JSON.stringify(zodEnLocale)};\n`;
+      }
+      return null;
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [harnessPlugin(), react(), tailwindcss()],
+  plugins: [harnessPlugin(), pruneUnusedZodLocales(), react(), tailwindcss()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),
@@ -27,22 +41,19 @@ export default defineConfig({
             },
             {
               name: 'vendor-tanstack',
-              test: /node_modules\/@tanstack\//,
+              test: /node_modules\/@tanstack\/(react-router|router-core|react-query|query-core|react-table|table-core|history|react-store|store)\//,
               priority: 35,
             },
             {
               name: 'vendor-ui',
-              test: /node_modules\/(@base-ui|@floating-ui|@shadcn|lucide-react|sonner|cmdk|clsx|tailwind-merge|class-variance-authority|input-otp)\//,
-              priority: 30,
-            },
-            {
-              name: 'vendor-anthropic',
-              test: /node_modules\/@anthropic-ai\/sdk\//,
+              test: /node_modules\/(@base-ui|@floating-ui|lucide-react|sonner|clsx|tailwind-merge|class-variance-authority)\//,
+              minShareCount: 2,
               priority: 30,
             },
             {
               name: 'vendor-zod',
               test: /node_modules\/zod\//,
+              minShareCount: 2,
               priority: 30,
             },
             {

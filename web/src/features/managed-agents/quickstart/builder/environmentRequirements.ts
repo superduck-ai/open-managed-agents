@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import * as z from 'zod';
 import type { CreateAgentInput } from '../../types';
 import { environmentPackagesMetadataKey } from '../../agents/create-dialog-model';
 export { environmentPackagesMetadataKey } from '../../agents/create-dialog-model';

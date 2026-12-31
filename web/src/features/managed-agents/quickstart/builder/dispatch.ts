@@ -2,7 +2,7 @@ import { assertBuilderCapabilities, builderAgentSummaries } from './capabilities
 import { retrieveAgent } from '../../api';
 import { loadQuickstartAgents } from '../api';
 import { assertEnvironmentPackages, requiredEnvironmentPackages } from './environmentRequirements';
-import { z } from 'zod';
+import * as z from 'zod';
 import {
   authenticationServers,
   loadBuilderVaults,
@@ -202,12 +202,12 @@ const handlers: Record<string, (context: ToolContext) => Promise<PreparedTool> |
       ...(state.step === 'integrate' && tool.input.wants_schedule ? { step: 'deploy' as const } : {}),
     },
   }),
-  create_deployment: ({ state, tool }) => {
+  create_deployment: async ({ state, tool }) => {
     beforeTest(state);
     savedResources(state);
     if (state.step !== 'deploy' || !state.wantsSchedule || !state.testClosed)
       throw new Error('Plan a schedule and finish the test before creating a deployment.');
-    validatedDeployment(tool);
+    await validatedDeployment(tool);
     return { gate: true };
   },
   show_integration_exits: ({ state, tool }) => {

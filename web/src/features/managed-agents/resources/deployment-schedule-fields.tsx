@@ -9,13 +9,8 @@ import { DeploymentTimePicker } from './deployment-time-picker';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
 import { DeploymentSelectField } from '../components/common';
 import { type ManagedEntityFormValues } from '../types';
-import {
-  cronToSchedule,
-  previewSchedule,
-  scheduleFrequencies,
-  scheduleToCron,
-  type ScheduleControls,
-} from './deployment-schedule';
+import { cronToSchedule, scheduleFrequencies, scheduleToCron, type ScheduleControls } from './deployment-schedule';
+import { previewSchedule } from './deployment-schedule-preview';
 
 function TimezoneField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
   const { msg, locale } = useI18n();

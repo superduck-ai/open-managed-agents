@@ -76,19 +76,21 @@ test('unknown tools and deployment schedules fail closed', async () => {
       workspaceId: 'workspace',
     }),
   ).rejects.toThrow('Unsupported');
-  expect(() =>
+  await expect(
     validatedDeployment({
       id: 'd',
       name: 'create_deployment',
       input: { name: 'Daily', cron_expression: 'every Tuesday', timezone: 'Unknown/Zone', initial_message: 'Start' },
     }),
-  ).toThrow();
+  ).rejects.toThrow();
   expect(
-    validatedDeployment({
-      id: 'd',
-      name: 'create_deployment',
-      input: { name: 'Daily', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', initial_message: 'Start' },
-    }).timezone,
+    (
+      await validatedDeployment({
+        id: 'd',
+        name: 'create_deployment',
+        input: { name: 'Daily', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', initial_message: 'Start' },
+      })
+    ).timezone,
   ).toBe('Asia/Shanghai');
 });
 test('only explicit authless catalog entries bypass authorization; exact active credential coverage is required', () => {

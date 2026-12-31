@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { cronToSchedule, previewSchedule, scheduleToCron } from './deployment-schedule';
+import { cronToSchedule, scheduleToCron } from './deployment-schedule';
+import { previewSchedule } from './deployment-schedule-preview';
 
 const now = new Date('2026-09-06T12:00:00Z');
 

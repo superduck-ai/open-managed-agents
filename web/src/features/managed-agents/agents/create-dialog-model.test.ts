@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { createAgentConfigText, parseCreateAgentConfigText } from '../agentConfig';
+import { createAgentConfigText } from '../agentConfig';
+import { parseCreateAgentConfigText } from '../agentConfigParse';
 import { type AgentApiResponse, type CreateAgentInput } from '../types';
 import {
   addBuiltInToolset,

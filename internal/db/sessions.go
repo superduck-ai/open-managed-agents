@@ -46,6 +46,7 @@ type Session struct {
 	UpdatedAt             time.Time
 	ArchivedAt            *time.Time
 	DeletedAt             *time.Time
+	HasPublicResources    bool
 }
 
 type SessionThread struct {

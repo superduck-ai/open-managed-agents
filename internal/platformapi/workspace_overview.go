@@ -13,8 +13,7 @@ import (
 
 type workspaceOverviewStore interface {
 	consoleWorkspaceLister
-	AggregateWorkspaceOverview(context.Context, db.WorkspaceOverviewQuery) ([]db.WorkspaceOverviewBucket, error)
-	CountWorkspaceOverviewAgents(context.Context, string, string) (int64, error)
+	LoadWorkspaceOverview(context.Context, db.WorkspaceOverviewQuery) (db.WorkspaceOverviewData, error)
 }
 
 type overviewAgent struct {
@@ -62,18 +61,13 @@ func handleWorkspaceOverview(store workspaceOverviewStore) http.HandlerFunc {
 			return
 		}
 		query.OrganizationUUID, query.WorkspaceUUID = org, scope.UUID
-		rows, err := store.AggregateWorkspaceOverview(r.Context(), query)
+		overview, err := store.LoadWorkspaceOverview(r.Context(), query)
 		if err != nil {
 			internalError(w, "failed to load overview")
 			return
 		}
-		count, err := store.CountWorkspaceOverviewAgents(r.Context(), org, scope.UUID)
-		if err != nil {
-			internalError(w, "failed to count agents")
-			return
-		}
-		report := buildWorkspaceOverview(query, rows)
-		report.AgentCount = count
+		report := buildWorkspaceOverview(query, overview.Buckets)
+		report.AgentCount = overview.AgentCount
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, report)
 	}

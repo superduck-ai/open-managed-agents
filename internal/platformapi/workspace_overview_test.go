@@ -21,13 +21,10 @@ type overviewTestStore struct {
 	err   error
 }
 
-func (s *overviewTestStore) AggregateWorkspaceOverview(_ context.Context, query db.WorkspaceOverviewQuery) ([]db.WorkspaceOverviewBucket, error) {
+func (s *overviewTestStore) LoadWorkspaceOverview(_ context.Context, query db.WorkspaceOverviewQuery) (db.WorkspaceOverviewData, error) {
 	s.query = query
 	s.calls++
-	return s.rows, s.err
-}
-func (s *overviewTestStore) CountWorkspaceOverviewAgents(context.Context, string, string) (int64, error) {
-	return 4, nil
+	return db.WorkspaceOverviewData{AgentCount: 4, Buckets: s.rows}, s.err
 }
 
 type overviewDeniedStore struct{ *overviewTestStore }

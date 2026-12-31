@@ -83,6 +83,7 @@ type sessionRow struct {
 	UpdatedAt             time.Time                 `db:"updated_at"`
 	ArchivedAt            *time.Time                `db:"archived_at"`
 	DeletedAt             *time.Time                `db:"deleted_at"`
+	HasPublicResources    bool                      `db:"has_public_resources"`
 }
 
 type sessionWriteParams struct {

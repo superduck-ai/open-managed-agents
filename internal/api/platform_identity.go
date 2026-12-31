@@ -13,6 +13,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
+	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
 
 func (s *Server) loadPlatformSession(r *http.Request) (platformsession.Session, *httpapi.Error) {
@@ -61,33 +62,82 @@ func (s *Server) resolvePlatformSessionPrincipal(r *http.Request, session platfo
 	if _, err := uuid.Parse(organizationUUID); err != nil {
 		return auth.Principal{}, platformOrganizationInvalid()
 	}
-	if header != "" && session.VerifiedLogin() && s.platformAuth.VerifiedLoginEnabled() {
-		principal, granted, accessErr := s.resolvePlatformAdministrator(r, session, organizationUUID, "")
-		if accessErr != nil {
-			return auth.Principal{}, accessErr
-		}
-		if granted {
-			return s.resolvePlatformWorkspaceScope(r, principal)
-		}
-	}
-	user, err := s.db.GetActivePlatformUserByEmail(r.Context(), organizationUUID, session.VerifiedEmail)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			return auth.Principal{}, platformOrganizationDenied()
-		}
-		s.logger.ErrorContext(r.Context(), "resolve organization login membership", "error", err)
+	checkPlatformAdmin := header != "" && session.VerifiedLogin() && s.platformAuth.VerifiedLoginEnabled()
+	if s.db == nil {
 		return auth.Principal{}, platformIdentityUnavailable()
 	}
+	resolved, err := s.db.ResolvePlatformRequestAuth(r.Context(), db.PlatformRequestAuthParams{
+		OrganizationUUID:   organizationUUID,
+		AccountUUID:        session.UserUUID,
+		CheckPlatformAdmin: checkPlatformAdmin,
+		Email:              session.VerifiedEmail,
+		WorkspaceRef:       platformRequestWorkspaceID(r),
+	})
+	if err != nil {
+		s.logger.ErrorContext(r.Context(), "resolve platform request auth", "error", err)
+		if checkPlatformAdmin {
+			return auth.Principal{}, platformAuthorizationUnavailable()
+		}
+		return auth.Principal{}, platformIdentityUnavailable()
+	}
+	return s.principalFromPlatformRequestAuth(r, session, resolved)
+}
+
+func (s *Server) principalFromPlatformRequestAuth(r *http.Request, session platformsession.Session, resolved db.PlatformRequestAuth) (auth.Principal, *httpapi.Error) {
 	principal := session.Principal()
 	principal.AccountUUID = session.UserUUID
 	principal.AccountExternalID = session.UserExternalID
-	principal.OrganizationAccessSource = auth.OrganizationAccessMember
-	principal.OrganizationUUID = user.OrganizationUUID
-	principal.UserUUID = user.UUID
-	principal.UserExternalID = user.ExternalID
 	principal.WorkspaceUUID = ""
 	principal.WorkspaceExternalID = ""
-	return s.resolvePlatformWorkspaceScope(r, principal)
+	if resolved.IsPlatformAdmin {
+		if resolved.OrganizationUUID == "" {
+			return auth.Principal{}, platformOrganizationNotFound()
+		}
+		principal.UserUUID = ""
+		principal.UserExternalID = ""
+		principal.OrganizationUUID = resolved.OrganizationUUID
+		principal.OrganizationAccessSource = auth.OrganizationAccessPlatformAdmin
+		return s.applyResolvedRequestWorkspace(r, principal, resolved, "admin", "", string(auth.OrganizationAccessPlatformAdmin))
+	}
+	if resolved.UserUUID == "" {
+		return auth.Principal{}, platformOrganizationDenied()
+	}
+	principal.OrganizationAccessSource = auth.OrganizationAccessMember
+	principal.OrganizationUUID = resolved.OrganizationUUID
+	principal.UserUUID = resolved.UserUUID
+	principal.UserExternalID = resolved.UserExternalID
+	return s.applyResolvedRequestWorkspace(r, principal, resolved, resolved.UserRole, resolved.ExplicitWorkspaceRole, "")
+}
+
+func (s *Server) applyResolvedRequestWorkspace(
+	r *http.Request,
+	principal auth.Principal,
+	resolved db.PlatformRequestAuth,
+	organizationRole string,
+	explicitRole string,
+	sourceOverride string,
+) (auth.Principal, *httpapi.Error) {
+	if resolved.WorkspaceMatchCount > 1 {
+		s.logger.ErrorContext(r.Context(), "resolve workspace access", "error", "ambiguous workspace identifier")
+		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
+	}
+	if resolved.WorkspaceMatchCount == 0 ||
+		resolved.WorkspaceOrganizationUUID != principal.OrganizationUUID ||
+		resolved.WorkspaceArchivedAt != nil {
+		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
+	}
+	access, err := workspaceaccess.Effective(organizationRole, resolved.WorkspaceIsDefault, explicitRole)
+	if err != nil {
+		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
+	}
+	if sourceOverride != "" {
+		access.Source = sourceOverride
+	}
+	principal.WorkspaceUUID = resolved.WorkspaceUUID
+	principal.WorkspaceExternalID = resolved.WorkspaceExternalID
+	principal.WorkspaceIsDefault = resolved.WorkspaceIsDefault
+	principal.WorkspaceAccess = access
+	return principal, nil
 }
 
 func (s *Server) platformIdentityMiddleware(next http.Handler) http.Handler {

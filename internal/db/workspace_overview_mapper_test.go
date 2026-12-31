@@ -14,24 +14,49 @@ func TestWorkspaceOverviewMapper(t *testing.T) {
 	t.Run("propagates errors", func(t *testing.T) {
 		want := errors.New("database failed")
 		ex := newMapperTestExecutor(t, mapperTestResponse{queryErr: want})
-		if _, err := NewWorkspaceOverviewMapper(ex).Aggregate(t.Context(), q); !errors.Is(err, want) {
+		if _, err := NewWorkspaceOverviewMapper(ex).LoadOverview(t.Context(), q); !errors.Is(err, want) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("binds scope and dates and scans aggregate", func(t *testing.T) {
-		ex := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"date", "agent_id", "agent_name", "session_count", "failed_session_count", "last_run_at"}, rows: [][]driver.Value{{"2026-11-06", "agent_a", "A", int64(3), int64(1), q.End}}})
-		rows, err := NewWorkspaceOverviewMapper(ex).Aggregate(t.Context(), q)
-		if err != nil || len(rows) != 1 || rows[0].FailedSessionCount != 1 || rows[0].SessionCount != 3 || !rows[0].LastRunAt.Equal(q.End) {
+	t.Run("binds scope and dates and scans combined overview", func(t *testing.T) {
+		ex := newMapperTestExecutor(t, mapperTestResponse{
+			columns: []string{"agent_count", "date", "agent_id", "agent_name", "session_count", "failed_session_count", "last_run_at"},
+			rows:    [][]driver.Value{{int64(2), "2026-11-06", "agent_a", "A", int64(3), int64(1), q.End}},
+		})
+		rows, err := NewWorkspaceOverviewMapper(ex).LoadOverview(t.Context(), q)
+		if err != nil || len(rows) != 1 || rows[0].AgentCount != 2 || *rows[0].FailedSessionCount != 1 || *rows[0].SessionCount != 3 || !rows[0].LastRunAt.Equal(q.End) {
 			t.Fatalf("%+v %v", rows, err)
 		}
-		assertMapperTestExecution(t, ex, "WorkspaceOverviewMapper.Aggregate", yourbatis.StatementSelect, []any{q.Timezone, q.OrganizationUUID, q.WorkspaceUUID, q.Start, q.End, q.WorkspaceUUID, q.OrganizationUUID, q.WorkspaceUUID, q.Start, q.End}, "s.organization_uuid = $7", "s.workspace_uuid = $8", "s.deleted_at IS NULL", "COUNT(*) FILTER (WHERE EXISTS", "'exhausted', 'terminal'", "ORDER BY date, s.agent_external_id", "NULLIF(s.agent_snapshot->>'name', '')")
+		assertMapperTestExecution(
+			t,
+			ex,
+			"WorkspaceOverviewMapper.LoadOverview",
+			yourbatis.StatementSelect,
+			[]any{
+				q.OrganizationUUID, q.WorkspaceUUID, q.Start, q.End,
+				q.Timezone, q.WorkspaceUUID, q.OrganizationUUID, q.WorkspaceUUID, q.Start, q.End,
+				q.WorkspaceUUID, q.WorkspaceUUID, q.OrganizationUUID,
+			},
+			"WITH failed_sessions AS",
+			"grouped AS MATERIALIZED",
+			"s.organization_uuid = $7",
+			"s.workspace_uuid = $8",
+			"s.deleted_at IS NULL",
+			"'exhausted', 'terminal'",
+			"a.archived_at IS NULL",
+			"w.organization_uuid = $13",
+			"LEFT JOIN buckets b ON TRUE",
+			"ORDER BY b.day, b.agent_id",
+		)
 	})
-	t.Run("counts only the scoped live agents", func(t *testing.T) {
-		ex := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"count"}, rows: [][]driver.Value{{int64(2)}}})
-		count, err := NewWorkspaceOverviewMapper(ex).CountAgents(t.Context(), q.OrganizationUUID, q.WorkspaceUUID)
-		if err != nil || count != 2 {
-			t.Fatalf("%d %v", count, err)
+	t.Run("handles empty workspace row with null bucket fields", func(t *testing.T) {
+		ex := newMapperTestExecutor(t, mapperTestResponse{
+			columns: []string{"agent_count", "date", "agent_id", "agent_name", "session_count", "failed_session_count", "last_run_at"},
+			rows:    [][]driver.Value{{int64(5), nil, nil, nil, nil, nil, nil}},
+		})
+		rows, err := NewWorkspaceOverviewMapper(ex).LoadOverview(t.Context(), q)
+		if err != nil || len(rows) != 1 || rows[0].AgentCount != 5 || rows[0].Date != nil {
+			t.Fatalf("%+v %v", rows, err)
 		}
-		assertMapperTestExecution(t, ex, "WorkspaceOverviewMapper.CountAgents", yourbatis.StatementSelect, []any{q.WorkspaceUUID, q.OrganizationUUID}, "a.archived_at IS NULL", "w.organization_uuid = $2")
 	})
 }

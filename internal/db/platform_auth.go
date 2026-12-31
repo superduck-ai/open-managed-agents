@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
@@ -211,4 +212,71 @@ func (d *DB) GetActivePlatformUserByEmail(ctx context.Context, organizationUUID,
 	}
 	user, err := NewPlatformAuthUserMapper(d.mapperDB).FindActiveByEmail(ctx, organizationUUID, email)
 	return user, mapNoRows(err)
+}
+
+type PlatformRequestAuthParams struct {
+	OrganizationUUID   string
+	AccountUUID        string
+	CheckPlatformAdmin bool
+	Email              string
+	WorkspaceRef       string
+}
+
+type PlatformRequestAuth struct {
+	IsPlatformAdmin           bool
+	OrganizationUUID          string
+	UserUUID                  string
+	UserExternalID            string
+	UserRole                  string
+	WorkspaceMatchCount       int
+	WorkspaceUUID             string
+	WorkspaceExternalID       string
+	WorkspaceOrganizationUUID string
+	WorkspaceIsDefault        bool
+	WorkspaceArchivedAt       *time.Time
+	ExplicitWorkspaceRole     string
+}
+
+func (d *DB) ResolvePlatformRequestAuth(ctx context.Context, params PlatformRequestAuthParams) (PlatformRequestAuth, error) {
+	if d == nil || d.mapperDB == nil || params.OrganizationUUID == "" {
+		return PlatformRequestAuth{}, ErrNotFound
+	}
+	workspaceRef := params.WorkspaceRef
+	if workspaceRef == "" {
+		workspaceRef = "default"
+	}
+	var accountUUID *string
+	if params.CheckPlatformAdmin && params.AccountUUID != "" {
+		accountUUID = &params.AccountUUID
+	}
+	var workspaceUUID *string
+	if workspaceRef != "default" {
+		if parsed := tryParseDBUUIDIdentifierString(workspaceRef); parsed != "" {
+			workspaceUUID = &parsed
+		}
+	}
+	row, err := NewPlatformAuthUserMapper(d.mapperDB).ResolveRequestAuth(ctx, platformRequestAuthQueryParams{
+		OrganizationUUID: params.OrganizationUUID,
+		AccountUUID:      accountUUID,
+		Email:            params.Email,
+		WorkspaceRef:     workspaceRef,
+		WorkspaceUUID:    workspaceUUID,
+	})
+	if err != nil {
+		return PlatformRequestAuth{}, err
+	}
+	return PlatformRequestAuth{
+		IsPlatformAdmin:           row.IsPlatformAdmin,
+		OrganizationUUID:          stringFromNullable(row.OrganizationUUID),
+		UserUUID:                  stringFromNullable(row.UserUUID),
+		UserExternalID:            stringFromNullable(row.UserExternalID),
+		UserRole:                  stringFromNullable(row.UserRole),
+		WorkspaceMatchCount:       row.WorkspaceMatchCount,
+		WorkspaceUUID:             stringFromNullable(row.WorkspaceUUID),
+		WorkspaceExternalID:       stringFromNullable(row.WorkspaceExternalID),
+		WorkspaceOrganizationUUID: stringFromNullable(row.WorkspaceOrganizationUUID),
+		WorkspaceIsDefault:        row.WorkspaceIsDefault != nil && *row.WorkspaceIsDefault,
+		WorkspaceArchivedAt:       row.WorkspaceArchivedAt,
+		ExplicitWorkspaceRole:     stringFromNullable(row.ExplicitWorkspaceRole),
+	}, nil
 }

@@ -77,6 +77,71 @@ func TestPlatformAuthMapperBuilders(t *testing.T) {
 		wantSensitiveArgumentNames: []string{"params.KeyHash", "params.PartialKeyHint"},
 		wantSQLFragments:           []string{"INSERT INTO api_keys", "workspace_uuid"},
 	})
+
+	accountUUID := "33333333-3333-4333-8333-333333333333"
+	wsUUID := "44444444-4444-4444-8444-444444444444"
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: platformAuthUserMapperResolveRequestAuthStatement,
+		bound: buildPlatformAuthUserMapperResolveRequestAuth(yourbatis.DialectPostgres, platformRequestAuthQueryParams{
+			OrganizationUUID: "11111111-1111-4111-8111-111111111111",
+			AccountUUID:      &accountUUID,
+			Email:            "verified@example.com",
+			WorkspaceRef:     "default",
+		}),
+		wantID:   "PlatformAuthUserMapper.ResolveRequestAuth",
+		wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{
+			"params.AccountUUID", "params.OrganizationUUID", "params.OrganizationUUID", "params.Email",
+			"params.OrganizationUUID", "params.OrganizationUUID", "params.OrganizationUUID",
+		},
+		wantSQLFragments: []string{
+			"FROM platform_admins a",
+			"WHERE organization_uuid = $5 AND is_default",
+			"UNION",
+			"external_id = 'default'",
+			"JOIN workspace_members wm",
+		},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: platformAuthUserMapperResolveRequestAuthStatement,
+		bound: buildPlatformAuthUserMapperResolveRequestAuth(yourbatis.DialectPostgres, platformRequestAuthQueryParams{
+			OrganizationUUID: "11111111-1111-4111-8111-111111111111",
+			Email:            "verified@example.com",
+			WorkspaceRef:     wsUUID,
+			WorkspaceUUID:    &wsUUID,
+		}),
+		wantID:   "PlatformAuthUserMapper.ResolveRequestAuth",
+		wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{
+			"params.OrganizationUUID", "params.OrganizationUUID", "params.Email",
+			"params.OrganizationUUID", "params.WorkspaceUUID", "params.OrganizationUUID", "params.WorkspaceRef",
+			"params.OrganizationUUID",
+		},
+		wantSQLFragments: []string{
+			"SELECT FALSE AS is_platform_admin",
+			"uuid = $5",
+			"UNION",
+			"external_id = $7",
+		},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: platformAuthUserMapperResolveRequestAuthStatement,
+		bound: buildPlatformAuthUserMapperResolveRequestAuth(yourbatis.DialectPostgres, platformRequestAuthQueryParams{
+			OrganizationUUID: "11111111-1111-4111-8111-111111111111",
+			Email:            "",
+			WorkspaceRef:     "wrkspc_plain",
+		}),
+		wantID:   "PlatformAuthUserMapper.ResolveRequestAuth",
+		wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{
+			"params.OrganizationUUID", "params.OrganizationUUID", "params.WorkspaceRef", "params.OrganizationUUID",
+		},
+		wantSQLFragments: []string{
+			"SELECT FALSE AS is_platform_admin",
+			"WHERE FALSE",
+			"external_id = $3",
+		},
+	})
 }
 
 func TestPlatformSessionIdentityRowMapsStringUUIDs(t *testing.T) {

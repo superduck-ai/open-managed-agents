@@ -286,7 +286,7 @@ func (r sessionRow) session() Session {
 		Budget: bytes.Clone(r.Budget), BudgetReachedAt: r.BudgetReachedAt, BudgetRemovedAt: r.BudgetRemovedAt,
 		Usage: r.Activity.usage(r.Usage), Stats: r.Activity.stats(r.Stats),
 		OutcomeEvaluations: bytes.Clone(r.OutcomeEvaluations), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
-		ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt,
+		ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt, HasPublicResources: r.HasPublicResources,
 	}
 }
 

@@ -71,28 +71,24 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 	}
 	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
 	q := WorkspaceOverviewQuery{OrganizationUUID: org, WorkspaceUUID: ws, Start: at.Add(-30 * time.Minute), End: at.Add(24 * time.Hour), Timezone: "Asia/Shanghai"}
-	rows, err := store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("rows=%+v err=%v", rows, err)
+	overview, err := store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 1 || overview.AgentCount != 1 {
+		t.Fatalf("overview=%+v err=%v", overview, err)
 	}
-	if rows[0].Date != "2026-11-06" || rows[0].SessionCount != 3 || rows[0].FailedSessionCount != 1 || !rows[0].LastRunAt.Equal(at.Add(2*time.Hour)) {
-		t.Fatalf("unexpected aggregate: %+v", rows)
+	if overview.Buckets[0].Date != "2026-11-06" || overview.Buckets[0].SessionCount != 3 || overview.Buckets[0].FailedSessionCount != 1 || !overview.Buckets[0].LastRunAt.Equal(at.Add(2*time.Hour)) {
+		t.Fatalf("unexpected aggregate: %+v", overview.Buckets)
 	}
 	if _, err := database.ExecContext(ctx, `UPDATE sessions SET agent_uuid=$1 WHERE workspace_uuid=$2`, other, ws); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 1 || rows[0].AgentName != "Snapshot agent" {
-		t.Fatalf("snapshot name missing: %+v %v", rows, err)
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 1 || overview.Buckets[0].AgentName != "Snapshot agent" {
+		t.Fatalf("snapshot name missing: %+v %v", overview, err)
 	}
 
 	q.OrganizationUUID = other
-	rows, err = store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("organization scope leaked: %+v %v", rows, err)
-	}
-	count, err := store.CountWorkspaceOverviewAgents(ctx, other, ws)
-	if err != nil || count != 0 {
-		t.Fatalf("agent scope leaked: %d %v", count, err)
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 0 || overview.AgentCount != 0 {
+		t.Fatalf("organization scope leaked: %+v %v", overview, err)
 	}
 }

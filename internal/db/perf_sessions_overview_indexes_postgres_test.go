@@ -84,21 +84,191 @@ func TestPerfSessionsOverviewAndListIndexesMigrationPostgres(t *testing.T) {
 			}
 			execMapperFixtureSQL(t, ctx, store, `ANALYZE sessions, session_events, deployments, environments`)
 
-			bound := buildWorkspaceOverviewMapperAggregate(yourbatis.DialectPostgres, query)
+			bound := buildWorkspaceOverviewMapperLoadOverview(yourbatis.DialectPostgres, query)
 			var plan string
 			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+bound.SQL, bound.Values()...).Scan(&plan); err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(plan, `"Index Name": "session_events_workspace_session_failures_v2_idx"`) {
-				t.Fatalf("WorkspaceOverviewMapper.Aggregate did not use session_events_workspace_session_failures_v2_idx: %s", plan)
+				t.Fatalf("WorkspaceOverviewMapper.LoadOverview did not use session_events_workspace_session_failures_v2_idx: %s", plan)
 			}
 
-			rows, err := dbHandle.AggregateWorkspaceOverview(ctx, query)
-			if err != nil || len(rows) != 1 || rows[0].SessionCount != 50 || rows[0].FailedSessionCount != 2 {
-				t.Fatalf("AggregateWorkspaceOverview() = (%+v, %v), want 1 bucket with 50 sessions and 2 failures", rows, err)
+			overview, err := dbHandle.LoadWorkspaceOverview(ctx, query)
+			if err != nil || len(overview.Buckets) != 1 || overview.Buckets[0].SessionCount != 50 || overview.Buckets[0].FailedSessionCount != 2 {
+				t.Fatalf("LoadWorkspaceOverview() = (%+v, %v), want 1 bucket with 50 sessions and 2 failures", overview, err)
 			}
 			if results, err := provider.UpTo(ctx, 192); err != nil || len(results) != 0 {
 				t.Fatalf("re-applying migration 192 should be a no-op: results=%d err=%v", len(results), err)
+			}
+			if _, err := provider.Down(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range indexes {
+				var removed bool
+				if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, name).Scan(&removed); err != nil || !removed {
+					t.Fatalf("rollback did not remove index %s: removed=%t err=%v", name, removed, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
+	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if address == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is required")
+	}
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, address)
+	if _, err := provider.UpTo(ctx, 192); err != nil {
+		t.Fatal(err)
+	}
+
+	store := yourbatis.NewDB(database, yourbatis.DialectPostgres)
+	const (
+		orgUUID   = "93000000-0000-0000-0000-000000000001"
+		wsUUID    = "93000000-0000-0000-0000-000000000002"
+		envUUID   = "93000000-0000-0000-0000-000000000003"
+		agentUUID = "93000000-0000-0000-0000-000000000004"
+		keyUUID   = "93000000-0000-0000-0000-000000000005"
+	)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	execMapperFixtureSQL(t, ctx, store, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Perf 193 Org')`, orgUUID)
+	execMapperFixtureSQL(t, ctx, store, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name, is_default) VALUES ($1, 'wrkspc_193', $2, 'default', true)`, wsUUID, orgUUID)
+	execMapperFixtureSQL(t, ctx, store, `INSERT INTO agents (uuid, external_id, workspace_uuid, name, model, current_version) VALUES ($1, 'agent_193', $2, 'Overview Agent', '{"id":"claude-sonnet-4-6"}'::jsonb, 1)`, agentUUID, wsUUID)
+	execMapperFixtureSQL(t, ctx, store, `
+		INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, created_at, updated_at, archived_at)
+		SELECT md5('p193-s-' || n)::uuid, 'sesn_193_' || n, $1, $2, $3, $4, 'env_193', $5, 'agent_193', 1,
+		       jsonb_build_object('name', 'Overview Agent', 'system', repeat('prompt ', 200)),
+		       $6::timestamptz - (n || ' seconds')::interval,
+		       $6::timestamptz - (n || ' seconds')::interval,
+		       CASE WHEN n <= 200 THEN $6::timestamptz - (n || ' seconds')::interval ELSE NULL END
+		FROM generate_series(1, 500) n`,
+		orgUUID, wsUUID, keyUUID, envUUID, agentUUID, now)
+	execMapperFixtureSQL(t, ctx, store, `
+		INSERT INTO session_events (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, event_type, payload, processed_at, created_at)
+		SELECT 'sevt_193_ok_' || n, $1, $2, md5('p193-s-' || ((n % 500) + 1))::uuid, 'sesn_193_' || ((n % 500) + 1), 'agent.message', '{"type":"agent.message"}'::jsonb, $3, $3
+		FROM generate_series(1, 3000) n
+		UNION ALL
+		SELECT 'sevt_193_fail_1', $1::uuid, $2::uuid, md5('p193-s-1')::uuid, 'sesn_193_1', 'session.status_idle', '{"stop_reason":{"type":"retries_exhausted"}}'::jsonb, $3::timestamptz, $3::timestamptz
+		UNION ALL
+		SELECT 'sevt_193_fail_2', $1::uuid, $2::uuid, md5('p193-s-2')::uuid, 'sesn_193_2', 'session.error', '{"error":{"retry_status":{"type":"terminal"}}}'::jsonb, $3::timestamptz, $3::timestamptz`,
+		orgUUID, wsUUID, now)
+
+	indexes := []string{
+		"sessions_workspace_overview_v1_idx",
+		"session_events_workspace_failures_window_v1_idx",
+		"sessions_workspace_active_updated_v1_idx",
+		"sessions_workspace_active_created_v1_idx",
+	}
+
+	if _, err := database.ExecContext(ctx, `CREATE UNIQUE INDEX CONCURRENTLY sessions_workspace_overview_v1_idx ON sessions (workspace_uuid)`); err == nil {
+		t.Fatal("expected duplicate workspace_uuid unique index build to fail and leave an invalid index")
+	}
+
+	query := WorkspaceOverviewQuery{
+		OrganizationUUID: orgUUID,
+		WorkspaceUUID:    wsUUID,
+		Start:            now.Add(-2 * time.Hour),
+		End:              now.Add(time.Hour),
+		Timezone:         "UTC",
+	}
+	dbHandle := &DB{mapperDB: store}
+
+	for _, stage := range []string{"recover invalid index on initial upgrade", "re-upgrade after rollback"} {
+		t.Run(stage, func(t *testing.T) {
+			if _, err := provider.UpTo(ctx, 193); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range indexes {
+				var valid bool
+				if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
+					t.Fatalf("index %s invalid: valid=%t err=%v", name, valid, err)
+				}
+			}
+			execMapperFixtureSQL(t, ctx, store, `VACUUM ANALYZE sessions, session_events, agents`)
+
+			overviewBound := buildWorkspaceOverviewMapperLoadOverview(yourbatis.DialectPostgres, query)
+			var overviewPlan string
+			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+overviewBound.SQL, overviewBound.Values()...).Scan(&overviewPlan); err != nil {
+				t.Fatal(err)
+			}
+			for _, wantIdx := range []string{"sessions_workspace_overview_v1_idx", "session_events_workspace_failures_window_v1_idx"} {
+				if !strings.Contains(overviewPlan, `"Index Name": "`+wantIdx+`"`) {
+					t.Fatalf("LoadOverview did not use %s: %s", wantIdx, overviewPlan)
+				}
+			}
+
+			updatedBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
+				WorkspaceUUID: wsUUID,
+				Limit:         15,
+				Order:         "desc",
+				SortBy:        SessionSortByUpdatedAt,
+			}))
+			var updatedPlan string
+			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+updatedBound.SQL, updatedBound.Values()...).Scan(&updatedPlan); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(updatedPlan, `"Index Name": "sessions_workspace_active_updated_v1_idx"`) {
+				t.Fatalf("ListPage(updated_at) did not use sessions_workspace_active_updated_v1_idx: %s", updatedPlan)
+			}
+
+			createdBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
+				WorkspaceUUID: wsUUID,
+				Limit:         20,
+				Order:         "desc",
+				SortBy:        SessionSortByCreatedAt,
+			}))
+			var createdPlan string
+			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+createdBound.SQL, createdBound.Values()...).Scan(&createdPlan); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(createdPlan, `"Index Name": "sessions_workspace_active_created_v1_idx"`) {
+				t.Fatalf("ListPage(created_at) did not use sessions_workspace_active_created_v1_idx: %s", createdPlan)
+			}
+
+			overview, err := dbHandle.LoadWorkspaceOverview(ctx, query)
+			if err != nil || overview.AgentCount != 1 || len(overview.Buckets) != 1 || overview.Buckets[0].SessionCount != 500 || overview.Buckets[0].FailedSessionCount != 2 {
+				t.Fatalf("LoadWorkspaceOverview() = (%+v, %v)", overview, err)
+			}
+
+			execMapperFixtureSQL(t, ctx, store, `
+				INSERT INTO session_threads (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, agent_snapshot, status, created_at, updated_at)
+				VALUES (md5('p193-t-201')::uuid, 'sthr_193_201', $1, $2, md5('p193-s-201')::uuid, 'sesn_193_201', '{}'::jsonb, 'idle', $3, $3)
+				ON CONFLICT (uuid) DO NOTHING`, orgUUID, wsUUID, now)
+			execMapperFixtureSQL(t, ctx, store, `
+				INSERT INTO session_events (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, thread_uuid, thread_external_id, event_type, payload, processed_at, created_at)
+				VALUES
+					('sevt_193_run_201', $1, $2, md5('p193-s-201')::uuid, 'sesn_193_201', md5('p193-t-201')::uuid, 'sthr_193_201', 'session.thread_status_running', '{"session_thread_id":"sthr_193_201"}'::jsonb, $3::timestamptz - interval '30 seconds', $3::timestamptz - interval '30 seconds'),
+					('sevt_193_idle_201', $1, $2, md5('p193-s-201')::uuid, 'sesn_193_201', md5('p193-t-201')::uuid, 'sthr_193_201', 'session.thread_status_idle', '{"session_thread_id":"sthr_193_201"}'::jsonb, $3::timestamptz - interval '12 seconds', $3::timestamptz - interval '12 seconds')
+				ON CONFLICT (workspace_uuid, external_id) DO NOTHING`, orgUUID, wsUUID, now)
+			execMapperFixtureSQL(t, ctx, store, `
+				INSERT INTO session_resources (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, resource_type, github_repository_url, mount_path, created_at, updated_at)
+				VALUES (md5('p193-r-201')::uuid, 'sesrsc_193_201', $1, $2, md5('p193-s-201')::uuid, 'sesn_193_201', 'github_repository', 'https://github.com/example/repo', '/workspace/repo', $3, $3)
+				ON CONFLICT (uuid) DO NOTHING`, orgUUID, wsUUID, now)
+
+			sessionsPage, hasMore, err := dbHandle.ListSessionsPage(ctx, ListSessionsPageParams{
+				WorkspaceUUID: wsUUID,
+				Limit:         2,
+				Order:         "desc",
+				SortBy:        SessionSortByUpdatedAt,
+			})
+			if err != nil || !hasMore || len(sessionsPage) != 2 {
+				t.Fatalf("ListSessionsPage() = (len=%d, hasMore=%t, err=%v)", len(sessionsPage), hasMore, err)
+			}
+			if sessionsPage[0].ExternalID != "sesn_193_201" || !sessionsPage[0].HasPublicResources || sessionsPage[1].HasPublicResources {
+				t.Fatalf("unexpected resource flags: %+v", sessionsPage)
+			}
+			single, found, err := dbHandle.GetSession(ctx, wsUUID, "sesn_193_201")
+			if err != nil || !found {
+				t.Fatalf("GetSession() = (%t, %v)", found, err)
+			}
+			if string(sessionsPage[0].Stats) != string(single.Stats) || string(sessionsPage[0].Usage) != string(single.Usage) {
+				t.Fatalf("ListPage activity diverged from GetSession: list=(%s, %s) get=(%s, %s)", sessionsPage[0].Stats, sessionsPage[0].Usage, single.Stats, single.Usage)
+			}
+
+			if results, err := provider.UpTo(ctx, 193); err != nil || len(results) != 0 {
+				t.Fatalf("re-applying migration 193 should be a no-op: results=%d err=%v", len(results), err)
 			}
 			if _, err := provider.Down(ctx); err != nil {
 				t.Fatal(err)

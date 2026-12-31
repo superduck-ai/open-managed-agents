@@ -1,34 +1,73 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="WorkspaceOverviewMapper">
-    <select id="Aggregate" resultType="WorkspaceOverviewBucket">
-        SELECT to_char(s.created_at AT TIME ZONE #{query.Timezone}, 'YYYY-MM-DD') AS date,
-               s.agent_external_id AS agent_id,
-               COALESCE(a.name, NULLIF(s.agent_snapshot->>'name', ''), s.agent_external_id) AS agent_name,
-               COUNT(*) AS session_count,
-               COUNT(*) FILTER (WHERE EXISTS (
-                   SELECT 1 FROM session_events e
-                   WHERE e.organization_uuid = #{query.OrganizationUUID}
-                   AND e.workspace_uuid = #{query.WorkspaceUUID}
-                   AND e.session_uuid = s.uuid
-                   AND e.created_at &gt;= #{query.Start} AND e.created_at &lt; #{query.End}
-                   AND e.deleted_at IS NULL
-                   AND (
-                       (e.event_type = 'session.status_idle' AND e.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'retries_exhausted')
-                       OR (e.event_type = 'session.error' AND e.payload-&gt;'error'-&gt;'retry_status'-&gt;&gt;'type' IN ('exhausted', 'terminal'))
-                   )
-               )) AS failed_session_count,
-               MAX(s.created_at) AS last_run_at
-        FROM sessions s
-        LEFT JOIN agents a ON a.uuid = s.agent_uuid AND a.workspace_uuid = #{query.WorkspaceUUID}
-        WHERE s.organization_uuid = #{query.OrganizationUUID} AND s.workspace_uuid = #{query.WorkspaceUUID}
-        AND s.created_at &gt;= #{query.Start} AND s.created_at &lt; #{query.End}
-        AND s.deleted_at IS NULL
-        GROUP BY date, s.agent_external_id, agent_name
-        ORDER BY date, s.agent_external_id
-    </select>
-    <select id="CountAgents" result="scalar">
-        SELECT COUNT(*) FROM agents a
-        WHERE a.workspace_uuid = #{workspaceUUID} AND a.deleted_at IS NULL AND a.archived_at IS NULL
-        AND EXISTS (SELECT 1 FROM workspaces w WHERE w.uuid = a.workspace_uuid AND w.organization_uuid = #{organizationUUID})
+    <select id="LoadOverview" resultType="workspaceOverviewRow">
+        WITH failed_sessions AS (
+            SELECT DISTINCT e.session_uuid
+            FROM session_events e
+            WHERE e.organization_uuid = #{query.OrganizationUUID}
+            AND e.workspace_uuid = #{query.WorkspaceUUID}
+            AND e.created_at &gt;= #{query.Start} AND e.created_at &lt; #{query.End}
+            AND e.deleted_at IS NULL
+            AND (
+                (e.event_type = 'session.status_idle' AND e.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'retries_exhausted')
+                OR (e.event_type = 'session.error' AND e.payload-&gt;'error'-&gt;'retry_status'-&gt;&gt;'type' IN ('exhausted', 'terminal'))
+            )
+        ),
+        grouped AS MATERIALIZED (
+            SELECT CAST(s.created_at AT TIME ZONE #{query.Timezone} AS date) AS day,
+                   s.agent_external_id AS agent_id,
+                   a.name AS live_name,
+                   CASE WHEN a.name IS NULL THEN s.uuid END AS fallback_session_uuid,
+                   COUNT(*) AS session_count,
+                   COUNT(fs.session_uuid) AS failed_session_count,
+                   MAX(s.created_at) AS last_run_at
+            FROM sessions s
+            LEFT JOIN agents a ON a.uuid = s.agent_uuid AND a.workspace_uuid = #{query.WorkspaceUUID}
+            LEFT JOIN failed_sessions fs ON fs.session_uuid = s.uuid
+            WHERE s.organization_uuid = #{query.OrganizationUUID}
+            AND s.workspace_uuid = #{query.WorkspaceUUID}
+            AND s.created_at &gt;= #{query.Start} AND s.created_at &lt; #{query.End}
+            AND s.deleted_at IS NULL
+            GROUP BY 1, 2, 3, 4
+        ),
+        buckets AS (
+            SELECT g.day,
+                   g.agent_id,
+                   COALESCE(
+                       g.live_name,
+                       NULLIF((
+                           SELECT s2.agent_snapshot-&gt;&gt;'name'
+                           FROM sessions s2
+                           WHERE s2.uuid = g.fallback_session_uuid
+                           AND s2.workspace_uuid = #{query.WorkspaceUUID}
+                       ), ''),
+                       g.agent_id
+                   ) AS agent_name,
+                   CAST(SUM(g.session_count) AS bigint) AS session_count,
+                   CAST(SUM(g.failed_session_count) AS bigint) AS failed_session_count,
+                   MAX(g.last_run_at) AS last_run_at
+            FROM grouped g
+            GROUP BY 1, 2, 3
+        ),
+        agent_total AS (
+            SELECT COUNT(*) AS agent_count
+            FROM agents a
+            WHERE a.workspace_uuid = #{query.WorkspaceUUID}
+            AND a.deleted_at IS NULL AND a.archived_at IS NULL
+            AND EXISTS (
+                SELECT 1 FROM workspaces w
+                WHERE w.uuid = a.workspace_uuid AND w.organization_uuid = #{query.OrganizationUUID}
+            )
+        )
+        SELECT at.agent_count,
+               to_char(b.day, 'YYYY-MM-DD') AS date,
+               b.agent_id,
+               b.agent_name,
+               b.session_count,
+               b.failed_session_count,
+               b.last_run_at
+        FROM agent_total at
+        LEFT JOIN buckets b ON TRUE
+        ORDER BY b.day, b.agent_id
     </select>
 </mapper>

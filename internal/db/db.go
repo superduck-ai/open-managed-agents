@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"slices"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -63,6 +64,7 @@ type APIKey struct {
 	OrganizationUUID    uuid.UUID
 	WorkspaceUUID       uuid.UUID
 	WorkspaceExternalID string
+	WorkspaceArchivedAt *time.Time
 	RuntimeUserUUID     string
 }
 
@@ -624,6 +626,7 @@ func (r apiKeyAuthRow) apiKey() (APIKey, error) {
 		OrganizationUUID:    organizationUUID,
 		WorkspaceUUID:       workspaceUUID,
 		WorkspaceExternalID: r.WorkspaceExternalID,
+		WorkspaceArchivedAt: r.WorkspaceArchivedAt,
 		RuntimeUserUUID:     r.RuntimeUserUUID,
 	}, nil
 }

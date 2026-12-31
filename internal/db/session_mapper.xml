@@ -42,7 +42,8 @@
         vault_ids, status, budget, budget_reached_at, budget_removed_at, usage, stats
     </sql>
     <sql id="columnsAfterActivity">
-        outcome_evaluations, created_at, updated_at, archived_at, deleted_at
+        outcome_evaluations, created_at, updated_at, archived_at, deleted_at,
+        CAST(FALSE AS boolean) AS has_public_resources
     </sql>
     <sql id="columns">
         <include refid="columnsBeforeActivity"/>,
@@ -237,72 +238,144 @@
     </update>
 
     <select id="ListPage" resultType="sessionRow">
-        SELECT <include refid="columns"/>
-        FROM sessions s
-        <where>
-            s.workspace_uuid = #{params.WorkspaceUUID}
-            AND s.deleted_at IS NULL
-            <if test="!params.IncludeArchived">AND s.archived_at IS NULL</if>
-            <if test="params.AgentExternalID != ''">AND s.agent_external_id = #{params.AgentExternalID}</if>
-            <if test="params.AgentVersion != nil">AND s.agent_version = #{params.AgentVersion}</if>
-            <if test="params.DeploymentID != ''">AND s.deployment_external_id = #{params.DeploymentID}</if>
-            <if test="params.MemoryStoreID != ''">
-                AND EXISTS (
-                    SELECT 1
-                    FROM session_resources sr
-                    JOIN memory_stores memory_store
-                    ON memory_store.uuid = sr.memory_store_uuid
-                    AND memory_store.workspace_uuid = sr.workspace_uuid
-                    WHERE sr.workspace_uuid = s.workspace_uuid
-                    AND sr.session_external_id = s.external_id
-                    AND sr.deleted_at IS NULL
-                    AND sr.resource_type = 'memory_store'
-                    AND (
-                        memory_store.external_id = #{params.MemoryStoreID}
-                        OR sr.external_id = #{params.MemoryStoreID}
+        WITH page AS (
+            SELECT <include refid="columnsBeforeActivity"/>,
+                   outcome_evaluations, created_at, updated_at, archived_at, deleted_at
+            FROM sessions s
+            <where>
+                s.workspace_uuid = #{params.WorkspaceUUID}
+                AND s.deleted_at IS NULL
+                <if test="!params.IncludeArchived">AND s.archived_at IS NULL</if>
+                <if test="params.AgentExternalID != ''">AND s.agent_external_id = #{params.AgentExternalID}</if>
+                <if test="params.AgentVersion != nil">AND s.agent_version = #{params.AgentVersion}</if>
+                <if test="params.DeploymentID != ''">AND s.deployment_external_id = #{params.DeploymentID}</if>
+                <if test="params.MemoryStoreID != ''">
+                    AND EXISTS (
+                        SELECT 1
+                        FROM session_resources sr
+                        JOIN memory_stores memory_store
+                        ON memory_store.uuid = sr.memory_store_uuid
+                        AND memory_store.workspace_uuid = sr.workspace_uuid
+                        WHERE sr.workspace_uuid = s.workspace_uuid
+                        AND sr.session_external_id = s.external_id
+                        AND sr.deleted_at IS NULL
+                        AND sr.resource_type = 'memory_store'
+                        AND (
+                            memory_store.external_id = #{params.MemoryStoreID}
+                            OR sr.external_id = #{params.MemoryStoreID}
+                        )
                     )
-                )
-            </if>
-            <if test="len(params.Statuses) &gt; 0">
-                AND s.status IN
-                <foreach collection="params.Statuses" item="status" open="(" separator="," close=")">#{status}</foreach>
-            </if>
-            <if test="params.CreatedAtGT != nil">AND s.created_at &gt; #{params.CreatedAtGT}</if>
-            <if test="params.CreatedAtGTE != nil">AND s.created_at &gt;= #{params.CreatedAtGTE}</if>
-            <if test="params.CreatedAtLT != nil">AND s.created_at &lt; #{params.CreatedAtLT}</if>
-            <if test="params.CreatedAtLTE != nil">AND s.created_at &lt;= #{params.CreatedAtLTE}</if>
-            <if test="params.Cursor != nil">
-                <choose>
-                    <when test="params.SortByUpdatedAt">
-                        AND (s.updated_at, s.uuid)
-                        <choose>
-                            <when test="params.Descending">&lt;</when>
-                            <otherwise>&gt;</otherwise>
-                        </choose>
-                        (#{params.Cursor.UpdatedAt}, #{params.Cursor.UUID})
-                    </when>
-                    <otherwise>
-                        AND (s.created_at, s.uuid)
-                        <choose>
-                            <when test="params.Descending">&lt;</when>
-                            <otherwise>&gt;</otherwise>
-                        </choose>
-                        (#{params.Cursor.CreatedAt}, #{params.Cursor.UUID})
-                    </otherwise>
-                </choose>
-            </if>
-        </where>
+                </if>
+                <if test="len(params.Statuses) &gt; 0">
+                    AND s.status IN
+                    <foreach collection="params.Statuses" item="status" open="(" separator="," close=")">#{status}</foreach>
+                </if>
+                <if test="params.CreatedAtGT != nil">AND s.created_at &gt; #{params.CreatedAtGT}</if>
+                <if test="params.CreatedAtGTE != nil">AND s.created_at &gt;= #{params.CreatedAtGTE}</if>
+                <if test="params.CreatedAtLT != nil">AND s.created_at &lt; #{params.CreatedAtLT}</if>
+                <if test="params.CreatedAtLTE != nil">AND s.created_at &lt;= #{params.CreatedAtLTE}</if>
+                <if test="params.Cursor != nil">
+                    <choose>
+                        <when test="params.SortByUpdatedAt">
+                            AND (s.updated_at, s.uuid)
+                            <choose>
+                                <when test="params.Descending">&lt;</when>
+                                <otherwise>&gt;</otherwise>
+                            </choose>
+                            (#{params.Cursor.UpdatedAt}, #{params.Cursor.UUID})
+                        </when>
+                        <otherwise>
+                            AND (s.created_at, s.uuid)
+                            <choose>
+                                <when test="params.Descending">&lt;</when>
+                                <otherwise>&gt;</otherwise>
+                            </choose>
+                            (#{params.Cursor.CreatedAt}, #{params.Cursor.UUID})
+                        </otherwise>
+                    </choose>
+                </if>
+            </where>
+            <choose>
+                <when test="params.SortByUpdatedAt">
+                    ORDER BY s.updated_at
+                    <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+                </when>
+                <otherwise>
+                    ORDER BY s.created_at
+                    <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+                </otherwise>
+            </choose>
+            LIMIT #{params.FetchLimit}
+        ),
+        activity_transitions AS (
+            SELECT e.session_uuid,
+                   e.event_type,
+                   e.processed_at,
+                   lead(e.processed_at) OVER (PARTITION BY e.session_uuid, e.thread_external_id ORDER BY e.id) AS next_at,
+                   t.status AS thread_status,
+                   t.updated_at AS thread_updated_at,
+                   t.deleted_at AS thread_deleted_at,
+                   p.status AS session_status,
+                   p.updated_at AS session_updated_at,
+                   p.deleted_at AS session_deleted_at
+            FROM page p
+            JOIN session_threads t
+              ON t.workspace_uuid = p.workspace_uuid
+             AND t.session_uuid = p.uuid
+            JOIN session_events e
+              ON e.workspace_uuid = t.workspace_uuid
+             AND e.session_uuid = t.session_uuid
+             AND e.deleted_at IS NULL
+             AND e.event_type IN ('session.thread_status_running', 'session.thread_status_idle', 'session.thread_status_rescheduled', 'session.thread_status_terminated')
+             AND e.payload-&gt;&gt;'session_thread_id' = t.external_id
+             AND e.thread_external_id = t.external_id
+        ),
+        activity_totals AS (
+            SELECT session_uuid,
+                   COALESCE(SUM(extract(epoch FROM (
+                       LEAST(NOW(), GREATEST(processed_at, LEAST(
+                           COALESCE(next_at, NOW()),
+                           COALESCE(session_deleted_at, NOW()),
+                           CASE WHEN session_status = 'terminated' THEN session_updated_at ELSE NOW() END,
+                           COALESCE(thread_deleted_at, NOW()),
+                           CASE WHEN thread_status != 'running' THEN thread_updated_at ELSE NOW() END
+                       ))) - processed_at
+                   ))), 0) AS stats_active_seconds
+            FROM activity_transitions
+            WHERE event_type = 'session.thread_status_running'
+            AND processed_at &lt;= NOW()
+            GROUP BY session_uuid
+        )
+        SELECT p.uuid, p.external_id, p.organization_uuid, p.workspace_uuid, p.created_by_api_key_uuid,
+               p.environment_uuid, p.environment_external_id, p.agent_uuid, p.agent_external_id, p.agent_version,
+               p.agent_snapshot, p.deployment_uuid, p.deployment_external_id, p.title,
+               p.metadata, p.runtime_user_uuid,
+               p.vault_ids, p.status, p.budget, p.budget_reached_at, p.budget_removed_at, p.usage, p.stats,
+               jsonb_build_object(
+                   'usage', COALESCE(p.usage, CAST('{}' AS jsonb)) - 'active_seconds',
+                   'stats', COALESCE(p.stats, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', COALESCE(a.stats_active_seconds, 0))
+               ) AS activity,
+               p.outcome_evaluations, p.created_at, p.updated_at, p.archived_at, p.deleted_at,
+               EXISTS (
+                   SELECT 1
+                   FROM session_resources sr
+                   WHERE sr.workspace_uuid = p.workspace_uuid
+                   AND sr.session_uuid = p.uuid
+                   AND sr.deleted_at IS NULL
+                   AND sr.resource_type IN ('file', 'github_repository', 'memory_store')
+               ) AS has_public_resources
+        FROM page p
+        LEFT JOIN activity_totals a ON a.session_uuid = p.uuid
         <choose>
             <when test="params.SortByUpdatedAt">
-                ORDER BY s.updated_at
-                <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+                ORDER BY p.updated_at
+                <choose><when test="params.Descending">DESC, p.uuid DESC</when><otherwise>ASC, p.uuid ASC</otherwise></choose>
             </when>
             <otherwise>
-                ORDER BY s.created_at
-                <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+                ORDER BY p.created_at
+                <choose><when test="params.Descending">DESC, p.uuid DESC</when><otherwise>ASC, p.uuid ASC</otherwise></choose>
             </otherwise>
         </choose>
-        LIMIT #{params.FetchLimit}
     </select>
 
     <select id="LockForResourceMutation" resultType="sessionRow">

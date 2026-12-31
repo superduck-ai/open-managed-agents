@@ -484,23 +484,40 @@ func handleCountConsoleWorkspaceAPIKeys(store OrganizationStore, logger *slog.Lo
 	}
 }
 
+type resolvedConsoleWorkspace struct {
+	scope      WorkspaceScope
+	externalID string
+	isDefault  bool
+	access     auth.WorkspaceAccess
+}
+
 func consoleWorkspaceScopeFromRequest(
 	w http.ResponseWriter,
 	r *http.Request,
 	lister consoleWorkspaceLister,
 	orgUUID string,
 ) (WorkspaceScope, bool) {
+	resolved, ok := resolveConsoleWorkspaceFromRequest(w, r, lister, orgUUID)
+	return resolved.scope, ok
+}
+
+func resolveConsoleWorkspaceFromRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	lister consoleWorkspaceLister,
+	orgUUID string,
+) (resolvedConsoleWorkspace, bool) {
 	workspaceReference := strings.TrimSpace(chi.URLParam(r, "workspaceId"))
 	if workspaceReference == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error":   "invalid_request",
 			"message": "workspace_id is required",
 		})
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if lister == nil {
 		internalError(w, "failed to load workspaces")
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if accessStore, ok := lister.(workspaceaccess.Store); ok {
 		return resolveSingleConsoleWorkspaceScope(w, r, accessStore, orgUUID, workspaceReference)
@@ -508,22 +525,22 @@ func consoleWorkspaceScopeFromRequest(
 	workspaces, err := lister.ListConsoleWorkspaces(r.Context(), orgUUID, true)
 	if err != nil {
 		internalError(w, "failed to load workspaces")
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if _, err := ResolveWorkspaceScope(workspaceReference, workspaces); err == nil {
 		workspaceAccessDenied(w)
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	for _, workspace := range workspaces {
 		matches := workspaceReference == workspace.UUID || workspaceReference == workspace.ExternalID ||
 			(workspaceReference == defaultConsoleWorkspaceID && workspace.IsDefault)
 		if matches && workspace.ArchivedAt != nil {
 			workspaceAccessDenied(w)
-			return WorkspaceScope{}, false
+			return resolvedConsoleWorkspace{}, false
 		}
 	}
 	writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
-	return WorkspaceScope{}, false
+	return resolvedConsoleWorkspace{}, false
 }
 
 func resolveSingleConsoleWorkspaceScope(
@@ -532,34 +549,39 @@ func resolveSingleConsoleWorkspaceScope(
 	accessStore workspaceaccess.Store,
 	orgUUID string,
 	workspaceReference string,
-) (WorkspaceScope, bool) {
+) (resolvedConsoleWorkspace, bool) {
 	principal, authenticated := auth.PrincipalFromContext(r.Context())
 	if authenticated && principal.OrganizationUUID == orgUUID && principal.WorkspaceUUID != "" && principal.WorkspaceAccess.UseResources() {
 		if scope, matched := matchedPrincipalWorkspaceScope(principal, workspaceReference); matched {
-			return scope, true
+			return resolvedConsoleWorkspace{
+				scope:      scope,
+				externalID: principal.WorkspaceExternalID,
+				isDefault:  principal.WorkspaceIsDefault,
+				access:     principal.WorkspaceAccess,
+			}, true
 		}
 	}
 	workspace, err := accessStore.GetAdminWorkspace(r.Context(), orgUUID, workspaceReference)
 	if errors.Is(err, db.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if err != nil {
 		internalError(w, "failed to load workspaces")
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if workspaceReference == defaultConsoleWorkspaceID && !workspace.IsDefault {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "workspace not found"})
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	if workspace.OrganizationUUID != orgUUID || workspace.ArchivedAt != nil || !authenticated {
 		workspaceAccessDenied(w)
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
-	access, accessErr := workspaceaccess.New(accessStore).ResolvePrincipalWorkspace(r.Context(), principal, workspace)
+	access, accessErr := resolvePrincipalWorkspaceAccess(r.Context(), accessStore, principal, orgUUID, workspace)
 	if accessErr != nil || !access.UseResources() {
 		workspaceAccessDenied(w)
-		return WorkspaceScope{}, false
+		return resolvedConsoleWorkspace{}, false
 	}
 	displayID := workspace.ExternalID
 	if workspaceReference == defaultConsoleWorkspaceID {
@@ -567,7 +589,43 @@ func resolveSingleConsoleWorkspaceScope(
 	} else if displayID == "" {
 		displayID = workspace.UUID
 	}
-	return WorkspaceScope{UUID: workspace.UUID, DisplayID: displayID}, true
+	return resolvedConsoleWorkspace{
+		scope:      WorkspaceScope{UUID: workspace.UUID, DisplayID: displayID},
+		externalID: workspace.ExternalID,
+		isDefault:  workspace.IsDefault,
+		access:     access,
+	}, true
+}
+
+func resolvePrincipalWorkspaceAccess(
+	ctx context.Context,
+	accessStore workspaceaccess.Store,
+	principal auth.Principal,
+	orgUUID string,
+	workspace db.AdminWorkspace,
+) (auth.WorkspaceAccess, error) {
+	if principal.OrganizationUUID == orgUUID && principal.WorkspaceAccess.OrganizationRole != "" {
+		if principal.PlatformOrganizationAdmin(orgUUID) {
+			access, err := workspaceaccess.Effective("admin", workspace.IsDefault, "")
+			access.Source = string(auth.OrganizationAccessPlatformAdmin)
+			return access, err
+		}
+		if workspace.IsDefault || principal.WorkspaceAccess.OrganizationRole == "admin" {
+			return workspaceaccess.Effective(principal.WorkspaceAccess.OrganizationRole, workspace.IsDefault, "")
+		}
+		if principal.UserUUID != "" {
+			explicitRole := ""
+			member, memberErr := accessStore.GetAdminWorkspaceMember(ctx, orgUUID, workspace.UUID, principal.UserUUID)
+			if memberErr != nil && !errors.Is(memberErr, db.ErrNotFound) {
+				return auth.WorkspaceAccess{}, memberErr
+			}
+			if memberErr == nil && member.UserUUID == principal.UserUUID && member.WorkspaceUUID == workspace.UUID {
+				explicitRole = member.WorkspaceRole
+			}
+			return workspaceaccess.Effective(principal.WorkspaceAccess.OrganizationRole, workspace.IsDefault, explicitRole)
+		}
+	}
+	return workspaceaccess.New(accessStore).ResolvePrincipalWorkspace(ctx, principal, workspace)
 }
 
 func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference string) (WorkspaceScope, bool) {

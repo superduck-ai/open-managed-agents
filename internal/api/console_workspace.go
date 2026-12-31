@@ -15,7 +15,12 @@ func (s *Server) consoleWorkspaceScope(next http.Handler) http.Handler {
 			return
 		}
 		principal, _ := auth.PrincipalFromContext(r.Context())
-		if principal.OrganizationUUID != scope.OrganizationUUID || principal.WorkspaceUUID != scope.WorkspaceUUID || !principal.WorkspaceAccess.UseResources() {
+		if principal.OrganizationUUID == scope.OrganizationUUID && scope.WorkspaceAccess.UseResources() {
+			principal.WorkspaceUUID = scope.WorkspaceUUID
+			principal.WorkspaceExternalID = scope.WorkspaceExternalID
+			principal.WorkspaceIsDefault = scope.WorkspaceIsDefault
+			principal.WorkspaceAccess = scope.WorkspaceAccess
+		} else if principal.OrganizationUUID != scope.OrganizationUUID || principal.WorkspaceUUID != scope.WorkspaceUUID || !principal.WorkspaceAccess.UseResources() {
 			var err *httpapi.Error
 			principal, err = s.resolvePlatformWorkspaceByUUID(r, principal, scope.WorkspaceUUID)
 			if err != nil {

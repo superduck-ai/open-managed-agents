@@ -140,6 +140,7 @@
     <select id="FindActiveByKeyHash" resultType="apiKeyAuthRow">
         SELECT ak.uuid, ak.external_id, w.organization_uuid,
             w.uuid AS workspace_uuid, w.external_id AS workspace_external_id,
+            w.archived_at AS workspace_archived_at,
             COALESCE(CAST(COALESCE(ak.runtime_user_uuid, ak.created_by_user_uuid) AS text), '') AS runtime_user_uuid
         FROM api_keys ak
         JOIN workspaces w ON w.uuid = ak.workspace_uuid

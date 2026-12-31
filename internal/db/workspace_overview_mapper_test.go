@@ -47,6 +47,7 @@ func TestWorkspaceOverviewMapper(t *testing.T) {
 			"daily_failures AS MATERIALIZED",
 			"WHERE s.uuid = fs.session_uuid",
 			"daily_joined AS MATERIALIZED",
+			"FULL JOIN daily_failures df",
 			"missing_agents AS",
 			"missing_names AS",
 			"LEFT JOIN LATERAL",

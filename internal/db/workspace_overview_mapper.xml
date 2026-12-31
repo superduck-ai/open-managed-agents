@@ -57,7 +57,7 @@
                    COALESCE(df.failed_session_count, 0) AS failed_session_count,
                    d.last_run_at
             FROM daily_sessions d
-            LEFT JOIN daily_failures df
+            FULL JOIN daily_failures df
               ON df.day = d.day
              AND df.agent_id = d.agent_id
              AND df.agent_uuid IS NOT DISTINCT FROM d.agent_uuid

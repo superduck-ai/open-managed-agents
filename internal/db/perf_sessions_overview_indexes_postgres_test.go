@@ -3,6 +3,7 @@
 package db
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -137,22 +138,51 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 	execMapperFixtureSQL(t, ctx, store, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name, is_default) VALUES ($1, 'wrkspc_193', $2, 'default', true)`, wsUUID, orgUUID)
 	execMapperFixtureSQL(t, ctx, store, `INSERT INTO agents (uuid, external_id, workspace_uuid, name, model, current_version) VALUES ($1, 'agent_193', $2, 'Overview Agent', '{"id":"claude-sonnet-4-6"}'::jsonb, 1)`, agentUUID, wsUUID)
 	execMapperFixtureSQL(t, ctx, store, `
+		INSERT INTO organizations (uuid, name)
+		SELECT md5('p193-other-org-' || n)::uuid, 'Other Org ' || n
+		FROM generate_series(1, 5) n`)
+	execMapperFixtureSQL(t, ctx, store, `
+		INSERT INTO workspaces (uuid, external_id, organization_uuid, name, is_default)
+		SELECT md5('p193-other-ws-' || n)::uuid, 'wrkspc_other_' || n, md5('p193-other-org-' || n)::uuid, 'default', true
+		FROM generate_series(1, 5) n`)
+	execMapperFixtureSQL(t, ctx, store, `
 		INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, created_at, updated_at, archived_at)
-		SELECT md5('p193-s-' || n)::uuid, 'sesn_193_' || n, $1, $2, $3, $4, 'env_193', $5, 'agent_193', 1,
+		SELECT md5('p193-s-' || n)::uuid, 'sesn_193_' || n, $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'env_193', $5::uuid, 'agent_193', 1,
 		       jsonb_build_object('name', 'Overview Agent', 'system', repeat('prompt ', 200)),
 		       $6::timestamptz - (n || ' seconds')::interval,
 		       $6::timestamptz - (n || ' seconds')::interval,
 		       CASE WHEN n <= 200 THEN $6::timestamptz - (n || ' seconds')::interval ELSE NULL END
-		FROM generate_series(1, 500) n`,
+		FROM generate_series(1, 500) n
+		UNION ALL
+		SELECT md5('p193-mb-' || n)::uuid, 'sesn_193_mb_' || n, $1::uuid, $2::uuid, $3::uuid, $4::uuid, 'env_193',
+		       md5('p193-mb-a-' || ((n % 5) + 1))::uuid, 'agent_193_mb_' || ((n % 5) + 1), 1,
+		       jsonb_build_object('name', 'Multi Bucket Agent ' || ((n % 5) + 1)),
+		       $6::timestamptz - (((((n % 4) + 1) * 24) || ' hours')::interval) - (n || ' seconds')::interval,
+		       $6::timestamptz - (((((n % 4) + 1) * 24) || ' hours')::interval) - (n || ' seconds')::interval,
+		       $6::timestamptz - (((((n % 4) + 1) * 24) || ' hours')::interval)
+		FROM generate_series(1, 40) n
+		UNION ALL
+		SELECT md5('p193-other-s-' || n)::uuid, 'sesn_other_' || n,
+		       md5('p193-other-org-' || ((n % 5) + 1))::uuid, md5('p193-other-ws-' || ((n % 5) + 1))::uuid,
+		       $3::uuid, $4::uuid, 'env_other', md5('p193-other-a-' || ((n % 5) + 1))::uuid, 'agent_other_' || ((n % 5) + 1), 1,
+		       jsonb_build_object('name', 'Other Tenant Agent'),
+		       $6::timestamptz - ((n % 3) || ' days')::interval - (n || ' seconds')::interval,
+		       $6::timestamptz - ((n % 3) || ' days')::interval - (n || ' seconds')::interval,
+		       NULL
+		FROM generate_series(1, 200) n`,
 		orgUUID, wsUUID, keyUUID, envUUID, agentUUID, now)
 	execMapperFixtureSQL(t, ctx, store, `
 		INSERT INTO session_events (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, event_type, payload, processed_at, created_at)
-		SELECT 'sevt_193_ok_' || n, $1, $2, md5('p193-s-' || ((n % 500) + 1))::uuid, 'sesn_193_' || ((n % 500) + 1), 'agent.message', '{"type":"agent.message"}'::jsonb, $3, $3
+		SELECT 'sevt_193_ok_' || n, $1::uuid, $2::uuid, md5('p193-s-' || ((n % 500) + 1))::uuid, 'sesn_193_' || ((n % 500) + 1), 'agent.message', '{"type":"agent.message"}'::jsonb, $3::timestamptz, $3::timestamptz
 		FROM generate_series(1, 3000) n
 		UNION ALL
 		SELECT 'sevt_193_fail_1', $1::uuid, $2::uuid, md5('p193-s-1')::uuid, 'sesn_193_1', 'session.status_idle', '{"stop_reason":{"type":"retries_exhausted"}}'::jsonb, $3::timestamptz, $3::timestamptz
 		UNION ALL
-		SELECT 'sevt_193_fail_2', $1::uuid, $2::uuid, md5('p193-s-2')::uuid, 'sesn_193_2', 'session.error', '{"error":{"retry_status":{"type":"terminal"}}}'::jsonb, $3::timestamptz, $3::timestamptz`,
+		SELECT 'sevt_193_fail_2', $1::uuid, $2::uuid, md5('p193-s-2')::uuid, 'sesn_193_2', 'session.error', '{"error":{"retry_status":{"type":"terminal"}}}'::jsonb, $3::timestamptz, $3::timestamptz
+		UNION ALL
+		SELECT 'sevt_193_mb_fail_' || n, $1::uuid, $2::uuid, md5('p193-mb-' || n)::uuid, 'sesn_193_mb_' || n, 'session.error', '{"error":{"retry_status":{"type":"terminal"}}}'::jsonb,
+		       $3::timestamptz - (((((n % 4) + 1) * 24) || ' hours')::interval), $3::timestamptz - (((((n % 4) + 1) * 24) || ' hours')::interval)
+		FROM generate_series(1, 8) n`,
 		orgUUID, wsUUID, now)
 
 	indexes := []string{
@@ -211,12 +241,19 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 				_ = conn.Close()
 				t.Fatal(err)
 			}
+			genericQuery := WorkspaceOverviewQuery{
+				OrganizationUUID: orgUUID,
+				WorkspaceUUID:    wsUUID,
+				Start:            now.Add(-5 * 24 * time.Hour),
+				End:              now.Add(time.Hour),
+				Timezone:         "UTC",
+			}
 			var genericPlan string
-			genericExec := `EXPLAIN (FORMAT JSON) EXECUTE overview_generic_check('` +
-				query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
-				query.Timezone + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
-				query.Timezone + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
-				query.WorkspaceUUID + `','` + query.WorkspaceUUID + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.OrganizationUUID + `')`
+			genericExec := `EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE overview_generic_check('` +
+				genericQuery.OrganizationUUID + `','` + genericQuery.WorkspaceUUID + `','` + genericQuery.Start.Format(time.RFC3339) + `','` + genericQuery.End.Format(time.RFC3339) + `','` +
+				genericQuery.Timezone + `','` + genericQuery.OrganizationUUID + `','` + genericQuery.WorkspaceUUID + `','` + genericQuery.Start.Format(time.RFC3339) + `','` + genericQuery.End.Format(time.RFC3339) + `','` +
+				genericQuery.Timezone + `','` + genericQuery.OrganizationUUID + `','` + genericQuery.WorkspaceUUID + `','` + genericQuery.Start.Format(time.RFC3339) + `','` + genericQuery.End.Format(time.RFC3339) + `','` +
+				genericQuery.WorkspaceUUID + `','` + genericQuery.WorkspaceUUID + `','` + genericQuery.OrganizationUUID + `','` + genericQuery.WorkspaceUUID + `','` + genericQuery.OrganizationUUID + `')`
 			if err := conn.QueryRowContext(ctx, genericExec).Scan(&genericPlan); err != nil {
 				_ = conn.Close()
 				t.Fatal(err)
@@ -228,6 +265,9 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 				if !strings.Contains(genericPlan, `"Index Name": "`+wantIdx+`"`) {
 					t.Fatalf("LoadOverview generic plan did not use %s: %s", wantIdx, genericPlan)
 				}
+			}
+			if loops, found := findPlanCTEScanActualLoops(t, genericPlan, "daily_failures"); !found || loops != 1 {
+				t.Fatalf("LoadOverview generic plan daily_failures CTE Scan Actual Loops = (%d, found=%t), want (1, true): %s", loops, found, genericPlan)
 			}
 
 			updatedBound := buildSessionMapperListPage(yourbatis.DialectPostgres, sessionPageParameters(ListSessionsPageParams{
@@ -345,4 +385,41 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 			}
 		})
 	}
+}
+
+type explainPlanEnvelope struct {
+	Plan explainPlanNode `json:"Plan"`
+}
+
+type explainPlanNode struct {
+	NodeType    string            `json:"Node Type"`
+	CTEName     string            `json:"CTE Name"`
+	ActualLoops int               `json:"Actual Loops"`
+	Plans       []explainPlanNode `json:"Plans"`
+}
+
+func findPlanCTEScanActualLoops(t *testing.T, planJSON string, cteName string) (int, bool) {
+	t.Helper()
+	var docs []explainPlanEnvelope
+	if err := json.Unmarshal([]byte(planJSON), &docs); err != nil {
+		t.Fatalf("unmarshal EXPLAIN JSON: %v", err)
+	}
+	var walk func(node explainPlanNode) (int, bool)
+	walk = func(node explainPlanNode) (int, bool) {
+		if node.NodeType == "CTE Scan" && node.CTEName == cteName {
+			return node.ActualLoops, true
+		}
+		for _, child := range node.Plans {
+			if loops, ok := walk(child); ok {
+				return loops, true
+			}
+		}
+		return 0, false
+	}
+	for _, doc := range docs {
+		if loops, ok := walk(doc.Plan); ok {
+			return loops, true
+		}
+	}
+	return 0, false
 }

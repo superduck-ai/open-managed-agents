@@ -822,8 +822,61 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 type connectedSandbox struct {
 	sandbox   *e2b.Sandbox
 	startedAt time.Time
-	expiresAt time.Time
 	epoch     uint64
+}
+
+type connectStatusObserver struct {
+	closed     atomic.Bool
+	responses  atomic.Int32
+	statusCode atomic.Int32
+}
+
+func (o *connectStatusObserver) Debug(...any) {}
+
+func (o *connectStatusObserver) Info(args ...any) {
+	o.record(args...)
+}
+
+func (o *connectStatusObserver) Warn(...any) {}
+
+func (o *connectStatusObserver) Error(args ...any) {
+	o.record(args...)
+}
+
+func (o *connectStatusObserver) record(args ...any) {
+	if o.closed.Load() || len(args) < 2 {
+		return
+	}
+	if label, ok := args[0].(string); ok && label == "Response:" {
+		if code, ok := args[1].(int); ok {
+			o.responses.Add(1)
+			o.statusCode.Store(int32(code))
+		}
+	}
+}
+
+func (o *connectStatusObserver) close() {
+	o.closed.Store(true)
+}
+
+func validateConnectResponse(sandboxID string, sandbox *e2b.Sandbox, observer *connectStatusObserver) error {
+	if observer == nil {
+		return errors.New("sandbox connect missing HTTP status observer")
+	}
+	if count := observer.responses.Load(); count != 1 {
+		return fmt.Errorf("sandbox connect observed %d HTTP responses", count)
+	}
+	if status := int(observer.statusCode.Load()); status != http.StatusOK {
+		return fmt.Errorf("unexpected sandbox connect HTTP status %d", status)
+	}
+	if sandbox == nil || sandbox.SandboxID != sandboxID {
+		got := ""
+		if sandbox != nil {
+			got = sandbox.SandboxID
+		}
+		return fmt.Errorf("sandbox connect returned sandbox ID %q for %q", got, sandboxID)
+	}
+	return nil
 }
 
 func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandbox, uint64, bool, error) {
@@ -881,7 +934,7 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expect
 func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, connectCtx context.Context) {
 	defer close(flight.done)
 	defer p.handles.abortConnect(sandboxID, flight)
-	defer p.handles.releaseDispatchedConnect(sandboxID, flight)
+	defer p.handles.completeDispatchedConnect(sandboxID, flight, nil, false)
 	defer flight.cancel()
 	if hook := p.beforeRemoteConnect; hook != nil {
 		hook(sandboxID)
@@ -891,7 +944,6 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 		return
 	}
 	if connectCtx.Err() != nil {
-		p.handles.completeDispatchedConnect(sandboxID, flight, nil, false)
 		flight.err = errStaleSandboxConnect
 		return
 	}
@@ -899,10 +951,20 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 	timeout := p.sandboxTimeout()
 	timeoutMs := durationToPositiveMs(timeout)
 	startedAt := time.Now()
+	connOpts := ConnectionOptsFromConfig(p.cfg)
+	statusObserver := &connectStatusObserver{}
+	connOpts.Logger = statusObserver
 	sandbox, err := e2b.Connect(traceCtx, sandboxID, &e2b.SandboxConnectOpts{
-		ConnectionOpts: ConnectionOptsFromConfig(p.cfg),
+		ConnectionOpts: connOpts,
 		TimeoutMs:      &timeoutMs,
 	})
+	statusObserver.close()
+	if err == nil {
+		if invalidErr := validateConnectResponse(sandboxID, sandbox, statusObserver); invalidErr != nil {
+			err = invalidErr
+			tracker = nil
+		}
+	}
 	if err != nil {
 		var drainErr error
 		reconciled := false
@@ -928,7 +990,7 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 		flight.err = errStaleSandboxConnect
 		return
 	}
-	flight.result = connectedSandbox{sandbox: sandbox, startedAt: startedAt, expiresAt: startedAt.Add(ttl), epoch: epoch}
+	flight.result = connectedSandbox{sandbox: sandbox, startedAt: startedAt, epoch: epoch}
 }
 
 func (p *E2BProvider) handleTTL(timeout time.Duration) time.Duration {

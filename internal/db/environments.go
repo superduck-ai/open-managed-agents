@@ -518,6 +518,44 @@ func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID st
 	})
 }
 
+func (d *DB) updateEnvironmentSandboxForForceStop(ctx context.Context, workspaceUUID, externalID string, update func(EnvironmentSandboxMapper) (int64, error)) (bool, error) {
+	var updated bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		rowsAffected, err := update(mapper)
+		if err != nil {
+			return err
+		}
+		updated = rowsAffected > 0
+		return nil
+	})
+	return updated, err
+}
+
+func (d *DB) ClaimEnvironmentSandboxStopping(ctx context.Context, workspaceUUID, externalID, providerSandboxID string) (bool, error) {
+	return d.updateEnvironmentSandboxForForceStop(ctx, workspaceUUID, externalID, func(mapper EnvironmentSandboxMapper) (int64, error) {
+		return mapper.ClaimStopping(ctx, environmentSandboxForceStopParams{
+			WorkspaceUUID:     workspaceUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+		})
+	})
+}
+
+func (d *DB) RecordEnvironmentSandboxStoppingError(ctx context.Context, workspaceUUID, externalID, providerSandboxID, lastError string) (bool, error) {
+	return d.updateEnvironmentSandboxForForceStop(ctx, workspaceUUID, externalID, func(mapper EnvironmentSandboxMapper) (int64, error) {
+		return mapper.RecordStoppingError(ctx, environmentSandboxForceStopParams{
+			WorkspaceUUID:     workspaceUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			LastError:         &lastError,
+		})
+	})
+}
+
 func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) (EnvironmentSandbox, error) {
 	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
 	row, err := mapper.FindActiveForWork(ctx, workspaceUUID, environmentExternalID, workExternalID)

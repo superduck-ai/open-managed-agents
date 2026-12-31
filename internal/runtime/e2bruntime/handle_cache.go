@@ -223,10 +223,6 @@ func (c *sandboxHandleCache) completeDispatchedConnect(sandboxID string, flight 
 	}
 }
 
-func (c *sandboxHandleCache) releaseDispatchedConnect(sandboxID string, flight *connectFlight) {
-	c.completeDispatchedConnect(sandboxID, flight, nil, false)
-}
-
 func (c *sandboxHandleCache) uncertainConnectError(sandboxID string) error {
 	if sandboxID == "" {
 		return nil
@@ -274,26 +270,21 @@ func (c *sandboxHandleCache) resolveConnectedHandle(sandboxID string, expectedEp
 	}
 	if elem, ok := c.entries[sandboxID]; ok {
 		entry := elem.Value.(cachedSandboxHandle)
-		if entry.sandbox == flight.result.sandbox {
-			if requireFresh && !entry.expiresAt.After(now) {
-				c.removeElemLocked(elem)
-				return connectedSandbox{}, false, nil
-			}
-			return flight.result, true, nil
-		}
-		if !entry.expiresAt.After(now) {
+		if (requireFresh || entry.sandbox != flight.result.sandbox) && !entry.expiresAt.After(now) {
 			c.removeElemLocked(elem)
 			return connectedSandbox{}, false, nil
+		}
+		if entry.sandbox == flight.result.sandbox {
+			return flight.result, true, nil
 		}
 		c.order.MoveToFront(elem)
 		return connectedSandbox{
 			sandbox:   entry.sandbox,
 			startedAt: entry.startedAt,
-			expiresAt: entry.expiresAt,
 			epoch:     c.globalEpoch,
 		}, true, nil
 	}
-	if flight.evicted || (requireFresh && !flight.result.expiresAt.After(now)) {
+	if flight.evicted || requireFresh {
 		return connectedSandbox{}, false, nil
 	}
 	return flight.result, true, nil

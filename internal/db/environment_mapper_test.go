@@ -355,6 +355,27 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			},
 			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived"},
 		}},
+		{"claim stopping", mapperBuilderContract{
+			statement: environmentSandboxMapperClaimStoppingStatement,
+			bound: buildEnvironmentSandboxMapperClaimStopping(yourbatis.DialectPostgres, environmentSandboxForceStopParams{
+				WorkspaceUUID: params.WorkspaceUUID, ExternalID: params.ExternalID, ProviderSandboxID: "sandbox_test",
+			}),
+			wantID:            "EnvironmentSandboxMapper.ClaimStopping",
+			wantKind:          yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID"},
+			wantSQLFragments:  []string{"UPDATE environment_sandboxes", "SET state = 'stopping'", "provider_sandbox_id = $3", "state IN ('creating', 'running', 'stopping')"},
+		}},
+		{"record stopping error", mapperBuilderContract{
+			statement: environmentSandboxMapperRecordStoppingErrorStatement,
+			bound: buildEnvironmentSandboxMapperRecordStoppingError(yourbatis.DialectPostgres, environmentSandboxForceStopParams{
+				WorkspaceUUID: params.WorkspaceUUID, ExternalID: params.ExternalID, ProviderSandboxID: "sandbox_test", LastError: params.LastError,
+			}),
+			wantID:                     "EnvironmentSandboxMapper.RecordStoppingError",
+			wantKind:                   yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"params.LastError", "params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID"},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments:           []string{"UPDATE environment_sandboxes", "SET last_error = $1", "provider_sandbox_id = $4", "state = 'stopping'"},
+		}},
 		{"find active", mapperBuilderContract{
 			statement: environmentSandboxMapperFindActiveForWorkStatement,
 			bound:     buildEnvironmentSandboxMapperFindActiveForWork(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, "work_test"),

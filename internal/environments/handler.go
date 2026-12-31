@@ -634,12 +634,12 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 		return nil
 	}
 	providerSandboxID := *sandbox.ProviderSandboxID
-	if err := h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopping", &providerSandboxID, nil, nil); err != nil {
+	claimed, err := h.db.ClaimEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, providerSandboxID)
+	if err != nil || !claimed {
 		return err
 	}
 	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
-		message := err.Error()
-		_ = h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopping", &providerSandboxID, &message, nil)
+		_, _ = h.db.RecordEnvironmentSandboxStoppingError(ctx, env.WorkspaceUUID, sandbox.ExternalID, providerSandboxID, err.Error())
 		return err
 	}
 	stoppedAt := time.Now().UTC()

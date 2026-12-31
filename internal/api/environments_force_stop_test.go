@@ -25,6 +25,8 @@ import (
 type forceStopStubState struct {
 	mu           sync.Mutex
 	sandboxState string
+	lastError    string
+	onFindActive func()
 }
 
 func (s *forceStopStubState) setSandboxState(state string) {
@@ -37,6 +39,42 @@ func (s *forceStopStubState) getSandboxState() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sandboxState
+}
+
+func (s *forceStopStubState) execUpdate(query string, args []driver.NamedValue) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case strings.Contains(query, "SET state = 'stopping'") && strings.Contains(query, "state IN ('creating', 'running', 'stopping')"):
+		switch s.sandboxState {
+		case "creating", "running", "stopping":
+			s.sandboxState = "stopping"
+			s.lastError = ""
+			return 1
+		default:
+			return 0
+		}
+	case strings.Contains(query, "SET last_error =") && strings.Contains(query, "state = 'stopping'"):
+		if s.sandboxState != "stopping" {
+			return 0
+		}
+		if len(args) > 0 {
+			if value, ok := args[0].Value.(string); ok {
+				s.lastError = value
+			}
+		}
+		return 1
+	default:
+		for _, arg := range args {
+			if value, ok := arg.Value.(string); ok {
+				switch value {
+				case "creating", "running", "stopping", "stopped", "failed":
+					s.sandboxState = value
+				}
+			}
+		}
+		return 1
+	}
 }
 
 type forceStopStubConnector struct {
@@ -91,14 +129,7 @@ func (forceStopStubTx) Rollback() error {
 
 func (c forceStopStubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if c.state != nil && strings.Contains(query, "UPDATE environment_sandboxes") {
-		for _, arg := range args {
-			if value, ok := arg.Value.(string); ok {
-				switch value {
-				case "creating", "running", "stopping", "stopped", "failed":
-					c.state.setSandboxState(value)
-				}
-			}
-		}
+		return driver.RowsAffected(c.state.execUpdate(query, args)), nil
 	}
 	return driver.RowsAffected(1), nil
 }
@@ -141,8 +172,12 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 		}, nil
 	case strings.Contains(query, "FROM environment_sandboxes"):
 		state := "running"
+		var hook func()
 		if c.state != nil {
-			state = c.state.getSandboxState()
+			c.state.mu.Lock()
+			state = c.state.sandboxState
+			hook = c.state.onFindActive
+			c.state.mu.Unlock()
 		}
 		res := &forceStopStubRows{
 			columns: []string{
@@ -159,6 +194,9 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 				"e2b", "base", "sbx_force", state, []byte(`{}`),
 				nil, c.now, c.now, nil,
 			}}
+		}
+		if hook != nil {
+			hook()
 		}
 		return res, nil
 	case strings.Contains(query, "UPDATE environment_work"):
@@ -228,19 +266,86 @@ func (r *forceStopStubRows) Next(dest []driver.Value) error {
 }
 
 func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
-	exerciseForceStop(t, false)
+	exerciseForceStop(t, forceStopModeSuccess)
 }
 
 func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
-	exerciseForceStop(t, true)
+	exerciseForceStop(t, forceStopModePartial)
 }
 
-func exerciseForceStop(t *testing.T, partial bool) {
+func TestEnvironmentWorkForceStopConcurrentOverlapDoesNotReopenStopped(t *testing.T) {
+	exerciseForceStop(t, forceStopModeConcurrentOverlap)
+}
+
+func TestEnvironmentWorkForceStopSkipsDeleteWhenClaimLosesToStopped(t *testing.T) {
+	var deletes atomic.Int32
+	e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletes.Add(1)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer e2bAPI.Close()
+
+	e2bCfg := config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         e2bAPI.URL,
+		SandboxURL:     e2bAPI.URL,
+		RequestTimeout: 2 * time.Second,
+		SandboxTimeout: 20 * time.Second,
+	}
+	sharedProvider := e2bruntime.NewProvider(e2bCfg)
+	stubState := &forceStopStubState{sandboxState: "running"}
+	stubState.onFindActive = func() {
+		stubState.setSandboxState("stopped")
+	}
+
+	sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
+	database := db.NewWithSQLDB(sqlDB, nil)
+	t.Cleanup(database.Close)
+
+	credentials, err := codesessions.NewSessionCredentials(config.Config{})
+	if err != nil {
+		t.Fatalf("create code session credentials: %v", err)
+	}
+	filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
+	if err != nil {
+		t.Fatalf("create filestore credentials: %v", err)
+	}
+	server := NewServer(ServerDeps{
+		Config:                 config.Config{E2B: e2bCfg},
+		DB:                     database,
+		CodeSessionCredentials: credentials,
+		FilestoreCredentials:   filestoreCredentials,
+		SandboxKiller:          sharedProvider,
+		SandboxTimeoutExtender: sharedProvider,
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
+	rec := httptest.NewRecorder()
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "stopped" {
+		t.Fatalf("lost claim force-stop: status=%d deletes=%d state=%q, want 200/0/stopped", rec.Code, deletes.Load(), stubState.getSandboxState())
+	}
+}
+
+type forceStopTestMode int
+
+const (
+	forceStopModeSuccess forceStopTestMode = iota
+	forceStopModePartial
+	forceStopModeConcurrentOverlap
+)
+
+func exerciseForceStop(t *testing.T, mode forceStopTestMode) {
 	t.Helper()
 	for _, wiring := range []string{"explicit_killer", "timeout_extender_fallback"} {
 		t.Run(wiring, func(t *testing.T) {
 			var envdStarts atomic.Int32
 			var deletes atomic.Int32
+			deleteEntered := make(chan struct{})
+			releaseDelete := make(chan struct{})
 			envd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				envdStarts.Add(1)
 				w.WriteHeader(http.StatusOK)
@@ -260,7 +365,7 @@ func exerciseForceStop(t *testing.T, partial bool) {
 						return
 					case <-releaseConnect:
 					}
-					if partial {
+					if mode == forceStopModePartial {
 						conn, buf, err := w.(http.Hijacker).Hijack()
 						if err != nil {
 							t.Error(err)
@@ -273,7 +378,15 @@ func exerciseForceStop(t *testing.T, partial bool) {
 					}
 					_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_force","envdURL":%q}`, envd.URL)
 				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
-					deletes.Add(1)
+					if mode == forceStopModeConcurrentOverlap && deletes.Add(1) == 1 {
+						close(deleteEntered)
+						<-releaseDelete
+						http.Error(w, `{"message":"gateway"}`, http.StatusServiceUnavailable)
+						return
+					}
+					if mode != forceStopModeConcurrentOverlap {
+						deletes.Add(1)
+					}
 					w.WriteHeader(http.StatusNoContent)
 				default:
 					http.NotFound(w, r)
@@ -342,9 +455,25 @@ func exerciseForceStop(t *testing.T, partial bool) {
 				t.Fatal("in-flight StartBackgroundCommand() succeeded after HTTP force-stop")
 			}
 			close(releaseConnect)
+			if mode == forceStopModeConcurrentOverlap {
+				<-deleteEntered
+				winner := sendForceStop()
+				confirmed := stubState.getSandboxState()
+				close(releaseDelete)
+				<-stopDone
+				final := stubState.getSandboxState()
+				third := sendForceStop()
+				if winner.Code != http.StatusOK || confirmed != "stopped" || rec.Code == http.StatusOK || final != "stopped" || third.Code != http.StatusOK || deletes.Load() != 2 {
+					t.Fatalf("overlap: winner=%d confirmed=%q late=%d final=%q third=%d deletes=%d", winner.Code, confirmed, rec.Code, final, third.Code, deletes.Load())
+				}
+				if envdStarts.Load() != 0 {
+					t.Fatalf("envd Start calls after force-stop = %d, want 0", envdStarts.Load())
+				}
+				return
+			}
 			<-stopDone
 
-			if partial {
+			if mode == forceStopModePartial {
 				retryRec := sendForceStop()
 				if rec.Code == http.StatusOK || retryRec.Code == http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "stopping" {
 					t.Fatalf("partial connect force-stop/retry: first=%d retry=%d state=%q deletes=%d", rec.Code, retryRec.Code, stubState.getSandboxState(), deletes.Load())

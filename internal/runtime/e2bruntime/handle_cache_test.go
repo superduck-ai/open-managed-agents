@@ -3222,3 +3222,283 @@ func TestWaitingAndSlowConnectDoNotStartOnExpiredOriginalHandle(t *testing.T) {
 		}
 	})
 }
+
+func TestConnectSuccessRequiresExact200AndMatchingSandboxID(t *testing.T) {
+	t.Run("reconciliation status matrix", func(t *testing.T) {
+		statuses := []int{
+			http.StatusOK,
+			http.StatusCreated,
+			http.StatusAccepted,
+			http.StatusPartialContent,
+			http.StatusFound,
+			http.StatusBadRequest,
+			http.StatusUnauthorized,
+			http.StatusForbidden,
+			http.StatusNotFound,
+			http.StatusRequestTimeout,
+			http.StatusConflict,
+			http.StatusTooManyRequests,
+			http.StatusGatewayTimeout,
+		}
+		for _, status := range statuses {
+			for _, op := range []string{"pause", "kill"} {
+				t.Run(fmt.Sprintf("%d_%s", status, op), func(t *testing.T) {
+					var connects, controls atomic.Int32
+					api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						if r.URL.Path != "/sandboxes/sbx_status/connect" {
+							controls.Add(1)
+							w.WriteHeader(http.StatusNoContent)
+							return
+						}
+						if connects.Add(1) == 1 {
+							http.Error(w, `{"message":"gateway"}`, http.StatusGatewayTimeout)
+							return
+						}
+						w.WriteHeader(status)
+						_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_status","envdURL":"http://127.0.0.1:1"}`)
+					}))
+					defer api.Close()
+
+					provider := NewProvider(config.E2BConfig{
+						APIKey:         "e2b_0000000000000000000000000000000000000000",
+						APIURL:         api.URL,
+						SandboxURL:     api.URL,
+						RequestTimeout: 2 * time.Second,
+						SandboxTimeout: 20 * time.Second,
+					})
+					if err := provider.SetTimeout(t.Context(), "sbx_status", 0); err == nil {
+						t.Fatal("initial 504 SetTimeout() succeeded, want error")
+					}
+					if err := provider.Kill(t.Context(), "sbx_status"); err == nil {
+						t.Fatal("Kill() succeeded while uncertain guard active")
+					}
+					secondErr := provider.SetTimeout(t.Context(), "sbx_status", 0)
+					stop := provider.Pause
+					if op == "kill" {
+						stop = provider.Kill
+					}
+					stopErr := stop(t.Context(), "sbx_status")
+					wantCleared := status == http.StatusOK || status == http.StatusNotFound || status == http.StatusConflict
+					if (stopErr == nil) != wantCleared || (controls.Load() == 1) != wantCleared {
+						t.Fatalf("status=%d op=%s secondErr=%v stopErr=%v controls=%d wantCleared=%t", status, op, secondErr, stopErr, controls.Load(), wantCleared)
+					}
+					if status != http.StatusOK && secondErr == nil {
+						t.Fatalf("status=%d op=%s SetTimeout() succeeded, want error", status, op)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("non-200 or mismatched sandbox id never caches or clears guard", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{name: "202_accepted", status: http.StatusAccepted, body: `{"sandboxID":"sbx_x","envdURL":"http://127.0.0.1:1"}`},
+			{name: "200_wrong_id", status: http.StatusOK, body: `{"sandboxID":"sbx_y","envdURL":"http://127.0.0.1:1"}`},
+		}
+		for _, tc := range cases {
+			for _, op := range []string{"pause", "kill"} {
+				t.Run(tc.name+"_"+op, func(t *testing.T) {
+					var connects, controls atomic.Int32
+					api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.Header().Set("Content-Type", "application/json")
+						if r.URL.Path != "/sandboxes/sbx_x/connect" {
+							controls.Add(1)
+							w.WriteHeader(http.StatusNoContent)
+							return
+						}
+						if connects.Add(1) == 1 {
+							http.Error(w, `{"message":"gateway"}`, http.StatusGatewayTimeout)
+							return
+						}
+						w.WriteHeader(tc.status)
+						_, _ = fmt.Fprint(w, tc.body)
+					}))
+					defer api.Close()
+
+					provider := NewProvider(config.E2BConfig{
+						APIKey:         "e2b_0000000000000000000000000000000000000000",
+						APIURL:         api.URL,
+						SandboxURL:     api.URL,
+						RequestTimeout: 2 * time.Second,
+						SandboxTimeout: 20 * time.Second,
+					})
+					if err := provider.SetTimeout(t.Context(), "sbx_x", 0); err == nil {
+						t.Fatal("initial 504 SetTimeout() succeeded, want error")
+					}
+					if err := provider.Kill(t.Context(), "sbx_x"); err == nil {
+						t.Fatal("Kill() succeeded while uncertain guard active")
+					}
+					if err := provider.SetTimeout(t.Context(), "sbx_x", 0); err == nil {
+						t.Fatalf("%s SetTimeout() succeeded, want error", tc.name)
+					}
+					if cached, ok := provider.handles.get("sbx_x", time.Now()); ok {
+						t.Fatalf("cache unexpectedly stored handle %q for sbx_x", cached.SandboxID)
+					}
+					stop := provider.Pause
+					if op == "kill" {
+						stop = provider.Kill
+					}
+					if err := stop(t.Context(), "sbx_x"); err == nil {
+						t.Fatalf("%s %s() succeeded, want uncertain error", tc.name, op)
+					}
+					if controls.Load() != 0 {
+						t.Fatalf("controls=%d, want 0", controls.Load())
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestMissingCacheEntryReacquiresWhenLeaseShortenedOrExpired(t *testing.T) {
+	for _, shorten := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shorten_%t", shorten), func(t *testing.T) {
+			var connects, oldStarts, liveStarts atomic.Int32
+			oldEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				oldStarts.Add(1)
+				http.Error(w, "expired", http.StatusServiceUnavailable)
+			}))
+			defer oldEnvd.Close()
+
+			liveEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				liveStarts.Add(1)
+				w.Header().Set("Content-Type", "application/connect+json")
+				_, _ = w.Write(connectStartFrame(42))
+			}))
+			defer liveEnvd.Close()
+
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/sandboxes/sbx_fb/timeout":
+					w.WriteHeader(http.StatusNoContent)
+				case "/sandboxes/sbx_other/connect":
+					_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_other","envdURL":"http://127.0.0.1:1"}`)
+				case "/sandboxes/sbx_fb/connect":
+					dst := oldEnvd.URL
+					if connects.Add(1) > 1 {
+						dst = liveEnvd.URL
+					}
+					_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_fb","envdURL":%q}`, dst)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer api.Close()
+
+			sandboxTimeout := 20 * time.Second
+			if !shorten {
+				sandboxTimeout = time.Second
+			}
+			provider := NewProvider(config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				APIURL:         api.URL,
+				SandboxURL:     api.URL,
+				RequestTimeout: 3 * time.Second,
+				SandboxTimeout: sandboxTimeout,
+			})
+			ctx := &parkedDoneContext{
+				Context: t.Context(),
+				parked:  make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			result := make(chan error, 1)
+			go func() {
+				result <- provider.StartBackgroundCommand(ctx, "sbx_fb", "echo hi", nil)
+			}()
+			<-ctx.parked
+
+			deadline := time.Now().Add(time.Second)
+			for {
+				if _, ok := provider.handles.get("sbx_fb", time.Now()); ok {
+					break
+				}
+				if time.Now().After(deadline) {
+					close(ctx.release)
+					t.Fatal("timed out waiting for sbx_fb handle")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			if shorten {
+				if err := provider.SetTimeout(t.Context(), "sbx_fb", time.Second); err != nil {
+					close(ctx.release)
+					t.Fatalf("shorten SetTimeout() error = %v", err)
+				}
+			}
+			time.Sleep(1100 * time.Millisecond)
+			if err := provider.SetTimeout(t.Context(), "sbx_other", 0); err != nil {
+				close(ctx.release)
+				t.Fatalf("sbx_other SetTimeout() error = %v", err)
+			}
+			provider.handles.mu.Lock()
+			absent := provider.handles.entries["sbx_fb"] == nil
+			provider.handles.mu.Unlock()
+			close(ctx.release)
+			err := <-result
+			if !absent || err != nil || oldStarts.Load() != 0 || liveStarts.Load() != 1 || connects.Load() != 2 {
+				t.Fatalf("absent=%t oldStarts=%d liveStarts=%d connects=%d err=%v", absent, oldStarts.Load(), liveStarts.Load(), connects.Load(), err)
+			}
+		})
+	}
+}
+
+type panicErrContext struct {
+	context.Context
+}
+
+func (panicErrContext) Err() error {
+	panic("context check panicked after slot reservation")
+}
+
+func TestRunConnectFlightReleasesSlotOnCancelPanicAndRefusal(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"message":"denied"}`, http.StatusForbidden)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 2 * time.Second,
+		SandboxTimeout: 20 * time.Second,
+	})
+	provider.handles.maxEntries = 1
+
+	for _, mode := range []string{"cancel", "panic", "refusal"} {
+		t.Run(mode, func(t *testing.T) {
+			flight, _, connectCtx, err := provider.handles.acquireConnectFlight("sbx_rel", 0, time.Second)
+			if err != nil {
+				t.Fatalf("acquireConnectFlight() error = %v", err)
+			}
+			if mode == "cancel" {
+				flight.cancel()
+			}
+			if mode == "panic" {
+				connectCtx = panicErrContext{Context: connectCtx}
+			}
+			func() {
+				defer func() {
+					if (recover() != nil) != (mode == "panic") {
+						t.Errorf("mode=%s panic expectation mismatch", mode)
+					}
+				}()
+				provider.runConnectFlight("sbx_rel", flight, connectCtx)
+			}()
+			<-flight.done
+			provider.handles.mu.Lock()
+			leaked := len(provider.handles.uncertain) + len(provider.handles.flights) + len(provider.handles.inflight)
+			dispatched := flight.dispatched
+			released := flight.slotReleased
+			provider.handles.mu.Unlock()
+			if !dispatched || !released || leaked != 0 {
+				t.Fatalf("mode=%s dispatched=%t released=%t leaked=%d", mode, dispatched, released, leaked)
+			}
+		})
+	}
+}

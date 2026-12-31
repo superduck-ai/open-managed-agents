@@ -268,14 +268,20 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
 			rec := httptest.NewRecorder()
-			server.ServeHTTP(rec, req)
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				server.ServeHTTP(rec, req)
+			}()
+			if cmdErr := <-connectDone; cmdErr == nil {
+				close(releaseConnect)
+				t.Fatal("in-flight StartBackgroundCommand() succeeded after HTTP force-stop")
+			}
 			close(releaseConnect)
+			<-stopDone
 
 			if rec.Code != http.StatusOK {
 				t.Fatalf("force-stop status = %d body = %s, want 200", rec.Code, rec.Body.String())
-			}
-			if cmdErr := <-connectDone; cmdErr == nil {
-				t.Fatal("in-flight StartBackgroundCommand() succeeded after HTTP force-stop")
 			}
 			if deletes.Load() != 1 {
 				t.Fatalf("DELETE /sandboxes/sbx_force calls = %d, want 1", deletes.Load())

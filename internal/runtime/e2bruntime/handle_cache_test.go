@@ -22,6 +22,21 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 )
 
+func (c *sandboxHandleCache) get(sandboxID string, now time.Time) (*e2b.Sandbox, bool) {
+	sandbox, _, ok := c.getWithEpoch(sandboxID, now)
+	return sandbox, ok
+}
+
+func (c *sandboxHandleCache) evict(sandboxID string) uint64 {
+	c.mu.Lock()
+	epoch, _, cancelFns := c.invalidateLocked(sandboxID)
+	c.mu.Unlock()
+	for _, cancel := range cancelFns {
+		cancel()
+	}
+	return epoch
+}
+
 func TestProviderCachesHandleAcrossRenewalAndEvictsOnPause(t *testing.T) {
 	var connects atomic.Int32
 	var timeouts atomic.Int32
@@ -464,12 +479,17 @@ func TestLateConnectDoesNotRepopulateEvictedHandle(t *testing.T) {
 		connectDone <- err
 	}()
 	<-connectEntered
-	if err := provider.Pause(context.Background(), "sbx_gen"); err != nil {
-		t.Fatalf("Pause() error = %v", err)
+	pauseDone := make(chan error, 1)
+	go func() {
+		pauseDone <- provider.Pause(context.Background(), "sbx_gen")
+	}()
+	if err := <-connectDone; !errors.Is(err, errStaleSandboxConnect) {
+		close(releaseConnect)
+		t.Fatalf("connect() error = %v, want %v", err, errStaleSandboxConnect)
 	}
 	close(releaseConnect)
-	if err := <-connectDone; !errors.Is(err, errStaleSandboxConnect) {
-		t.Fatalf("connect() error = %v, want %v", err, errStaleSandboxConnect)
+	if err := <-pauseDone; err != nil {
+		t.Fatalf("Pause() error = %v", err)
 	}
 	if _, ok := provider.handles.get("sbx_gen", time.Now()); ok {
 		t.Fatal("late Connect repopulated handle cache after Pause eviction")
@@ -648,7 +668,16 @@ func TestSameIDReconnectAfterEvictIgnoresLateOldConnect(t *testing.T) {
 			firstDone <- provider.SetTimeout(context.Background(), "sbx_same", 20*time.Second)
 		}()
 		<-firstEntered
-		if err := provider.Pause(context.Background(), "sbx_same"); err != nil {
+		pauseDone := make(chan error, 1)
+		go func() {
+			pauseDone <- provider.Pause(context.Background(), "sbx_same")
+		}()
+		if err := <-firstDone; !errors.Is(err, errStaleSandboxConnect) {
+			close(releaseFirst)
+			t.Fatalf("first SetTimeout() error = %v, want %v", err, errStaleSandboxConnect)
+		}
+		close(releaseFirst)
+		if err := <-pauseDone; err != nil {
 			t.Fatalf("Pause() error = %v", err)
 		}
 		secondDone := make(chan error, 1)
@@ -656,10 +685,6 @@ func TestSameIDReconnectAfterEvictIgnoresLateOldConnect(t *testing.T) {
 			secondDone <- provider.ResumeSandbox(context.Background(), "sbx_same", 20*time.Second)
 		}()
 		<-secondEntered
-		close(releaseFirst)
-		if err := <-firstDone; !errors.Is(err, errStaleSandboxConnect) {
-			t.Fatalf("first SetTimeout() error = %v, want %v", err, errStaleSandboxConnect)
-		}
 		close(releaseSecond)
 		if err := <-secondDone; err != nil {
 			t.Fatalf("ResumeSandbox() error = %v", err)
@@ -896,12 +921,17 @@ func TestLateConnectInvalidatedByPauseDoesNotStartCommand(t *testing.T) {
 		done <- provider.StartBackgroundCommand(t.Context(), "sbx_stale_start", "echo side-effect", nil)
 	}()
 	<-entered
-	if err := provider.Pause(t.Context(), "sbx_stale_start"); err != nil {
-		t.Fatalf("Pause() error = %v", err)
+	pauseDone := make(chan error, 1)
+	go func() {
+		pauseDone <- provider.Pause(t.Context(), "sbx_stale_start")
+	}()
+	if err := <-done; !errors.Is(err, errStaleSandboxConnect) {
+		close(release)
+		t.Fatalf("StartBackgroundCommand() error = %v, want %v", err, errStaleSandboxConnect)
 	}
 	close(release)
-	if err := <-done; !errors.Is(err, errStaleSandboxConnect) {
-		t.Fatalf("StartBackgroundCommand() error = %v, want %v", err, errStaleSandboxConnect)
+	if err := <-pauseDone; err != nil {
+		t.Fatalf("Pause() error = %v", err)
 	}
 	if starts.Load() != 0 {
 		t.Fatalf("Start calls on invalidated endpoint = %d, want 0", starts.Load())
@@ -1994,86 +2024,6 @@ func TestWriteFileRejectsWhitespaceInputs(t *testing.T) {
 	}
 }
 
-func TestPauseCancelsAndDrainsInflightConnectBeforeRemotePause(t *testing.T) {
-	var stateMu sync.Mutex
-	state := "running"
-	var pauseSawConnectCanceled atomic.Bool
-	var connectCanceled atomic.Bool
-	var connectCompletedAfterPause atomic.Bool
-	var pausedOnce atomic.Bool
-	connectEntered := make(chan struct{})
-	connectDoneOnServer := make(chan struct{})
-
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_drain/connect":
-			_, _ = io.Copy(io.Discard, r.Body)
-			close(connectEntered)
-			defer close(connectDoneOnServer)
-			select {
-			case <-r.Context().Done():
-				connectCanceled.Store(true)
-				return
-			case <-time.After(150 * time.Millisecond):
-			}
-			stateMu.Lock()
-			if pausedOnce.Load() {
-				connectCompletedAfterPause.Store(true)
-			}
-			state = "running"
-			stateMu.Unlock()
-			_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_drain","envdURL":"http://127.0.0.1:1"}`)
-		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_drain/pause":
-			pauseSawConnectCanceled.Store(connectCanceled.Load())
-			stateMu.Lock()
-			state = "paused"
-			pausedOnce.Store(true)
-			stateMu.Unlock()
-			w.WriteHeader(http.StatusNoContent)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer api.Close()
-
-	provider := NewProvider(config.E2BConfig{
-		APIKey:         "e2b_0000000000000000000000000000000000000000",
-		APIURL:         api.URL,
-		SandboxURL:     api.URL,
-		RequestTimeout: 2 * time.Second,
-		SandboxTimeout: 20 * time.Second,
-	})
-
-	connectDone := make(chan error, 1)
-	go func() {
-		_, _, _, err := provider.connect(t.Context(), "sbx_drain")
-		connectDone <- err
-	}()
-	<-connectEntered
-
-	if err := provider.Pause(t.Context(), "sbx_drain"); err != nil {
-		t.Fatalf("Pause() error = %v", err)
-	}
-	<-connectDoneOnServer
-
-	if err := <-connectDone; !errors.Is(err, errStaleSandboxConnect) {
-		t.Fatalf("connect() error = %v, want %v", err, errStaleSandboxConnect)
-	}
-	if !connectCanceled.Load() {
-		t.Fatal("in-flight POST /connect was not canceled by Pause")
-	}
-	if connectCompletedAfterPause.Load() {
-		t.Fatal("delayed POST /connect woke sandbox after Pause")
-	}
-	stateMu.Lock()
-	finalState := state
-	stateMu.Unlock()
-	if finalState != "paused" {
-		t.Fatalf("remote sandbox final state = %q, want paused (pauseSawConnectCanceled=%t)", finalState, pauseSawConnectCanceled.Load())
-	}
-}
-
 func TestColdConnectAndResumeRejectLifecycleChangeBeforeAcquire(t *testing.T) {
 	for _, path := range []string{"connect", "set_timeout", "resume_sandbox"} {
 		for _, action := range []string{"pause", "kill"} {
@@ -2446,5 +2396,314 @@ func TestStaleEpochCallerDoesNotPoisonNewerEpochCaller(t *testing.T) {
 	}
 	if connects.Load() != 1 {
 		t.Fatalf("connects = %d, want 1", connects.Load())
+	}
+}
+
+func TestWaitingCommandUsesReplacementHandleInsteadOfReplacedStaleEndpoint(t *testing.T) {
+	var connects, oldStarts, newStarts atomic.Int32
+	oldEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		oldStarts.Add(1)
+		http.Error(w, "stale endpoint", http.StatusServiceUnavailable)
+	}))
+	defer oldEnvd.Close()
+
+	freshEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		newStarts.Add(1)
+		w.Header().Set("Content-Type", "application/connect+json")
+		_, _ = w.Write(connectStartFrame(42))
+	}))
+	defer freshEnvd.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/sandboxes/sbx_replaced/timeout" {
+			http.Error(w, `{"message":"paused"}`, http.StatusConflict)
+			return
+		}
+		dst := oldEnvd.URL
+		if connects.Add(1) > 1 {
+			dst = freshEnvd.URL
+		}
+		_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_replaced","envdURL":%q}`, dst)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 3 * time.Second,
+		SandboxTimeout: 30 * time.Second,
+	})
+	ctx := &parkedDoneContext{
+		Context: t.Context(),
+		parked:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- provider.StartBackgroundCommand(ctx, "sbx_replaced", "echo hi", nil)
+	}()
+	<-ctx.parked
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, ok := provider.handles.get("sbx_replaced", time.Now()); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(ctx.release)
+			t.Fatal("timed out waiting for H1 to enter cache")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := provider.SetTimeout(t.Context(), "sbx_replaced", 0); err != nil {
+		close(ctx.release)
+		t.Fatalf("replacement SetTimeout() error = %v", err)
+	}
+	close(ctx.release)
+	if err := <-result; err != nil {
+		t.Fatalf("StartBackgroundCommand() error = %v, want nil", err)
+	}
+	if oldStarts.Load() != 0 || newStarts.Load() != 1 || connects.Load() != 2 {
+		t.Fatalf("oldStarts=%d newStarts=%d connects=%d, want 0/1/2", oldStarts.Load(), newStarts.Load(), connects.Load())
+	}
+}
+
+func TestPauseAndKillDrainAcceptedRemoteConnectWithoutOverlap(t *testing.T) {
+	for _, op := range []string{"pause", "kill"} {
+		t.Run(op, func(t *testing.T) {
+			entered, done := make(chan struct{}), make(chan struct{})
+			var busy, overlap, running atomic.Bool
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/sandboxes/sbx_remote_drain/connect" {
+					busy.Store(true)
+					close(entered)
+					time.Sleep(150 * time.Millisecond)
+					running.Store(true)
+					busy.Store(false)
+					_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_remote_drain","envdURL":"http://127.0.0.1:1"}`)
+					close(done)
+					return
+				}
+				overlap.Store(busy.Load())
+				running.Store(false)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer api.Close()
+
+			provider := NewProvider(config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				APIURL:         api.URL,
+				SandboxURL:     api.URL,
+				RequestTimeout: 3 * time.Second,
+				SandboxTimeout: 30 * time.Second,
+			})
+			connectDone := make(chan error, 1)
+			go func() {
+				connectDone <- provider.SetTimeout(t.Context(), "sbx_remote_drain", 0)
+			}()
+			<-entered
+
+			var stopErr error
+			if op == "pause" {
+				stopErr = provider.Pause(t.Context(), "sbx_remote_drain")
+			} else {
+				stopErr = provider.Kill(t.Context(), "sbx_remote_drain")
+			}
+			<-done
+			connectErr := <-connectDone
+			if stopErr != nil {
+				t.Fatalf("%s() error = %v, want nil", op, stopErr)
+			}
+			if !errors.Is(connectErr, errStaleSandboxConnect) {
+				t.Fatalf("connect error = %v, want %v", connectErr, errStaleSandboxConnect)
+			}
+			if overlap.Load() || running.Load() {
+				t.Fatalf("overlap=%t runningAfter=%t, want false/false", overlap.Load(), running.Load())
+			}
+		})
+	}
+
+	t.Run("ambiguous dispatched connect timeout fails Pause without remote pause", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var pauses atomic.Int32
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if r.URL.Path == "/sandboxes/sbx_ambiguous/connect" {
+				close(entered)
+				<-release
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_ambiguous","envdURL":"http://127.0.0.1:1"}`)
+				return
+			}
+			pauses.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer api.Close()
+		defer close(release)
+
+		provider := NewProvider(config.E2BConfig{
+			APIKey:         "e2b_0000000000000000000000000000000000000000",
+			APIURL:         api.URL,
+			SandboxURL:     api.URL,
+			RequestTimeout: 80 * time.Millisecond,
+			SandboxTimeout: 30 * time.Second,
+		})
+		connectDone := make(chan error, 1)
+		go func() {
+			connectDone <- provider.SetTimeout(t.Context(), "sbx_ambiguous", 0)
+		}()
+		<-entered
+
+		if err := provider.Pause(t.Context(), "sbx_ambiguous"); err == nil {
+			t.Fatal("Pause() error = nil after ambiguous connect timeout, want non-nil error")
+		}
+		if err := <-connectDone; !errors.Is(err, errStaleSandboxConnect) {
+			t.Fatalf("connect error = %v, want %v", err, errStaleSandboxConnect)
+		}
+		if pauses.Load() != 0 {
+			t.Fatalf("POST /pause calls = %d, want 0 on uncertain connect drain", pauses.Load())
+		}
+	})
+}
+
+func TestFreshCallerDetachesFromFlightSupersededByEvictedFloor(t *testing.T) {
+	for _, count := range []int{4095, 4096, 4097} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			entered, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_floor","envdURL":"http://127.0.0.1:1"}`)
+			}))
+			defer api.Close()
+
+			provider := NewProvider(config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				APIURL:         api.URL,
+				SandboxURL:     api.URL,
+				RequestTimeout: 3 * time.Second,
+				SandboxTimeout: 30 * time.Second,
+			})
+			runConnect := func(ctx context.Context) <-chan error {
+				ch := make(chan error, 1)
+				go func() {
+					_, _, _, err := provider.connect(ctx, "sbx_floor")
+					ch <- err
+				}()
+				return ch
+			}
+			first := runConnect(t.Context())
+			<-entered
+			for i := range count {
+				id := fmt.Sprintf("unrelated_%d", i)
+				provider.handles.startLifecycle(id)
+				provider.handles.finishLifecycle(id)
+			}
+			second := runConnect(t.Context())
+			if count > defaultMaxCachedHandles {
+				if err := <-second; err != nil {
+					close(release)
+					t.Fatalf("fresh caller error = %v, want nil (floor=%d snapshot=%d)", err, provider.handles.evictedFloor, provider.handles.globalEpoch)
+				}
+				close(release)
+				if err := <-first; !errors.Is(err, errStaleSandboxConnect) {
+					t.Fatalf("old caller error = %v, want %v", err, errStaleSandboxConnect)
+				}
+				if calls.Load() != 2 {
+					t.Fatalf("connect calls = %d, want 2", calls.Load())
+				}
+				return
+			}
+			close(release)
+			if err := <-first; err != nil {
+				t.Fatalf("first caller error = %v", err)
+			}
+			if err := <-second; err != nil {
+				t.Fatalf("second caller error = %v", err)
+			}
+		})
+	}
+}
+
+func TestConcurrentLifecycleDrainDeadlinesAndStressLeaveMapsEmpty(t *testing.T) {
+	var controls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sandboxes/sbx_stress/connect" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_stress","envdURL":"http://127.0.0.1:1"}`)
+			return
+		}
+		controls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 3 * time.Second,
+		SandboxTimeout: 30 * time.Second,
+	})
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	provider.beforeRemoteConnect = func(string) {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	connectDone := make(chan error, 1)
+	go func() {
+		connectDone <- provider.SetTimeout(t.Context(), "sbx_stress", 0)
+	}()
+	<-entered
+
+	stopCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	stops := make(chan error, 2)
+	go func() { stops <- provider.Pause(stopCtx, "sbx_stress") }()
+	go func() { stops <- provider.Kill(stopCtx, "sbx_stress") }()
+	a, b := <-stops, <-stops
+	close(release)
+	<-connectDone
+	if !errors.Is(a, context.DeadlineExceeded) || !errors.Is(b, context.DeadlineExceeded) || controls.Load() != 0 {
+		t.Fatalf("a=%v b=%v controls=%d", a, b, controls.Load())
+	}
+
+	const total = 100
+	var wg sync.WaitGroup
+	for i := range total {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			switch i % 4 {
+			case 0:
+				_ = provider.Pause(t.Context(), "sbx_stress")
+			case 1:
+				_ = provider.Kill(t.Context(), "sbx_stress")
+			case 2:
+				_ = provider.SetTimeout(t.Context(), "sbx_stress", 0)
+			case 3:
+				_ = provider.ResumeSandbox(t.Context(), "sbx_stress", 0)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	provider.handles.mu.Lock()
+	retained := len(provider.handles.flights) + len(provider.handles.inflight) + len(provider.handles.lifecycles)
+	provider.handles.mu.Unlock()
+	if retained != 0 {
+		t.Fatalf("retained active maps = %d, want 0", retained)
 	}
 }

@@ -129,13 +129,17 @@ func TestForceStopKillInvalidatesSharedProviderPendingConnect(t *testing.T) {
 	}()
 	<-connectEntered
 
-	if err := handler.killProviderSandbox(t.Context(), "sbx_force"); err != nil {
-		t.Fatalf("killProviderSandbox() error = %v", err)
+	killDone := make(chan error, 1)
+	go func() {
+		killDone <- handler.killProviderSandbox(t.Context(), "sbx_force")
+	}()
+	if err := <-done; err == nil {
+		close(releaseConnect)
+		t.Fatal("delayed StartBackgroundCommand() succeeded after force-stop Kill on shared provider")
 	}
 	close(releaseConnect)
-
-	if err := <-done; err == nil {
-		t.Fatal("delayed StartBackgroundCommand() succeeded after force-stop Kill on shared provider")
+	if err := <-killDone; err != nil {
+		t.Fatalf("killProviderSandbox() error = %v", err)
 	}
 	if deletes.Load() != 1 {
 		t.Fatalf("DELETE calls = %d, want 1", deletes.Load())

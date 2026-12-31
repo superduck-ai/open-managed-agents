@@ -4,6 +4,7 @@ import type { AgentApiResponse, EnvironmentApiResponse, PageResponse, SessionApi
 import { environmentFormBody, environmentFormValues } from '../environments/model';
 
 const quickstartEnvironmentPageLimit = 50;
+const maxEnvironmentNameLookupPages = 10;
 
 export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>, signal?: AbortSignal) {
   const items: T[] = [];
@@ -78,17 +79,66 @@ export async function loadQuickstartResources(workspaceID: string, signal?: Abor
   };
 }
 
-export async function findQuickstartEnvironment(operationID: string, workspaceID: string, signal?: AbortSignal) {
+export async function findQuickstartEnvironmentByName(
+  name: string,
+  workspaceID: string,
+  signal?: AbortSignal,
+): Promise<EnvironmentApiResponse | null> {
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  for (let pageIndex = 0; pageIndex < maxEnvironmentNameLookupPages; pageIndex += 1) {
+    signal?.throwIfAborted();
+    const result = await anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+      {
+        limit: quickstartEnvironmentPageLimit,
+        include_archived: true,
+        search: trimmed,
+        ...(cursor ? { page: cursor } : {}),
+      },
+      workspaceID,
+      signal,
+    );
+    signal?.throwIfAborted();
+    const match = result.data.find((item) => item.type === 'environment' && item.name.trim() === trimmed);
+    if (match) return match;
+    cursor = result.next_page ?? undefined;
+    if (!cursor) return null;
+    if (cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
+    cursors.add(cursor);
+  }
+  return null;
+}
+
+export async function findQuickstartEnvironment(
+  operationID: string,
+  workspaceID: string,
+  signal?: AbortSignal,
+  initialPage?: { environments: EnvironmentApiResponse[]; nextPage: string | null },
+) {
   const matches: EnvironmentApiResponse[] = [];
   const cursors = new Set<string>();
   let cursor: string | null = null;
-  do {
+  if (initialPage) {
+    matches.push(...initialPage.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID));
+    cursor = initialPage.nextPage ?? null;
+    if (cursor) cursors.add(cursor);
+  } else {
+    signal?.throwIfAborted();
+    const first = await loadQuickstartEnvironmentsPage(workspaceID, null, signal);
+    matches.push(...first.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID));
+    cursor = first.nextPage ?? null;
+    if (cursor) cursors.add(cursor);
+  }
+  while (cursor) {
+    signal?.throwIfAborted();
     const page = await loadQuickstartEnvironmentsPage(workspaceID, cursor, signal);
     matches.push(...page.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID));
     cursor = page.nextPage ?? null;
     if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
     if (cursor) cursors.add(cursor);
-  } while (cursor);
+  }
   return matches;
 }
 
@@ -131,10 +181,15 @@ export function saveQuickstartSession(
   return createQuickstartSession(agent, environmentID, [], workspaceID, { quickstart_operation_id: operationID });
 }
 
-export async function findQuickstartSession(operationID: string, workspaceID: string, agentID: string) {
+export async function findQuickstartSession(
+  operationID: string,
+  workspaceID: string,
+  agentID: string,
+  signal?: AbortSignal,
+) {
   const sessions = await allPages<SessionApiResponse>(async (page) => {
-    const result = await listManagedEntities('sessions', workspaceID, page, { agentId: agentID });
+    const result = await listManagedEntities('sessions', workspaceID, page, { agentId: agentID }, undefined, signal);
     return { ...result, data: result.data.filter((item): item is SessionApiResponse => item.type === 'session') };
-  });
+  }, signal);
   return sessions.filter((session) => session.metadata?.quickstart_operation_id === operationID);
 }

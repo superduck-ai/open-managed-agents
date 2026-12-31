@@ -33,20 +33,36 @@ export type AnthropicPageResponse<T> = {
   total_count?: number;
 };
 
+type SdkLoader = () => Promise<typeof import('@anthropic-ai/sdk')>;
+
+const defaultSdkLoader: SdkLoader = () => import('@anthropic-ai/sdk');
 let cachedClient: Anthropic | null = null;
 let cachedBaseURL = '';
 let testClientOverride = false;
+let sdkLoader: SdkLoader = defaultSdkLoader;
 let sdkModulePromise: Promise<typeof import('@anthropic-ai/sdk')> | null = null;
 let sdkApiErrorCtor: typeof APIError | null = null;
 
 function loadAnthropicSdk() {
   if (!sdkModulePromise) {
-    sdkModulePromise = import('@anthropic-ai/sdk').then((mod) => {
-      sdkApiErrorCtor = mod.APIError;
-      return mod;
-    });
+    sdkModulePromise = sdkLoader().then(
+      (mod) => {
+        sdkApiErrorCtor = mod.APIError;
+        return mod;
+      },
+      (cause) => {
+        sdkModulePromise = null;
+        throw cause;
+      },
+    );
   }
   return sdkModulePromise;
+}
+
+export function setAnthropicSdkLoaderForTest(loader: SdkLoader | null) {
+  sdkLoader = loader ?? defaultSdkLoader;
+  sdkModulePromise = null;
+  sdkApiErrorCtor = null;
 }
 
 export function anthropicBaseURL() {

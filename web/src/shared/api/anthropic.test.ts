@@ -1,5 +1,12 @@
 import { afterEach, describe, expect, mock, test } from 'bun:test';
-import { anthropicApi, anthropicBaseURL, anthropicBetaApi, setAnthropicClientForTest, toPlainPage } from './anthropic';
+import {
+  anthropicApi,
+  anthropicBaseURL,
+  anthropicBetaApi,
+  setAnthropicClientForTest,
+  setAnthropicSdkLoaderForTest,
+  toPlainPage,
+} from './anthropic';
 import { setConsoleRequestContext } from './client';
 import { resetTestDom } from '../../test/setup';
 
@@ -9,6 +16,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   setConsoleRequestContext({});
   setAnthropicClientForTest(null);
+  setAnthropicSdkLoaderForTest(null);
   resetTestDom('https://oma.duck.ai/');
 });
 
@@ -271,6 +279,31 @@ describe('anthropicBetaApi', () => {
       code: 'api_error',
       message: 'This workspace has no LLM provider configured',
     });
+  });
+
+  test('retries loading the Anthropic SDK after a failed dynamic import', async () => {
+    let loadAttempts = 0;
+    setAnthropicSdkLoaderForTest(async () => {
+      loadAttempts += 1;
+      if (loadAttempts === 1) {
+        throw new Error('Failed to fetch dynamically imported module');
+      }
+      return import('@anthropic-ai/sdk');
+    });
+    globalThis.fetch = mock(
+      async () =>
+        new Response(JSON.stringify({ data: [{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    ) as unknown as typeof fetch;
+
+    await expect(anthropicApi.models.list({ limit: 1000 }, 'workspace_retry')).rejects.toThrow(
+      'Failed to fetch dynamically imported module',
+    );
+    const page = await anthropicApi.models.list<{ id: string }>({ limit: 1000 }, 'workspace_retry');
+    expect(loadAttempts).toBe(2);
+    expect(page.data).toEqual([{ id: 'claude-sonnet-4-6', display_name: 'Claude Sonnet 4.6' }]);
   });
 
   test('copies total_count from the raw page body', () => {

@@ -8,6 +8,7 @@ import { errorMessage } from '../utils';
 import { quickstartCopy } from './copy';
 import {
   findQuickstartEnvironment,
+  findQuickstartEnvironmentByName,
   findQuickstartSession,
   loadQuickstartEnvironmentsPage,
   loadQuickstartResources,
@@ -110,14 +111,17 @@ function deriveWizardState(
   activeEnvironments: EnvironmentApiResponse[],
   models: AgentModelOption[],
   busy: boolean,
+  checkedNamedEnvironment: EnvironmentApiResponse | null,
 ) {
   const agent = agents.find((item) => item.id === progress.agentID) ?? null;
   const environment = activeEnvironments.find((item) => item.id === progress.environmentID) ?? null;
   const draft = agent ? quickstartSavedDraft(agent) : progress.drafts[progress.scenarioID];
   const candidates = agents.filter((item) => item.name.trim() === draft.name.trim());
+  const trimmedEnvironmentName = progress.environmentName.trim();
   const namedEnvironment =
-    progress.environmentID === 'new'
-      ? environments.find((item) => item.name.trim() === progress.environmentName.trim())
+    progress.environmentID === 'new' && trimmedEnvironmentName
+      ? (environments.find((item) => item.name.trim() === trimmedEnvironmentName) ??
+        (checkedNamedEnvironment?.name.trim() === trimmedEnvironmentName ? checkedNamedEnvironment : undefined))
       : undefined;
   const modelAvailable = models.some((model) => model.id === draft.modelID);
   const agentValid = Boolean((agent || (draft.name.trim() && draft.system.trim())) && modelAvailable);
@@ -164,13 +168,17 @@ export function useQuickstartWizard(
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [checkedNamedEnvironment, setCheckedNamedEnvironment] = useState<EnvironmentApiResponse | null>(null);
   const [unmatchedOperationID, setUnmatchedOperationID] = useState('');
   const [storageAvailable, setStorageAvailable] = useState(true);
   const mounted = useRef(true);
+  const actionController = useRef<AbortController | null>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      actionController.current?.abort();
+      actionController.current = null;
     };
   }, []);
   const update = useCallback(
@@ -212,7 +220,7 @@ export function useQuickstartWizard(
     agentValid,
     reachableStep,
     navigationDisabled,
-  } = deriveWizardState(progress, agents, environments, activeEnvironments, models, busy);
+  } = deriveWizardState(progress, agents, environments, activeEnvironments, models, busy, checkedNamedEnvironment);
   const canNavigate = (step: number) =>
     !navigationDisabled && step >= 0 && step <= 3 && (step <= progress.step || step <= reachableStep);
   const navigate = (step: number) => {
@@ -305,6 +313,17 @@ export function useQuickstartWizard(
       end();
     }
   };
+  const startActionController = () => {
+    actionController.current?.abort();
+    const controller = new AbortController();
+    actionController.current = controller;
+    return controller;
+  };
+  const releaseActionController = (controller: AbortController) => {
+    if (actionController.current === controller) actionController.current = null;
+  };
+  const isActionAborted = (controller: AbortController, cause?: unknown) =>
+    controller.signal.aborted || !mounted.current || (cause as Error)?.name === 'AbortError';
   const saveEnvironment = async () => {
     if (
       current.current.pending ||
@@ -313,21 +332,32 @@ export function useQuickstartWizard(
       !begin()
     )
       return;
+    const controller = startActionController();
     try {
-      const existing = environment ?? namedEnvironment;
-      if (existing?.archived_at) throw new Error(text.archivedName);
+      const existing =
+        environment ??
+        namedEnvironment ??
+        (await findQuickstartEnvironmentByName(progress.environmentName, workspaceID, controller.signal));
+      if (isActionAborted(controller)) return;
+      if (existing?.archived_at) {
+        setCheckedNamedEnvironment(existing);
+        return;
+      }
       if (existing) {
+        addResource(existing);
         update((value) => ({ ...value, environmentID: existing.id, step: 3 }));
         return;
       }
       const id = crypto.randomUUID();
       update((value) => ({ ...value, pending: { kind: 'environment', id } }));
       const saved = await saveQuickstartEnvironment(progress.environmentName, id, workspaceID);
+      if (!mounted.current) return;
       addResource(saved);
       update((value) => ({ ...value, environmentID: saved.id, step: 3, pending: null }));
     } catch (cause) {
-      failed(cause);
+      if (!isActionAborted(controller, cause)) failed(cause);
     } finally {
+      releaseActionController(controller);
       end();
     }
   };
@@ -335,15 +365,21 @@ export function useQuickstartWizard(
     const pending = current.current.pending;
     if (!pending || !begin()) return;
     setUnmatchedOperationID('');
+    const controller = startActionController();
     try {
-      const loaded = await loadQuickstartResources(workspaceID);
+      const loaded = await loadQuickstartResources(workspaceID, controller.signal);
+      if (isActionAborted(controller)) return;
       client.setQueryData(resourceKey, loaded);
       const results =
         pending.kind === 'session'
-          ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID)
+          ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID, controller.signal)
           : pending.kind === 'environment'
-            ? await findQuickstartEnvironment(pending.id, workspaceID)
+            ? await findQuickstartEnvironment(pending.id, workspaceID, controller.signal, {
+                environments: loaded.environments,
+                nextPage: loaded.environmentsNextPage,
+              })
             : loaded.agents.filter((item) => item.metadata?.quickstart_operation_id === pending.id);
+      if (isActionAborted(controller)) return;
       if (results.length !== 1) {
         if (!results.length) setUnmatchedOperationID(pending.id);
         setError(results.length ? text.duplicate : text.notFound);
@@ -361,8 +397,9 @@ export function useQuickstartWizard(
             : { sessionID: saved.id }),
       }));
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (!isActionAborted(controller, cause)) setError(errorMessage(cause));
     } finally {
+      releaseActionController(controller);
       end();
     }
   };
@@ -415,6 +452,14 @@ export function useQuickstartWizard(
     navigate,
     update,
     resources,
+    restoringResources:
+      resources.isPending ||
+      (Boolean(missingSavedEnvironmentID) && (savedEnvironment.isPending || savedEnvironment.isFetching)),
+    resourceRetryNeeded: resources.isError || savedEnvironment.isError,
+    retryResources: () => {
+      if (resources.isError) void resources.refetch();
+      if (savedEnvironment.isError) void savedEnvironment.refetch();
+    },
     agent,
     environment,
     draft,

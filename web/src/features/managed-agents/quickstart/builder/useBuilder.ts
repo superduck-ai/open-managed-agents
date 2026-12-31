@@ -1,8 +1,13 @@
 import { requiredEnvironmentPackages } from './environmentRequirements';
-import { quickstartChatReplyToolResult, type QuickstartToolExecutionResult } from '../chatModel';
+import {
+  quickstartChatReplyToolResult,
+  quickstartTurnMessages,
+  type QuickstartToolExecutionResult,
+} from '../chatModel';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useI18n, type Locale } from '../../../../shared/i18n';
+import { useI18n } from '../../../../shared/i18n';
+import { createBlankAgentConfig } from '../../blankAgentDefaults';
 import type { CreateAgentInput } from '../../types';
 import { errorMessage } from '../../utils';
 import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
@@ -20,32 +25,6 @@ import {
   type BuilderTool,
 } from './model';
 import type { BuilderVaultOption } from './dispatch';
-
-function blankBuilderConfig(locale: Locale, modelID = ''): CreateAgentInput {
-  const zh = locale === 'zh-CN';
-  return {
-    name: zh ? '未命名 Agent' : 'Untitled agent',
-    description: zh ? '内置核心工具集的空白起点，可按需自行配置。' : 'A blank starting point with the core toolset.',
-    model: modelID,
-    system: zh
-      ? '你是一个通用 Agent：可以检索资料、写代码、跑命令，并用已连接的工具把用户任务认真完成。'
-      : "You are a general-purpose agent that can research, write code, run commands, and use connected tools to complete the user's task end to end.",
-    mcp_servers: [],
-    tools: [
-      {
-        type: 'agent_toolset_20260401',
-        configs: [
-          {
-            name: 'ask_user_question',
-            enabled: false,
-            permission_policy: { type: 'always_allow' },
-          },
-        ],
-      },
-    ],
-    skills: [],
-  };
-}
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
 
@@ -66,7 +45,7 @@ export function useBuilder(input: BuilderInput) {
   const catalogQueryKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
   const [saved, setState] = useState(() => loadBuilderState(key));
   const model = input.models[0];
-  const state = useMemo(() => saved ?? newBuilderState(blankBuilderConfig(locale, model)), [saved, locale, model]);
+  const state = useMemo(() => saved ?? newBuilderState(createBlankAgentConfig(locale, model)), [saved, locale, model]);
   const current = useRef(state);
   useLayoutEffect(() => {
     if (!saved) current.current = state;
@@ -235,11 +214,10 @@ export function useBuilder(input: BuilderInput) {
     let toolCalls = current.current.queue;
     if (!toolCalls.length) {
       const value = current.current;
-      const [{ builderSystem, builderTools }, { builderBackend }, { streamBuilderTurn }, { quickstartTurnMessages }] =
-        await awaitWithAbort(
-          Promise.all([import('./prompt'), import('./api'), import('./protocol'), import('../chatModel')]),
-          action?.signal,
-        );
+      const [{ builderSystem, builderTools }, { builderBackend }, { streamBuilderTurn }] = await awaitWithAbort(
+        Promise.all([import('./prompt'), import('./api'), import('./protocol')]),
+        action?.signal,
+      );
       if (!isActionActive(action) || current.current.operation || current.current.gate) return;
       const baseMessages = quickstartTurnMessages(value.messages, {
         step: value.step,
@@ -585,7 +563,7 @@ export function useBuilder(input: BuilderInput) {
     startTemplate,
     restart: () => {
       if (current.current.operation || current.current.unconfirmedMessage || lock.current) return false;
-      update(() => newBuilderState(blankBuilderConfig(locale, input.models[0])));
+      update(() => newBuilderState(createBlankAgentConfig(locale, input.models[0])));
       return true;
     },
     recover,

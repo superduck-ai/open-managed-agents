@@ -1,5 +1,5 @@
 import { quickstartModelSetupHref } from '../../../shared/workspaces/model-setup-navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { lazyExport } from '../../../shared/lib/lazy';
 import { useRouter } from '@tanstack/react-router';
 import { Tabs, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
@@ -15,7 +15,28 @@ import { ManagedErrorAlert } from '../components/common';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-api';
 
-const QuickstartWizardPage = lazyExport(() => import('./QuickstartWizardPage'), 'QuickstartWizardPage');
+export function QuickstartWizardFallback({ startHeader }: { startHeader?: ReactNode }) {
+  const { locale } = useI18n();
+  return (
+    <>
+      {startHeader}
+      <section
+        aria-busy="true"
+        className="mx-auto flex min-h-96 w-full max-w-[880px] flex-1 items-start justify-center pt-8"
+      >
+        <p role="status" className="text-sm text-muted-foreground">
+          {locale === 'zh-CN' ? '正在加载手动配置…' : 'Loading manual setup…'}
+        </p>
+      </section>
+    </>
+  );
+}
+
+const QuickstartWizardPage = lazyExport(
+  () => import('./QuickstartWizardPage'),
+  'QuickstartWizardPage',
+  (props) => <QuickstartWizardFallback startHeader={props.startHeader} />,
+);
 
 export function AgentQuickstartPage() {
   const { activeWorkspaceId, orgUuid } = useWorkspace();

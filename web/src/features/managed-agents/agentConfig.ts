@@ -1,6 +1,7 @@
 import { type ApiError } from '../../shared/api/client';
 import { type Locale } from '../../shared/i18n';
 import { zhTemplateText } from './agentConfigTemplateText';
+import { createAgentToolset, createBlankAgentConfig } from './blankAgentDefaults';
 import * as z from 'zod';
 import { agentModelName, BUILT_IN_AGENT_TOOLSETS } from './agents/AgentsResourcePage';
 import { postQuickstartProxyStream } from './api';
@@ -63,18 +64,7 @@ export function codeForTemplate(template: AgentTemplate, format: CodeFormat, loc
   return format === 'YAML' ? yamlForTemplate(template, locale, modelID) : jsonForTemplate(template, locale, modelID);
 }
 
-export function createAgentToolset() {
-  return {
-    type: 'agent_toolset_20260401',
-    configs: [
-      {
-        name: 'ask_user_question',
-        enabled: false,
-        permission_policy: { type: 'always_allow' as const },
-      },
-    ],
-  };
-}
+export { createAgentToolset };
 
 export function createMcpServer(name: string, url: string) {
   return {
@@ -97,16 +87,7 @@ export function createMcpToolset(name: string) {
 }
 
 export const createDialogTemplateConfigs: Record<string, CreateAgentInput> = {
-  blank: {
-    name: 'Untitled agent',
-    description: 'A blank starting point with the core toolset.',
-    model: '',
-    system:
-      "You are a general-purpose agent that can research, write code, run commands, and use connected tools to complete the user's task end to end.",
-    mcp_servers: [],
-    tools: [createAgentToolset()],
-    skills: [],
-  },
+  blank: createBlankAgentConfig('en'),
   'deep-researcher': {
     name: 'Deep researcher',
     description: 'Conducts multi-step web research with source synthesis and citations.',

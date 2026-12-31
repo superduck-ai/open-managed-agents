@@ -14,6 +14,7 @@ type SessionResourceMapper interface {
 	Insert(ctx context.Context, params sessionResourceWriteParams) (sessionResourceRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, resourceExternalID string) (sessionResourceRow, error)
 	List(ctx context.Context, workspaceUUID, sessionExternalID string, maxOutputResources int) ([]sessionResourceRow, error)
+	ListBySessionUUIDs(ctx context.Context, workspaceUUID string, sessionUUIDs []string, maxOutputResources int) ([]sessionResourceRow, error)
 	ListMemoryMountsByFilesystem(ctx context.Context, workspaceUUID, filesystemUUID string) ([]sessionMemoryMountRow, error)
 	UpdateGitHubRepositorySecret(ctx context.Context, params sessionResourceUpdateParams) (sessionResourceRow, error)
 	SoftDeleteBySession(ctx context.Context, workspaceUUID, sessionExternalID string) (int64, error)

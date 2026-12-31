@@ -57,6 +57,30 @@ func TestSessionSetUsageAndUpdatedAtSortingPostgreSQL(t *testing.T) {
 		archived_at timestamptz,
 		deleted_at timestamptz
 	)`)
+	execMapperFixtureSQL(t, ctx, database.mapperDB, `CREATE TABLE session_threads (
+		workspace_uuid uuid NOT NULL,
+		session_uuid uuid NOT NULL,
+		external_id text NOT NULL,
+		status text NOT NULL DEFAULT 'idle',
+		updated_at timestamptz NOT NULL DEFAULT NOW(),
+		deleted_at timestamptz
+	)`)
+	execMapperFixtureSQL(t, ctx, database.mapperDB, `CREATE TABLE session_events (
+		id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		workspace_uuid uuid NOT NULL,
+		session_uuid uuid NOT NULL,
+		thread_external_id text,
+		event_type text NOT NULL,
+		payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+		processed_at timestamptz,
+		deleted_at timestamptz
+	)`)
+	execMapperFixtureSQL(t, ctx, database.mapperDB, `CREATE TABLE session_resources (
+		workspace_uuid uuid NOT NULL,
+		session_uuid uuid NOT NULL,
+		resource_type text NOT NULL,
+		deleted_at timestamptz
+	)`)
 	execMapperFixtureSQL(t, ctx, database.mapperDB, `CREATE FUNCTION oma_session_activity_projection(uuid, uuid, text, timestamptz, jsonb, jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $$ SELECT NULL::jsonb $$`)
 
 	orgUUID := "10000000-0000-4000-8000-000000000001"

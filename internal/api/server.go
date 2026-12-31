@@ -706,10 +706,6 @@ func (s *Server) authenticatePlatformSession(r *http.Request) (auth.Principal, *
 	return s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
 }
 
-func (s *Server) resolvePlatformWorkspaceScope(r *http.Request, principal auth.Principal) (auth.Principal, *httpapi.Error) {
-	return s.resolvePlatformWorkspace(r, principal, platformRequestWorkspaceID(r))
-}
-
 func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Principal, workspaceID string) (auth.Principal, *httpapi.Error) {
 	if workspaceID == "" {
 		workspaceID = "default"
@@ -724,6 +720,7 @@ func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Princi
 	}
 	principal.WorkspaceUUID = workspace.UUID
 	principal.WorkspaceExternalID = workspace.ExternalID
+	principal.WorkspaceIsDefault = workspace.IsDefault
 	principal.WorkspaceAccess = access
 	return principal, nil
 }

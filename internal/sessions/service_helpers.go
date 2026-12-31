@@ -543,6 +543,10 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 	if err != nil {
 		return sessionResponse{}, err
 	}
+	return h.responseFromSessionWithResources(r, session, resources, refreshUsage)
+}
+
+func (h *Handler) responseFromSessionWithResources(r *http.Request, session db.Session, resources []db.SessionResource, refreshUsage bool) (sessionResponse, error) {
 	usage := httpapi.RawOr(session.Usage, `{}`)
 	if refreshUsage {
 		totals, err := h.db.SumSessionCostTotals(r.Context(), session.WorkspaceUUID, session.ExternalID)

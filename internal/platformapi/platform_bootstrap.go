@@ -10,7 +10,7 @@ import (
 )
 
 type bootstrapAccountStore interface {
-	GetBootstrapUser(ctx context.Context, userExternalID string) (*UserRecord, error)
+	GetBootstrapUserByUUID(ctx context.Context, userUUID string) (*UserRecord, error)
 	ListBootstrapOrganizationsByEmail(ctx context.Context, email string) ([]UserOrganizationRecord, error)
 }
 
@@ -73,7 +73,7 @@ func handleBootstrap(store OrganizationStore, resolveAccess PlatformAccessResolv
 }
 
 func buildBootstrapAccount(ctx context.Context, store bootstrapAccountStore, session platformsession.Session) (Account, string, error) {
-	user, err := store.GetBootstrapUser(ctx, session.UserUUID)
+	user, err := store.GetBootstrapUserByUUID(ctx, session.UserUUID)
 	if err != nil {
 		return Account{}, "", err
 	}

@@ -46,6 +46,7 @@ type Session struct {
 	UpdatedAt             time.Time
 	ArchivedAt            *time.Time
 	DeletedAt             *time.Time
+	HasPublicResources    bool
 }
 
 type SessionThread struct {
@@ -744,6 +745,22 @@ func (d *DB) ListSessionResources(ctx context.Context, workspaceUUID string, ses
 	mapper := NewSessionResourceMapper(d.mapperDB)
 	rows, err := mapper.List(ctx, workspaceUUID, sessionExternalID, MaxSessionOutputFileResources)
 	return sessionResourcesFromRows(rows), err
+}
+
+func (d *DB) ListSessionResourcesBySessionUUIDs(ctx context.Context, workspaceUUID string, sessionUUIDs []string) (map[string][]SessionResource, error) {
+	if len(sessionUUIDs) == 0 {
+		return map[string][]SessionResource{}, nil
+	}
+	mapper := NewSessionResourceMapper(d.mapperDB)
+	rows, err := mapper.ListBySessionUUIDs(ctx, workspaceUUID, sessionUUIDs, MaxSessionOutputFileResources)
+	if err != nil {
+		return nil, err
+	}
+	grouped := make(map[string][]SessionResource, len(sessionUUIDs))
+	for _, row := range rows {
+		grouped[row.SessionUUID] = append(grouped[row.SessionUUID], row.resource())
+	}
+	return grouped, nil
 }
 
 func (d *DB) UpdateSessionGitHubRepositorySecret(ctx context.Context, workspaceUUID string, sessionExternalID, resourceExternalID string, secretPayload json.RawMessage) (SessionResource, error) {

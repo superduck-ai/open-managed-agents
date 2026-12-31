@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"slices"
 	"strings"
+	"time"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -63,6 +64,7 @@ type APIKey struct {
 	OrganizationUUID    uuid.UUID
 	WorkspaceUUID       uuid.UUID
 	WorkspaceExternalID string
+	WorkspaceArchivedAt *time.Time
 	RuntimeUserUUID     string
 }
 
@@ -89,7 +91,7 @@ const (
 )
 
 func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	pool, err := openPool(ctx, cfg.Database.URL, cliDBPoolDefaults)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +99,19 @@ func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 }
 
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	return openWithDefaults(ctx, cfg, logger, cliDBPoolDefaults)
+}
+
+func OpenServer(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
+	return openWithDefaults(ctx, cfg, logger, serverDBPoolDefaults)
+}
+
+func openWithDefaults(ctx context.Context, cfg config.Config, logger *slog.Logger, defaults poolDefaults) (*DB, error) {
+	poolCfg, err := parsePoolConfig(cfg.Database.URL, defaults)
+	if err != nil {
+		return nil, err
+	}
+	pool, err := openPoolWithConfig(ctx, poolCfg)
 	if err == nil {
 		return openRuntimeDB(newDB(pool, logger), cfg), nil
 	}
@@ -106,7 +120,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, err
 		return nil, fmt.Errorf("connect database: %w; bootstrap database: %v", err, bootstrapErr)
 	}
 
-	pool, err = openPool(ctx, cfg.Database.URL)
+	pool, err = openPoolWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, fmt.Errorf("connect database after bootstrap: %w", err)
 	}
@@ -155,24 +169,67 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-const defaultDBPoolMaxConns int32 = 10
+type poolDefaults struct {
+	maxConns int32
+	minConns int32
+}
 
-func parsePoolConfig(databaseURL string) (*pgxpool.Config, error) {
+var (
+	serverDBPoolDefaults = poolDefaults{maxConns: 25, minConns: 4}
+	cliDBPoolDefaults    = poolDefaults{maxConns: 4, minConns: 0}
+)
+
+func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if !hasPoolMaxConnsParam(databaseURL) {
-		poolCfg.MaxConns = defaultDBPoolMaxConns
+	if !hasPoolParam(databaseURL, "pool_max_conns") {
+		poolCfg.MaxConns = defaults.maxConns
+	}
+	if !hasPoolParam(databaseURL, "pool_min_conns") {
+		poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
+	}
+	for _, bound := range []struct {
+		name string
+		val  int32
+	}{{"pool_min_conns", poolCfg.MinConns}, {"pool_min_idle_conns", poolCfg.MinIdleConns}} {
+		if bound.val < 0 {
+			return nil, fmt.Errorf("invalid database pool config: %s (%d) must be >= 0", bound.name, bound.val)
+		}
+		if bound.val > poolCfg.MaxConns {
+			return nil, fmt.Errorf("invalid database pool config: %s (%d) exceeds pool_max_conns (%d)", bound.name, bound.val, poolCfg.MaxConns)
+		}
 	}
 	return poolCfg, nil
 }
 
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
-	poolCfg, err := parsePoolConfig(databaseURL)
+func parseMaintenancePoolConfig(databaseURL string) (*pgxpool.Config, error) {
+	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
+	poolCfg.MaxConns, poolCfg.MinConns, poolCfg.MinIdleConns = 1, 0, 0
+	return poolCfg, nil
+}
+
+func openPool(ctx context.Context, databaseURL string, defaults poolDefaults) (*pgxpool.Pool, error) {
+	poolCfg, err := parsePoolConfig(databaseURL, defaults)
+	if err != nil {
+		return nil, err
+	}
+	return openPoolWithConfig(ctx, poolCfg)
+}
+
+func openMaintenancePool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	poolCfg, err := parseMaintenancePoolConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
+	return openPoolWithConfig(ctx, poolCfg)
+}
+
+func openPoolWithConfig(ctx context.Context, poolCfg *pgxpool.Config) (*pgxpool.Pool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -184,12 +241,12 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-func hasPoolMaxConnsParam(databaseURL string) bool {
+func hasPoolParam(databaseURL, key string) bool {
 	connCfg, err := pgx.ParseConfig(databaseURL)
 	if err != nil {
 		return false
 	}
-	_, ok := connCfg.Config.RuntimeParams["pool_max_conns"]
+	_, ok := connCfg.Config.RuntimeParams[key]
 	return ok
 }
 
@@ -257,7 +314,7 @@ func ensureDatabaseWithMaintenanceConnection(ctx context.Context, databaseURL, m
 		return errors.New("database URL must include a database user")
 	}
 
-	maintenancePool, err := openPool(ctx, maintenanceDatabaseURL)
+	maintenancePool, err := openMaintenancePool(ctx, maintenanceDatabaseURL)
 	if err != nil {
 		return fmt.Errorf("connect maintenance database: %w", err)
 	}
@@ -565,6 +622,7 @@ func (r apiKeyAuthRow) apiKey() (APIKey, error) {
 		OrganizationUUID:    organizationUUID,
 		WorkspaceUUID:       workspaceUUID,
 		WorkspaceExternalID: r.WorkspaceExternalID,
+		WorkspaceArchivedAt: r.WorkspaceArchivedAt,
 		RuntimeUserUUID:     r.RuntimeUserUUID,
 	}, nil
 }

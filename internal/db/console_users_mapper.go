@@ -52,5 +52,6 @@ type ConsoleUserMapper interface {
 	SoftDeleteOrganizationMember(ctx context.Context, params consoleUserIdentifierParams) (int64, error)
 	FindBootstrapContext(ctx context.Context, preferredOrgUUID string) (bootstrapUserContextRow, error)
 	FindBootstrapUser(ctx context.Context, userExternalID, userUUID string) (bootstrapUserRow, error)
+	FindBootstrapUserByUUID(ctx context.Context, userUUID string) (bootstrapUserRow, error)
 	ListBootstrapOrganizations(ctx context.Context, userExternalID, userUUID, preferredOrgUUID string) ([]consoleOrganizationRow, error)
 }

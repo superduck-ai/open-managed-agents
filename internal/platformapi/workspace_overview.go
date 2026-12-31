@@ -2,19 +2,20 @@ package platformapi
 
 import (
 	"cmp"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 type workspaceOverviewStore interface {
 	consoleWorkspaceLister
-	AggregateWorkspaceOverview(context.Context, db.WorkspaceOverviewQuery) ([]db.WorkspaceOverviewBucket, error)
-	CountWorkspaceOverviewAgents(context.Context, string, string) (int64, error)
+	LoadWorkspaceOverview(context.Context, db.WorkspaceOverviewQuery) (db.WorkspaceOverviewData, error)
 }
 
 type overviewAgent struct {
@@ -44,7 +45,15 @@ type workspaceOverview struct {
 }
 
 func RegisterWorkspaceOverviewRoute(r chi.Router, store workspaceOverviewStore) {
-	r.Get("/workspaces/{workspaceId}/overview", handleWorkspaceOverview(store))
+	handler := handleWorkspaceOverview(store)
+	if wrapper, err := gzhttp.NewWrapper(
+		gzhttp.EnableZstd(false),
+		gzhttp.ContentTypes([]string{"application/json"}),
+		gzhttp.CompressionLevel(gzip.BestSpeed),
+	); err == nil {
+		handler = wrapper(handler)
+	}
+	r.Get("/workspaces/{workspaceId}/overview", handler)
 }
 
 func handleWorkspaceOverview(store workspaceOverviewStore) http.HandlerFunc {
@@ -62,18 +71,13 @@ func handleWorkspaceOverview(store workspaceOverviewStore) http.HandlerFunc {
 			return
 		}
 		query.OrganizationUUID, query.WorkspaceUUID = org, scope.UUID
-		rows, err := store.AggregateWorkspaceOverview(r.Context(), query)
+		overview, err := store.LoadWorkspaceOverview(r.Context(), query)
 		if err != nil {
 			internalError(w, "failed to load overview")
 			return
 		}
-		count, err := store.CountWorkspaceOverviewAgents(r.Context(), org, scope.UUID)
-		if err != nil {
-			internalError(w, "failed to count agents")
-			return
-		}
-		report := buildWorkspaceOverview(query, rows)
-		report.AgentCount = count
+		report := buildWorkspaceOverview(query, overview.Buckets)
+		report.AgentCount = overview.AgentCount
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, report)
 	}

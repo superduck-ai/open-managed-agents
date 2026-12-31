@@ -52,11 +52,78 @@ func TestListConsoleWorkspaceAPIKeysResolvesExternalIDOnceAtBoundary(t *testing.
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())
 	}
-	if store.workspaceListCalls != 1 {
-		t.Fatalf("workspace list calls = %d, want 1", store.workspaceListCalls)
+	if store.workspaceListCalls != 0 {
+		t.Fatalf("workspace list calls = %d, want 0", store.workspaceListCalls)
+	}
+	if store.workspaceGetCalls != 1 {
+		t.Fatalf("workspace get calls = %d, want 1", store.workspaceGetCalls)
 	}
 	if store.apiKeyListCalls != 1 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
 		t.Fatalf("API key query scope = %#v after %d calls, want %q", store.workspaceUUID, store.apiKeyListCalls, workspaceUUID)
+	}
+}
+
+func TestResolveSingleConsoleWorkspaceScope(t *testing.T) {
+	const (
+		orgUUID       = "00000000-0000-4000-8000-000000000002"
+		workspaceUUID = "00000000-0000-4000-8000-000000000001"
+		defaultUUID   = "00000000-0000-4000-8000-000000000099"
+	)
+	principal := auth.Principal{
+		OrganizationUUID: orgUUID, WorkspaceUUID: workspaceUUID, WorkspaceExternalID: "workspace_test",
+		WorkspaceIsDefault: true, UserExternalID: "actor",
+		WorkspaceAccess: auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user"},
+	}
+	store := &consoleAPIKeyScopeStore{workspaces: []ConsoleWorkspace{{UUID: workspaceUUID, ExternalID: "workspace_test", IsDefault: true}}}
+	for _, tc := range []struct {
+		ref      string
+		wantGets int
+	}{{"workspace_test", 0}, {workspaceUUID, 1}, {"default", 1}} {
+		store.workspaceGetCalls, store.workspaceListCalls, store.apiKeyListCalls = 0, 0, 0
+		req := consoleWorkspaceAPIKeyTestRequest(tc.ref)
+		req = req.WithContext(auth.WithPrincipal(req.Context(), principal))
+		rec := httptest.NewRecorder()
+		handleListConsoleWorkspaceAPIKeys(store, testLogger()).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || store.workspaceGetCalls != tc.wantGets || store.workspaceListCalls != 0 || store.workspaceUUID == nil || *store.workspaceUUID != workspaceUUID {
+			t.Fatalf("ref=%q status=%d gets=%d lists=%d scope=%v", tc.ref, rec.Code, store.workspaceGetCalls, store.workspaceListCalls, store.workspaceUUID)
+		}
+	}
+
+	multiStore := &consoleAPIKeyScopeStore{workspaces: []ConsoleWorkspace{
+		{UUID: defaultUUID, ExternalID: "wrkspc_default", IsDefault: true},
+		{UUID: workspaceUUID, ExternalID: "workspace_test"},
+	}}
+	req := consoleWorkspaceAPIKeyTestRequest("default")
+	nonDefaultPrincipal := principal
+	nonDefaultPrincipal.WorkspaceIsDefault = false
+	nonDefaultPrincipal.WorkspaceAccess = auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"}
+	rec := httptest.NewRecorder()
+	handleListConsoleWorkspaceAPIKeys(multiStore, testLogger()).ServeHTTP(rec, req.WithContext(auth.WithPrincipal(req.Context(), nonDefaultPrincipal)))
+	if rec.Code != http.StatusOK || multiStore.workspaceGetCalls != 1 || multiStore.workspaceUUID == nil || *multiStore.workspaceUUID != defaultUUID {
+		t.Fatalf("default fallback status=%d gets=%d scope=%v", rec.Code, multiStore.workspaceGetCalls, multiStore.workspaceUUID)
+	}
+
+	archivedAt := time.Date(2026, 2, 3, 7, 12, 0, 0, time.UTC)
+	archivedStore := &consoleAPIKeyScopeStore{workspaces: []ConsoleWorkspace{{UUID: workspaceUUID, ExternalID: "workspace_archived", ArchivedAt: &archivedAt}}}
+	rec = httptest.NewRecorder()
+	handleListConsoleWorkspaceAPIKeys(archivedStore, testLogger()).ServeHTTP(rec, consoleWorkspaceAPIKeyTestRequest("workspace_archived"))
+	if rec.Code != http.StatusForbidden || archivedStore.apiKeyListCalls != 0 {
+		t.Fatalf("archived status=%d apiKeyListCalls=%d", rec.Code, archivedStore.apiKeyListCalls)
+	}
+
+	nonDefaultStore := &consoleAPIKeyScopeStore{workspaces: []ConsoleWorkspace{{UUID: defaultUUID, ExternalID: "default", IsDefault: false}}}
+	rec = httptest.NewRecorder()
+	if _, ok := ResolveConsoleWorkspaceRequest(rec, consoleWorkspaceAPIKeyTestRequest("default"), nonDefaultStore); ok || rec.Code != http.StatusNotFound {
+		t.Fatalf("non-default external_id=default got ok=%t status=%d, want (false, 404)", ok, rec.Code)
+	}
+
+	for _, ref := range []string{workspaceUUID, defaultUUID, "default"} {
+		if _, matched := matchedPrincipalWorkspaceScope(principal, ref); matched {
+			t.Fatalf("matchedPrincipalWorkspaceScope(%q) unexpectedly short-circuited", ref)
+		}
+	}
+	if scope, matched := matchedPrincipalWorkspaceScope(principal, "workspace_test"); !matched || scope.UUID != workspaceUUID {
+		t.Fatalf("matchedPrincipalWorkspaceScope(workspace_test) = (%+v, %t)", scope, matched)
 	}
 }
 
@@ -102,6 +169,7 @@ func TestCreateConsoleWorkspaceAPIKeyUsesPrincipalUserUUID(t *testing.T) {
 type consoleAPIKeyScopeStore struct {
 	workspaces         []ConsoleWorkspace
 	workspaceListCalls int
+	workspaceGetCalls  int
 	apiKeyListCalls    int
 	workspaceUUID      *string
 	createInput        *CreateConsoleAPIKeyInput
@@ -224,9 +292,14 @@ func (s *consoleAPIKeyScopeStore) GetAdminUser(_ context.Context, orgUUID, userI
 	return db.AdminUser{UUID: "00000000-0000-4000-8000-000000000003", ExternalID: userID, OrganizationUUID: orgUUID, Role: "admin"}, nil
 }
 func (s *consoleAPIKeyScopeStore) GetAdminWorkspace(_ context.Context, orgUUID, workspaceID string) (db.AdminWorkspace, error) {
+	s.workspaceGetCalls++
 	for _, workspace := range s.workspaces {
-		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID {
-			return db.AdminWorkspace{UUID: workspace.UUID, ExternalID: workspace.ExternalID, OrganizationUUID: orgUUID, IsDefault: workspace.IsDefault}, nil
+		if workspace.UUID == workspaceID || workspace.ExternalID == workspaceID ||
+			(workspaceID == defaultConsoleWorkspaceID && workspace.IsDefault) {
+			return db.AdminWorkspace{
+				UUID: workspace.UUID, ExternalID: workspace.ExternalID, OrganizationUUID: orgUUID,
+				IsDefault: workspace.IsDefault, ArchivedAt: workspace.ArchivedAt,
+			}, nil
 		}
 	}
 	return db.AdminWorkspace{}, db.ErrNotFound

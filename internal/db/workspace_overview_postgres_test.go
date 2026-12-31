@@ -71,28 +71,98 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 	}
 	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
 	q := WorkspaceOverviewQuery{OrganizationUUID: org, WorkspaceUUID: ws, Start: at.Add(-30 * time.Minute), End: at.Add(24 * time.Hour), Timezone: "Asia/Shanghai"}
-	rows, err := store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 1 {
-		t.Fatalf("rows=%+v err=%v", rows, err)
+	overview, err := store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 1 || overview.AgentCount != 1 {
+		t.Fatalf("overview=%+v err=%v", overview, err)
 	}
-	if rows[0].Date != "2026-11-06" || rows[0].SessionCount != 3 || rows[0].FailedSessionCount != 1 || !rows[0].LastRunAt.Equal(at.Add(2*time.Hour)) {
-		t.Fatalf("unexpected aggregate: %+v", rows)
+	if overview.Buckets[0].Date != "2026-11-06" || overview.Buckets[0].SessionCount != 3 || overview.Buckets[0].FailedSessionCount != 1 || !overview.Buckets[0].LastRunAt.Equal(at.Add(2*time.Hour)) {
+		t.Fatalf("unexpected aggregate: %+v", overview.Buckets)
 	}
 	if _, err := database.ExecContext(ctx, `UPDATE sessions SET agent_uuid=$1 WHERE workspace_uuid=$2`, other, ws); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 1 || rows[0].AgentName != "Snapshot agent" {
-		t.Fatalf("snapshot name missing: %+v %v", rows, err)
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 1 || overview.Buckets[0].AgentName != "Snapshot agent" {
+		t.Fatalf("snapshot name missing: %+v %v", overview, err)
+	}
+
+	earlier := at.Add(3 * time.Hour)
+	later := at.Add(3*time.Hour + time.Second)
+	nextDay := at.Add(23*time.Hour + 30*time.Minute)
+	archivedAgent := "98000000-0000-0000-0000-000000000005"
+	if _, err := database.ExecContext(ctx, `INSERT INTO agents VALUES($1,$2,'Archived Agent',$3,NULL)`, archivedAgent, ws, at); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		id        string
+		agentUUID string
+		agentID   string
+		snapshot  string
+		created   time.Time
+	}{
+		{"98000000-0000-0000-0000-000000000020", other, "agent_193", `{"name":""}`, earlier},
+		{"98000000-0000-0000-0000-000000000021", other, "agent_193", `{"name":"old_tracker"}`, later},
+		{"98000000-0000-0000-0000-000000000022", other, "agent_193", `{"name":"tracker"}`, nextDay},
+		{"98000000-0000-0000-0000-000000000029", other, "agent_193", `{"name":""}`, nextDay},
+		{"98000000-0000-0000-0000-000000000023", other, "agent_empty_latest", `{"name":"stale"}`, earlier},
+		{"98000000-0000-0000-0000-000000000024", other, "agent_empty_latest", `{"name":""}`, later},
+		{"98000000-0000-0000-0000-000000000025", archivedAgent, "agent_archived", `{"name":"Old Snapshot"}`, later},
+		{"98000000-0000-0000-0000-000000000026", other, "agent_tie_alpha", `{"name":"Alpha"}`, later},
+		{"98000000-0000-0000-0000-000000000027", other, "agent_tie_alpha", `{"name":""}`, later},
+	} {
+		if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES($1,$2,$3,$4,$5,$6,$7,NULL)`, row.id, org, ws, row.agentUUID, row.agentID, row.snapshot, row.created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES('98000000-0000-0000-0000-000000000028',$1,$2,NULL,'agent_null_uuid','{"name":"Null UUID Agent"}',$3,NULL)`, org, ws, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO session_events VALUES($1,$2,'98000000-0000-0000-0000-000000000028','session.error','{"error":{"retry_status":{"type":"terminal"}}}',$3,NULL)`, org, ws, later); err != nil {
+		t.Fatal(err)
+	}
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil {
+		t.Fatalf("same-day missing-agent overview error: %v", err)
+	}
+	if overview.AgentCount != 1 {
+		t.Fatalf("overview.AgentCount = %d, want 1 (archived excluded)", overview.AgentCount)
+	}
+	var missingRows, emptyLatestRows, archivedRows, tieAlphaRows, nullUUIDRows []WorkspaceOverviewBucket
+	for _, bucket := range overview.Buckets {
+		switch bucket.AgentID {
+		case "agent_193":
+			missingRows = append(missingRows, bucket)
+		case "agent_empty_latest":
+			emptyLatestRows = append(emptyLatestRows, bucket)
+		case "agent_archived":
+			archivedRows = append(archivedRows, bucket)
+		case "agent_tie_alpha":
+			tieAlphaRows = append(tieAlphaRows, bucket)
+		case "agent_null_uuid":
+			nullUUIDRows = append(nullUUIDRows, bucket)
+		}
+	}
+	if len(nullUUIDRows) != 1 || nullUUIDRows[0].AgentName != "Null UUID Agent" || nullUUIDRows[0].SessionCount != 1 || nullUUIDRows[0].FailedSessionCount != 1 {
+		t.Fatalf("null-agent-uuid buckets = %+v, want 1 failed session named Null UUID Agent", nullUUIDRows)
+	}
+	if len(missingRows) != 2 ||
+		missingRows[0].Date != "2026-11-06" || missingRows[0].AgentName != "tracker" || missingRows[0].SessionCount != 2 || !missingRows[0].LastRunAt.Equal(later) ||
+		missingRows[1].Date != "2026-11-07" || missingRows[1].AgentName != "tracker" || missingRows[1].SessionCount != 2 || !missingRows[1].LastRunAt.Equal(nextDay) {
+		t.Fatalf("missing-agent buckets = %+v, want 2 daily buckets using latest name tracker even on equal-timestamp UUID tie", missingRows)
+	}
+	if len(tieAlphaRows) != 1 || tieAlphaRows[0].AgentName != "Alpha" || tieAlphaRows[0].SessionCount != 2 {
+		t.Fatalf("equal-timestamp tie alpha buckets = %+v, want Alpha", tieAlphaRows)
+	}
+	if len(emptyLatestRows) != 1 || emptyLatestRows[0].AgentName != "agent_empty_latest" || emptyLatestRows[0].SessionCount != 2 || !emptyLatestRows[0].LastRunAt.Equal(later) {
+		t.Fatalf("empty-latest buckets = %+v, want fallback to agent_empty_latest", emptyLatestRows)
+	}
+	if len(archivedRows) != 1 || archivedRows[0].AgentName != "Archived Agent" || archivedRows[0].SessionCount != 1 {
+		t.Fatalf("archived-agent buckets = %+v, want Archived Agent from agents table", archivedRows)
 	}
 
 	q.OrganizationUUID = other
-	rows, err = store.AggregateWorkspaceOverview(ctx, q)
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("organization scope leaked: %+v %v", rows, err)
-	}
-	count, err := store.CountWorkspaceOverviewAgents(ctx, other, ws)
-	if err != nil || count != 0 {
-		t.Fatalf("agent scope leaked: %d %v", count, err)
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil || len(overview.Buckets) != 0 || overview.AgentCount != 0 {
+		t.Fatalf("organization scope leaked: %+v %v", overview, err)
 	}
 }

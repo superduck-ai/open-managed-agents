@@ -21,11 +21,12 @@ func (s *Server) authenticateService(r *http.Request) (auth.Principal, *httpapi.
 	if apiErr != nil {
 		return auth.Principal{}, apiErr
 	}
-	if !found {
-		principal, apiErr = s.authenticateScopedServiceCredential(r, apiKey)
-		if apiErr != nil {
-			return auth.Principal{}, apiErr
-		}
+	if found {
+		return bindAndValidateWorkspaceHeader(r, principal, principal.WorkspaceExternalID)
+	}
+	principal, apiErr = s.authenticateScopedServiceCredential(r, apiKey)
+	if apiErr != nil {
+		return auth.Principal{}, apiErr
 	}
 	workspace, err := s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID)
 	if errors.Is(err, db.ErrNotFound) || workspace.ArchivedAt != nil {
@@ -95,6 +96,9 @@ func (s *Server) authenticateWorkspaceAPIKeyContext(ctx context.Context, apiKey 
 	if err != nil {
 		s.logger.ErrorContext(ctx, "authenticate api key", "error", err)
 		return auth.Principal{}, false, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
+	}
+	if key.WorkspaceArchivedAt != nil {
+		return auth.Principal{}, false, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
 	}
 	return auth.Principal{
 		CredentialType:      auth.CredentialTypeAPIKey,

@@ -33,12 +33,13 @@ type seedAdminAPIKeyParams struct {
 }
 
 type apiKeyAuthRow struct {
-	UUID                string `db:"uuid"`
-	ExternalID          string `db:"external_id"`
-	OrganizationUUID    string `db:"organization_uuid"`
-	WorkspaceUUID       string `db:"workspace_uuid"`
-	WorkspaceExternalID string `db:"workspace_external_id"`
-	RuntimeUserUUID     string `db:"runtime_user_uuid"`
+	UUID                string     `db:"uuid"`
+	ExternalID          string     `db:"external_id"`
+	OrganizationUUID    string     `db:"organization_uuid"`
+	WorkspaceUUID       string     `db:"workspace_uuid"`
+	WorkspaceExternalID string     `db:"workspace_external_id"`
+	WorkspaceArchivedAt *time.Time `db:"workspace_archived_at"`
+	RuntimeUserUUID     string     `db:"runtime_user_uuid"`
 }
 
 type AdminAPIKeyMapper interface {

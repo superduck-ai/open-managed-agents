@@ -59,4 +59,110 @@
         ORDER BY u.added_at ASC, u.uuid ASC
         LIMIT 1
     </select>
+
+    <select id="ResolveRequestAuth" resultType="platformRequestAuthRow">
+        WITH admin_check AS (
+            <if test="params.AccountUUID != nil">
+            SELECT EXISTS (
+                SELECT 1
+                FROM platform_admins a
+                WHERE a.account_uuid = u.uuid AND a.revoked_at IS NULL
+            ) AS is_platform_admin
+            FROM users u
+            WHERE u.uuid = #{params.AccountUUID}
+            AND u.uuid = (
+                SELECT identity.uuid
+                FROM users identity
+                WHERE LOWER(identity.email) = LOWER(u.email)
+                ORDER BY identity.registration_identity DESC, identity.added_at ASC, identity.uuid ASC
+                LIMIT 1
+            )
+            </if>
+            <if test="params.AccountUUID == nil">
+            SELECT FALSE AS is_platform_admin
+            </if>
+        ),
+        org AS (
+            SELECT o.uuid
+            FROM organizations o
+            WHERE o.uuid = #{params.OrganizationUUID}
+        ),
+        member_user AS (
+            <if test="params.Email != ''">
+            SELECT u.uuid, u.external_id, u.organization_uuid, u.role
+            FROM users u
+            JOIN org o ON o.uuid = u.organization_uuid
+            WHERE u.organization_uuid = #{params.OrganizationUUID}
+            AND LOWER(u.email) = LOWER(#{params.Email})
+            AND u.deleted_at IS NULL
+            ORDER BY u.added_at ASC, u.uuid ASC
+            LIMIT 1
+            </if>
+            <if test="params.Email == ''">
+            SELECT CAST(NULL AS uuid) AS uuid,
+                   CAST(NULL AS text) AS external_id,
+                   CAST(NULL AS uuid) AS organization_uuid,
+                   CAST(NULL AS text) AS role
+            WHERE FALSE
+            </if>
+        ),
+        matched_workspaces AS (
+            <choose>
+                <when test="params.WorkspaceRef == 'default'">
+                    SELECT uuid, external_id, organization_uuid, is_default, archived_at
+                    FROM workspaces
+                    WHERE organization_uuid = #{params.OrganizationUUID} AND is_default
+                    UNION
+                    SELECT uuid, external_id, organization_uuid, is_default, archived_at
+                    FROM workspaces
+                    WHERE organization_uuid = #{params.OrganizationUUID} AND external_id = 'default'
+                </when>
+                <when test="params.WorkspaceUUID != nil">
+                    SELECT uuid, external_id, organization_uuid, is_default, archived_at
+                    FROM workspaces
+                    WHERE organization_uuid = #{params.OrganizationUUID} AND uuid = #{params.WorkspaceUUID}
+                    UNION
+                    SELECT uuid, external_id, organization_uuid, is_default, archived_at
+                    FROM workspaces
+                    WHERE organization_uuid = #{params.OrganizationUUID} AND external_id = #{params.WorkspaceRef}
+                </when>
+                <otherwise>
+                    SELECT uuid, external_id, organization_uuid, is_default, archived_at
+                    FROM workspaces
+                    WHERE organization_uuid = #{params.OrganizationUUID} AND external_id = #{params.WorkspaceRef}
+                </otherwise>
+            </choose>
+        ),
+        workspace_count AS (
+            SELECT COUNT(*) AS match_count
+            FROM matched_workspaces
+        ),
+        member_role AS (
+            SELECT wm.workspace_role
+            FROM workspace_count wc
+            JOIN matched_workspaces mw ON wc.match_count = 1
+            JOIN member_user mu ON mu.role IS DISTINCT FROM 'admin'
+            JOIN workspace_members wm
+              ON wm.organization_uuid = #{params.OrganizationUUID}
+             AND wm.workspace_uuid = mw.uuid
+             AND wm.user_uuid = mu.uuid
+             AND wm.deleted_at IS NULL
+            WHERE NOT mw.is_default
+            LIMIT 1
+        )
+        SELECT COALESCE((SELECT is_platform_admin FROM admin_check), FALSE) AS is_platform_admin,
+               (SELECT uuid FROM org) AS organization_uuid,
+               (SELECT uuid FROM member_user) AS user_uuid,
+               (SELECT external_id FROM member_user) AS user_external_id,
+               (SELECT role FROM member_user) AS user_role,
+               wc.match_count AS workspace_match_count,
+               mw.uuid AS workspace_uuid,
+               mw.external_id AS workspace_external_id,
+               mw.organization_uuid AS workspace_organization_uuid,
+               mw.is_default AS workspace_is_default,
+               mw.archived_at AS workspace_archived_at,
+               (SELECT workspace_role FROM member_role) AS explicit_workspace_role
+        FROM workspace_count wc
+        LEFT JOIN matched_workspaces mw ON wc.match_count = 1
+    </select>
 </mapper>

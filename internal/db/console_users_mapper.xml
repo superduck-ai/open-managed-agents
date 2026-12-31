@@ -75,16 +75,20 @@
         LIMIT 1
     </select>
 
+    <sql id="bootstrapUserColumns">
+        u.uuid,
+        u.external_id,
+        u.email,
+        NULLIF(u.name, '') AS full_name,
+        NULLIF(u.name, '') AS display_name,
+        true AS is_verified,
+        true AS age_is_verified,
+        u.added_at AS created_at
+    </sql>
+
     <select id="FindBootstrapUser" resultType="bootstrapUserRow">
         SELECT
-            u.uuid,
-            u.external_id,
-            u.email,
-            NULLIF(u.name, '') AS full_name,
-            NULLIF(u.name, '') AS display_name,
-            true AS is_verified,
-            true AS age_is_verified,
-            u.added_at AS created_at
+        <include refid="bootstrapUserColumns"/>
         FROM users u
         WHERE (
             u.external_id = #{userExternalID}
@@ -95,6 +99,13 @@
         )
         ORDER BY u.added_at ASC, u.uuid ASC
         LIMIT 1
+    </select>
+
+    <select id="FindBootstrapUserByUUID" resultType="bootstrapUserRow">
+        SELECT
+        <include refid="bootstrapUserColumns"/>
+        FROM users u
+        WHERE u.uuid = #{userUUID}
     </select>
 
     <select id="ListBootstrapOrganizations" resultType="consoleOrganizationRow">

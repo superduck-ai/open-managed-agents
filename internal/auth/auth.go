@@ -40,6 +40,7 @@ type Principal struct {
 	OrganizationUUID          string
 	WorkspaceUUID             string
 	WorkspaceExternalID       string
+	WorkspaceIsDefault        bool
 	UserUUID                  string
 	UserExternalID            string
 	PlatformSessionExternalID string

@@ -15,15 +15,14 @@ func (s *Server) consoleWorkspaceScope(next http.Handler) http.Handler {
 			return
 		}
 		principal, _ := auth.PrincipalFromContext(r.Context())
-		principal, err := s.resolvePlatformWorkspace(r, principal, scope.WorkspaceUUID)
-		if err != nil {
-			httpapi.WriteError(w, r, err)
+		if principal.OrganizationUUID != scope.OrganizationUUID || !scope.WorkspaceAccess.UseResources() {
+			httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed"))
 			return
 		}
-		if !principal.WorkspaceAccess.UseResources() {
-			httpapi.WriteError(w, r, httpapi.NewError(403, "permission_error", "Workspace not allowed"))
-			return
-		}
+		principal.WorkspaceUUID = scope.WorkspaceUUID
+		principal.WorkspaceExternalID = scope.WorkspaceExternalID
+		principal.WorkspaceIsDefault = scope.WorkspaceIsDefault
+		principal.WorkspaceAccess = scope.WorkspaceAccess
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})
 }

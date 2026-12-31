@@ -52,10 +52,10 @@ FROM channel_reply_deliveries d JOIN channels c ON c.external_id=d.channel_exter
 func testChannelReplyDeliveriesPostgres(t *testing.T, store *DB, database *sql.DB, scope ChannelDeliveryScope, otherWorkspace string) {
 	t.Helper()
 	ctx := t.Context()
-	input := ChannelReplyDelivery{ChannelType: "feishu", AccountID: "app_1", InputEventID: "event_1", SessionExternalID: "session_1", ScopeKey: "chat:chat_1", MessageID: "message_1", ChatID: "chat_1", ChatType: "p2p", ActorID: "actor_1", IncludeThinking: true, IncludeToolCalls: true}
+	input := ChannelReplyDelivery{ChannelType: "feishu", AccountID: "app_1", InputEventID: "event_1", SessionExternalID: "session_1", ScopeKey: "chat:chat_1", MessageID: "message_1", ChatID: "chat_1", ChatType: "p2p", ActorID: "actor_1", ReplyTo: "om_origin", IncludeThinking: true, IncludeToolCalls: true}
 	input.ArtifactDelivery = `{"baseline":{"resource":"file:version"},"planned":false,"files":null}`
 	row, err := store.PrepareChannelReplyDelivery(ctx, scope, input)
-	if err != nil || row.State != "pending" || row.ChannelType != "feishu" || row.AccountID != "app_1" {
+	if err != nil || row.State != "pending" || row.ChannelType != "feishu" || row.AccountID != "app_1" || row.ReplyTo != "om_origin" {
 		t.Fatalf("准备回执: %+v %v", row, err)
 	}
 	if row.UUID == "" || row.ExternalID == "" || row.ChannelUUID == "" {

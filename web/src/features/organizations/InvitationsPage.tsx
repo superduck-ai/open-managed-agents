@@ -4,10 +4,12 @@ import { useCallback, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../../shared/auth/context';
+import { useOrganizations } from '../../shared/organizations/context';
 import { loginHrefForReturnTo, returnToFromSearch } from '../../shared/auth/redirects';
 import { Button } from '../../shared/ui/button';
+import { toast } from '../../shared/ui/sonner';
 import { InvitationList } from './InvitationList';
-import { invitationReturnTo, listInvitations } from './api';
+import { InvitationSwitchError, invitationReturnTo, listInvitations, type Invitation } from './api';
 
 export function InvitationsPage() {
   const { msg } = useI18n();
@@ -51,15 +53,45 @@ export function InvitationsPage() {
 function AuthenticatedInvitationsPage() {
   const { msg } = useI18n();
   const { account, logout } = useAuth();
+  const organizations = useOrganizations();
   const location = useLocation();
   const navigate = useNavigate();
   const invitations = useQuery({ queryKey: ['invitations', account?.uuid], queryFn: listInvitations, retry: false });
   const returnTo = invitationReturnTo(returnToFromSearch(location.searchStr));
   const onResolved = useCallback(
-    async (action: 'accept' | 'decline' | null, remaining: number) => {
-      if (action === 'accept' || remaining === 0) await navigate({ href: '/', replace: true });
+    async (action: 'accept' | 'decline' | null, remaining: number, invitation?: Invitation) => {
+      if (action === 'accept' && invitation) {
+        const targetName = invitation.organization_name || invitation.organization_uuid;
+        let didSwitch = false;
+        if (organizations && invitation.organization_uuid) {
+          try {
+            didSwitch = await organizations.switchOrganization(invitation.organization_uuid);
+          } catch {
+            didSwitch = false;
+          }
+          if (!didSwitch) {
+            throw new InvitationSwitchError(
+              msg(
+                'invitations.switchFailed',
+                'Joined {organization}, but could not switch to the new organization. Retry switching.',
+                { organization: targetName },
+              ),
+            );
+          }
+        }
+        await navigate({ href: '/', replace: true });
+        toast.success(
+          didSwitch
+            ? msg('invitations.acceptedAndSwitched', 'Joined and switched to {organization}.', {
+                organization: targetName,
+              })
+            : msg('invitations.acceptedToast', 'Joined {organization}.', { organization: targetName }),
+        );
+        return;
+      }
+      if (remaining === 0) await navigate({ href: '/', replace: true });
     },
-    [navigate],
+    [msg, navigate, organizations],
   );
   return (
     <>
@@ -72,6 +104,7 @@ function AuthenticatedInvitationsPage() {
         loading={invitations.isLoading}
         retry={() => void invitations.refetch()}
         onResolved={onResolved}
+        refreshAccountOnAccept={!organizations}
         standalone
       />
       <div className="flex flex-col items-center gap-2">

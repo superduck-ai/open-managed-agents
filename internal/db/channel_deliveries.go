@@ -30,6 +30,7 @@ type ChannelReplyDelivery struct {
 	ActorID           string    `db:"actor_id"`
 	RootID            string    `db:"root_id"`
 	ThreadID          string    `db:"thread_id"`
+	ReplyTo           string    `db:"reply_to"`
 	ReplyMessageID    string    `db:"reply_message_id"`
 	IncludeThinking   bool      `db:"include_thinking"`
 	IncludeToolCalls  bool      `db:"include_tool_calls"`

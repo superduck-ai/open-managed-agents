@@ -37,7 +37,7 @@ func (r *replyRunner) consumePreview(ctx context.Context, event sessions.StreamE
 			if r.presentation.IncludeThinking {
 				r.reply.thinking = true
 				r.reply.status = "思考中"
-				r.previewDirty = true
+				r.dirty = true
 			}
 		} else {
 			for _, block := range r.reply.blocks {
@@ -54,21 +54,18 @@ func (r *replyRunner) consumePreview(ctx context.Context, event sessions.StreamE
 				block.preview.WriteString(preview.Delta.Content.Text)
 				r.reply.thinking = false
 				r.reply.status = "正在输出"
-				r.previewDirty = true
+				r.dirty = true
 				break
 			}
 		}
 	}
-	if !r.previewDirty {
+	if !r.dirty {
 		return nil
 	}
 	if r.stream == nil {
 		return r.open(ctx)
 	}
-	if time.Since(r.lastUpdate) >= channelPreviewUpdateInterval {
-		return r.update(ctx)
-	}
-	return nil
+	return r.maybeUpdate(ctx)
 }
 
 func (r *replyRunner) resetPreviews() {
@@ -80,5 +77,5 @@ func (r *replyRunner) resetPreviews() {
 	}
 	clear(r.reply.blocks[len(blocks):])
 	r.reply.blocks = blocks
-	r.previewDirty = true
+	r.dirty = true
 }

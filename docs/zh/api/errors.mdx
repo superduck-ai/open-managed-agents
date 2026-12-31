@@ -28,6 +28,10 @@ OMA 自身生成的标准 API 错误通常使用以下兼容信封。模型请�
   稳定的错误分类，例如 `authentication_error`、`invalid_request_error` 或 `not_found_error`。
 </ResponseField>
 
+<ResponseField name="error.code" type="string">
+  可选的机器可读错误码，用于区分具体失败原因，例如渠道 App ID 冲突返回 `channel_app_already_bound`。没有专属错误码时不返回该字段；程序分支应依据该值，而不是错误文案。
+</ResponseField>
+
 <ResponseField name="error.message" type="string">
   面向开发者的错误说明。不要依赖完整文案做程序分支判断。
 </ResponseField>

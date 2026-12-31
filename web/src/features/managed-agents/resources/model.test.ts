@@ -696,6 +696,17 @@ describe('vaultCredentialSummary', () => {
         c: { status: 'error' },
       }),
     ).toEqual(['b', 'c']);
+    expect(
+      vaultCredentialSummaryPendingIds(
+        ['a', 'b', 'c'],
+        {
+          a: { status: 'ready', names: ['A'] },
+          b: { status: 'loading' },
+          c: { status: 'error' },
+        },
+        new Set(['b']),
+      ),
+    ).toEqual(['c']);
     expect(vaultCredentialSummaryPendingIds(['d'], {})).toEqual(['d']);
   });
 

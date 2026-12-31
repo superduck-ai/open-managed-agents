@@ -469,11 +469,11 @@ func TestInstallEnvironmentManagerStreamsAndActivates(t *testing.T) {
 	if string(provider.writes[target+".partial"]) != "binary" {
 		t.Fatalf("staged writes = %v", provider.writes)
 	}
-	if len(provider.commands) != 2 || !strings.Contains(provider.commands[0], "mv -f -- '"+target+".partial' '"+target+"'") || provider.commands[1] != managerArtifactLinkCommand(target, want) {
+	if len(provider.commands) != 1 || !strings.Contains(provider.commands[0], "mv -f -- '"+target+".partial' '"+target+"'") || !strings.HasSuffix(provider.commands[0], "\n"+managerArtifactLinkCommand(target, want)) {
 		t.Fatalf("commands = %v", provider.commands)
 	}
 	cfg := runner.cfg
-	if command := environmentManagerShellCommand("cse_test", cfg); !strings.Contains(command, "exec '"+want+"' task-run") {
+	if command := environmentManagerShellCommand("cse_test", cfg, nil); !strings.Contains(command, "exec '"+want+"' task-run") {
 		t.Fatalf("manager command does not use installed artifact:\n%s", command)
 	}
 	if !strings.HasPrefix(buildPackageProvisionCommand(cfg), "'"+want+"' provision-packages") {

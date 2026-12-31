@@ -66,3 +66,36 @@ func (autoPairingIngress) AllowsSelfPairing(context.Context, identities.Ingress)
 func (autoPairingIngress) Resolve(context.Context, identities.Ingress) (identities.Decision, error) {
 	return identities.Decision{Mode: "legacy"}, nil
 }
+
+func TestGroupSelfPairingDispatchesFirstMessage(t *testing.T) {
+	for _, status := range []string{"rejected", "pending", ""} {
+		t.Run("access_"+status, func(t *testing.T) {
+			server, _, requests := omaTestServer(t, 0)
+			store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_group": "sesn_1"}}
+			worker, _ := testWorker(t, store, server.URL)
+			worker.record.Mode, store.record.Mode = "pairing", "pairing"
+			worker.supervisor.ingress = autoPairingIngress{}
+			if status != "" {
+				store.pairings = []db.ChannelPairingRecord{{Kind: "chat", Target: "oc_group", Status: status}}
+			}
+			msg := &channelMessage{MessageID: "om_group", ChatID: "oc_group", ChatType: "group", UserID: "ou_a", Content: "群聊第一条消息"}
+			for range 2 {
+				if err := worker.receiveChannelMessage(t.Context(), msg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			worker.adapter.(*feishuChannel).Incoming.FlushAll(t.Context())
+			waitForScope(t, worker, "chat:oc_group")
+			sent := requests.snapshot()
+			if status == "rejected" {
+				if len(sent) != 0 || len(store.inputs) != 0 {
+					t.Fatal("被拒绝的群消息进入执行")
+				}
+				return
+			}
+			if len(sent) != 1 || !strings.Contains(sent[0], msg.Content) || len(store.pairings) != 1 || store.pairings[0].Status != "approved" {
+				t.Fatalf("群准入未自动通过或首条消息未恰好执行一次：%+v %v", store.pairings, sent)
+			}
+		})
+	}
+}

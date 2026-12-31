@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
@@ -18,8 +18,8 @@ var (
 	ErrNotConfigured      = errors.New("organization has no LLM provider configured")
 	ErrModelNotConfigured = errors.New("model is not configured for this organization")
 	ErrAmbiguousModel     = errors.New("model is configured by more than one provider")
-	ErrInvalidBaseURL     = errors.New("base_url must be an absolute HTTP or HTTPS URL")
-	ErrUnsafeBaseURL      = errors.New("base_url must not contain credentials, query, or fragment")
+	ErrInvalidBaseURL     = config.ErrInvalidLLMBaseURL
+	ErrUnsafeBaseURL      = config.ErrUnsafeLLMBaseURL
 )
 
 const secretScope = "llm_provider"
@@ -161,16 +161,12 @@ func ListModelIDs(ctx context.Context, database *db.DB, organizationUUID string)
 	return catalog.ModelIDs(), nil
 }
 
-func CanonicalModelID(ctx context.Context, database *db.DB, organizationUUID, modelID string) (string, error) {
+func LookupConfiguredModel(ctx context.Context, database *db.DB, organizationUUID, modelID string) (CatalogModel, error) {
 	catalog, err := LoadCatalog(ctx, database, organizationUUID)
 	if err != nil {
-		return "", err
+		return CatalogModel{}, err
 	}
-	selected, err := catalog.Lookup(modelID)
-	if err != nil {
-		return "", err
-	}
-	return selected.QualifiedModelID(), nil
+	return catalog.Lookup(modelID)
 }
 
 func SecretBinding(provider db.LLMProvider) secrets.Binding {
@@ -187,31 +183,19 @@ func SecretBinding(provider db.LLMProvider) secrets.Binding {
 }
 
 func ValidateBaseURL(rawURL string) (string, error) {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-		return "", ErrInvalidBaseURL
-	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", ErrUnsafeBaseURL
-	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1"} {
-		if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
-			parsed.Path = prefix
-			parsed.RawPath = ""
-			break
-		}
+	parsed, err := config.ParseLLMProviderURL(rawURL)
+	if err != nil {
+		return "", err
 	}
 	return parsed.String(), nil
 }
 
 func Endpoint(baseURL, path, rawQuery string) (string, error) {
-	validated, err := ValidateBaseURL(baseURL)
+	parsed, err := config.ParseLLMProviderBaseURL(baseURL)
 	if err != nil {
 		return "", err
 	}
-	parsed, _ := url.Parse(validated)
-	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/" + strings.TrimLeft(path, "/")
+	parsed.Path += "/" + strings.TrimLeft(path, "/")
 	parsed.RawQuery = rawQuery
 	return parsed.String(), nil
 }

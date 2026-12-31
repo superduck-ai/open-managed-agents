@@ -1,3 +1,4 @@
+import { reasoningEffortFor, selectedModel } from "../model-configs.ts";
 import { RetryableInputError } from "./contracts.ts";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
@@ -31,6 +32,7 @@ export class SessionRuntime {
   appendedSystem = "";
   delegationPrompt = "";
   private finishing?: ReturnType<typeof Promise.withResolvers<void>>;
+  private deferredEffort?: { value: ReturnType<typeof reasoningEffortFor> };
   private readonly sandboxScope: symbol;
   readonly externalMcp: ExternalMcp;
   private sandboxTools?: Fiber;
@@ -54,11 +56,17 @@ export class SessionRuntime {
     return agent;
   }
 
+  syncModelSelection(): void {
+    this.deferredEffort = undefined;
+    this.config.reasoningEffort = reasoningEffortFor(this.config.modelEffort, this.config.modelEfforts?.(this.config.model));
+    this.selectConfiguredModel();
+  }
+
   private async install(agentScope: Context): Promise<void> {
     const scope = agentScope.isolate("sandboxExecutor", this.sandboxScope);
     scope.effect(() => () => this.externalMcp.close());
-    if (!this.parent) {
-      await this.config.setup?.(scope);
+    if (!this.parent?.handle) {
+      await (this.config.setup ?? this.parent?.config.setup)?.(scope);
     }
     if (!scope.get("sandboxExecutor")) throw new Error("Session requires a SandboxExecutor provider");
     scope.systemPrompt.section({
@@ -128,16 +136,22 @@ export class SessionRuntime {
     });
     scope.on("agent/request", async ({ signal }, next) => {
       signal.throwIfAborted();
+      this.deferredEffort = undefined;
       if (this.config.refreshSessionContext) {
         const { toolPermissions: permissions } = await this.config.refreshSessionContext(signal);
         for (const name of Object.keys(toolPermissions)) delete toolPermissions[name];
         Object.assign(toolPermissions, permissions);
       }
+      const nextEffort = reasoningEffortFor(this.config.modelEffort, this.config.modelEfforts?.(this.config.model));
+      this.deferredEffort = { value: nextEffort };
       await this.flushLog();
       await this.hooks.beforeRequest?.();
       signal.throwIfAborted();
       const call = await next();
-      return this.config.configureModel?.(call) ?? call;
+      const configured = this.config.configureModel?.(call) ?? call;
+      this.keepPreparedEffort(configured, nextEffort);
+      this.applyDeferredModelSelection();
+      return configured;
     });
     scope.on("agent/request-error", async ({ failure, turn, step, signal }, next) => {
       signal.throwIfAborted();
@@ -151,16 +165,16 @@ export class SessionRuntime {
 
   async attach(agent: Agent): Promise<void> {
     this.attachedAgent = agent;
-    agent.model.select({ provider: this.config.provider, model: this.config.model });
+    agent.model.select(selectedModel(this.config));
     await this.install(agent.ctx);
     await this.hooks.onOpen?.(agent.session);
   }
 
   async open(): Promise<void> {
     const options = {
-      agentOptions: { provider: this.config.provider, model: this.config.model },
+      agentOptions: selectedModel(this.config),
       setup: (scope: Context) => this.install(scope),
-      parentAgent: this.parent?.agent,
+      parentAgent: this.parent?.handle?.agent,
       signal: this.abort.signal,
     };
     await this.ctx.get("ccrReplication")?.ensure(this.config.id);
@@ -229,6 +243,14 @@ export class SessionRuntime {
       const message = hooks.messageId === undefined
         ? createUserMessage({ source: { kind: "user" }, content })
         : freezeMessage({ id: MessageId(hooks.messageId), role: "user", source: { kind: "user" }, content });
+      if (this.config.refreshSessionContext) {
+        try {
+          await this.config.refreshSessionContext(this.abort.signal);
+          this.syncModelSelection();
+        } catch (error) {
+          if (this.abort.signal.aborted) throw error;
+        }
+      }
       this.agent.followup(message);
       do { await this.agent.whenIdle(); } while (await this.hooks.waitForChildren?.());
       await this.flushLog();
@@ -241,6 +263,24 @@ export class SessionRuntime {
       this.lastIdle = Date.now();
       this.finishing.resolve();
     }
+  }
+
+  private selectConfiguredModel(): void {
+    const agent = this.handle?.agent ?? this.attachedAgent;
+    if (agent) agent.model.select(selectedModel(this.config));
+  }
+
+  private applyDeferredModelSelection(): void {
+    if (this.deferredEffort === undefined) return;
+    this.config.reasoningEffort = this.deferredEffort.value;
+    this.deferredEffort = undefined;
+    this.selectConfiguredModel();
+  }
+
+  private keepPreparedEffort(call: { model: string; reasoningEffort?: string }, nextEffort: string | undefined): void {
+    const effort = call.reasoningEffort;
+    if (!effort || call.model !== this.config.model || effort === nextEffort) return;
+    this.config.retainModelEffort?.(call.model, effort);
   }
 
   async flushLog(): Promise<void> {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 	"io"
 	"net/http"
@@ -38,7 +39,7 @@ func TestAnalyticsMeteredRequests(t *testing.T) {
 	provider := seedTestLLMProvider(t, app, "Analytics", upstream.URL, "analytics-key", model)
 	workspaceUUID := getDefaultDBIDs(t, app.pool).WorkspaceUUID
 	qualifiedModel := llmproviders.QualifiedModelID(provider.Slug, model)
-	if err := app.db.ReplaceModelPriceCatalog(t.Context(), "openrouter", []db.CatalogPrice{{Model: model, Original: []byte(`{}`), Price: billing.ModelPrice{Source: "openrouter", SourceModel: model, Rates: &billing.Rates{Input: new("10"), Output: new("10"), CacheRead: new("10"), CacheWrite: new("10")}}}}); err != nil {
+	if err := app.prices.Replace("openrouter", []pricing.CatalogPrice{{Model: model, Original: []byte(`{}`), Price: billing.ModelPrice{Source: "openrouter", SourceCurrency: "USD", Version: "fixture", SourceModel: model, Rates: &billing.Rates{Input: new("10"), Output: new("10"), CacheRead: new("10"), CacheWrite: new("10")}}}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -108,7 +109,7 @@ func TestAnalyticsMeteredRequests(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		want := tc.requests
-		if report.Summary.Requests != want || report.Summary.ModelCents != 4*want || report.Summary.SearchCents != 2*want || report.Summary.SubtotalCents != 6*want || report.Summary.CacheReadTokens != 1000*want || report.Summary.CacheWriteTokens != 1000*want || report.Summary.Incomplete != 0 {
+		if report.Summary.Requests != want || report.Summary.ModelCents != 4*want || report.Summary.SearchCents != 0 || report.Summary.SearchRequests != 0 || report.Summary.SubtotalCents != 4*want || report.Summary.CacheReadTokens != 1000*want || report.Summary.CacheWriteTokens != 1000*want || report.Summary.Incomplete != 0 {
 			t.Fatalf("filter=%s summary=%+v", tc.filter, report.Summary)
 		}
 	}

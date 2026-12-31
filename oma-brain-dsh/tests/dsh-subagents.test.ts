@@ -1,23 +1,28 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
-import { SessionId, SessionSeq, appendPluginRecord } from "@deepseek-ai/dsh-session";
+import { SESSION_FORMAT_VERSION, SessionId, SessionSeq, appendPluginRecord, type SessionHeader } from "@deepseek-ai/dsh-session";
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
 import { createOmaSession } from "../src/oma-session.ts";
 import { Backend, eventually, modelSystemText, textEvents, toolEvents } from "./backend.ts";
 import { executeTool } from "./subagent-tools.ts";
 import type { Payload } from "../src/json.ts";
+import type { Assignment } from "../src/assignment.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 
-async function fixture(b = new Backend()) {
+async function fixture(b = new Backend(), options?: { localRoot?: string; assignment?: Assignment }) {
   await b.ready;
   const ctx = new Context();
   const api = new OmaApi(b.url);
-  await ctx.plugin({ name: "dsh-subagent-test-host", apply: async (scope: Context) => { await mountOma(scope, api); } });
-  const session = createOmaSession(ctx, api, b.a);
+  let client!: Awaited<ReturnType<typeof mountOma>>;
+  await ctx.plugin({ name: "dsh-subagent-test-host", apply: async (scope: Context) => { client = await mountOma(scope, api, {}, options?.localRoot); } });
+  const session = createOmaSession(ctx, api, options?.assignment ?? b.a);
   let closed = false;
   const close = async () => {
     if (closed) return;
@@ -29,7 +34,7 @@ async function fixture(b = new Backend()) {
     await session.control({ type: "control_response", response: { subtype: "success", request_id: payload.request_id, response: { behavior: "allow" } } });
   };
   await session.open();
-  return { b, ctx, api, session, close };
+  return { b, ctx, api, client, session, close };
 }
 
 async function settle(f: Awaited<ReturnType<typeof fixture>>) {
@@ -437,4 +442,410 @@ test("root announcement failure preserves its error and allows session cleanup",
   expect(session.abort.signal.aborted).toBe(true);
   expect(ctx.agents.get(SessionId(session.id))).toBeUndefined();
   await expect(session.close()).resolves.toBeUndefined();
+});
+
+test("invalid subagent cwd reports expected sandbox directory without persisting orphan dsh_log or breaking reload", async () => {
+  const b = new Backend();
+  b.a.launch.work_dir = "/workspace/project";
+  const f = await fixture(b);
+  await expect(
+    executeTool(f.session, "subagent", { cwd: "/workspace", description: "wrong cwd", prompt: "Inspect" }),
+  ).rejects.toThrow("OMA subagents must share the configured sandbox working directory (/workspace/project)");
+  await f.ctx.ccrReplication.flush(f.session.id);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  expect(f.session.subagents.threads).toHaveLength(0);
+  expect(f.b.privateAgentIds.size).toBe(0);
+  await f.close();
+
+  const restored = await fixture(b);
+  expect(restored.session.subagents.threads).toEqual([]);
+  expect(restored.b.privateAgentIds.size).toBe(0);
+  b.onModel = async () => textEvents("valid child report");
+  const child = await executeTool(restored.session, "subagent", { description: "valid cwd", prompt: "Inspect" });
+  await settle(restored);
+  await restored.ctx.ccrReplication.flush(restored.session.id);
+  expect(restored.session.subagents.threads.map(thread => thread.id)).toEqual([child.subagentId]);
+  expect([...b.privateAgentIds.values()]).toContain(child.subagentId);
+});
+
+test("restoreThreads cleanly skips remote orphan subagent dsh_log without turns when server returns 404", async () => {
+  const b = new Backend();
+  const orphanId = SessionId(`sthr_orphan_${crypto.randomUUID()}`);
+  const parentId = SessionId(b.a.session_id);
+  b.privateLog.set("orphan-header", {
+    type: "dsh_log",
+    uuid: "orphan-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: orphanId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("orphan-header", orphanId);
+  b.privateLog.set("orphan-descriptor", {
+    type: "dsh_log",
+    uuid: "orphan-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "orphan" },
+    },
+  });
+  b.privateAgentIds.set("orphan-descriptor", orphanId);
+
+  const restored = await fixture(b);
+  expect(restored.session.subagents.threads).toEqual([]);
+  b.onModel = async () => textEvents("recovered");
+  await restored.session.receive("after-orphan", { content: "Continue" });
+  expect(b.processed).toContain("after-orphan");
+});
+
+test.each(["fresh", "same"] as const)("subagent creation crash at thread_created ack boundary recovers with full config on %s disk", async diskMode => {
+  const b = new Backend();
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-ack-"));
+  cleanups.push(async () => { await rm(localRoot, { recursive: true, force: true }); });
+  const firstAssignment = structuredClone(b.a);
+  const f1 = await fixture(b, { localRoot, assignment: firstAssignment });
+  const committed = Promise.withResolvers<string>();
+  const releaseAck = Promise.withResolvers<void>();
+  const originalEvents = f1.client.events.bind(f1.client);
+  f1.client.events = async (sessionId, payloads, signal) => {
+    const createdEvent = payloads.find(payload => payload.type === "session.thread_created");
+    if (!createdEvent) return originalEvents(sessionId, payloads, signal);
+    await originalEvents(sessionId, payloads, signal);
+    committed.resolve(String(createdEvent.session_thread_id));
+    await releaseAck.promise;
+    throw new Error("connection lost before thread_created ack");
+  };
+
+  const spawning = executeTool(f1.session, "subagent", { description: "ack-worker", prompt: "Inspect with config" });
+  const childId = await committed.promise;
+  const childRemoteEvents = [...b.privateLog.values()]
+    .filter(payload => b.privateAgentIds.get(payload.uuid) === childId)
+    .map(payload => payload.data);
+  expect(childRemoteEvents.some(record => !("seq" in record) && record.id === childId)).toBe(true);
+  expect(childRemoteEvents.some(record => "seq" in record && record.type === "subagent/descriptor")).toBe(true);
+  expect(childRemoteEvents.some(record => "seq" in record && record.type === "plugin:oma/subagent-config")).toBe(true);
+
+  b.a.worker_epoch += 1;
+  releaseAck.resolve();
+  await expect(spawning).rejects.toThrow();
+  await f1.close().catch(() => {});
+  expect([...b.publicLog.values()].some(event => event.type === "session.thread_created" && event.session_thread_id === childId)).toBe(true);
+  expect([...b.publicLog.values()].some(event => event.type === "session.thread_status_terminated" && event.session_thread_id === childId)).toBe(false);
+
+  const restored = await fixture(b, { localRoot: diskMode === "same" ? localRoot : undefined });
+  expect(restored.session.subagents.threads).toEqual([{
+    id: childId,
+    name: "ack-worker",
+    inline: true,
+    systemPrompt: "Inspect with config",
+    model: b.a.launch.model,
+    tools: b.a.launch.tools,
+    status: "idle",
+  }]);
+  b.onModel = async () => textEvents("resumed after ack crash");
+  const followup = await executeTool(restored.session, "send_message", { agent_id: childId, message: "Continue after crash" });
+  expect(followup.messageId).toBeString();
+  await settle(restored);
+  expect(b.requests.some(request => modelSystemText(request).includes("Inspect with config"))).toBe(true);
+});
+
+test("same-disk local orphan without turns is never uploaded and is evicted from same-process re-claim", async () => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-orphan-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-orphan-test-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const orphanId = SessionId(`sthr_local_orphan_${crypto.randomUUID()}`);
+  const rootHandle = await ctx.sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION,
+    id: parentId,
+    createdAt: 0,
+    cwd: b.a.launch.work_dir,
+    isSeeded: false,
+  });
+  await rootHandle.flush();
+  await rootHandle.close();
+  const orphanHandle = await ctx.sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION,
+    id: orphanId,
+    createdAt: 0,
+    cwd: b.a.launch.work_dir,
+    isSeeded: false,
+    origin: "subagent",
+    parentSession: parentId,
+    delegationDepth: 1,
+  });
+  await orphanHandle.append([{
+    seq: SessionSeq(0),
+    time: 1,
+    type: "subagent/descriptor",
+    data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "local-orphan" },
+  }]);
+  await orphanHandle.flush();
+  await orphanHandle.close();
+  expect(b.privateAgentIds.size).toBe(0);
+
+  const session1 = createOmaSession(ctx, api, b.a);
+  b.onDelegationApproval = async payload => {
+    await session1.control({ type: "control_response", response: { subtype: "success", request_id: payload.request_id, response: { behavior: "allow" } } });
+  };
+  await session1.open();
+  expect(session1.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  await ctx.ccrReplication.flush(session1.id);
+  await session1.close();
+  ctx.ccrv2.forget(session1.id);
+  expect(b.privateAgentIds.size).toBe(0);
+
+  const session2 = createOmaSession(ctx, api, b.a);
+  b.onDelegationApproval = async payload => {
+    await session2.control({ type: "control_response", response: { subtype: "success", request_id: payload.request_id, response: { behavior: "allow" } } });
+  };
+  await session2.open();
+  expect(session2.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  b.onModel = async () => textEvents("real child done");
+  const child = await executeTool(session2, "subagent", { description: "real-child", prompt: "Do real work" });
+  do { await session2.agent.whenIdle(); } while (await session2.subagents.wait());
+  await ctx.ccrReplication.flush(session2.id);
+  await session2.close();
+  ctx.ccrv2.forget(session2.id);
+  expect([...b.privateAgentIds.values()]).not.toContain(orphanId);
+  expect([...b.privateAgentIds.values()]).toContain(child.subagentId);
+
+  const session3 = createOmaSession(ctx, api, b.a);
+  await session3.open();
+  expect(session3.subagents.threads.map(thread => thread.id)).toEqual([child.subagentId]);
+  expect(b.subagentThreadGets).toEqual([orphanId, child.subagentId]);
+  await session3.close();
+  ctx.ccrv2.forget(session3.id);
+});
+
+test.each(["local", "remote"] as const)("restoreThreads rejects %s subagent with turns when server returns 404", async source => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-turns-404-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-turns-404-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const childId = SessionId(`sthr_with_turns_${crypto.randomUUID()}`);
+  const header: SessionHeader = {
+    version: SESSION_FORMAT_VERSION,
+    id: childId,
+    createdAt: 0,
+    cwd: b.a.launch.work_dir,
+    isSeeded: false,
+    origin: "subagent",
+    parentSession: parentId,
+    delegationDepth: 1,
+  };
+  const events = [
+    {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor" as const,
+      data: { version: 3 as const, mode: "continuable" as const, provider: `oma-spawn:${parentId}`, label: "active-child" },
+    },
+    {
+      seq: SessionSeq(1),
+      time: 2,
+      type: "turn/start" as const,
+      data: { turn: 1 },
+    },
+  ];
+  if (source === "local") {
+    const rootHandle = await ctx.sessionPersistence.create({
+      version: SESSION_FORMAT_VERSION,
+      id: parentId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+    });
+    await rootHandle.flush();
+    await rootHandle.close();
+    const childHandle = await ctx.sessionPersistence.create(header);
+    await childHandle.append(events);
+    await childHandle.flush();
+    await childHandle.close();
+  } else {
+    b.privateLog.set("child-header", { type: "dsh_log", uuid: "child-header", data: header });
+    b.privateAgentIds.set("child-header", childId);
+    for (const event of events) {
+      const uuid = `child-${event.seq}`;
+      b.privateLog.set(uuid, { type: "dsh_log", uuid, data: event });
+      b.privateAgentIds.set(uuid, childId);
+    }
+  }
+
+  const session = createOmaSession(ctx, api, b.a);
+  await expect(session.open()).rejects.toMatchObject({ status: 404 });
+  await session.close().catch(() => {});
+  expect(await ctx.sessionPersistence.stat(childId)).toBeDefined();
+  expect(await ctx.ccrReplication.localSubagents(parentId)).toContain(childId);
+});
+
+test("configured subagent skipped on 404 recovers on next claim after thread_created commits", async () => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-delayed-commit-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-delayed-commit-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const childId = SessionId(`sthr_delayed_${crypto.randomUUID()}`);
+  b.privateLog.set("delayed-header", {
+    type: "dsh_log",
+    uuid: "delayed-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: childId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("delayed-header", childId);
+  b.privateLog.set("delayed-descriptor", {
+    type: "dsh_log",
+    uuid: "delayed-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "delayed-worker" },
+    },
+  });
+  b.privateAgentIds.set("delayed-descriptor", childId);
+  b.privateLog.set("delayed-config", {
+    type: "dsh_log",
+    uuid: "delayed-config",
+    data: {
+      seq: SessionSeq(1),
+      time: 2,
+      type: "plugin:oma/subagent-config",
+      ignorable: true,
+      data: {
+        version: 1,
+        name: "delayed-worker",
+        inline: true,
+        systemPrompt: "Delayed commit instructions",
+        model: b.a.launch.model,
+        tools: b.a.launch.tools,
+      },
+    },
+  });
+  b.privateAgentIds.set("delayed-config", childId);
+
+  const session1 = createOmaSession(ctx, api, b.a);
+  await session1.open();
+  expect(session1.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([childId]);
+  await session1.close();
+  ctx.ccrv2.forget(session1.id);
+
+  b.publicLog.set(`${childId}_created`, {
+    type: "session.thread_created",
+    uuid: `${childId}_created`,
+    session_thread_id: childId,
+    parent_thread_id: parentId,
+    agent_name: "delayed-worker",
+  });
+  b.a.worker_epoch += 1;
+
+  const session2 = createOmaSession(ctx, api, b.a);
+  await session2.open();
+  expect(session2.subagents.threads).toEqual([{
+    id: childId,
+    name: "delayed-worker",
+    inline: true,
+    systemPrompt: "Delayed commit instructions",
+    model: b.a.launch.model,
+    tools: b.a.launch.tools,
+    status: "idle",
+  }]);
+  expect(b.subagentThreadGets).toEqual([childId, childId]);
+  await session2.close();
+  ctx.ccrv2.forget(session2.id);
+});
+
+test("remote incomplete orphan without config is queried only once across same-process re-claims", async () => {
+  const b = new Backend();
+  await b.ready;
+  const localRoot = await mkdtemp(join(tmpdir(), "oma-dsh-remote-orphan-"));
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await ctx.plugin({ name: "dsh-remote-orphan-host", apply: async (scope: Context) => { await mountOma(scope, api, {}, localRoot); } });
+  cleanups.push(async () => {
+    try { await ctx.fiber.dispose(); } finally { b.stop(); await rm(localRoot, { recursive: true, force: true }); }
+  });
+
+  const parentId = SessionId(b.a.session_id);
+  const orphanId = SessionId(`sthr_remote_orphan_${crypto.randomUUID()}`);
+  b.privateLog.set("remote-orphan-header", {
+    type: "dsh_log",
+    uuid: "remote-orphan-header",
+    data: {
+      version: SESSION_FORMAT_VERSION,
+      id: orphanId,
+      createdAt: 0,
+      cwd: b.a.launch.work_dir,
+      isSeeded: false,
+      origin: "subagent",
+      parentSession: parentId,
+      delegationDepth: 1,
+    },
+  });
+  b.privateAgentIds.set("remote-orphan-header", orphanId);
+  b.privateLog.set("remote-orphan-descriptor", {
+    type: "dsh_log",
+    uuid: "remote-orphan-descriptor",
+    data: {
+      seq: SessionSeq(0),
+      time: 1,
+      type: "subagent/descriptor",
+      data: { version: 3, mode: "continuable", provider: `oma-spawn:${parentId}`, label: "remote-orphan" },
+    },
+  });
+  b.privateAgentIds.set("remote-orphan-descriptor", orphanId);
+
+  const session1 = createOmaSession(ctx, api, b.a);
+  await session1.open();
+  expect(session1.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  await session1.close();
+  ctx.ccrv2.forget(session1.id);
+
+  b.a.worker_epoch += 1;
+  const session2 = createOmaSession(ctx, api, b.a);
+  await session2.open();
+  expect(session2.subagents.threads).toEqual([]);
+  expect(b.subagentThreadGets).toEqual([orphanId]);
+  await session2.close();
+  ctx.ccrv2.forget(session2.id);
 });

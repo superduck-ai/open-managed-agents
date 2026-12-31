@@ -90,7 +90,7 @@ func TestSkillArchiveLoadRetriesAfterFailure(t *testing.T) {
 				}, nil
 			},
 		},
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 
 	_, apiErr := backend.loadSkillArchive(context.Background(), archiveEntry)
@@ -127,7 +127,7 @@ func TestSkillArchiveSharedLoadTimeoutDoesNotCacheFailure(t *testing.T) {
 				}, nil
 			},
 		},
-		cache:       newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache:       newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 		loadTimeout: 20 * time.Millisecond,
 	}
 
@@ -162,7 +162,7 @@ func TestSkillArchiveAlreadyCanceledRequestDoesNotStartLoad(t *testing.T) {
 				return storage.Object{}, errors.New("unexpected object read")
 			},
 		},
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -202,7 +202,7 @@ func TestSkillArchiveLeaderCancellationDoesNotAbortSharedLoad(t *testing.T) {
 				}
 			},
 		},
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 
 	type loadResult struct {
@@ -276,7 +276,7 @@ func TestSkillArchiveCanceledWaiterReturnsBeforeSharedLoadCompletes(t *testing.T
 				}
 			},
 		},
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 
 	leaderResult := make(chan *apiError, 1)
@@ -328,7 +328,7 @@ func TestSkillArchiveCanceledWaiterReturnsBeforeSharedLoadCompletes(t *testing.T
 func TestSkillArchiveCacheKeepsTwentyMostRecentArchives(t *testing.T) {
 	t.Parallel()
 
-	cache := newSkillArchiveCache(defaultSkillArchiveCacheEntries)
+	cache := newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes)
 	for index := range defaultSkillArchiveCacheEntries {
 		cache.Add(
 			fmt.Sprintf("skill-%d", index),
@@ -350,6 +350,160 @@ func TestSkillArchiveCacheKeepsTwentyMostRecentArchives(t *testing.T) {
 	if got := cache.Len(); got != defaultSkillArchiveCacheEntries {
 		t.Fatalf("cache length = %d, want %d", got, defaultSkillArchiveCacheEntries)
 	}
+}
+
+func TestSkillArchiveCacheEvictsByByteBudget(t *testing.T) {
+	t.Parallel()
+
+	if defaultSkillArchiveCacheEntries != 20 || defaultSkillArchiveCacheBytes != 160*1024*1024 {
+		t.Fatalf("unexpected cache defaults: entries=%d bytes=%d", defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes)
+	}
+
+	cache := newSkillArchiveCache(20, 100)
+	cache.Add("a", &loadedSkillArchive{data: make([]byte, 30)})
+	cache.Add("b", &loadedSkillArchive{data: make([]byte, 30)})
+	cache.Add("c", &loadedSkillArchive{data: make([]byte, 30)})
+	if cache.Bytes() != 90 || cache.Len() != 3 {
+		t.Fatalf("cache state = len:%d bytes:%d, want 3/90", cache.Len(), cache.Bytes())
+	}
+	if _, ok := cache.Get("a"); !ok {
+		t.Fatal("expected entry a to be present")
+	}
+
+	cache.Add("d", &loadedSkillArchive{data: make([]byte, 30)})
+	if _, ok := cache.Peek("b"); ok {
+		t.Fatal("expected least recently used entry b to be evicted by byte budget")
+	}
+	if _, ok := cache.Peek("a"); !ok {
+		t.Fatal("expected recently accessed entry a to remain cached")
+	}
+	if cache.Bytes() != 90 || cache.Len() != 3 {
+		t.Fatalf("after eviction = len:%d bytes:%d, want 3/90", cache.Len(), cache.Bytes())
+	}
+
+	cache.Add("a", &loadedSkillArchive{data: make([]byte, 50)})
+	if cache.Bytes() != 80 || cache.Len() != 2 {
+		t.Fatalf("after replace eviction = len:%d bytes:%d, want 2/80", cache.Len(), cache.Bytes())
+	}
+	if _, ok := cache.Peek("c"); ok {
+		t.Fatal("expected entry c to be evicted after entry a grew")
+	}
+	if _, ok := cache.Peek("a"); !ok {
+		t.Fatal("expected replaced entry a to remain cached")
+	}
+
+	cache.Add("a", &loadedSkillArchive{data: make([]byte, 101)})
+	if _, ok := cache.Peek("a"); ok {
+		t.Fatal("expected oversize entry replacement to drop previous entry")
+	}
+	if cache.Bytes() != 30 || cache.Len() != 1 {
+		t.Fatalf("after oversize replacement = len:%d bytes:%d, want 1/30", cache.Len(), cache.Bytes())
+	}
+}
+
+func TestSkillArchiveLoadsBetween8And30MiBAndRejectsOver30MiB(t *testing.T) {
+	t.Parallel()
+
+	archiveBytes := buildStoredSkillArchiveTestZip(t, map[string][]byte{
+		"demo/SKILL.md":    []byte("# Demo"),
+		"demo/payload.bin": make([]byte, 9*1024*1024),
+	})
+	if int64(len(archiveBytes)) <= 8*1024*1024 || int64(len(archiveBytes)) > maxSkillArchiveBytes {
+		t.Fatalf("test archive size = %d, want between 8 MiB and 30 MiB", len(archiveBytes))
+	}
+	archiveEntry := skillArchiveTestEntry(archiveBytes)
+	service, _ := skillArchiveTestService(archiveBytes, archiveEntry)
+	metadata, apiErr := service.ReadMetadata(context.Background(), serviceTestPrincipal(), pathRequest{
+		FilesystemID: "fs_test",
+		Path:         "/skills/demo/payload.bin",
+	})
+	if apiErr != nil {
+		t.Fatalf("ReadMetadata() error = %v", apiErr)
+	}
+	if metadata.File == nil || int64(metadata.File.File.Size) != 9*1024*1024 {
+		t.Fatalf("ReadMetadata() = %#v", metadata)
+	}
+
+	oversizeEntry := skillArchiveTestEntry(archiveBytes)
+	oversizeSize := maxSkillArchiveBytes + 1
+	oversizeEntry.SizeBytes = &oversizeSize
+	oversizeService, _ := skillArchiveTestService(archiveBytes, oversizeEntry)
+	_, apiErr = oversizeService.ReadMetadata(context.Background(), serviceTestPrincipal(), pathRequest{
+		FilesystemID: "fs_test",
+		Path:         "/skills/demo/SKILL.md",
+	})
+	assertServiceAPIError(t, apiErr, http.StatusInternalServerError, "internal")
+
+	streamOversizeEntry := skillArchiveTestEntry(archiveBytes)
+	exactMax := maxSkillArchiveBytes
+	streamOversizeEntry.SizeBytes = &exactMax
+	streamOversizeService, _ := skillArchiveTestService(make([]byte, maxSkillArchiveBytes+1), streamOversizeEntry)
+	_, apiErr = streamOversizeService.ReadMetadata(context.Background(), serviceTestPrincipal(), pathRequest{
+		FilesystemID: "fs_test",
+		Path:         "/skills/demo/SKILL.md",
+	})
+	assertServiceAPIError(t, apiErr, http.StatusInternalServerError, "internal")
+}
+
+func TestReadSessionSkillKeeps8MiBLimit(t *testing.T) {
+	t.Parallel()
+
+	largeSkillMD := make([]byte, maxSessionSkillInstructionsBytes+1)
+	archiveBytes := buildSkillArchiveTestZip(t, map[string]string{
+		"demo/SKILL.md": string(largeSkillMD),
+	})
+	archiveEntry := skillArchiveTestEntry(archiveBytes)
+	filesystem := serviceTestFilesystem()
+	database := &fakeServiceDatabase{
+		getFilesystemFn: serviceFilesystemLookup(filesystem),
+		getSessionFilesystemFn: func(_ context.Context, workspaceUUID string, sessionID string) (db.FilestoreFilesystem, error) {
+			if workspaceUUID != serviceTestPrincipal().WorkspaceUUID || sessionID != "ses_test" {
+				return db.FilestoreFilesystem{}, db.ErrNotFound
+			}
+			return filesystem, nil
+		},
+		listSkillArchiveEntriesFn: func(context.Context, string, string) ([]db.SessionResourceFile, error) {
+			return []db.SessionResourceFile{archiveEntry}, nil
+		},
+	}
+	store := &fakeServiceBlobStore{
+		openFn: func(_ context.Context, key string, byteRange *storage.ByteRange) (storage.Object, error) {
+			if key != *archiveEntry.S3Key || byteRange != nil {
+				return storage.Object{}, storage.ErrNotFound
+			}
+			return storage.Object{
+				Body: io.NopCloser(bytes.NewReader(archiveBytes)),
+				Size: int64(len(archiveBytes)),
+			}, nil
+		},
+	}
+	service := newServiceUnderTest(filestoreTestConfig(1024, 4096, "filestore-test"), database, store)
+	_, err := service.ReadSessionSkill(context.Background(), serviceTestPrincipal().WorkspaceUUID, "ses_test", "demo")
+	if !errors.Is(err, errSessionSkillTooLarge) {
+		t.Fatalf("ReadSessionSkill() error = %v, want %v", err, errSessionSkillTooLarge)
+	}
+}
+
+func buildStoredSkillArchiveTestZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	for name, contents := range files {
+		entry, err := writer.CreateHeader(&zip.FileHeader{
+			Name:   name,
+			Method: zip.Store,
+		})
+		if err != nil {
+			t.Fatalf("create stored zip entry: %v", err)
+		}
+		if _, err := entry.Write(contents); err != nil {
+			t.Fatalf("write stored zip entry: %v", err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close stored zip: %v", err)
+	}
+	return buffer.Bytes()
 }
 
 func TestSkillArchiveNamespaceIsReadOnly(t *testing.T) {
@@ -506,7 +660,7 @@ func TestSkillArchiveConcurrentColdLoadUsesSingleObjectRead(t *testing.T) {
 				}, nil
 			},
 		},
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 
 	const callers = 16

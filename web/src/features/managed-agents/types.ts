@@ -3,6 +3,9 @@ import { useI18n } from '../../shared/i18n';
 import { type ComponentType, type MutableRefObject, type ReactNode, type RefObject } from 'react';
 import { z } from 'zod';
 import { agentEditConfigSchema } from './agentConfig';
+import { type AgentModelDraft } from './agents/model-effort';
+
+export type AgentModelInput = AgentModelDraft;
 
 export type ManagedAgentSection =
   | 'quickstart'
@@ -45,7 +48,7 @@ export type AgentApiResponse = {
   description: string | null;
   mcp_servers: unknown[];
   metadata: Record<string, string>;
-  model: string | { id?: string; speed?: string };
+  model: string | { id?: string; speed?: string; effort?: string | { type?: string } | null };
   multiagent: unknown | null;
   name: string;
   skills: unknown[];
@@ -150,11 +153,14 @@ export type AgentListFilters = {
   status: AgentStatusFilter;
 };
 
+export type SessionSortBy = 'updated_at' | 'created_at';
+
 export type ManagedEntityListFilters = {
   agentId?: string;
   created?: AgentDetailCreatedFilter;
   deploymentId?: string;
   includeArchived?: boolean;
+  sortBy?: SessionSortBy;
   status?: 'active' | 'paused' | 'all';
   statuses?: string[];
 };
@@ -354,6 +360,7 @@ export type SessionThreadApiResponse = {
   archived_at?: string | null;
   created_at: string;
   parent_thread_id?: string | null;
+  status?: string;
   type: string;
   updated_at?: string;
 };
@@ -629,13 +636,6 @@ export type EntityOption = {
   /** Absolute created timestamp for vault pickers (CMA-aligned). */
   createdAt?: string;
 };
-
-export type AgentModelInput =
-  | string
-  | {
-      id: string;
-      speed?: string;
-    };
 
 export type AgentReferenceInput = {
   type: 'agent';

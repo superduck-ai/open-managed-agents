@@ -12,7 +12,7 @@ func TestModelRequestBillingUsesProxyUsage(t *testing.T) {
 		t.Fatalf("未定价模型产生账单：%v", got)
 	}
 	got := modelRequestBilling(service.billing, "priced", usage)
-	if got["list_cost"] != "2205" || got["currency"] != "USD" {
+	if got["list_cost"] != "22.050000" || got["currency"] != "USD" {
 		t.Fatalf("代理请求费用错误：%v", got)
 	}
 }
@@ -24,8 +24,20 @@ func TestModelRequestBillingCountsMissingCacheRead(t *testing.T) {
 	if !calculator.HasModel("priced") {
 		t.Fatal("HasModel(priced) = false")
 	}
-	got := modelRequestBilling(calculator, "priced", ModelRequestUsage{CacheReadInputTokens: new(int64(1_000_000))})
-	if got["list_cost"] != "300" || got["currency"] != "USD" {
-		t.Fatalf("缺失缓存读取单价被记成 %v，期望 300 USD", got)
+	got := modelRequestBilling(calculator, "priced", ModelRequestUsage{InputTokens: new(int64(0)), OutputTokens: new(int64(0)), CacheReadInputTokens: new(int64(1_000_000))})
+	if got["list_cost"] != "3.000000" || got["currency"] != "USD" {
+		t.Fatalf("缺失缓存读取单价被记成 %v，期望 3.000000 USD", got)
+	}
+}
+
+func TestModelRequestBillingRequiresKnownUsage(t *testing.T) {
+	calculator := billing.NewCalculator(map[string]billing.ModelPrice{"priced": {Rates: &billing.Rates{Input: new("3"), Output: new("15")}}})
+	for _, usage := range []ModelRequestUsage{{}, {InputTokens: new(int64(0))}, {OutputTokens: new(int64(0))}} {
+		if got := modelRequestBilling(calculator, "priced", usage); got != nil {
+			t.Fatalf("未知用量被记成费用：%v", got)
+		}
+	}
+	if got := modelRequestBilling(calculator, "priced", ModelRequestUsage{InputTokens: new(int64(0)), OutputTokens: new(int64(0))}); got["list_cost"] != "0.000000" {
+		t.Fatalf("明确零用量未计量：%v", got)
 	}
 }

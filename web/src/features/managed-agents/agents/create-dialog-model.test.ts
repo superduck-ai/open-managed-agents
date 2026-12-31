@@ -153,7 +153,7 @@ describe('create agent draft model', () => {
     expect(createAgentDraftSchema.safeParse(duplicateMcpToolsets).success).toBe(false);
   });
 
-  test('round trips supported YAML and JSON fields without accepting model effort', () => {
+  test('round trips supported YAML and JSON fields including model effort', () => {
     const input: CreateAgentInput = {
       ...baseDraft,
       metadata: { source: 'test' },
@@ -168,8 +168,16 @@ describe('create agent draft model', () => {
       }
     }
 
+    const withEffort = parseCreateAgentConfigText(
+      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', speed: 'fast', effort: 'high' } }),
+      'JSON',
+    );
+    expect(withEffort.ok).toBe(true);
+    if (withEffort.ok) {
+      expect(withEffort.input.model).toEqual({ id: 'claude-sonnet-4-6', speed: 'fast', effort: { type: 'high' } });
+    }
     const invalid = parseCreateAgentConfigText(
-      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', effort: 'high' } }),
+      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', effort: 'none' } }),
       'JSON',
     );
     expect(invalid.ok).toBe(false);
@@ -723,4 +731,15 @@ test('only the reserved package metadata value accepts more than 512 UTF-8 bytes
   expect(parse({ [key]: 'a'.repeat(513) })).toBe(true);
   expect(parse({ [key]: 'é'.repeat(1 << 19) })).toBe(true);
   expect(parse({ ordinary: 'a'.repeat(512) })).toBe(true);
+});
+
+test('accepts up to 500 skills and rejects 501', () => {
+  const makeSkills = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: 'custom' as const,
+      skill_id: `skill_${index}`,
+      version: 'latest',
+    }));
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(500) }).success).toBe(true);
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(501) }).success).toBe(false);
 });

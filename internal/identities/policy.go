@@ -31,6 +31,7 @@ type CredentialInput struct {
 	Availability   map[string]VaultState
 	PersonalVault  string
 	PersonalActive bool
+	PersonalOAuth  bool
 }
 
 type CredentialSet struct {
@@ -73,6 +74,14 @@ func PlanCredentials(input CredentialInput) (CredentialSet, error) {
 		shared = append(shared, id)
 	}
 	set := CredentialSet{VaultIDs: append([]string{}, shared...), SharedVaultIDs: shared}
+	if input.PersonalOAuth {
+		if input.PersonalVault == "" || !input.PersonalActive {
+			return CredentialSet{}, errPersonalVaultUnavailable
+		}
+		set.PersonalVaultID = input.PersonalVault
+		set.VaultIDs = append([]string{input.PersonalVault}, slices.DeleteFunc(set.VaultIDs, func(id string) bool { return id == input.PersonalVault })...)
+		return set, nil
+	}
 	if input.ChatType != "p2p" {
 		return set, nil
 	}

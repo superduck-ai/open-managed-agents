@@ -5,7 +5,6 @@ import { type SessionDetailEventCache } from './types';
 import {
   addSessionFileResource,
   postSessionToolConfirmation,
-  listMemoryStoreOptions,
   listSessionFileOptions,
   listSessionFiles,
   mergeSessionEventCache,
@@ -113,6 +112,39 @@ describe('managed agents API', () => {
     });
     expect(event).toMatchObject({ type: 'session.status_idle', processed_at: '2026-08-26T13:14:00Z' });
     expect(event).not.toHaveProperty('created_at');
+  });
+
+  test('polls from the last child page, merging updates and following new pages in server order', async () => {
+    const scope = {
+      queryClient: new QueryClient(),
+      workspaceId: 'workspace_123',
+      sessionId: 'sesn_123',
+      threadId: 'sthr_child',
+    };
+    const pages: string[] = [];
+    const event = (id: string, text: string) => ({
+      id,
+      type: 'agent.message',
+      text,
+      processed_at: '2026-08-26T13:13:00Z',
+    });
+    const responses = [
+      { data: [event('first', 'one')], next_page: 'second' },
+      { data: [event('last', 'two')] },
+      { data: [event('last', 'updated'), event('third', 'three')], next_page: 'more' },
+      { data: [event('fourth', 'four')] },
+      { data: [event('fourth', 'four')] },
+    ];
+    globalThis.fetch = async (input) => {
+      pages.push(new URL(String(input), 'https://oma.duck.ai').searchParams.get('page') ?? '');
+      return Response.json(responses.shift());
+    };
+
+    await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    const cache = await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    expect(pages).toEqual(['', 'second', 'second', 'more', 'more']);
+    expect(cache.events.map((item) => item.text)).toEqual(['one', 'updated', 'three', 'four']);
   });
 
   test('refresh history sync scans from the first page without clearing cached events', async () => {
@@ -1213,34 +1245,6 @@ describe('managed agents API', () => {
       expect(init?.credentials).toBe('include');
       expect(init?.signal).toBeDefined();
     }
-  });
-
-  test('loads every memory store page for session attach options', async () => {
-    const firstPage = Array.from({ length: 100 }, (_, index) => memoryStore(index));
-    const extraStore = memoryStore(100);
-    const requestedPages: Array<string | null> = [];
-    const requestedLimits: string[] = [];
-    globalThis.fetch = (async (input) => {
-      const url = new URL(requestURL(input), 'http://127.0.0.1');
-      requestedPages.push(url.searchParams.get('page'));
-      requestedLimits.push(url.searchParams.get('limit') ?? '');
-      const response = url.searchParams.get('page')
-        ? { data: [extraStore], next_page: null }
-        : { data: firstPage, next_page: 'memory_100' };
-      return new Response(JSON.stringify(response), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as typeof fetch;
-    setAnthropicClientForTest(null);
-
-    const page = await listMemoryStoreOptions('workspace_123');
-
-    expect(requestedLimits).toEqual(['100', '100']);
-    expect(requestedPages).toEqual([null, 'memory_100']);
-    expect(page.data).toHaveLength(101);
-    expect(page.data.at(-1)?.id).toBe('memstore_100');
-    expect(page.next_page).toBeNull();
   });
 
   test('adds a file through the session resource endpoint', async () => {

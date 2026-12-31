@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { ArrowUpRight, Plug, Plus, Search, Settings } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -48,7 +48,8 @@ import {
   type ChannelConnectionStatus,
 } from './status';
 import { useChannelStatusTime } from './useChannelStatusTime';
-import { listChannelEnvironments } from './channelEnvironments';
+import { anthropicBetaApi } from '../../../shared/api/anthropic';
+import type { EnvironmentApiResponse } from '../types';
 import { listWorkspaceChannels, type WorkspaceChannel } from './workspaceChannels';
 
 const channelListPageSize = 10;
@@ -90,10 +91,6 @@ export function ChannelsPageContent({
     },
     refetchInterval: 15000,
   });
-  const environments = useQuery({
-    queryKey: ['channel-environment-options', workspaceId],
-    queryFn: () => listChannelEnvironments(workspaceId),
-  });
   const observedAt = useChannelStatusTime(query.data?.channels, query.dataUpdatedAt);
   const rows = useMemo(
     () => filterChannelRows(query.data?.channels ?? [], { statusFilter, search }, observedAt),
@@ -102,8 +99,29 @@ export function ChannelsPageContent({
   const pageCount = Math.max(1, Math.ceil(rows.length / channelListPageSize));
   const page = Math.min(pageIndex, pageCount);
   const visibleRows = rows.slice((page - 1) * channelListPageSize, page * channelListPageSize);
+  const visibleEnvironmentIds = useMemo(
+    () => Array.from(new Set(visibleRows.map((row) => row.environmentId).filter((id): id is string => Boolean(id)))),
+    [visibleRows],
+  );
+  const environmentQueries = useQueries({
+    queries: visibleEnvironmentIds.map((environmentId) => ({
+      queryKey: ['environment-picker', 'selected', workspaceId, environmentId],
+      queryFn: () => anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(environmentId, workspaceId),
+      enabled: Boolean(workspaceId && environmentId),
+      staleTime: 60_000,
+      retry: false,
+    })),
+  });
+  const environmentNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (let index = 0; index < visibleEnvironmentIds.length; index += 1) {
+      const env = environmentQueries[index]?.data;
+      if (env?.id && env.name) map.set(env.id, env.name);
+    }
+    return map;
+  }, [visibleEnvironmentIds, environmentQueries]);
   const environmentLabel = (environmentId: string | null) =>
-    environments.data?.find((environment) => environment.id === environmentId)?.name || environmentId || '—';
+    (environmentId ? environmentNames.get(environmentId) : undefined) || environmentId || '—';
   const statusOptions = [
     { value: 'all' as const, label: msg('managedAgents.channels.statusAll', '全部状态') },
     ...statusFilters.map((status) => ({ value: status, label: channelConnectionStatusLabel(status, msg) })),
@@ -300,7 +318,7 @@ function ChannelListRow({
   onNavigate: (href: string) => void;
 }) {
   const { msg } = useI18n();
-  const detailHref = channelDetailPath(workspaceId, row.agentId, row.id);
+  const detailHref = channelDetailPath(workspaceId, row.id);
   const editHref = channelEditPath(workspaceId, row.agentId, row.id);
   const openDetail = () => onNavigate(detailHref);
   return (

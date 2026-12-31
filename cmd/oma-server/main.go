@@ -33,6 +33,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/invitations"
 	"github.com/superduck-ai/open-managed-agents/internal/listeners"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 	"github.com/superduck-ai/open-managed-agents/internal/platformadmin"
 	"github.com/superduck-ai/open-managed-agents/internal/platformauth"
@@ -101,6 +102,11 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	defer func() { _ = closeDiagnostics() }()
 
+	modelCapabilities, err := modelcaps.NewStore(cfg.LLMModelCapabilitiesFile, logger.With("component", "model_capabilities"))
+	if err != nil {
+		return fmt.Errorf("load model capabilities: %w", err)
+	}
+
 	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -110,7 +116,10 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err := initializeDatabase(ctx, cfg, database, logger); err != nil {
 		return err
 	}
-	syncModelPrices(ctx, database, logger)
+	prices, stopPrices := startPricing(ctx, cfg, logger)
+	defer stopPrices()
+	modelCapabilities.UseOpenRouter(prices)
+	defer modelCapabilities.Start(ctx)()
 	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)
@@ -187,19 +196,18 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithSessionPorts(sessionPortSettings)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
-		DB:              database,
-		Provider:        sandboxProvider,
-		Config:          cfg,
-		CodeSessions:    runnerCodeSessions,
-		Skills:          skillsapi.NewRuntimeResolver(database),
-		FilestoreTokens: filestoreCredentials,
-		Logger:          environmentLogger,
+		DB:                            database,
+		Provider:                      sandboxProvider,
+		Config:                        cfg,
+		CodeSessions:                  runnerCodeSessions,
+		Skills:                        skillsapi.NewRuntimeResolver(database),
+		FilestoreTokens:               filestoreCredentials,
+		Logger:                        environmentLogger,
+		UpstreamProxyCACertificatePEM: codeRuntime.upstreamProxyCAPEM,
 	})
 	if err != nil {
 		return fmt.Errorf("create environment runner: %w", err)
 	}
-	stopRunner := environmentRunner.Start(ctx)
-	defer stopRunner()
 	webhookQueue, err := webhooks.NewQueue(ctx, natsConnection, cfg.NATS.WebhookStream, cfg.Webhook)
 	if err != nil {
 		return fmt.Errorf("open webhook queue: %w", err)
@@ -225,6 +233,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
 		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
 	lifecycle.Register(workers)
+	templateGC := environments.NewTemplateGC(database, cfg, logger.With("component", "environment_template_gc"))
+	templateGC.Register(workers)
 	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {
 		return fmt.Errorf("create transcript archive service: %w", err)
@@ -241,7 +251,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("create River client: %w", err)
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
-		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox lifecycle", lifecycle}, {"environment template gc", templateGC}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
 	}); err != nil {
 		return err
 	}
@@ -257,6 +267,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		ToolCallNotifications:  natsConnection,
 		ToolCallContext:        ctx,
 		EvaluationRunner:       evaluationRunner,
+		Prices:                 prices,
+		ModelCapabilities:      modelCapabilities,
 		SessionPorts:           sessionPortSettings,
 		SessionPortRegistry:    sessionPorts.Registry,
 		SessionPortRouter:      sessionPorts.Router,
@@ -288,6 +300,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		WorkerEventAcks:        workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
+	stopRunner := environmentRunner.Start(ctx)
+	defer stopRunner()
 	if err := jobClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River workers: %w", err)
 	}
@@ -338,6 +352,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		environments.PrebuildQueue:         {MaxWorkers: 4},
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
+		environments.TemplateGCQueue:       {MaxWorkers: 2},
 		transcriptretention.Queue:          {MaxWorkers: 2},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},
@@ -411,6 +426,14 @@ func shutdownTelemetry(telemetryRuntime *telemetry.Runtime, bootstrap *slog.Logg
 	}
 }
 
+func startPricing(ctx context.Context, cfg config.Config, logger *slog.Logger) (*pricing.Store, func()) {
+	prices := pricing.NewStore(cfg.Pricing, logger.With("component", "pricing"))
+	if err := prices.Reload(); err != nil {
+		logger.WarnContext(ctx, "load model prices failed", "snapshot_file", cfg.Pricing.SnapshotFile, "error", err)
+	}
+	return prices, prices.Start(ctx)
+}
+
 func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, natsConnection *nats.Conn, logger *slog.Logger) (func(), error) {
 	if !cfg.Telemetry.StateMetricsActive() {
 		return func() {}, nil
@@ -468,15 +491,6 @@ func initializeDatabase(ctx context.Context, cfg config.Config, database *db.DB,
 	return nil
 }
 
-func syncModelPrices(ctx context.Context, database *db.DB, logger *slog.Logger) {
-	if err := pricing.Sync(ctx, database); err != nil {
-		logger.Warn("sync model prices", "source", "openrouter", "error", err)
-	}
-	if err := pricing.SyncNarrows(ctx, database); err != nil {
-		logger.Warn("sync model prices", "source", "narrows", "error", err)
-	}
-}
-
 func shutdownHTTP(ctx context.Context, server *http.Server) error {
 	if err := server.Shutdown(ctx); err != nil {
 		return errors.Join(fmt.Errorf("shutdown server: %w", err), server.Close())
@@ -485,9 +499,10 @@ func shutdownHTTP(ctx context.Context, server *http.Server) error {
 }
 
 type codeRuntime struct {
-	credentials *codesessions.SessionCredentials
-	claims      codesessions.BrainClaimAuthenticator
-	web         *webtools.Client
+	credentials        *codesessions.SessionCredentials
+	claims             codesessions.BrainClaimAuthenticator
+	web                *webtools.Client
+	upstreamProxyCAPEM []byte
 }
 
 func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
@@ -504,6 +519,10 @@ func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
 	runtime.web, err = webtools.Load(cfg.WebTools)
 	if err != nil {
 		return runtime, fmt.Errorf("load web tools: %w", err)
+	}
+	runtime.upstreamProxyCAPEM, err = codesessions.UpstreamProxyMITMCACertificatePEM(cfg)
+	if err != nil {
+		return runtime, fmt.Errorf("load upstream proxy CA certificate: %w", err)
 	}
 	return runtime, nil
 }

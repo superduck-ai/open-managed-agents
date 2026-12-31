@@ -34,6 +34,16 @@ func (s *Server) authenticateService(r *http.Request) (auth.Principal, *httpapi.
 	if err != nil {
 		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 	}
+	return bindAndValidateWorkspaceHeader(r, principal, workspace.ExternalID)
+}
+
+func bindAndValidateWorkspaceHeader(r *http.Request, principal auth.Principal, workspaceExternalID string) (auth.Principal, *httpapi.Error) {
+	if principal.WorkspaceExternalID == "" {
+		principal.WorkspaceExternalID = workspaceExternalID
+	}
+	if requestedWorkspace := strings.TrimSpace(r.Header.Get("Anthropic-Workspace-Id")); requestedWorkspace != "" && requestedWorkspace != principal.WorkspaceExternalID {
+		return auth.Principal{}, serviceWorkspaceMismatch()
+	}
 	return principal, nil
 }
 
@@ -107,7 +117,7 @@ func (s *Server) authenticateScopedServiceCredential(r *http.Request, apiKey str
 			return principal, apiErr
 		}
 	}
-	if r.Method == http.MethodPost && (isMessagesPath(r.URL.Path) || r.URL.Path == "/v1/chat/completions") {
+	if r.Method == http.MethodPost && (isMessagesPath(r.URL.Path) || r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/responses") {
 		return s.authenticateCodeSessionMessagesCredential(r, apiKey)
 	}
 	return auth.Principal{}, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid API key")

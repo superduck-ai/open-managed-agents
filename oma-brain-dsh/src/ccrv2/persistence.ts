@@ -34,6 +34,7 @@ interface Replication {
   terminal?: Error;
   paused?: boolean;
   acquired?: boolean;
+  hadLocalSnapshot?: boolean;
   local?: Stored;
   live?: Session;
   revision?: SessionPersistenceRevision;
@@ -53,6 +54,9 @@ declare module "@deepseek-ai/cordis" {
 export class CcrReplication extends Service {
   static inject = ["sessionPersistence", "sessions"];
   private readonly parents = new Map<SessionId, SessionId>();
+  private readonly localSubagentIndex = new Map<SessionId, Set<SessionId>>();
+  private readonly evictedOrphans = new Set<SessionId>();
+  private localSubagentScan?: Promise<void>;
   private readonly records = new Map<SessionId, Stored | undefined>();
   private readonly jobs = new Map<SessionId, Replication>();
   private stopped = false;
@@ -94,7 +98,7 @@ export class CcrReplication extends Service {
         if (event.seq === owner.local.events.length) owner.local.events.push(event);
         else if (!sameJson(owner.local.events[event.seq], event)) owner.captureError = new Error("Conflicting live transcript event");
       }
-      this.schedule(session.id);
+      if (this.shouldReplicate(session)) this.schedule(session.id);
     });
     ctx.on("session/disposed", session => {
       const owner = this.jobs.get(session.id);
@@ -102,9 +106,12 @@ export class CcrReplication extends Service {
         owner.live = undefined;
         owner.revision = undefined;
       }
+      if (session.header?.origin === "subagent" && !this.parents.has(session.id)) {
+        this.jobs.delete(session.id);
+      }
     });
     ctx.on("session/flush", session => {
-      if (!this.jobs.get(session.id)?.flushing) this.schedule(session.id);
+      if (!this.jobs.get(session.id)?.flushing && this.shouldReplicate(session)) this.schedule(session.id);
     });
     ctx.effect(() => async () => {
       this.stopped = true;
@@ -113,10 +120,63 @@ export class CcrReplication extends Service {
     });
   }
 
+  private shouldReplicate(session: Session): boolean {
+    return session.header?.origin !== "subagent" || this.parents.has(session.id);
+  }
+
   bindThread(id: string, parent: string): void {
-    const previous = this.parents.get(SessionId(id));
-    if (previous && previous !== parent) throw new Error("Thread belongs to another session");
-    this.parents.set(SessionId(id), SessionId(parent));
+    const childId = SessionId(id);
+    const parentId = SessionId(parent);
+    const previous = this.parents.get(childId);
+    if (previous && previous !== parentId) throw new Error("Thread belongs to another session");
+    this.parents.set(childId, parentId);
+    this.recordLocalSubagent(parentId, childId);
+    const existing = this.jobs.get(childId);
+    const inherited = this.jobs.get(parentId);
+    if (existing && inherited) {
+      if (inherited.terminal && !existing.terminal) existing.terminal = inherited.terminal;
+      if (inherited.paused) existing.paused = true;
+    }
+  }
+
+  private recordLocalSubagent(parent: SessionId, child: SessionId): void {
+    if (this.evictedOrphans.has(child)) return;
+    let children = this.localSubagentIndex.get(parent);
+    if (!children) {
+      children = new Set<SessionId>();
+      this.localSubagentIndex.set(parent, children);
+    }
+    children.add(child);
+  }
+
+  private async ensureLocalSubagentIndex(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (!this.localSubagentScan) {
+      const scan = this.ctx.sessionPersistence.list().then(snapshots => {
+        for (const { header } of snapshots) {
+          if (header.origin === "subagent" && header.parentSession) {
+            this.recordLocalSubagent(header.parentSession, header.id);
+          }
+        }
+      }, error => {
+        if (this.localSubagentScan === scan) this.localSubagentScan = undefined;
+        throw error;
+      });
+      this.localSubagentScan = scan;
+    }
+    await this.localSubagentScan;
+    signal?.throwIfAborted();
+  }
+
+  async localSubagents(value: string, signal?: AbortSignal): Promise<readonly SessionId[]> {
+    signal?.throwIfAborted();
+    const id = SessionId(value);
+    const owner = this.jobs.get(id);
+    if (owner?.acquired && !owner.hadLocalSnapshot && !owner.local) {
+      return [...(this.localSubagentIndex.get(id) ?? [])];
+    }
+    await this.ensureLocalSubagentIndex(signal);
+    return [...(this.localSubagentIndex.get(id) ?? [])];
   }
 
   async ensure(value: string): Promise<boolean> {
@@ -129,6 +189,7 @@ export class CcrReplication extends Service {
       if (snapshot?.formatStatus === "migration-required") throw new Error("Local transcript format requires explicit migration");
       const remote = await this.load(id, owner);
       this.assertCurrent(id, owner);
+      owner.hadLocalSnapshot = Boolean(snapshot);
       if (!snapshot) {
         if (remote) {
           await this.hydrate(id, remote, owner);
@@ -227,8 +288,23 @@ export class CcrReplication extends Service {
     for (const [child, parent] of this.parents) {
       if (parent !== id) continue;
       this.forgetOne(child);
-      this.parents.delete(child);
     }
+  }
+
+  evictOrphanSubagent(value: string): void {
+    const id = SessionId(value);
+    const parent = this.parents.get(id);
+    this.evictedOrphans.add(id);
+    this.forget(id);
+    if (parent) {
+      const children = this.localSubagentIndex.get(parent);
+      children?.delete(id);
+      if (children?.size === 0) this.localSubagentIndex.delete(parent);
+    }
+  }
+
+  isEvictedOrphan(value: string): boolean {
+    return this.evictedOrphans.has(SessionId(value));
   }
 
   private forgetOne(id: SessionId): void {
@@ -236,6 +312,7 @@ export class CcrReplication extends Service {
     if (job?.timer) clearTimeout(job.timer);
     this.jobs.delete(id);
     this.records.delete(id);
+    this.parents.delete(id);
     this.forgotten.add(id);
   }
 

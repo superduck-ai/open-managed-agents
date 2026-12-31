@@ -129,9 +129,7 @@ func newLiveEnv(t *testing.T) *liveEnv {
 	e.environment, err = e.database.GetEnvironment(ctx, e.key.WorkspaceUUID.String(), created.ID)
 	requireOK(t, err)
 	t.Cleanup(func() {
-		if err := e.database.DeleteEnvironment(context.Background(), e.key.WorkspaceUUID.String(), e.environment.ExternalID); err != nil {
-			t.Errorf("delete test environment: %v", err)
-		}
+		e.requestContext(context.WithoutCancel(t.Context()), t, "DELETE", "/v1/environments/"+e.environment.ExternalID, e.apiKey, nil, http.StatusOK)
 	})
 	return e
 }

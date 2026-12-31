@@ -105,6 +105,13 @@ func (e *MITMEgress) SubstituteHTTP(ctx context.Context, session EgressSession, 
 	return e.env.SubstituteEnvSecrets(ctx, session.CodeSessionExternalID, session.OrganizationUUID, session.WorkspaceUUID, req, host, port)
 }
 
+func (e *MITMEgress) ResolveEnvOAuthToken(ctx context.Context, credential *db.VaultCredential) (string, error) {
+	if e == nil || e.env == nil || e.env.oauthTokens == nil {
+		return "", substitutionRejected(errEnvOAuthRefreshUnavailable)
+	}
+	return e.env.oauthTokens.resolve(ctx, credential)
+}
+
 func (e *MITMEgress) rewriteOutbound(
 	ctx context.Context,
 	session EgressSession,

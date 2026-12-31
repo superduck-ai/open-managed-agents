@@ -13,7 +13,7 @@ import (
 func TestSkillArchiveCacheDoesNotBypassSourceDirectoryValidation(t *testing.T) {
 	data := buildSkillArchiveTestZip(t, map[string]string{"demo/SKILL.md": "# Demo"})
 	entry := skillArchiveTestEntry(data)
-	backend := &skillArchivePathBackend{cache: newSkillArchiveCache(4), store: &fakeServiceBlobStore{openFn: func(context.Context, string, *storage.ByteRange) (storage.Object, error) {
+	backend := &skillArchivePathBackend{cache: newSkillArchiveCache(4, defaultSkillArchiveCacheBytes), store: &fakeServiceBlobStore{openFn: func(context.Context, string, *storage.ByteRange) (storage.Object, error) {
 		return storage.Object{Body: io.NopCloser(bytes.NewReader(data)), Size: int64(len(data))}, nil
 	}}}
 	entry.Metadata = json.RawMessage(`{"skill_archive_directory":"demo"}`)

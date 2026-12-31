@@ -187,18 +187,31 @@ function RecentRanges({
 
 function QuickRanges({ current, onPick }: { current: RawTimeRange; onPick: (range: RawTimeRange) => void }) {
   const { msg } = useI18n();
+  const [search, setSearch] = useState('');
   const itemValue = (range: QuickRange) => `${quickRangeText(range, msg)} ${range.from}`;
   const active = findQuickRange(current);
+  const needle = search.trim().toLowerCase();
+  const visibleRanges = needle
+    ? QUICK_RANGES.filter(
+        (range) =>
+          quickRangeText(range, msg).toLowerCase().includes(needle) || range.from.toLowerCase().includes(needle),
+      )
+    : QUICK_RANGES;
   return (
     <Command
+      shouldFilter={false}
       defaultValue={active ? itemValue(active) : undefined}
       className="rounded-none border-t border-border md:border-t-0 md:border-l"
     >
-      <CommandInput placeholder={msg('observability.time.search', 'Search quick ranges')} />
+      <CommandInput
+        value={search}
+        onValueChange={setSearch}
+        placeholder={msg('observability.time.search', 'Search quick ranges')}
+      />
       <CommandList className="max-h-80">
         <CommandEmpty>{msg('observability.time.noQuickRange', 'No matching range')}</CommandEmpty>
         <CommandGroup>
-          {QUICK_RANGES.map((range) => (
+          {visibleRanges.map((range) => (
             <CommandItem
               key={range.key}
               value={itemValue(range)}

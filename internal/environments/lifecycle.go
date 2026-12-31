@@ -170,10 +170,45 @@ func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweep
 	return w.lifecycle.enqueueReclaims(ctx, client)
 }
 
+const dryRunCandidateSampleLimit = 10
+
+type reclaimCandidateLister func(ctx context.Context, after string) ([]db.SandboxReclaimTarget, error)
+
+type reclaimJobInserter func(ctx context.Context, jobs []river.InsertManyParams) error
+
+type dryRunReclaimCandidates struct {
+	count      int
+	workspaces map[string]struct{}
+	samples    []string
+}
+
+func (c *dryRunReclaimCandidates) add(target db.SandboxReclaimTarget) {
+	c.count++
+	if c.workspaces == nil {
+		c.workspaces = make(map[string]struct{})
+	}
+	c.workspaces[target.WorkspaceUUID] = struct{}{}
+	if len(c.samples) < dryRunCandidateSampleLimit {
+		c.samples = append(c.samples, target.SandboxUUID)
+	}
+}
+
 func (l *SandboxLifecycle) enqueueReclaims(ctx context.Context, client *river.Client[*sql.Tx]) error {
+	list := func(ctx context.Context, after string) ([]db.SandboxReclaimTarget, error) {
+		return l.database.ListSandboxReclaimCandidates(ctx, time.Now().UTC().Add(-l.cfg.IdleTimeout), after, lifecycleBatchSize, l.cfg.Enabled)
+	}
+	insert := func(ctx context.Context, jobs []river.InsertManyParams) error {
+		_, err := client.InsertMany(ctx, jobs)
+		return err
+	}
+	return l.sweepReclaimCandidates(ctx, list, insert)
+}
+
+func (l *SandboxLifecycle) sweepReclaimCandidates(ctx context.Context, list reclaimCandidateLister, insert reclaimJobInserter) error {
+	var dryRun dryRunReclaimCandidates
 	after := ""
 	for {
-		targets, err := l.database.ListSandboxReclaimCandidates(ctx, time.Now().UTC().Add(-l.cfg.IdleTimeout), after, lifecycleBatchSize, l.cfg.Enabled)
+		targets, err := list(ctx, after)
 		if err != nil {
 			return err
 		}
@@ -181,23 +216,32 @@ func (l *SandboxLifecycle) enqueueReclaims(ctx context.Context, client *river.Cl
 		for _, target := range targets {
 			if !l.allowsNewClaims() && !target.Reclaiming {
 				if l.cfg.Enabled && l.cfg.DryRun {
-					l.logger.InfoContext(ctx, "idle sandbox reclaim candidate", "organization_id", target.OrganizationUUID,
-						"workspace_id", target.WorkspaceUUID, "sandbox_id", target.SandboxUUID)
+					dryRun.add(target)
 				}
 				continue
 			}
 			jobs = append(jobs, river.InsertManyParams{Args: sandboxReclaimArgsForTarget(target)})
 		}
 		if len(jobs) > 0 {
-			if _, err := client.InsertMany(ctx, jobs); err != nil {
+			if err := insert(ctx, jobs); err != nil {
 				return err
 			}
 		}
 		if len(targets) < lifecycleBatchSize {
+			l.logDryRunReclaimCandidates(ctx, dryRun)
 			return nil
 		}
 		after = targets[len(targets)-1].SandboxUUID
 	}
+}
+
+func (l *SandboxLifecycle) logDryRunReclaimCandidates(ctx context.Context, candidates dryRunReclaimCandidates) {
+	if candidates.count == 0 {
+		return
+	}
+	l.logger.InfoContext(ctx, "idle sandbox reclaim candidates", "candidate_count", candidates.count,
+		"workspace_count", len(candidates.workspaces), "sample_sandbox_ids", candidates.samples,
+		"idle_timeout", l.cfg.IdleTimeout)
 }
 
 type sandboxReclaimWorker struct {

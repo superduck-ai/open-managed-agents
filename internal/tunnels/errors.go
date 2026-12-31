@@ -9,7 +9,10 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-const NotForwardedHeader = "X-Oma-Mcp-Not-Forwarded"
+const (
+	NotForwardedHeader  = "X-Oma-Mcp-Not-Forwarded"
+	OAuthRequiredHeader = "X-Oma-Mcp-OAuth-Required"
+)
 
 var (
 	errPayloadStorageUnavailable = errors.New("tunnels: payload storage unavailable")

@@ -14,16 +14,30 @@ type Attachment struct {
 	FileName string `json:"file_name"`
 }
 
+type OAuthTurn struct {
+	SessionID         string `json:"session_id"`
+	OriginID          string `json:"origin_id"`
+	ReplyTo           string `json:"reply_to"`
+	Reason            string `json:"reason"`
+	CredentialID      string `json:"credential_id,omitempty"`
+	CredentialVersion int64  `json:"credential_version,omitempty"`
+}
+
 type Message struct {
+	OAuthTurn       *OAuthTurn       `json:"oauth_turn,omitempty"`
 	MessageID       string           `json:"message_id"`
 	MessageIDs      []string         `json:"message_ids"`
 	ChatID          string           `json:"chat_id"`
 	ChatType        string           `json:"chat_type"`
 	UserID          string           `json:"user_id"`
+	UnionID         string           `json:"union_id,omitempty"`
 	Content         string           `json:"content"`
 	RawContentType  string           `json:"raw_content_type"`
+	CardContent     string           `json:"card_content,omitempty"`
+	QuoteID         string           `json:"quote_id,omitempty"`
 	RootID          string           `json:"root_id"`
 	ThreadID        string           `json:"thread_id"`
+	ThreadReplyTo   string           `json:"-"`
 	PairingProvider string           `json:"oauth_provider,omitempty"`
 	PairingCard     string           `json:"oauth_card,omitempty"`
 	PairingID       string           `json:"pairing_id,omitempty"`
@@ -68,10 +82,27 @@ type Question struct {
 	MultiSelect bool             `json:"multi_select"`
 }
 
+type ReplyStreamState struct {
+	CardID   string `json:"card_id,omitempty"`
+	Sequence int    `json:"sequence,omitempty"`
+}
+
 type ReplyStream interface {
 	Receipt() string
 	Update(context.Context, Reply) error
 	Close(context.Context) error
+}
+
+type StatefulReplyStream interface {
+	StreamState() ReplyStreamState
+}
+
+type StatefulReplyResumer interface {
+	ResumeReplyWithState(string, ReplyStreamState) ReplyStream
+}
+
+type FinalReplyNotifier interface {
+	SendFinalReply(context.Context, *Message, Reply) (string, error)
 }
 type Adapter interface {
 	OAuthProvider() vaults.EnvOAuthProviderSnapshot
@@ -96,6 +127,9 @@ type ReplyBlock struct {
 	Text string
 	Tool *ReplyTool
 }
+
+const OAuthReauthorizationRequired = "reauthorization_required"
+
 type Interaction struct {
 	Kind      string
 	Value     ActionValue
@@ -120,6 +154,7 @@ type AdapterConfig struct {
 	FileMaxBytes                   int64
 	Online                         func(bool)
 	Receive                        func(context.Context, *Message) error
+	NewSession                     func(ctx context.Context, eventID, actorID string) error
 	Action                         func(context.Context, *ActionEvent) error
 	Prepare                        func(context.Context, *Message, string) error
 	Busy                           func(string) bool

@@ -160,7 +160,8 @@ func (w *channelWorker) compatibleSession(session omaSession, scopeKey, legacySc
 
 func (w *channelWorker) sessionMatchesChannel(session omaSession, scopeKey, legacyScope string) bool {
 	chatID, isChat := strings.CutPrefix(scopeKey, "chat:")
-	legacyDirect := isChat && session.Metadata["chat_type"] == "p2p" && strings.HasPrefix(session.Metadata["scope_id"], "thread:"+chatID+":")
+	legacyDirect := isChat && session.Metadata["chat_type"] == "p2p" && session.Metadata["chat_id"] == "" &&
+		strings.HasPrefix(session.Metadata["scope_id"], "thread:"+chatID+":")
 	return session.ID != "" && session.Status == "idle" && session.ArchivedAt == nil &&
 		session.Metadata["source"] == w.record.ChannelType && session.Metadata["channel_id"] == w.record.ExternalID &&
 		session.Metadata["app_id"] == w.record.AppID &&
@@ -272,9 +273,12 @@ func (w *channelWorker) finishInterruptedReplies(tasks []*channelReplyTask, apiK
 
 func (w *channelWorker) compatibleSessionConfiguration(session omaSession, environmentID, personalID string) bool {
 	version := parseChannelMounts(w.record.Mounts).AgentVersion
-	policy := ""
-	if version > 0 {
-		policy = strconv.Itoa(version)
+	return session.Agent.ID == w.record.AgentExternalID && matchesAgentVersion(session, version) && session.EnvironmentID == environmentID && w.compatibleMounts(session, personalID)
+}
+
+func matchesAgentVersion(session omaSession, version int) bool {
+	if version == 0 {
+		return session.Metadata["agent_version"] == ""
 	}
-	return session.Agent.ID == w.record.AgentExternalID && session.Metadata["agent_version"] == policy && (version == 0 || session.Agent.Version == version) && session.EnvironmentID == environmentID && w.compatibleMounts(session, personalID)
+	return session.Agent.Version == version && session.Metadata["agent_version"] == strconv.Itoa(version)
 }

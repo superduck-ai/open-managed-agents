@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 )
 
 func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID string, msg *channelMessage, text string, prepared *channelPreparedInput) ([]map[string]any, map[string]struct{}, error) {
@@ -29,6 +31,16 @@ func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID st
 		text = strings.TrimSpace(text)
 	}
 	content := make([]map[string]any, 0, 2)
+	if adapter, ok := w.adapter.(interface {
+		MessageContext(context.Context, *channelMessage) string
+	}); ok {
+		if reference := adapter.MessageContext(ctx, msg); reference != "" {
+			content = append(content, map[string]any{"type": "text", "text": reference})
+			if msg.RawContentType == "interactive" {
+				text = ""
+			}
+		}
+	}
 	if text != "" {
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
@@ -43,7 +55,7 @@ func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID st
 	}()
 	mounted := make(map[string]struct{})
 	paths := make([]string, 0)
-	encodedText, _ := json.Marshal(text)
+	encodedText, _ := json.Marshal(content)
 	imageBudget := (4 << 20) - len(encodedText) - (64 << 10)
 	if prepared == nil {
 		prepared = &channelPreparedInput{Preparing: true}
@@ -103,7 +115,7 @@ func (w *channelWorker) downloadMessageAttachments(ctx context.Context, msg *cha
 	}()
 	for _, resource := range msg.Resources {
 		if resource.Type != "file" && resource.Type != "image" {
-			return attachments, fmt.Errorf("附件 %s 的类型暂不支持，本轮未提交", attachmentName(resource))
+			return attachments, contracts.AttachmentRejection("暂不支持此类附件，请改发图片或普通文件。")
 		}
 	}
 	for _, resource := range msg.Resources {

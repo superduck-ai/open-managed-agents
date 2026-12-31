@@ -6,6 +6,13 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func (d *DB) ListChannelSessionActors(ctx context.Context, channel ChannelRecord, sessionIDs []string) ([]ChannelSessionActor, error) {
+	if len(sessionIDs) == 0 {
+		return nil, nil
+	}
+	return NewChannelRecordMapper(d.mapperDB).ListSessionActors(ctx, channel, sessionIDs)
+}
+
 func (d *DB) CreateChannelRecord(ctx context.Context, params ChannelRecordInput) (ChannelRecord, error) {
 	var record ChannelRecord
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
@@ -28,6 +35,7 @@ func (d *DB) CreateChannelRecord(ctx context.Context, params ChannelRecordInput)
 			IncludeThinking:   params.IncludeThinking,
 			IncludeToolCalls:  params.IncludeToolCalls,
 			ReplyInThread:     params.ReplyInThread,
+			DirectInThread:    params.DirectInThread,
 			ExecutionMode:     params.ExecutionMode,
 			IdentityUUID:      params.IdentityUUID,
 			Mounts:            params.Mounts,
@@ -42,7 +50,7 @@ func (d *DB) CreateChannelRecord(ctx context.Context, params ChannelRecordInput)
 		}
 		return nil
 	})
-	return record, err
+	return record, mapChannelAppBindingError(err)
 }
 
 func (d *DB) GetChannelRecord(ctx context.Context, organizationUUID, workspaceUUID, agentExternalID, externalID string) (ChannelRecord, error) {
@@ -82,6 +90,7 @@ func (d *DB) UpdateChannelRecord(ctx context.Context, params ChannelRecordUpdate
 			IncludeThinking:   params.IncludeThinking,
 			IncludeToolCalls:  params.IncludeToolCalls,
 			ReplyInThread:     params.ReplyInThread,
+			DirectInThread:    params.DirectInThread,
 			ExecutionMode:     params.ExecutionMode,
 			IdentityUUID:      params.IdentityUUID,
 			Mounts:            params.Mounts,
@@ -96,7 +105,14 @@ func (d *DB) UpdateChannelRecord(ctx context.Context, params ChannelRecordUpdate
 		}
 		return nil
 	})
-	return record, mapNoRows(err)
+	return record, mapChannelAppBindingError(mapNoRows(err))
+}
+
+func mapChannelAppBindingError(err error) error {
+	if isUniqueViolationOnConstraint(err, "channels_bound_app_v1_idx") {
+		return ErrChannelAppAlreadyBound
+	}
+	return err
 }
 
 func (d *DB) SoftDeleteChannelRecord(ctx context.Context, workspaceUUID, externalID string) error {
@@ -114,6 +130,7 @@ func (d *DB) CountChannelPairingRecords(ctx context.Context, channelExternalID s
 func (d *DB) InsertChannelPairingRecord(ctx context.Context, channelExternalID string, pairing ChannelPairingInput) error {
 	return NewChannelRecordMapper(d.mapperDB).InsertPairing(ctx, insertChannelPairingParams{
 		ExternalID:        pairing.ExternalID,
+		Status:            pairing.Status,
 		ChannelExternalID: channelExternalID,
 		Kind:              pairing.Kind,
 		Target:            pairing.Target,
@@ -173,6 +190,7 @@ type ChannelRecordInput struct {
 	IncludeThinking   bool
 	IncludeToolCalls  bool
 	ReplyInThread     bool
+	DirectInThread    bool
 	Mounts            string
 	GitTokenEnvelope  *string
 }
@@ -191,11 +209,13 @@ type ChannelRecordUpdate struct {
 	IncludeThinking   bool
 	IncludeToolCalls  bool
 	ReplyInThread     bool
+	DirectInThread    bool
 	Mounts            string
 	GitTokenEnvelope  *string
 }
 
 type ChannelPairingInput struct {
+	Status      string
 	ExternalID  string
 	Kind        string
 	Target      string

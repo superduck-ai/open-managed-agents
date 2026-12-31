@@ -1,18 +1,15 @@
-import { AgentSelectField } from '../agents/AgentSelectField';
 import { type ReactNode } from 'react';
+
 import { useI18n } from '../../../shared/i18n';
 import { FieldGroup } from '../../../shared/ui/field';
-import {
-  DeploymentTextField,
-  DeploymentTextArea,
-  DeploymentSelectField,
-  DeploymentAddSelectField,
-  LockedAgentReferenceField,
-} from '../components/common';
-import { type AgentApiResponse, type EntityOption, type ManagedEntityFormValues } from '../types';
+import { AgentSelectField } from '../agents/AgentSelectField';
+import { DeploymentTextArea, DeploymentTextField, LockedAgentReferenceField } from '../components/common';
+import type { AgentApiResponse, EntityOption, ManagedEntityFormValues } from '../types';
+import { EnvironmentSelectField } from './async-pickers';
 import { BudgetField } from './budget-field';
 import { DeploymentScheduleFields } from './deployment-schedule-fields';
 import { ManagedResourceFields } from './ManagedResourceFields';
+import { ManagedVaultSelectField } from './vault-select-field';
 
 function DeploymentSection({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -27,20 +24,16 @@ export function DeploymentFormFields({
   values,
   lockedAgent,
   workspaceId,
-  environments,
-  vaults,
-  memoryStores,
-  loadingOptions,
   editing = false,
   onChange,
 }: {
   values: ManagedEntityFormValues;
   lockedAgent?: AgentApiResponse;
   workspaceId: string;
-  environments: EntityOption[];
-  vaults: EntityOption[];
-  memoryStores: EntityOption[];
-  loadingOptions: boolean;
+  environments?: EntityOption[];
+  vaults?: EntityOption[];
+  memoryStores?: EntityOption[];
+  loadingOptions?: boolean;
   editing?: boolean;
   onChange: (patch: Partial<ManagedEntityFormValues>) => void;
 }) {
@@ -66,15 +59,10 @@ export function DeploymentFormFields({
             onChange={(agentId) => onChange({ agentId })}
           />
         )}
-        <DeploymentSelectField
+        <EnvironmentSelectField
+          workspaceId={workspaceId}
           label={msg('managedAgents.environments.kindTitle', 'Environment')}
           value={values.environmentId}
-          placeholder={
-            loadingOptions
-              ? msg('managedAgents.environments.loading', 'Loading environments...')
-              : msg('managedAgents.quickstart.selectEnvironment', 'Select an environment')
-          }
-          options={environments}
           manageHref={`/workspaces/${workspaceId}/environments`}
           manageLabel={msg('managedAgents.environments.manage', 'Manage environments')}
           onChange={(environmentId) => onChange({ environmentId })}
@@ -92,12 +80,12 @@ export function DeploymentFormFields({
         />
       </DeploymentSection>
       <DeploymentSection title={msg('managedAgents.deployments.resources', 'Resources')}>
-        <DeploymentAddSelectField
+        <ManagedVaultSelectField
           label={msg('managedAgents.credentialVaults.title', 'Credential vaults')}
           optional
-          valueLabel={msg('managedAgents.credentialVaults.kind', 'vault')}
+          presentation="add"
+          workspaceId={workspaceId}
           selectedIds={values.vaultIds}
-          options={vaults}
           manageHref={`/workspaces/${workspaceId}/vaults`}
           manageLabel={msg('managedAgents.credentialVaults.manage', 'Manage credential vaults')}
           onChange={(vaultIds) => onChange({ vaultIds })}
@@ -107,7 +95,7 @@ export function DeploymentFormFields({
           workspaceId={workspaceId}
           editing={editing}
           embedded
-          memoryStores={memoryStores}
+          allowMemoryStores
           onChange={(next) => onChange(next)}
         />
       </DeploymentSection>

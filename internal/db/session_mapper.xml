@@ -31,38 +31,23 @@
         )
         UPDATE sessions SET usage = <include refid="usageIncrement"/>
         WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{sessionUUID}
-RETURNING <include refid="columns"/>
+        RETURNING <include refid="columnsWithoutActivity"/>
     </update>
-    <sql id="columns">
-        uuid,
-        external_id,
-        organization_uuid,
-        workspace_uuid,
-        created_by_api_key_uuid,
-        environment_uuid,
-        environment_external_id,
-        agent_uuid,
-        agent_external_id,
-        agent_version,
-        agent_snapshot,
-        deployment_uuid,
-        deployment_external_id,
-        title,
+    <sql id="columnsBeforeActivity">
+        uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid,
+        environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version,
+        agent_snapshot, deployment_uuid, deployment_external_id, title,
         metadata - '_oma_runtime_user_uuid' AS metadata,
-        metadata->>'_oma_runtime_user_uuid' AS runtime_user_uuid,
-        vault_ids,
-        status,
-        budget,
-        budget_reached_at,
-        budget_removed_at,
-        usage,
-        stats,
+        metadata-&gt;&gt;'_oma_runtime_user_uuid' AS runtime_user_uuid,
+        vault_ids, status, budget, budget_reached_at, budget_removed_at, usage, stats
+    </sql>
+    <sql id="columnsAfterActivity">
+        outcome_evaluations, created_at, updated_at, archived_at, deleted_at
+    </sql>
+    <sql id="columns">
+        <include refid="columnsBeforeActivity"/>,
         oma_session_activity_projection(workspace_uuid,uuid,NULL,NOW(),usage,stats) AS activity,
-        outcome_evaluations,
-        created_at,
-        updated_at,
-        archived_at,
-        deleted_at
+        <include refid="columnsAfterActivity"/>
     </sql>
 
     <insert id="Insert" result="returning" resultType="sessionRow">
@@ -95,6 +80,14 @@ RETURNING <include refid="columns"/>
         AND deleted_at IS NULL
     </select>
 
+    <select id="FindByExternalIDWithoutActivity" resultType="sessionRow">
+        SELECT <include refid="columnsWithoutActivity"/>
+        FROM sessions
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
+    </select>
+
     <select id="ListTrajectorySummaries" resultType="sessionTrajectoryRow">
         SELECT s.external_id, s.agent_external_id, s.agent_version, s.title, s.status,
             (SELECT COUNT(*) FROM session_threads t
@@ -109,8 +102,14 @@ RETURNING <include refid="columns"/>
         <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">#{externalID}</foreach>
     </select>
 
+    <sql id="columnsWithoutActivity">
+        <include refid="columnsBeforeActivity"/>,
+        CAST(NULL AS jsonb) AS activity,
+        <include refid="columnsAfterActivity"/>
+    </sql>
+
     <select id="FindByUUID" resultType="sessionRow">
-        SELECT <include refid="columns"/>
+        SELECT <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND uuid = #{sessionUUID}
@@ -171,6 +170,7 @@ RETURNING <include refid="columns"/>
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
+        AND usage IS DISTINCT FROM CAST(#{usage,sensitive=true} AS jsonb)
     </update>
 
     <update id="SetBudgetReached" result="rows">
@@ -189,6 +189,30 @@ RETURNING <include refid="columns"/>
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
+    </update>
+
+    <update id="AddActiveMilliseconds" result="returning" resultType="sessionUsageRow">
+        UPDATE sessions
+        SET usage = jsonb_set(
+                usage,
+                '{session_active_milliseconds}',
+                to_jsonb(COALESCE(CAST(usage-&gt;&gt;'session_active_milliseconds' AS bigint), 0) + #{durationMillis}),
+                true
+            )
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
+        AND status = 'running'
+        RETURNING usage
+    </update>
+
+    <update id="ReplaceUsage" result="returning" resultType="sessionUsageRow">
+        UPDATE sessions
+        SET usage = CAST(#{usage,sensitive=true} AS jsonb)
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
+        RETURNING usage
     </update>
 
     <update id="Archive" result="returning" resultType="sessionRow">
@@ -248,21 +272,41 @@ RETURNING <include refid="columns"/>
             <if test="params.CreatedAtLT != nil">AND s.created_at &lt; #{params.CreatedAtLT}</if>
             <if test="params.CreatedAtLTE != nil">AND s.created_at &lt;= #{params.CreatedAtLTE}</if>
             <if test="params.Cursor != nil">
-                AND (s.created_at, s.uuid)
                 <choose>
-                    <when test="params.Descending">&lt;</when>
-                    <otherwise>&gt;</otherwise>
+                    <when test="params.SortByUpdatedAt">
+                        AND (s.updated_at, s.uuid)
+                        <choose>
+                            <when test="params.Descending">&lt;</when>
+                            <otherwise>&gt;</otherwise>
+                        </choose>
+                        (#{params.Cursor.UpdatedAt}, #{params.Cursor.UUID})
+                    </when>
+                    <otherwise>
+                        AND (s.created_at, s.uuid)
+                        <choose>
+                            <when test="params.Descending">&lt;</when>
+                            <otherwise>&gt;</otherwise>
+                        </choose>
+                        (#{params.Cursor.CreatedAt}, #{params.Cursor.UUID})
+                    </otherwise>
                 </choose>
-                (#{params.Cursor.CreatedAt}, #{params.Cursor.UUID})
             </if>
         </where>
-        ORDER BY s.created_at
-        <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+        <choose>
+            <when test="params.SortByUpdatedAt">
+                ORDER BY s.updated_at
+                <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+            </when>
+            <otherwise>
+                ORDER BY s.created_at
+                <choose><when test="params.Descending">DESC, s.uuid DESC</when><otherwise>ASC, s.uuid ASC</otherwise></choose>
+            </otherwise>
+        </choose>
         LIMIT #{params.FetchLimit}
     </select>
 
     <select id="LockForResourceMutation" resultType="sessionRow">
-        SELECT <include refid="columns"/>
+        SELECT <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
@@ -272,7 +316,7 @@ RETURNING <include refid="columns"/>
 
     <select id="LockSessionForEvents" resultType="sessionRow">
         SELECT
-        <include refid="columns"/>
+        <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}

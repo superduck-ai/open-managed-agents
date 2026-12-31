@@ -12,7 +12,7 @@ OMA 按照 Anthropic 文档中的规范 `/v1` 路径提供 Claude beta Deploymen
 - `GET /v1/deployment_runs`
 - `GET /v1/deployment_runs/{deployment_run_id}`
 
-API 密钥请求必须携带 `anthropic-version: 2023-06-01`，并在 `anthropic-beta` 中包含 `managed-agents-2026-04-01`。官方 SDK 额外发送的 `?beta=true` 查询参数仍然兼容，但不是必需项。供内部 Web 应用使用的平台会话请求可以继续通过 `?beta=true` 启用该接口。
+API 密钥请求必须携带合法 `YYYY-MM-DD` 格式的 `anthropic-version`（例如 `2023-06-01` 或 `2026-10-21`），并在 `anthropic-beta` 中包含 `managed-agents-2026-04-01`。官方 SDK 额外发送的 `?beta=true` 查询参数仍然兼容，但不是必需项。供内部 Web 应用使用的平台会话请求可以继续通过 `?beta=true` 启用该接口。
 
 ## 请求与响应边界
 

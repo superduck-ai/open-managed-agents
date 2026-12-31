@@ -7,6 +7,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 )
 
 var (
@@ -92,6 +93,21 @@ func deploymentRunLoadError(err error, runID string) error {
 
 func deploymentFileMountConflict(cause error) error {
 	return apperr.New(apperr.Conflict, "File resource mount_path conflicts with the session filesystem", cause)
+}
+
+func agentResolveError(err error) error {
+	var appErr *apperr.Error
+	if errors.As(err, &appErr) {
+		return err
+	}
+	return invalidRequest(err)
+}
+
+func mapSkillReferenceValidationError(err error) error {
+	if errors.Is(err, skillsapi.ErrInvalidSkillReference) {
+		return invalidRequest(err)
+	}
+	return internalError("Could not validate Deployment Skill references", fmt.Errorf("validate Deployment Skill references: %w", err))
 }
 
 func scheduledDeploymentLimitExceeded() error {

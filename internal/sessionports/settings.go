@@ -22,11 +22,11 @@ type Address struct {
 }
 
 type Settings struct {
-	domainSuffix string
-	urlScheme    string
-	urlPort      int
-	blocked      map[int]struct{}
-	codec        *LabelCodec
+	hostSuffix string
+	urlScheme  string
+	urlPort    int
+	blocked    map[int]struct{}
+	codec      *LabelCodec
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*Settings, error) {
@@ -54,11 +54,11 @@ func NewWithCodec(ports config.SessionPortsConfig, sandboxMCPPort int, codec *La
 		blocked[port] = struct{}{}
 	}
 	return &Settings{
-		domainSuffix: ports.DomainSuffix,
-		urlScheme:    ports.URLScheme,
-		urlPort:      ports.URLPort,
-		blocked:      blocked,
-		codec:        codec,
+		hostSuffix: strings.TrimPrefix(ports.HostPattern, "*"),
+		urlScheme:  ports.URLScheme,
+		urlPort:    ports.URLPort,
+		blocked:    blocked,
+		codec:      codec,
 	}
 }
 
@@ -100,7 +100,7 @@ func (s *Settings) URL(sessionUUID string, port int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	host := strconv.Itoa(port) + "-" + label + "." + s.domainSuffix
+	host := strconv.Itoa(port) + "-" + label + s.hostSuffix
 	if s.urlPort > 0 {
 		host = net.JoinHostPort(host, strconv.Itoa(s.urlPort))
 	}
@@ -111,14 +111,15 @@ func (s *Settings) MatchesHost(host string) bool {
 	if !s.Enabled() {
 		return false
 	}
-	return strings.HasSuffix(normalizeHost(host), "."+s.domainSuffix)
+	normalized := normalizeHost(host)
+	return len(normalized) > len(s.hostSuffix) && strings.HasSuffix(normalized, s.hostSuffix)
 }
 
 func (s *Settings) ParseHost(host string) (Address, error) {
 	if !s.MatchesHost(host) {
 		return Address{}, ErrInvalidHost
 	}
-	hostLabel, ok := strings.CutSuffix(normalizeHost(host), "."+s.domainSuffix)
+	hostLabel, ok := strings.CutSuffix(normalizeHost(host), s.hostSuffix)
 	if !ok || strings.Contains(hostLabel, ".") {
 		return Address{}, ErrInvalidHost
 	}

@@ -51,6 +51,7 @@ type codeSessionInternalEventInsertParams struct {
 
 type listCodeSessionInternalEventsParams struct {
 	WorkspaceUUID         string
+	CodeSessionUUID       string
 	CodeSessionExternalID string
 	Subagents             bool
 	AfterSequence         int64

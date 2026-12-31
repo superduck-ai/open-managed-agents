@@ -58,14 +58,23 @@ func (h *Handler) ResolveOAuthResult(ctx context.Context, sessionID, requestID s
 	if err != nil {
 		return err
 	}
+	ctx, cancel := sessionInputHandoffContext(ctx)
+	defer cancel()
 	if !changes.Replayed {
 		h.publishSessionEvents(ctx, changes.Events)
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, sessionID, changes.Events)
 	}
-	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
+	if changes.InputHandoffCompleted {
+		return nil
+	}
+	if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEventsWithBatchMessages); err != nil {
 		return err
 	}
 	return h.db.CompleteSessionInputRequestHandoff(ctx, session, *idempotency)
+}
+
+func (h *Handler) WithOAuthTurn(queue func(context.Context, db.CodeSession, codesessions.OAuthRequest) error) {
+	h.queueOAuthTurn = queue
 }
 
 func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSession, input codesessions.OAuthRequest, prepare func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
@@ -79,11 +88,20 @@ func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSessio
 			return result, err
 		}
 	}
+	if input.NextTurn {
+		if h.queueOAuthTurn == nil || input.Kind != "env_oauth" {
+			return nil, oauthAuthorizationIncomplete()
+		}
+		if err := h.queueOAuthTurn(ctx, code, input); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"authorization_pending":true}`), nil
+	}
 	return h.waitForOAuthResult(ctx, code, input, prepare)
 }
 
 func (h *Handler) waitForOAuthResult(ctx context.Context, code db.CodeSession, input codesessions.OAuthRequest, prepare func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
-	session, found, err := h.db.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, code.WorkspaceUUID, code.SessionExternalID)
 	if err != nil {
 		return nil, err
 	}
@@ -199,4 +217,24 @@ func (h *Handler) oauthEnvironmentResult(ctx context.Context, code db.CodeSessio
 		}{true, authorizationCompleted, input.SecretName, placeholder})
 	}
 	return nil, nil
+}
+
+func parseChannelOAuthTurnGuard(raw string, inputs []json.RawMessage) (*db.ChannelOAuthTurnGuard, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 4096 || len(inputs) != 1 {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var guard db.ChannelOAuthTurnGuard
+	if err := json.Unmarshal([]byte(raw), &guard); err != nil {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(inputs[0], &event) != nil || event.Type != "user.message" {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	return &guard, nil
 }

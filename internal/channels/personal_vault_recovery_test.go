@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/identities"
 )
 
 func TestRecoveryUsesCurrentPersonalVault(t *testing.T) {
@@ -62,6 +63,43 @@ func TestRecoveryUsesCurrentPersonalVault(t *testing.T) {
 					t.Fatalf("失效挂载被重新绑定：%s", bound)
 				}
 			})
+		}
+	}
+}
+
+func TestPairedGroupCannotResumeUnboundHistory(t *testing.T) {
+	const scope = "chat:oc_room"
+	session := omaSession{ID: "sesn_legacy", Status: "idle", Agent: omaSessionAgent{ID: "agent_1"}, EnvironmentID: "env_1",
+		Metadata: map[string]string{"source": "feishu", "channel_id": "chnl_1", "app_id": "app_1", "scope_id": scope, "chat_type": "group"}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body any = session
+		if r.URL.Path == "/v1/sessions" {
+			body = map[string][]omaSession{"data": {session}}
+		}
+		if err := json.MarshalWrite(w, body); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	for _, args := range [][]string{nil, {session.ID}} {
+		w, ch := testWorker(t, &fakeRuntimeStore{}, server.URL)
+		w.record.Mode = "pairing"
+		msg := &channelMessage{ChatType: "group", ChatID: "oc_room", UserID: "alice"}
+		old := recoveryTarget{decision: identities.Decision{Mode: "legacy"}, environmentID: session.EnvironmentID}
+		if ok, err := w.recoverableSession(t.Context(), session, scope, "", old); err != nil || !ok {
+			t.Fatalf("旧会话在原配置下应可恢复: %v", err)
+		}
+		w.supervisor.ingress = fixedIngress{decision: identities.Decision{
+			Mode: "execute", IdentityExternalID: "idn_room", AgentExternalID: "agent_1", PairingExternalID: "pair_room",
+		}}
+		w.resumeCommand(t.Context(), scope, msg, args)
+		want := "没有兼容的 OMA 历史会话"
+		if len(args) != 0 {
+			want = "当前不可恢复"
+		}
+		if reply := strings.Join(ch.text(), "\n"); !strings.Contains(reply, want) || w.currentSession(t.Context(), scope) != "" {
+			t.Fatalf("配对群误恢复无身份绑定的历史会话，参数 %v，回复 %s", args, reply)
 		}
 	}
 }

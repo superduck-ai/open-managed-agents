@@ -11,11 +11,12 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-function renderRemoval() {
+function renderRemoval(queryClient?: QueryClient) {
   resetTestDom('https://oma.duck.ai/settings/members');
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const client =
+    queryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   render(
-    <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={client}>
       <OrganizationMemberRemoval
         orgUuid="org_one"
         organizationName="Team One"
@@ -24,6 +25,7 @@ function renderRemoval() {
       />
     </QueryClientProvider>,
   );
+  return client;
 }
 
 async function openRemoval() {
@@ -82,4 +84,29 @@ test('确认后向当前组织发送带 CSRF 的 DELETE', async () => {
   expect(request?.url).toContain('/api/console/organizations/org_one/members/user_member');
   expect(request?.init?.method).toBe('DELETE');
   expect(new Headers(request?.init?.headers).get('X-CSRF-Token')).toBe('csrf-test');
+});
+
+test('移除组织成员后同时失效组织成员、工作区成员与候选人缓存', async () => {
+  globalThis.fetch = (async () => Response.json({ id: 'user_member', type: 'user_deleted' })) as typeof fetch;
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { staleTime: 15_000, retry: false }, mutations: { retry: false } },
+  });
+  queryClient.setQueryData(['console', 'organization-members', 'org_one'], []);
+  queryClient.setQueryData(['console', 'workspace-members', 'org_one', 'wrkspc_prod'], { members: [] });
+  queryClient.setQueryData(['console', 'workspace-member-candidates', 'org_one', 'wrkspc_prod'], []);
+
+  renderRemoval(queryClient);
+  await openRemoval();
+  fireEvent.click(screen.getByRole('button', { name: 'Remove', exact: true }));
+  await waitFor(() =>
+    expect(Boolean(document.querySelector('[data-slot="alert-dialog-content"][data-open]'))).toBe(false),
+  );
+
+  expect(queryClient.getQueryState(['console', 'organization-members', 'org_one'])?.isInvalidated).toBe(true);
+  expect(queryClient.getQueryState(['console', 'workspace-members', 'org_one', 'wrkspc_prod'])?.isInvalidated).toBe(
+    true,
+  );
+  expect(
+    queryClient.getQueryState(['console', 'workspace-member-candidates', 'org_one', 'wrkspc_prod'])?.isInvalidated,
+  ).toBe(true);
 });

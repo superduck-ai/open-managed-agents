@@ -15,6 +15,8 @@
 - `rclone-filestore multimount` 可以创建 `/mnt/user-data/outputs`、`/mnt/session/uploads`、`/mnt/transcripts`、`/mnt/user-data/tool_results` 和 `/root/.claude/skills` 的挂载点，并能在配置包含 memory store 时创建 `/mnt/memory/{slug}`；同时必须能写入 `/tmp`，且允许 Runner 在本地盘创建 `/mnt/memory`。
 - Runner 必须能创建 `/mnt/session`，并将 `/mnt/session/outputs` 软链到 `/mnt/user-data/outputs`。标准输出路径若已存在，只接受目标一致的软链或空目录；其他内容停止启动并保留数据。
 - 镜像和 Environment Manager 不能重新创建 `/root/.claude/skills` 软链，也不能依赖 `/mnt/skills` 或 `/workspace/skills` 解压目录。
+- Environment Manager 启动命令以 root 执行，并依赖 `/bin/sh`、`cat`、`mktemp`、`chmod`、`mv`、`rm`、`mkdir` 维护 apt 的代理 CA 信任；安装了 apt 的镜像须提供非空的 `/etc/ssl/certs/ca-certificates.crt`，且 `/etc/apt/apt.conf.d` 不能是软链，并由 root 所有。这些条件不满足时只记录告警，不阻塞 Manager 启动。见 [《CCRv2 MITM 证书签发设计》](./ccrv2/mitm-certificate-issuance.md#沙箱内-apt-信任)。
+- 配置 `environment_packages.apt.mirror_url` 时，Runner 在 `packages` 阶段以 root 执行改写脚本，镜像须提供 `/bin/sh`、`awk`、`mktemp`、`cp`、`cmp`、`mv`、`rm`，且 root 可写 `/etc/apt/sources.list` 与 `/etc/apt/sources.list.d/`；源文件为软链时跳过。失败只记录告警，不阻塞启动。见 [《Environment Package 安装》](./environment-package-provisioning.md#apt-源)。
 
 `rclone-filestore` 路径固定为 `/opt/rclone/rclone-filestore`，不提供 `rclone_filestore_path` 配置。镜像若缺失该文件或没有执行权限，后台命令启动失败或 ready marker 在 `20s` 内不会出现；Runner 会把 Sandbox 标记为失败并 Kill，不会启动 Environment Manager。
 
@@ -84,7 +86,7 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     W["work_metadata"] --> N{"Needs Manager? (Cloud Session or package provisioning)"}
-    N -->|no| P["packages"]
+    N -->|no| J
     N -->|yes| C{"manager_artifact configured?"}
     C -->|no| I["Use /usr/local/bin/environment-manager from image"]
     C -->|yes| V{"version declared and fixed entry version >= required?"}
@@ -95,16 +97,16 @@ flowchart TD
     K -->|ok| U
     K -->|fail| F
     T -->|no| S["Stream via Files API to /opt/env-runner/<sha>/environment-manager.partial"]
-    S --> A["chmod 0755, sha256sum check, --version and declared version check, mv -f"]
+    S --> A["One command: chmod 0755, sha256sum check, --version and declared version check, mv -f, switch symlink"]
     A -->|fail| F["Fail work and kill Sandbox"]
-    A -->|ok| K
+    A -->|ok| U
     L -->|fail| F
-    I --> P
-    U --> P
-    P --> R["filestore ... manager_start (provision-packages and task-run use the same path)"]
+    I --> J["manager_install runs in parallel with packages (and filestore when no package provisioning)"]
+    U --> J
+    J --> R["package_provision then filestore (when provisioning) ... manager_start (provision-packages and task-run use the same path)"]
 ```
 
-安装发生在 Runner 的 `manager_install` 阶段（仅在配置了制品时出现），位于 `work_metadata` 之后、`packages` 之前，所以包安装的 `provision-packages` 与启动会话的 `task-run` 使用同一个 Manager。新建 Session 与恢复（resume，Runner 为已有 Code Session 创建 replacement Sandbox 并以 `--session-mode resume-cached` 启动 Manager）共用这一入口，Brain 模式按需创建的 Sandbox 也一样；因此已有 Session 在下一次恢复时就会切换到当前配置的 Manager，旧镜像无需重新打包。
+安装发生在 Runner 的 `manager_install` 阶段（仅在配置了制品时出现）。它在 `work_metadata` 之后与 `packages`（写入包源配置）并行执行；不需要现场安装软件包时 `filestore` 也加入同一组并行。并行组全部完成后才进入 `package_provision`，需要现场安装软件包时安装成功后才执行 `filestore`，最后启动 Manager，所以包安装的 `provision-packages` 与启动会话的 `task-run` 使用同一个 Manager，安装脚本也看不到会话挂载。`manager_install` 或 `filestore` 失败时取消同组其余阶段，并只清理一次 Sandbox；`packages` 写入失败仍只记录告警。新建 Session 与恢复（resume，Runner 为已有 Code Session 创建 replacement Sandbox 并以 `--session-mode resume-cached` 启动 Manager）共用这一入口，Brain 模式按需创建的 Sandbox 也一样；因此已有 Session 在下一次恢复时就会切换到当前配置的 Manager，旧镜像无需重新打包。
 
 约束与失败语义：
 
@@ -123,8 +125,11 @@ flowchart TD
 | `/tmp/rclone-mounts/ready` | rclone-filestore | 配置中的全部 mount（五个固定盘 + N 个 memory）ready 后创建 |
 | `/mnt/memory` | Runner | 有 memory store 时 `mkdir -p` 出的本地盘；不是 Filestore mount |
 | `/mnt/memory/MEMORY.md` | Runner | rclone ready 后由 E2B Files API 写入；只在本 Session 有效 |
+| `/etc/apt/oma-upstream-proxy/ca-bundle.crt` | Manager 启动命令 | MITM 开启时每次启动原子覆盖（系统 CA + 代理根，`0644`）；MITM 关闭时删除 |
+| `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` | Manager 启动命令 | 与 bundle 成对：先写 bundle 后写 conf，先删 conf 后删 bundle |
+| `/tmp/claude-code-sessions/<session>/apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
 
-Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 只通过 E2B Files API 每 `200ms` 探测 ready marker，最长 `20s`，不探测 rclone PID。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。
+Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 只通过 E2B Files API 每 `50ms` 探测 ready marker，最长 `20s`，不探测 rclone PID。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。
 
 ## 固定文件系统视图
 
@@ -170,7 +175,8 @@ flowchart TD
     MD -->|no| G["Mark Sandbox running and heartbeat Work"]
     WMD --> G
     G --> I["Create local Code Session"]
-    I --> H["Start Environment Manager"]
+    I --> AP["Configure or clean apt CA trust (failure only warns)"]
+    AP --> H["Start Environment Manager"]
     H --> J["Publish runtime metadata atomically"]
 ```
 

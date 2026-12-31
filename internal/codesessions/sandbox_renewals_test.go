@@ -44,3 +44,14 @@ func TestSandboxRenewalsSkipRecentRenewal(t *testing.T) {
 		t.Fatal("recent renewal was not reused")
 	}
 }
+
+func TestSandboxRenewalsKeepNewerLowerBound(t *testing.T) {
+	var renewals sandboxRenewals
+	now := time.Unix(1_700_000_000, 0)
+	window := 10 * time.Second
+	renewals.record("sbx_a", now, window)
+	renewals.record("sbx_a", now.Add(-time.Second), window)
+	if got := renewals.renewedAt["sbx_a"]; !got.Equal(now) {
+		t.Fatalf("renewedAt = %s, want %s", got, now)
+	}
+}

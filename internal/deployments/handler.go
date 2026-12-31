@@ -26,12 +26,12 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 )
 
 const (
-	maxDeploymentBodySize      = 4 << 20
-	managedAgentsBeta          = "managed-agents-2026-04-01"
-	defaultAnthropicAPIVersion = "2023-06-01"
+	maxDeploymentBodySize = 4 << 20
+	managedAgentsBeta     = "managed-agents-2026-04-01"
 )
 
 type Handler struct {
@@ -334,7 +334,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	}
 	agent, err := h.resolveAgent(r, principal, body.Agent)
 	if err != nil {
-		return invalidRequest(err)
+		return agentResolveError(err)
 	}
 	env, err := h.db.GetEnvironment(r.Context(), principal.WorkspaceUUID, environmentID)
 	if err != nil {
@@ -492,7 +492,7 @@ func (h *Handler) updateRoute(w http.ResponseWriter, r *http.Request) error {
 	if len(body.Agent) > 0 {
 		agent, err := h.resolveAgent(r, principal, body.Agent)
 		if err != nil {
-			return invalidRequest(err)
+			return agentResolveError(err)
 		}
 		next.AgentUUID = agent.record.UUID
 		next.AgentExternalID = agent.record.ExternalID
@@ -893,6 +893,9 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	snapshot, err := agentsnapshot.Resolve(r.Context(), h.db, agent)
 	if err != nil {
 		return resolvedAgent{}, err
+	}
+	if err := skillsapi.NewRuntimeResolver(h.db).ValidateAgentSnapshot(r.Context(), principal.WorkspaceUUID, snapshot); err != nil {
+		return resolvedAgent{}, mapSkillReferenceValidationError(err)
 	}
 	return resolvedAgent{record: agent, snapshot: snapshot}, nil
 }
@@ -1533,7 +1536,7 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 	if ok && principal.CredentialType == auth.CredentialTypePlatformSession && r.URL.Query().Get("beta") == "true" {
 		return true
 	}
-	if strings.TrimSpace(r.Header.Get("anthropic-version")) != defaultAnthropicAPIVersion {
+	if !isValidAnthropicAPIVersion(strings.TrimSpace(r.Header.Get("anthropic-version"))) {
 		return false
 	}
 	for _, value := range r.Header.Values("anthropic-beta") {
@@ -1544,6 +1547,11 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func isValidAnthropicAPIVersion(version string) bool {
+	_, err := time.Parse("2006-01-02", version)
+	return err == nil
 }
 
 func parseOptionalBool(r *http.Request, name string) (bool, error) {

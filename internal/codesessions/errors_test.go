@@ -39,20 +39,58 @@ func TestMapCodeSessionLoadError(t *testing.T) {
 	}
 }
 
-func TestSessionModelBackendsFailure(t *testing.T) {
-	cause := errors.New("private provider failure")
-	mapped := sessionModelBackendsFailure(cause)
-	if !errors.Is(mapped, cause) {
-		t.Fatal("model backend error lost its cause")
+func TestSessionContextFailures(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		build   func(error) error
+		message string
+	}{
+		{"model backends", sessionModelBackendsFailure, "Could not resolve model API backends"},
+		{"billing", sessionBillingContextFailure, "Could not build session billing context"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cause := errors.New("private provider failure")
+			mapped := test.build(cause)
+			if !errors.Is(mapped, cause) {
+				t.Fatal("session context error lost its cause")
+			}
+			response := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodGet, "/v2/sessions/cse_test", nil)
+			httpapi.NewErrorAdapter(nil).Write(response, request, mapped)
+			if response.Code != http.StatusInternalServerError || !strings.Contains(response.Body.String(), test.message) {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), "MCP") || strings.Contains(response.Body.String(), cause.Error()) {
+				t.Fatalf("unexpected error detail: %s", response.Body.String())
+			}
+		})
 	}
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/v2/sessions/cse_test", nil)
-	httpapi.NewErrorAdapter(nil).Write(response, request, mapped)
-	if response.Code != http.StatusInternalServerError || !strings.Contains(response.Body.String(), "Could not resolve model API backends") {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+}
+
+func TestMapSubagentThreadLoadError(t *testing.T) {
+	tests := []struct {
+		name    string
+		cause   error
+		kind    apperr.Kind
+		message string
+	}{
+		{name: "not found", cause: db.ErrNotFound, kind: apperr.NotFound, message: "Subagent thread not found"},
+		{name: "unexpected failure", cause: errors.New("database failed"), kind: apperr.Internal, message: "Could not load subagent thread"},
 	}
-	if strings.Contains(response.Body.String(), "MCP") || strings.Contains(response.Body.String(), cause.Error()) {
-		t.Fatalf("unexpected error detail: %s", response.Body.String())
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			mapped := mapSubagentThreadLoadError(test.cause, "sthr_test")
+			appErr, ok := errors.AsType[*apperr.Error](mapped)
+			if !ok {
+				t.Fatalf("error type = %T, want *apperr.Error", mapped)
+			}
+			if appErr.Kind != test.kind || appErr.PublicMessage != test.message {
+				t.Fatalf("error = (%v, %q), want (%v, %q)", appErr.Kind, appErr.PublicMessage, test.kind, test.message)
+			}
+			if !errors.Is(mapped, test.cause) {
+				t.Fatalf("errors.Is(%v, cause) = false", mapped)
+			}
+		})
 	}
 }
 

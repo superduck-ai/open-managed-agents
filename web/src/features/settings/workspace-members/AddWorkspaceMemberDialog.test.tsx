@@ -2,9 +2,28 @@ import { afterEach, expect, test } from 'bun:test';
 import '../../../test/setup';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { I18nProvider } from '../../../shared/i18n';
+import type { Workspace } from '../../../shared/workspaces/api';
 import { AddWorkspaceMemberDialog } from './AddWorkspaceMemberDialog';
+
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 afterEach(cleanup);
+
+const researchWorkspace: Workspace = {
+  id: 'wrkspc_sample',
+  external_id: 'wrkspc_sample',
+  type: 'workspace',
+  name: 'Research',
+  is_default: false,
+};
+
+const prodWorkspace: Workspace = {
+  id: 'wrkspc_prod',
+  external_id: 'wrkspc_prod',
+  type: 'workspace',
+  name: 'Production',
+  is_default: false,
+};
+
 test('respects controlled open, blocks pending dismissal and can reopen after cancellation', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   client.setQueryData(['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_sample'], []);
@@ -14,8 +33,8 @@ test('respects controlled open, blocks pending dismissal and can reopen after ca
       <I18nProvider initialLocale="en">
         <AddWorkspaceMemberDialog
           orgUuid="org_sample"
-          workspaceId="wrkspc_sample"
-          workspaceName="Research"
+          workspaces={[researchWorkspace]}
+          initialWorkspaceId="wrkspc_sample"
           open={open}
           pending={pending}
           onClose={() => {
@@ -41,14 +60,15 @@ test('respects controlled open, blocks pending dismissal and can reopen after ca
   expect(await screen.findByRole('dialog')).toBeTruthy();
 });
 
-test('shows a placeholder, searches candidates and returns the selected user ID and role', async () => {
+test('selects workspace and candidate without exposing workspace role selector', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
   client.setQueryData(
     ['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_sample'],
-    [
-      { user_id: 'candidate_one', name: 'Same name', email: 'first@example.test' },
-      { user_id: 'candidate_two', name: 'Same name', email: 'second@example.test' },
-    ],
+    [{ user_id: 'candidate_one', name: 'Research User', email: 'first@example.test' }],
+  );
+  client.setQueryData(
+    ['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_prod'],
+    [{ user_id: 'candidate_two', name: 'Prod User', email: 'second@example.test' }],
   );
   const selected: Array<[string, string]> = [];
   render(
@@ -56,26 +76,23 @@ test('shows a placeholder, searches candidates and returns the selected user ID 
       <I18nProvider initialLocale="en">
         <AddWorkspaceMemberDialog
           orgUuid="org_sample"
-          workspaceId="wrkspc_sample"
-          workspaceName={'LongWorkspaceName'.repeat(12)}
+          workspaces={[researchWorkspace, prodWorkspace]}
           open
           pending={false}
           onClose={() => {}}
-          onAdd={(userId, role) => selected.push([userId, role])}
+          onAdd={(workspaceId, userId) => selected.push([workspaceId, userId])}
         />
       </I18nProvider>
     </QueryClientProvider>,
   );
+  expect(screen.queryByRole('combobox', { name: 'Role', exact: true })).toBeNull();
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workspace', exact: true }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
   expect(screen.getByRole('combobox', { name: 'Member', exact: true }).textContent).toContain('Select');
   fireEvent.click(screen.getByRole('combobox', { name: 'Member', exact: true }));
-  fireEvent.change(screen.getByRole('combobox', { name: 'Search options...' }), {
-    target: { value: 'second@example.test' },
-  });
-  fireEvent.click(await screen.findByRole('option', { name: 'Same name (second@example.test)' }));
-  fireEvent.click(screen.getByRole('combobox', { name: 'Role', exact: true }));
-  fireEvent.click(await screen.findByRole('option', { name: 'Workspace Admin' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Prod User (second@example.test)' }));
   fireEvent.click(screen.getByRole('button', { name: 'Add to Workspace' }));
-  expect(selected).toEqual([['candidate_two', 'workspace_admin']]);
+  expect(selected).toEqual([['wrkspc_prod', 'candidate_two']]);
 });
 
 test('keeps unavailable candidate controls disabled and leaves cancellation available', async () => {
@@ -87,8 +104,7 @@ test('keeps unavailable candidate controls disabled and leaves cancellation avai
       <I18nProvider initialLocale="en">
         <AddWorkspaceMemberDialog
           orgUuid="org_sample"
-          workspaceId="wrkspc_sample"
-          workspaceName="Research"
+          workspaces={[researchWorkspace]}
           open
           pending={false}
           onClose={() => {
@@ -102,8 +118,53 @@ test('keeps unavailable candidate controls disabled and leaves cancellation avai
     </QueryClientProvider>,
   );
   expect(screen.getByRole('combobox', { name: 'Member', exact: true }).hasAttribute('disabled')).toBe(true);
-  expect(screen.getByRole('combobox', { name: 'Role', exact: true }).hasAttribute('disabled')).toBe(true);
   expect(screen.getByRole('button', { name: 'Add to Workspace' }).hasAttribute('disabled')).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(closed).toBe(1));
+});
+
+test('preserves selected workspace and member when workspaces array reference refreshes while open', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData(['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_sample'], []);
+  client.setQueryData(
+    ['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_prod'],
+    [{ user_id: 'candidate_two', name: 'Prod User', email: 'second@example.test' }],
+  );
+  const submitted: [string, string][] = [];
+  const view = render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AddWorkspaceMemberDialog
+          orgUuid="org_sample"
+          workspaces={[researchWorkspace, prodWorkspace]}
+          open
+          pending={false}
+          onClose={() => {}}
+          onAdd={(workspaceId, userId) => submitted.push([workspaceId, userId])}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workspace', exact: true }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Member', exact: true }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Prod User (second@example.test)' }));
+
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AddWorkspaceMemberDialog
+          orgUuid="org_sample"
+          workspaces={[{ ...researchWorkspace }, { ...prodWorkspace }]}
+          open
+          pending={false}
+          onClose={() => {}}
+          onAdd={(workspaceId, userId) => submitted.push([workspaceId, userId])}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: 'Add to Workspace' }));
+  expect(submitted).toEqual([['wrkspc_prod', 'candidate_two']]);
 });

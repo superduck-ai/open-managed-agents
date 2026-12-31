@@ -8,7 +8,7 @@ import (
 func TestRuntimeModelsPreserveSettingsAndRejectAmbiguity(t *testing.T) {
 	catalog := NewCatalog([]db.LLMProvider{{Slug: "local", APIBackend: Messages, Models: db.LLMModels{{ID: "same", ContextWindow: new(256000), MaxOutputTokens: new(8000)}}}})
 	catalog.providers = append(catalog.providers, []db.LLMProvider{{Slug: OrganizationSlug, APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "same", ContextWindow: new(1000000), MaxOutputTokens: new(128000), InputModalities: []string{"text", "image"}}, {ID: "shared"}}}}...)
-	models, err := catalog.RuntimeModels()
+	models, err := catalog.RuntimeModels(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestRuntimeModelsPreserveSettingsAndRejectAmbiguity(t *testing.T) {
 		t.Fatal("model without parameters disappeared")
 	}
 	catalog.providers = append(catalog.providers, db.LLMProvider{Slug: "other", APIBackend: Messages, Models: db.LLMModels{{ID: "same"}}})
-	models, err = catalog.RuntimeModels()
+	models, err = catalog.RuntimeModels(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

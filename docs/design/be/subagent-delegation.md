@@ -11,11 +11,11 @@ Create Agent 的 Multiagent 区域只开放 Subagents，Workflows、Advisor 暂�
 
 DSH 入口必须保留缺失 subagents 的关闭语义，不能通过空对象回退重新开启。关闭时不注册委派及控制工具，模型提示词明确禁止委派，直接执行官方委派工具同样失败；服务端沿用 delegationToolPermission 对关闭状态的拒绝。开启且禁止临时定义时，只允许固定专家或已有线程的后续消息。本次不扩展 Claude Code 路径，不实现 Workflows 或 Advisor 的执行。
 
-DSH 新建子线程时，必须先发布并确认 session.thread_created，让后端持久化子线程及 Agent 快照，再通过 X-OMA-Session-Thread-ID 获取该线程的工具/MCP 上下文，最后打开子运行时并执行任务。工具上下文读取不能早于线程登记，即使 Agent 未配置 MCP 也要遵守此顺序。回归测试让进程内后端拒绝未登记线程的上下文请求，覆盖临时子 Agent 的完整初始化。
+DSH 新建子线程时，通过工作目录校验并进入 `agent/created` 后，先追加 `plugin:oma/subagent-config` 并绑定复制，再通过 checkpoint 将私密创建前缀（`subagent/descriptor` 与 `plugin:oma/subagent-config`）持久化到远端，随后发布并确认 `session.thread_created` 让后端持久化子线程及 Agent 快照，再通过 X-OMA-Session-Thread-ID 获取该线程的工具/MCP 上下文，最后打开子运行时并执行任务。工具上下文读取不能早于线程登记，即使 Agent 未配置 MCP 也要遵守此顺序。回归测试让进程内后端拒绝未登记线程的上下文请求，覆盖临时子 Agent 的完整初始化。
 
 线程登记后的初始化失败必须闭合生命周期。`createRuntime` 或 `attach` 失败时，线程进入 terminated 并发布 `session.thread_status_terminated`，不发布 idle、不允许向该线程继续投递，也不占活跃线程名额；按名称重试创建独立的新线程。失败记录保留为明确终止的历史线程，不删除已发布的创建事件。
 
-初始化失败时，OMA 发布终止状态，DSH 负责释放失败 activation 的 agent scope 和句柄，scope 清理解除模型线程绑定。发布失败的终止事件保留在既有持久 outbox 中，后续发布重试不改写其事件身份。恢复时，只有权威状态已终止或归档、没有执行回合且缺少 OMA 原生子线程配置的初始化残留可以跳过；仍活跃或已有执行回合但缺少配置的日志继续报错，不能静默忽略。
+初始化失败时，OMA 发布终止状态，DSH 负责释放失败 activation 的 agent scope 和句柄，scope 清理解除模型线程绑定。发布失败的终止事件保留在既有持久 outbox 中，后续发布重试不改写其事件身份。恢复时，若权威线程查询返回 `404` 且日志尚无执行回合（`!hasTurns`），跳过该线程并停止上传其本地前缀：缺少 `plugin:oma/subagent-config` 的不完整孤儿从父索引与进程内再发现中驱逐，已写入配置的线程仅执行普通 `forget` 以便公开 `session.thread_created` 延迟可见后于后续认领恢复；已有执行回合却返回 `404` 必须拒绝恢复。只有权威状态已终止或归档、没有执行回合且缺少 OMA 原生子线程配置的初始化残留可以跳过；仍活跃或已有执行回合但缺少配置的日志继续报错，不能静默忽略。
 
 回归覆盖前端开关、受限空名单、配置 Raw 往返和旧引用兼容，以及 DSH 模型请求的工具清单、禁用提示词和直接委派拒绝。普通单测使用进程内后端；真实 Runner/模型执行需另行显式运行 verify-be。
 
@@ -84,7 +84,7 @@ DSH 发出的 sent/received 是主线程视角，不携带子线程 owner。资�
 系统只解析同一工作区内的智能体。
 Agent 的 model.inference_geo 在创建和更新的输入规范化时保留为 us 或 global；省略或 null 不生成显式 pin，其他值返回400。该字段随版本模型JSON持久化并返回，创建会话时继续进入固定配置快照。本项修复不声称验证上游请求的实际物理地域路由。
 
-保存普通 multiagent_20261001 Agent 的创建或更新时，按最终配置检查父模型与启用名单内每个固定版本模型的 inference_geo：全部省略，或全部相同。父有pin而子无pin、反向情况以及不同pin均返回400，拒绝发生在写入版本前。更新仅改父model且不重发名单也检查原固定版本；当前self采用待保存父模型，历史self读取原版本；旧coordinator配置不新增此CMA约束。Session创建入口接受agent_with_overrides的model覆盖：先校验并规范化工作区可用模型，以副本生成Session快照，不改Agent或版本。快照展开后再次校验CMA固定名单地域；模型覆盖同pin可创建Session，改变/移除父pin而与固定子模型不一致则在Session写入前拒绝。system覆盖同样只作用于Session副本，省略继承、null清除、字符串替换；固定版本专家不改，self由有效父副本展开。tools覆盖复用Agent工具规范化与MCP引用校验，整体替换到Session副本，不合并源工具；有效skills非空时必须保留内置read，省略工具继承、null/空数组清除。mcp_servers覆盖复用Agent的URL/名称/数量校验，先计算新服务器，再校验最终有效工具引用，允许同一请求同时替换或清除tools和mcp_servers；只改变Session副本。skills覆盖复用Agent技能引用校验，省略继承、null或空数组清除、非空数组整体替换；先应用有效技能再校验最终工具/MCP状态，允许同时清除技能与工具，新增技能但无内置read时拒绝。五个公开覆盖字段均只作用于Session副本，源Agent/版本和固定专家不变。普通Agent引用输入保持原语义。
+保存普通 multiagent_20261001 Agent 的创建或更新时，按最终配置检查父模型与启用名单内每个固定版本模型的 inference_geo：全部省略，或全部相同。父有pin而子无pin、反向情况以及不同pin均返回400，拒绝发生在写入版本前。更新仅改父model且不重发名单也检查原固定版本；当前self采用待保存父模型，历史self读取原版本；旧coordinator配置不新增此CMA约束。Session创建入口接受agent_with_overrides的model覆盖：先校验并规范化工作区可用模型，以副本生成Session快照，不改Agent或版本。快照展开后再次校验CMA固定名单地域；模型覆盖同pin可创建Session，改变/移除父pin而与固定子模型不一致则在Session写入前拒绝。system覆盖同样只作用于Session副本，省略继承、null清除、字符串替换；固定版本专家不改，self由有效父副本展开。tools覆盖复用Agent工具规范化与MCP引用校验，整体替换到Session副本，不合并源工具；有效skills非空时必须保留内置read，省略工具继承、null/空数组清除。mcp_servers覆盖复用Agent的URL/名称/数量校验，先计算新服务器，再校验最终有效工具引用，允许同一请求同时替换或清除tools和mcp_servers；只改变Session副本。skills覆盖复用Agent技能引用校验，省略继承、null或空数组清除、非空数组整体替换；先应用有效技能再校验最终工具/MCP状态，允许同时清除技能与工具，新增技能但无内置read时拒绝。单Agent `skills` 数组上限为 500，且会话创建、Deployment 创建/更新与运行时解析在展开父与启用专家后按已解析版本去重校验上限同样为 500，超限拒绝并返回 400。五个公开覆盖字段均只作用于Session副本，源Agent/版本和固定专家不变。普通Agent引用输入保持原语义。
 
 创建会话时，系统将引用展开为完整配置快照。
 创建部署时，系统使用同一个解析器。
@@ -283,8 +283,7 @@ Agent 的 `model.effort` 接受 `low`、`medium`、`high`、`xhigh`、`max`
 省略或 `null` 使用模型默认值，不写入显式 effort；非法值拒绝保存。
 创建、更新及 Session model override 使用同一规范化入口。
 固定版本的专家配置随 Session roster 及子线程快照保留，更新专家后不回写旧版本。
-此处验证配置保存和快照，不用输出长度判断上游实际推理预算；
-实际 provider 的 effort 支持范围和上游参数应用不在本次快照回归覆盖内。
+运行时把该快照的 effort 级别写入子 Agent 定义的 `effort`。这是专家智能体自己的 `model.effort`，委派关系上没有单独的思考强度选择。子线程在 step 前按自己的级别和子模型目录调用 `model.select()`，未设置时不继承父 Agent。请求回调不改档位。目录允许的档位按协议写入 Messages 的 `output_config.effort`、Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`；目录没有该档位时请求不带参数，保持提供商默认。
 
 
 ### 公共归档后的容量同步

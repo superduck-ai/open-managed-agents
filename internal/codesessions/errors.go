@@ -12,6 +12,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
+var errChannelOAuthDenied = errors.New("当前渠道未启用该 OAuth 客户端")
+var errChannelOAuthUnavailable = errors.New("渠道 OAuth 配置不可用")
 var errMessageImageRejected = errors.New("message image source rejected")
 var errNativeTrajectoryPayload = errors.New("invalid DSH event envelope")
 
@@ -111,12 +113,22 @@ func sessionModelBackendsFailure(cause error) error {
 	return internalError("Could not resolve model API backends", cause)
 }
 
+func sessionBillingContextFailure(cause error) error {
+	return internalError("Could not build session billing context", cause)
+}
+
 func sessionMCPConfigFailure(cause error) error {
 	return internalError("Could not build session MCP configuration", cause)
 }
 
 func mcpUpstreamAuthenticationRejected() *httpapi.Error {
 	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "MCP upstream authentication failed")
+}
+
+var errInteractiveToolOAuthUnavailable = errors.New("interactive tool OAuth is unavailable for this session")
+
+func toolOAuthAuthenticationFailed() *httpapi.Error {
+	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "工具认证失败，请在凭据保险库配置或更新 OAuth 凭据")
 }
 
 func codeSessionRouteNotFound() error {
@@ -161,6 +173,27 @@ func mapCodeSessionLoadError(err error, codeSessionID string) error {
 		"Could not load code session",
 		fmt.Errorf("load code session %q: %w", codeSessionID, err),
 	)
+}
+
+func subagentThreadNotFound(cause error) error {
+	return apperr.New(apperr.NotFound, "Subagent thread not found", cause)
+}
+
+func mapSubagentThreadLoadError(err error, threadID string) error {
+	if errors.Is(err, db.ErrNotFound) {
+		return subagentThreadNotFound(err)
+	}
+	return internalError(
+		"Could not load subagent thread",
+		fmt.Errorf("load subagent thread %q: %w", threadID, err),
+	)
+}
+
+func mapSessionToolContextLoadError(err error, codeSessionID, threadID string) error {
+	if threadID != "" {
+		return mapSubagentThreadLoadError(err, threadID)
+	}
+	return mapCodeSessionLoadError(err, codeSessionID)
 }
 
 func invalidWorkerPayload(message string, cause error) error {
@@ -258,6 +291,16 @@ func tunnelCredentialFailure(cause error) error {
 		return fmt.Errorf("%w: %w", porttunnel.ErrUnauthorized, cause)
 	}
 	return cause
+}
+
+var ErrModelPriceUnavailable = errors.New("model price unavailable for budgeted session")
+
+func invalidQuestionResultRequest(message string) error {
+	return apperr.New(apperr.InvalidArgument, message, nil)
+}
+
+func questionResultUnavailable(cause error) error {
+	return internalError("Could not load question result", cause)
 }
 
 func toolOAuthCredentialError(err error) error {

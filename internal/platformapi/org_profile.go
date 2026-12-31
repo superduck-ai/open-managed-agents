@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 )
 
 type OrganizationProfileStore interface {
@@ -38,12 +39,21 @@ func handleGetOrganizationProfile(store OrganizationProfileStore) http.HandlerFu
 			internalError(w, "failed to load organization profile")
 			return
 		}
+		principal, _ := auth.PrincipalFromContext(r.Context())
+		if !principal.WorkspaceAccess.ManageOrganization() {
+			profile = cloneOrganizationProfile(profile)
+			profile.TaxID = nil
+			profile.BillTo = nil
+		}
 		writeJSON(w, http.StatusOK, profile)
 	}
 }
 
 func handleUpdateOrganizationProfile(store OrganizationProfileStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireOrganizationAdministrator(w, r) {
+			return
+		}
 		orgUUID, ok := visibleOrgUUID(w, r)
 		if !ok {
 			return

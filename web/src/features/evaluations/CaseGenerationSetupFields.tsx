@@ -1,3 +1,4 @@
+import { AgentSelectField } from '../managed-agents/agents/AgentSelectField';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import { Input } from '../../shared/ui/input';
@@ -34,23 +35,16 @@ export function CaseGenerationSetupFields({
   return (
     <>
       <Label>{agentLabel}</Label>
-      <Select
-        value={setup.agentId || null}
-        items={generation.agents.map((agent) => ({ value: agent.id, label: agent.name }))}
-        onValueChange={(value) => updateSetup({ agentId: value ?? '', version: '' })}
+      <AgentSelectField
+        workspaceId={generation.workspaceId}
+        hideLabel
+        ariaLabel={agentLabel}
+        placeholder={msg('evaluations.chooseAgent', 'Choose an agent')}
+        value={setup.agentId}
         disabled={disabled}
-      >
-        <SelectTrigger className="w-full" aria-label={agentLabel}>
-          <SelectValue placeholder={msg('evaluations.chooseAgent', 'Choose an agent')} />
-        </SelectTrigger>
-        <SelectContent>
-          {generation.agents.map((agent) => (
-            <SelectItem key={agent.id} value={agent.id}>
-              {agent.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+        clearable={!requireAgent}
+        onChange={(value) => updateSetup({ agentId: value, version: '' })}
+      />
       <Label>{msg('evaluations.versionRequired', 'Version')}</Label>
       <Select
         value={setup.version || null}

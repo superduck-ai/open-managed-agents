@@ -21,11 +21,11 @@ func (s *Service) ReadSessionSkill(ctx context.Context, workspaceUUID, sessionID
 		return nil, apiErr
 	}
 	defer result.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(result.Body, maxSkillArchiveBytes+1))
+	data, err := io.ReadAll(io.LimitReader(result.Body, maxSessionSkillInstructionsBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > maxSkillArchiveBytes {
+	if int64(len(data)) > maxSessionSkillInstructionsBytes {
 		return nil, errSessionSkillTooLarge
 	}
 	return data, nil

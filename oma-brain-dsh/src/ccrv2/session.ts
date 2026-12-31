@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import type { Context } from "@deepseek-ai/cordis";
 import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
-import { createUserMessage, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
-import { ToolNotForwardedError } from "../runtime/contracts.ts";
+import { lastAssistantStreamChunk, freezeMessage, MessageId, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
+import { isShutdownCancel, SessionParkedError, ToolNotForwardedError, validatedExternalToolResult } from "../runtime/contracts.ts";
+import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
 import { Subagents } from "../runtime/subagents.ts";
 import { CcrSubagentBridge, runtimeSubagentConfig } from "./subagents.ts";
@@ -25,7 +26,9 @@ import { CcrAssistantStream, type AssistantBlockOutput } from "./assistant.ts";
 import { withAttachmentSession } from "../attachments/remote.ts";
 import { userInputContent } from "./user-content.ts";
 import { appendedSystemContext } from "./system-context.ts";
+import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { TRACE_TURNS_METADATA, traceHooks, traceTurnsOf, type TurnTrace } from "../observability/trace-context.ts";
+import { parseAskUserQuestionArgs, resolveQuestionExternalResult } from "../user-questions/index.ts";
 
 declare module "@deepseek-ai/dsh-session/types" {
   interface PluginRecordMap {
@@ -35,6 +38,8 @@ declare module "@deepseek-ai/dsh-session/types" {
 }
 
 const PUBLISHED_EVENTS_METADATA = "oma_published_events";
+const INTERRUPTED_SUBAGENT_INPUT_METADATA = "oma_interrupted_subagent_input";
+const INITIAL_INBOUND_GRACE_MS = 15_000;
 
 function publishedEventsOf(value: unknown): Record<string, number> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -63,14 +68,27 @@ export class CcrSession {
   private readonly proxyCompletions = new Map<string, Payload[]>();
   private readonly toolResults = new CcrToolResults();
   private turnErrorMessage?: string;
+  private readonly threadErrors = new Map<string, string>();
+  private budgetPaused = false;
   private interrupted = false;
   private draining = false;
+  private shuttingDown = false;
+  private continuingRecovery = false;
+  private forceReplicationFlushBeforeModelRequest = false;
+  private readonly recoveredQuestionResults = new Map<string, { verified: boolean; interrupted: boolean }>();
   private readonly dispatchWaiters = new Set<() => void>();
   private waitingOnInterruptedChild = false;
   private readonly interruptedApprovals = new Set<string>();
   private restoredTraceTurns: TurnTrace[] | undefined;
-  private reportedTraceTurns: string | undefined;
+  private reportedCheckpoint: string | undefined;
+  private requestModel?: string;
+  private hasModelUsage = false;
   private recoveryBlocked?: () => void;
+  private suppressRecoveryBlocked = false;
+  private restoredInterruptedSubagentInput?: string;
+  private recoveryContinuationHandler?: (task: Promise<void>) => void;
+  private recoveryContinuation?: Promise<void>;
+  private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" };
   private readonly recoveryInterrupts = new Map<string, AbortController>();
   private recoveryInterruptedAll = false;
   private recoveryRootInterrupted = false;
@@ -78,6 +96,7 @@ export class CcrSession {
   private readonly opened = Promise.withResolvers<void>();
   private ready = false;
   private openedAt = 0;
+  private receivedInbound = false;
   private publishedEvents?: Record<string, number>;
   readonly approvals = new Map<
     string,
@@ -107,10 +126,23 @@ export class CcrSession {
     const recoverSandboxCalls = config.recoverSandboxCalls;
     this.runtime = new SessionRuntime(ctx, {
       ...config, subagents: runtimeSubagentConfig(config.subagents), setup: async scope => { await config.setup?.(scope); },
-      recoverSandboxCalls: recoverSandboxCalls && ((id, signal, mcp, threadId) => recoverSandboxCalls(id, signal, mcp, threadId, {
-        interrupt: this.recoveryInterrupt(threadId ?? this.id),
-        blocking: () => this.recoveryBlocked?.(),
-      })),
+      recoverSandboxCalls: recoverSandboxCalls && ((id, signal, mcp, threadId) => recoverSandboxCalls(
+        id,
+        signal === this.abort.signal ? signal : AbortSignal.any([this.abort.signal, signal]),
+        mcp,
+        threadId,
+        {
+          interrupt: this.recoveryInterrupt(threadId ?? this.id),
+          blocking: () => { if (!this.suppressRecoveryBlocked) this.recoveryBlocked?.(); },
+          ...(!threadId && this.backend.getQuestionResult ? {
+            questionResult: (callId, reqSignal) => this.backend.getQuestionResult!(this.id, callId, reqSignal),
+            onQuestionRecovered: (callId, outcome) => {
+              this.recoveredQuestionResults.set(callId, outcome);
+              if (outcome.interrupted) this.recoveryRootInterrupted = true;
+            },
+          } : {}),
+        },
+      )),
     }, {
       onDiagnostic: diagnostic => recordRuntimeDiagnostic(this.id, diagnostic),
       onExternalMcpConnectionFailure: (serverName) => this.reportError({
@@ -129,7 +161,7 @@ export class CcrSession {
       }),
       setupTools: async scope => {
         scope.on("agent/status", ({ agent }) => {
-          if (agent.id === this.id && (agent.status !== "idle" || this.approvals.size > 0) && !this.opening && !this.abort.signal.aborted)
+          if (agent.id === this.id && (agent.status !== "idle" || this.approvals.size > 0) && !this.opening && !this.shuttingDown && !this.abort.signal.aborted)
             void this.updateStatus().catch(() => this.stop());
         });
         await this.subagents.register(scope);
@@ -156,6 +188,9 @@ export class CcrSession {
   get restoring(): boolean { return this.opening; }
   onRecoveryBlocked(start: () => void): void {
     this.recoveryBlocked = start;
+  }
+  onRecoveryContinuation(track: (task: Promise<void>) => void): void {
+    this.recoveryContinuationHandler = track;
   }
   private recoveryInterrupt(threadId: string): AbortSignal {
     let controller = this.recoveryInterrupts.get(threadId);
@@ -191,11 +226,24 @@ export class CcrSession {
   get busy() {
     return this.runtime.busy || this.subagents.busy;
   }
+  get parkedOnApproval(): boolean {
+    if (this.opening || this.shuttingDown || this.abort.signal.aborted || this.dispatching() || this.activity.hasActiveApiCall()) return false;
+    const approvals = [...this.approvals.values()];
+    const pending = approvals.filter((approval) => approval.phase === "confirmation");
+    if (!pending.length || approvals.some((approval) => approval.phase === "policy")) return false;
+    const paused = new Set(pending.map((approval) => approval.threadId));
+    const childRunning = this.subagents.threads.some((thread) => thread.status === "running" && !paused.has(thread.id));
+    const primaryRunning = this.agent.status !== "idle" && this.runtime.busy && !this.inputFinished && !paused.has(this.id);
+    return !childRunning && !primaryRunning;
+  }
   get lastIdle() {
     return Math.max(this.subagents.lastIdle, this.openedAt);
   }
   get initializing(): boolean {
     return !this.ready;
+  }
+  get awaitingInboundUntil(): number {
+    return this.ready && !this.receivedInbound ? this.openedAt + INITIAL_INBOUND_GRACE_MS : 0;
   }
 
   async open(): Promise<void> {
@@ -208,6 +256,9 @@ export class CcrSession {
       if (typeof model === "string" && model.trim()) this.applyModel(model);
       this.restoredTraceTurns = traceTurnsOf(metadata?.[TRACE_TURNS_METADATA]);
       this.publishedEvents = publishedEventsOf(metadata?.[PUBLISHED_EVENTS_METADATA]);
+      this.restoredInterruptedSubagentInput = typeof metadata?.[INTERRUPTED_SUBAGENT_INPUT_METADATA] === "string"
+        ? metadata[INTERRUPTED_SUBAGENT_INPUT_METADATA]
+        : undefined;
       await this.openState((next) => { stage = next; });
       this.abort.signal.throwIfAborted();
       this.ready = true;
@@ -221,6 +272,14 @@ export class CcrSession {
         restored_fields: this.modelOverride ? ["model"] : [],
       });
     } catch (error) {
+      if (error instanceof SessionParkedError) {
+        workerDiagnostic("info", "ccrv2_worker_session_parked", {
+          session_id: this.id, duration_ms: Date.now() - startMs, stage,
+        });
+        this.opened.reject(error);
+        this.stop();
+        throw error;
+      }
       workerDiagnostic("error", "ccrv2_worker_lifecycle_init_failed", {
         session_id: this.id, duration_ms: Date.now() - startMs,
         reason: this.abort.signal.aborted ? "cancelled" : "initialization_failed",
@@ -236,7 +295,8 @@ export class CcrSession {
     this.modelOverride = model;
     this.config.model = model;
     this.runtime.config.model = model;
-    if (this.runtime.handle) this.agent.model.select({ provider: this.config.provider, model });
+    this.runtime.syncModelSelection();
+    this.config.reasoningEffort = this.runtime.config.reasoningEffort;
   }
 
   private async openState(setStage: (stage: string) => void): Promise<void> {
@@ -255,22 +315,36 @@ export class CcrSession {
     }
     setStage("subagents_load");
     await this.subagents.loadThreads();
-    const acquired = (id: string) => this.ctx.ccrReplication.acquiredEvents(id).length;
-    const published = this.publishedEvents
-      ?? Object.fromEntries([this.id, ...this.subagents.threads.map(thread => thread.id)].map(id => [id, acquired(id)]));
+    const rootAcquiredCount = this.ctx.ccrReplication.acquiredEvents(this.id).length;
+    const threadAcquiredCounts = this.subagents.threads.map(thread => [thread.id, this.ctx.ccrReplication.acquiredEvents(thread.id).length] as const);
     setStage("runtime_open");
-    await this.runtime.open();
-    if (this.modelOverride) this.agent.model.select({ provider: this.config.provider, model: this.modelOverride });
+    try {
+      await this.runtime.open();
+    } catch (error) {
+      if (error instanceof SessionParkedError && this.subagents.threads.some(thread => thread.status === "running")) {
+        await this.repairRunningChildrenWhileParked(rootAcquiredCount, threadAcquiredCounts);
+      }
+      throw error;
+    }
+    if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
-      await this.checkpoint();
+      if (this.subagents.threads.length > 0) await this.checkpoint();
     }
     setStage("subagents_restore");
     await this.subagents.restore();
+    const restoredThreads = [...this.subagents.threads];
     const recoveryEvents = this.pendingEvents.splice(0);
-    const inputResults = await this.replay(this.agent.session.snapshotEvents(), published[this.id] ?? 0);
-    const replayed = { [this.id]: this.agent.session.snapshotEvents().length };
-    for (const thread of this.subagents.threads) {
+    const hasInterruptedSubagent = recoveryEvents.some(
+      event => event.type === "session.thread_status_idle" && object(event.stop_reason).type === "interrupted",
+    );
+    const rootEvents = this.agent.session.snapshotEvents();
+    const published = this.selectPublishedCounts(rootEvents, rootAcquiredCount, threadAcquiredCounts);
+    this.pendingContinuation = undefined;
+    const inputResults = await this.replay(rootEvents, published[this.id] ?? 0, undefined, hasInterruptedSubagent);
+    if (this.shuttingDown || this.abort.signal.aborted) return;
+    const replayed: Record<string, number> = { [this.id]: this.agent.session.snapshotEvents().length };
+    for (const thread of restoredThreads) {
       const handle = await this.ctx.sessionPersistence.open(SessionId(thread.id), "read");
       try {
         const { events } = await handle.read();
@@ -278,19 +352,127 @@ export class CcrSession {
         replayed[thread.id] = events.length;
       } finally { await handle.close(); }
     }
+    for (const thread of this.subagents.threads) {
+      const count = this.ctx.ccrReplication.eventCount(thread.id);
+      if (count !== undefined) replayed[thread.id] = Math.max(replayed[thread.id] ?? 0, count);
+    }
     this.pendingEvents.push(...inputResults, ...recoveryEvents);
     traceHooks.turnsInterrupted(this.id, this.restoredTraceTurns);
     this.restoredTraceTurns = undefined;
+    const continuation = this.pendingContinuation;
+    this.pendingContinuation = undefined;
     this.opening = false;
+    if (this.shuttingDown || this.abort.signal.aborted) return;
     await this.checkpoint();
-    setStage("report_metadata");
-    await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
-    setStage("publish");
-    await this.publish();
-    this.publishedEvents = replayed;
-    await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    const clearInterruptedSubagent = this.restoredInterruptedSubagentInput !== undefined;
+    this.restoredInterruptedSubagentInput = undefined;
+    const baseMetadata: Record<string, unknown> = {
+      task_summary: null,
+      pending_action: null,
+      model: this.config.model,
+      ...(clearInterruptedSubagent ? { [INTERRUPTED_SUBAGENT_INPUT_METADATA]: null } : {}),
+    };
+    if (this.pendingEvents.length === 0) {
+      this.publishedEvents = replayed;
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, {
+        ...baseMetadata,
+        [PUBLISHED_EVENTS_METADATA]: replayed,
+      });
+    } else {
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, baseMetadata);
+      setStage("publish");
+      await this.publish();
+      this.publishedEvents = replayed;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    }
+    if (continuation) {
+      this.runtime.busy = true;
+      this.continuingRecovery = true;
+      this.inputFinished = false;
+      setStage("update_status");
+      await this.updateStatus();
+      this.recoveryControlsReady.resolve();
+      this.recoveryBlocked?.();
+      const task = this.runRecoveryContinuation(continuation).finally(() => {
+        if (this.recoveryContinuation === task) this.recoveryContinuation = undefined;
+      });
+      this.recoveryContinuation = task;
+      if (this.recoveryContinuationHandler) {
+        this.recoveryContinuationHandler(task);
+        return;
+      }
+      await task;
+      return;
+    }
     setStage("update_status");
     await this.updateStatus();
+  }
+
+  private selectPublishedCounts(
+    rootEvents: readonly SessionEvent[],
+    rootAcquiredCount: number,
+    threadAcquiredCounts: readonly (readonly [string, number])[],
+  ): Record<string, number> {
+    if (this.publishedEvents) return this.publishedEvents;
+    return Object.fromEntries([
+      [this.id, missingWatermarkPublishedCount(rootEvents, rootAcquiredCount)],
+      ...threadAcquiredCounts,
+    ]);
+  }
+
+  private async repairRunningChildrenWhileParked(
+    rootAcquiredCount: number,
+    threadAcquiredCounts: readonly (readonly [string, number])[],
+  ): Promise<void> {
+    const runningIds = new Set(this.subagents.threads.filter(thread => thread.status === "running").map(thread => thread.id));
+    this.suppressRecoveryBlocked = true;
+    try {
+      await this.subagents.restore();
+    } finally {
+      this.suppressRecoveryBlocked = false;
+    }
+    if (this.shuttingDown || this.abort.signal.aborted) return;
+    let rootEvents: readonly SessionEvent[] = this.ctx.ccrReplication.acquiredEvents(this.id);
+    if (await this.ctx.sessionPersistence.stat(SessionId(this.id))) {
+      const handle = await this.ctx.sessionPersistence.open(SessionId(this.id), "read");
+      try { rootEvents = (await handle.read()).events; }
+      finally { await handle.close(); }
+    }
+    const published = this.selectPublishedCounts(rootEvents, rootAcquiredCount, threadAcquiredCounts);
+    const updated: Record<string, number> = { ...published };
+    const childEvents = this.pendingEvents.splice(0);
+    const childInterrupted = childEvents.some(
+      event => event.type === "session.thread_status_idle" && object(event.stop_reason).type === "interrupted",
+    );
+    const interruptedInput = childInterrupted ? latestUnfinishedInputId(rootEvents) : undefined;
+    if (interruptedInput) {
+      this.restoredInterruptedSubagentInput = interruptedInput;
+      await this.backend.reportMetadata(this.id, { [INTERRUPTED_SUBAGENT_INPUT_METADATA]: interruptedInput });
+    }
+    for (const thread of this.subagents.threads) {
+      if (!runningIds.has(thread.id)) continue;
+      await this.ctx.ccrReplication.flush(thread.id);
+      const handle = await this.ctx.sessionPersistence.open(SessionId(thread.id), "read");
+      try {
+        const { events } = await handle.read();
+        await this.replay(events, published[thread.id] ?? 0, thread.id);
+        updated[thread.id] = events.length;
+      } finally { await handle.close(); }
+      const count = this.ctx.ccrReplication.eventCount(thread.id);
+      if (count !== undefined) updated[thread.id] = Math.max(updated[thread.id] ?? 0, count);
+    }
+    this.pendingEvents.push(...childEvents);
+    if (this.pendingEvents.length) {
+      const pending = [...new Map(this.pendingEvents.map((event) => [event.uuid, event])).values()];
+      await this.backend.events(this.id, pending);
+      this.pendingEvents.length = 0;
+    }
+    if (Object.keys(updated).length) {
+      this.publishedEvents = updated;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: updated });
+    }
   }
 
   stream(frame: AssistantStreamFrame, threadId?: string): void {
@@ -343,28 +525,63 @@ export class CcrSession {
   async checkpoint(): Promise<void> {
     await this.runtime.flushLog();
     await this.ctx.ccrReplication.flush(this.id);
-    this.reportTraceTurns();
+    this.reportCheckpointMetadata();
   }
 
-  private reportTraceTurns(): void {
-    const turns = traceHooks.openTurns(this.id) ?? null;
-    const reported = JSON.stringify(turns);
-    if (reported === this.reportedTraceTurns) return;
-    this.reportedTraceTurns = reported;
-    this.backend.reportMetadata(this.id, { [TRACE_TURNS_METADATA]: turns })
-      .catch(() => { if (this.reportedTraceTurns === reported) this.reportedTraceTurns = undefined; });
+  private recordContextUsage(event: SessionEvent): void {
+    if (event.type === "request/context" && event.data.model !== this.requestModel) {
+      this.requestModel = event.data.model;
+      this.hasModelUsage = false;
+    }
+    if (event.type === "assistant/message" && (event.data.usage || lastAssistantStreamChunk(event.data.stream, "usage"))) {
+      this.hasModelUsage = true;
+    }
   }
 
-  private async replay(events: readonly SessionEvent[], publishedCount: number, threadId?: string): Promise<Payload[]> {
+  private contextUsage() {
+    try {
+      const session = this.handle?.agent.session;
+      if (!session || !this.hasModelUsage || this.requestModel !== this.config.model) return null;
+      const { contextPressure, contextBreakdown } = this.ctx.sessionProjections
+        .snapshot(session, ["contextPressure", "contextBreakdown"]).values;
+      const used = contextPressure?.projectedTokens ?? contextPressure?.pressureTokens;
+      if (used === undefined || !contextPressure?.contextWindow || !contextBreakdown) return null;
+      return {
+        used,
+        capacity: contextPressure.contextWindow,
+        system_tokens: contextBreakdown.systemTokens,
+        tools_tokens: contextBreakdown.toolsTokens,
+        message_tokens: contextBreakdown.messageTokens,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private reportCheckpointMetadata(): void {
+    const metadata = {
+      [TRACE_TURNS_METADATA]: traceHooks.openTurns(this.id) ?? null,
+      oma_context_usage: this.contextUsage(),
+    };
+    const reported = JSON.stringify(metadata);
+    if (reported === this.reportedCheckpoint) return;
+    this.reportedCheckpoint = reported;
+    this.backend.reportMetadata(this.id, metadata)
+      .catch(() => { if (this.reportedCheckpoint === reported) this.reportedCheckpoint = undefined; });
+  }
+
+  private async replay(events: readonly SessionEvent[], publishedCount: number, threadId?: string, hasInterruptedSubagent = false): Promise<Payload[]> {
     const completions: Payload[] = [];
     const tools = new CcrToolResults();
     let inputId = "";
     let inputSeen = false;
     const nativeRoot = !threadId;
     const unfinished = new Set<string>();
+    const turnReasons = new Map<string, Extract<SessionEvent, { type: "turn/end" }>["data"]["reason"]>();
     for (const [index, event] of events.entries()) {
       const unpublished = index >= publishedCount;
       if (nativeRoot) {
+        this.recordContextUsage(event);
         const completion = inputCompletionOf(event);
         if (completion) {
           unfinished.delete(completion.inputId);
@@ -380,30 +597,152 @@ export class CcrSession {
         this.inputId = inputId;
         if (nativeRoot) unfinished.add(inputId);
       }
-      if (nativeRoot && event.type === "turn/end") continue;
+      if (nativeRoot && event.type === "turn/end") {
+        if (inputId) turnReasons.set(inputId, event.data.reason);
+        if (turnOutcome(event.data.reason).kind === "budget_paused") unfinished.delete(inputId);
+        continue;
+      }
       const toolName = tools.record(event, threadId ?? this.id);
       if (unpublished) this.pendingEvents.push(...sessionEventOutput(this.id, inputId, event, toolName, threadId));
     }
-    for (const inputId of unfinished) {
-      let reason: Parameters<typeof turnOutcome>[0] = this.recoveryRootInterrupted ? { kind: "aborted", reason: { kind: "user" } } : { kind: "interrupted" };
+    for (const pendingInputId of unfinished) {
+      if (this.shuttingDown || this.abort.signal.aborted) return completions;
+      const childInterrupted = hasInterruptedSubagent || this.restoredInterruptedSubagentInput === pendingInputId;
+      const latestReason = turnReasons.get(pendingInputId);
+      const alreadySettled = !childInterrupted && latestReason !== undefined && latestReason.kind !== "interrupted"
+        && !(latestReason.kind === "aborted" && isShutdownCancel(latestReason.reason));
+      let reason: Parameters<typeof turnOutcome>[0] = this.recoveryRootInterrupted
+        ? { kind: "aborted", reason: { kind: "user" } }
+        : (alreadySettled ? latestReason : { kind: "interrupted" });
       const last = events.findLast(event => event.type === "assistant/message" || event.type === "tool/result" || event.type === "user/message");
-      if (reason.kind === "interrupted" && inputId === this.inputId && last?.type === "tool/result" && !last.data.message.isError
-        && events.some(event => { const record = pluginRecordOf(event); return record?.type === "plugin:oma/tool-oauth" && object(record.data).callId === last.data.message.toolCallId; })) {
-        this.opening = false;
-        await this.checkpoint();
-        this.recoveryControlsReady.resolve();
-        this.recoveryBlocked?.();
-        this.agent.followup(createUserMessage({ source: { kind: "system-prompt" }, content: [
-          { type: "text", text: "授权后的工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。" },
-        ] }));
-        await this.agent.whenIdle();
-        reason = this.rootTurnReason ?? reason;
+      let outcome = turnOutcome(reason);
+      if (!alreadySettled && !childInterrupted && !this.recoveryRootInterrupted && !this.budgetPaused && pendingInputId === this.inputId && last?.type === "tool/result") {
+        const oauthFollowup = !last.data.message.isError
+          && events.some(event => { const record = pluginRecordOf(event); return record?.type === "plugin:oma/tool-oauth" && object(record.data).callId === last.data.message.toolCallId; });
+        const questionFollowup = !oauthFollowup && await this.canContinueRecoveredQuestion(events, last);
+        if (oauthFollowup || questionFollowup) {
+          this.pendingContinuation = {
+            inputId: pendingInputId,
+            callSeq: last.seq,
+            prompt: oauthFollowup
+              ? "授权后的工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。"
+              : "用户已回复上述提问，请根据提问结果继续处理用户的原问题。",
+            kind: oauthFollowup ? "oauth" : "question",
+          };
+          continue;
+        } else if (this.recoveryRootInterrupted) {
+          outcome = turnOutcome({ kind: "aborted", reason: { kind: "user" } });
+        }
       }
-      const outcome = turnOutcome(reason);
-      appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
-      completions.push(...completionOutput(inputId, outcome));
+      appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId: pendingInputId, outcome });
+      completions.push(...completionOutput(pendingInputId, outcome));
     }
     return completions;
+  }
+
+  private async canContinueRecoveredQuestion(
+    events: readonly SessionEvent[],
+    last: Extract<SessionEvent, { type: "tool/result" }>,
+  ): Promise<boolean> {
+    const lastIndex = events.lastIndexOf(last);
+    if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return false;
+    const stepCalls = events.filter(
+      (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
+        event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
+    );
+    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion")) return false;
+    const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
+    for (const event of events) {
+      if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
+        resultsByCall.set(event.data.message.toolCallId, event);
+      }
+    }
+    for (const call of stepCalls) {
+      const result = resultsByCall.get(call.data.callId);
+      if (!result || isSyntheticToolResult(result)) return false;
+      const recorded = this.recoveredQuestionResults.get(call.data.callId);
+      if (recorded) {
+        if (!recorded.verified || recorded.interrupted) return false;
+        continue;
+      }
+      if (!this.backend.getQuestionResult) return false;
+      const remote = await this.backend.getQuestionResult(this.id, call.data.callId, this.abort.signal);
+      if (remote.status !== "answered") {
+        if (remote.status === "interrupted") this.recoveryRootInterrupted = true;
+        return false;
+      }
+      if (remote.interrupted_after) {
+        this.recoveryRootInterrupted = true;
+        return false;
+      }
+      let external: { content: { type: "text"; text: string }[]; isError: boolean };
+      try {
+        external = validatedExternalToolResult({ content: remote.content, isError: remote.is_error });
+      } catch {
+        return false;
+      }
+      if (Boolean(result.data.message.isError) !== external.isError) return false;
+      if (!external.isError) {
+        try {
+          const questions = parseAskUserQuestionArgs(call.data.arguments);
+          resolveQuestionExternalResult(questions, external);
+        } catch {
+          return false;
+        }
+      }
+    }
+    return !this.recoveryRootInterrupted;
+  }
+
+  private async runRecoveryContinuation(
+    continuation: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" },
+  ): Promise<void> {
+    const { inputId, callSeq, prompt, kind } = continuation;
+    const followupId = MessageId(`oma:${kind}-followup:${inputId}:${callSeq}`);
+    this.rootTurnReason = undefined;
+    this.turnErrorMessage = undefined;
+    this.budgetPaused = false;
+    this.interrupted = false;
+    this.waitingOnInterruptedChild = false;
+    try {
+      this.agent.inbox.remove(followupId);
+      this.forceReplicationFlushBeforeModelRequest = true;
+      this.agent.followup(freezeMessage({
+        id: followupId,
+        role: "user",
+        source: { kind: "system-prompt" },
+        content: [{ type: "text", text: prompt }],
+      }));
+      do {
+        await this.agent.whenIdle();
+      } while (!this.shuttingDown && !this.abort.signal.aborted && await this.subagents.wait());
+      if (this.shuttingDown || this.abort.signal.aborted) {
+        await this.runtime.flushLog();
+        await this.ctx.ccrReplication.flush(this.id);
+        return;
+      }
+      const outcome = this.budgetPaused
+        ? { kind: "budget_paused" as const }
+        : this.turnErrorMessage
+          ? { kind: "failed" as const, text: this.turnErrorMessage }
+          : (this.interrupted || this.recoveryRootInterrupted)
+            ? turnOutcome({ kind: "aborted", reason: { kind: "user" } })
+            : turnOutcome(this.rootTurnReason ?? { kind: "interrupted" });
+      this.inputFinished = true;
+      appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
+      this.pendingEvents.push(...completionOutput(inputId, outcome));
+      await this.publishCompletion();
+    } catch (error) {
+      this.stop();
+      throw error;
+    } finally {
+      this.continuingRecovery = false;
+      this.runtime.busy = false;
+      this.inputFinished = true;
+    }
+    if (!this.shuttingDown && !this.abort.signal.aborted) {
+      await this.updateStatus();
+    }
   }
 
   async contextCompacted(tokens: number | undefined, sequence: number, threadId?: string): Promise<void> {
@@ -421,6 +760,7 @@ export class CcrSession {
 
   record(event: SessionEvent, threadId?: string) {
     if (this.opening || pluginRecordOf(event)) return;
+    if (!threadId) this.recordContextUsage(event);
     if (!threadId && event.type === "user/message" && event.data.source.kind === "user" && event.data.id === this.inputId)
       this.receivedInputIds.add(event.data.id);
     if (event.type === "tool/result" && event.surfaceOp !== "append") return;
@@ -432,6 +772,23 @@ export class CcrSession {
       }
       this.activity.endThread(threadId ?? this.id);
       const reason = event.data.reason;
+      if (reason?.kind === "error" && reason.error.code === "SESSION_BUDGET_REACHED") this.budgetPaused = true;
+      if (!threadId && reason?.kind === "error" && reason.error.code === "MODEL_PRICE_UNAVAILABLE")
+        this.turnErrorMessage = "Model pricing is unavailable. Retry after pricing recovers.";
+      if (reason?.kind === "error" && reason.error.code === UNSUPPORTED_EFFORT_CODE) {
+        const message = reason.error.message || "The model rejected the configured thinking effort.";
+        if (!threadId) {
+          this.turnErrorMessage = message;
+          workerDiagnostic("warn", "ccrv2_turn_failed", {
+            session_id: this.id, input_id: this.inputId, failure_reason: "unsupported_model_effort",
+          });
+        } else {
+          this.threadErrors.set(threadId, message);
+          workerDiagnostic("warn", "ccrv2_subagent_turn_failed", {
+            session_id: this.id, session_thread_id: threadId, failure_reason: "unsupported_model_effort",
+          });
+        }
+      }
       if (!threadId && reason?.kind === "error"
         && [QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE].includes(reason.error.code)) {
         this.turnErrorMessage = "Model provider balance or quota is exhausted. Top up the provider account or switch model credentials.";
@@ -443,6 +800,9 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
+      if (!threadId && toolName === "AskUserQuestion") {
+        this.forceReplicationFlushBeforeModelRequest = true;
+      }
       this.activity.end(owner, "tool_exec", callId);
       const confirmation = Promise.resolve().then(() => this.publish()).catch(() => { this.stop(); }).finally(() => {
         this.outcomeConfirmations.delete(confirmation);
@@ -524,7 +884,7 @@ export class CcrSession {
     } finally {
       signal.removeEventListener("abort", cancel);
       this.approvals.delete(requestId);
-      await this.updateStatus();
+      if (!this.shuttingDown && !this.abort.signal.aborted) await this.updateStatus();
     }
     if (oauthOwner && invocation && !decision.externalResult?.isError && decision.behavior === "allow") {
       appendPluginRecord(oauthOwner,"plugin:oma/tool-oauth",{callId:request.input.parent_call_id,dispatched:true});
@@ -568,7 +928,7 @@ export class CcrSession {
       const paused = new Set(pending.map((approval) => approval.threadId));
       const children = this.subagents.threads.filter((thread) => thread.status === "running") ?? [];
       const childRunning = children.some((thread) => !paused.has(thread.id));
-      const primaryRunning = this.agent.status !== "idle" && this.runtime.busy && !this.inputFinished && !paused.has(this.id);
+      const primaryRunning = (this.agent.status !== "idle" || this.continuingRecovery) && this.runtime.busy && !this.inputFinished && !paused.has(this.id);
       const evaluating = approvals.some((approval) => approval.phase === "policy");
       const status = childRunning || primaryRunning || evaluating ? "running" : pending.length ? "requires_action" : "idle";
       const first = pending[0]?.details;
@@ -589,9 +949,11 @@ export class CcrSession {
   }
 
   async beforeModelRequest(owner: string): Promise<void> {
-    if (!this.pendingEvents.length) return;
+    const forced = owner === this.id && this.forceReplicationFlushBeforeModelRequest;
+    if (forced) this.forceReplicationFlushBeforeModelRequest = false;
+    if (!forced && !this.pendingEvents.length) return;
     await this.ctx.ccrReplication.flush(owner);
-    await this.publish();
+    if (this.pendingEvents.length) await this.publish();
   }
 
   wakeParentFromChildReport(): void {
@@ -600,6 +962,12 @@ export class CcrSession {
 
   consumeInterruptedApproval(threadId: string): boolean {
     return this.interruptedApprovals.delete(threadId);
+  }
+
+  consumeThreadError(threadId: string): string | undefined {
+    const message = this.threadErrors.get(threadId);
+    if (message !== undefined) this.threadErrors.delete(threadId);
+    return message;
   }
 
   private interrupt(threadId?: string): void {
@@ -676,24 +1044,36 @@ export class CcrSession {
     if (!repeatedControl && payload.type === "control_response") {
       await this.backend.reportDelivery(this.id, inputId, "processing", this.abort.signal);
     }
+    const isControlResponse = payload.type === "control_response";
+    const matchedApproval = isControlResponse && !repeatedControl && this.approvals.has(object(payload.response).request_id);
     if (repeatedControl || await this.control(payload, interruptConsumed)) {
       this.rememberControl(inputId);
-      const receipt = this.updateStatus().then(() => this.checkpoint())
+      const prepare = isControlResponse && !matchedApproval ? Promise.resolve() : this.updateStatus();
+      const receipt = prepare.then(() => this.checkpoint())
         .then(() => this.backend.acknowledge(this.id, inputId, this.abort.signal))
         .catch(() => { if (!this.abort.signal.aborted) this.stop(); })
         .finally(() => { this.controlReceipts.delete(receipt); });
       this.controlReceipts.add(receipt);
       return;
     }
+    if (this.recoveryContinuation) {
+      await this.recoveryContinuation;
+    }
+    if (this.shuttingDown || this.abort.signal.aborted) {
+      this.abort.signal.throwIfAborted();
+      throw new Error("Session stopped");
+    }
     if (this.receivedInputIds.has(inputId)) {
       if (this.busy && inputId === this.inputId) return;
       await this.publish();
       await this.checkpoint();
       await this.backend.acknowledge(this.id, inputId, this.abort.signal);
+      this.receivedInbound = true;
       return;
     }
     if (this.busy || this.abort.signal.aborted)
       throw new Error("Session is busy or stopped");
+    this.receivedInbound = true;
     const traceContext = payload.trace_context;
     traceHooks.inputReceived(this.id, traceContext && typeof traceContext === "object" && !Array.isArray(traceContext) ? traceContext as Payload : undefined);
     let stopProgress = () => {};
@@ -708,6 +1088,7 @@ export class CcrSession {
           this.inputFinished = false;
           this.rootTurnReason = undefined;
           this.turnErrorMessage = undefined;
+          this.budgetPaused = false;
           this.interrupted = false;
           this.waitingOnInterruptedChild = false;
           this.inputId = inputId;
@@ -721,25 +1102,30 @@ export class CcrSession {
           return !this.interrupted;
         },
         afterRun: async () => {
-          this.inputFinished = true;
-          if (!this.receivedInputIds.has(inputId)) {
-            if (this.interrupted) this.pendingEvents.push({ type: "result", uuid: `${inputId}_result`, subtype: "success", is_error: false });
-            else this.addError(this.turnErrorMessage ?? "The turn stopped before successful completion.", "failed");
+          if (this.shuttingDown || this.abort.signal.aborted) {
+            await this.runtime.flushLog();
+            await this.ctx.ccrReplication.flush(this.id);
+            this.abort.signal.throwIfAborted();
+            throw new Error("Session stopped");
           }
-          else {
-            const outcome = this.turnErrorMessage ? { kind: "failed" as const, text: this.turnErrorMessage }
-              : this.interrupted ? turnOutcome({ kind: "aborted", reason: { kind: "user" } })
-              : this.rootTurnReason ? turnOutcome(this.rootTurnReason) : turnOutcome({ kind: "interrupted" });
-            appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
-            this.pendingEvents.push(...completionOutput(inputId, outcome));
+          this.inputFinished = true;
+          if (this.budgetPaused) {
+            appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome: { kind: "budget_paused" } });
+          } else {
+            if (!this.receivedInputIds.has(inputId)) {
+              if (this.interrupted) this.pendingEvents.push({ type: "result", uuid: `${inputId}_result`, subtype: "success", is_error: false });
+              else this.addError(this.turnErrorMessage ?? "The turn stopped before successful completion.", "failed");
+            }
+            else {
+              const outcome = this.turnErrorMessage ? { kind: "failed" as const, text: this.turnErrorMessage }
+                : this.interrupted ? turnOutcome({ kind: "aborted", reason: { kind: "user" } })
+                : this.rootTurnReason ? turnOutcome(this.rootTurnReason) : turnOutcome({ kind: "interrupted" });
+              appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
+              this.pendingEvents.push(...completionOutput(inputId, outcome));
+            }
           }
           this.receivedInputIds.add(inputId);
-          await this.checkpoint();
-          await this.previews;
-          const published = this.publishedCounts();
-          await this.publish();
-          this.publishedEvents = published;
-          await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: published });
+          await this.publishCompletion();
           await this.updateStatus();
           stopProgress();
           await this.checkpoint();
@@ -747,6 +1133,18 @@ export class CcrSession {
         },
       });
     } finally { stopProgress(); }
+  }
+
+  private async publishCompletion(): Promise<void> {
+    await this.checkpoint();
+    await this.previews;
+    const published = this.publishedCounts();
+    await this.publish();
+    this.publishedEvents = published;
+    await this.backend.reportMetadata(this.id, {
+      [PUBLISHED_EVENTS_METADATA]: published,
+      oma_context_usage: this.contextUsage(),
+    });
   }
 
   private rememberControl(inputId: string): void {
@@ -822,6 +1220,7 @@ export class CcrSession {
   }
 
   stop() {
+    this.shuttingDown = true;
     try { this.subagents.stop(); }
     finally {
       try { this.runtime.stop(); }
@@ -837,6 +1236,7 @@ export class CcrSession {
     this.stop();
     // Drain children before disposing the root agent and its shared providers.
     const results = await Promise.allSettled([this.subagents.close(), this.heartbeat?.close(), this.activity.close()]);
+    results.push(...await Promise.allSettled([this.ctx.ccrReplication.flush(this.id)]));
     results.push(...await Promise.allSettled([this.runtime.close()]));
     results.push(...await Promise.allSettled([this.ctx.ccrReplication.flush(this.id)]));
     await this.ctx.ccrReplication.drain(this.id);
@@ -846,13 +1246,68 @@ export class CcrSession {
   }
 }
 
-function validatedExternalToolResult(value: unknown): {content:{type:"text";text:string}[];isError:boolean} {
- const result=object(value);
- if (typeof result.isError!=="boolean" || !Array.isArray(result.content) || !result.content.length || result.content.some((block:Payload)=>!block || block.type!=="text" || typeof block.text!=="string")) throw new Error("Invalid external tool result");
- return {content:result.content,isError:result.isError};
-}
-
 function isInterruptInput(payload: Payload): boolean {
   return ["interrupt", "user.interrupt"].includes(payload.type)
     || payload.type === "control_request" && object(payload.request).subtype === "interrupt";
+}
+
+function isSyntheticToolResult(event: Extract<SessionEvent, { type: "tool/result" }>): boolean {
+  const err = event.data.error;
+  if (err && (
+    err.name === "ToolRecoveryError"
+    || err.name === "ToolOutcomeUnknownError"
+    || err.name === "ToolNotStartedError"
+    || err.code === "TOOL_OUTCOME_UNKNOWN"
+    || err.code === "TOOL_NOT_STARTED"
+    || err.code === "TOOL_INTERRUPTED"
+    || err.code === "INVALID_QUESTION_ANSWER"
+  )) {
+    return true;
+  }
+  const messageId = String(event.data.message.id);
+  return messageId.startsWith("interrupted-tool-result-") || messageId.startsWith("forked-tool-result-");
+}
+
+function missingWatermarkPublishedCount(events: readonly SessionEvent[], limit = events.length): number {
+  const bound = Math.min(limit, events.length);
+  const unfinished = new Map<string, number>();
+  let inputSeen = false;
+  for (let index = 0; index < bound; index++) {
+    const event = events[index]!;
+    const completion = inputCompletionOf(event);
+    if (completion) {
+      unfinished.delete(completion.inputId);
+      continue;
+    }
+    if (event.type === "turn/start") inputSeen = false;
+    if (!inputSeen && event.type === "user/message" && event.data.source.kind === "user") {
+      inputSeen = true;
+      unfinished.set(event.data.id, index);
+    }
+    if (event.type === "turn/end" && turnOutcome(event.data.reason).kind === "budget_paused") {
+      const lastKey = [...unfinished.keys()].at(-1);
+      if (lastKey) unfinished.delete(lastKey);
+    }
+  }
+  if (!unfinished.size) return bound;
+  return Math.min(...unfinished.values());
+}
+
+function latestUnfinishedInputId(events: readonly SessionEvent[]): string | undefined {
+  const completed = new Set<string>();
+  let latest: string | undefined;
+  let inputSeen = false;
+  for (const event of events) {
+    const completion = inputCompletionOf(event);
+    if (completion) {
+      completed.add(completion.inputId);
+      continue;
+    }
+    if (event.type === "turn/start") inputSeen = false;
+    if (!inputSeen && event.type === "user/message" && event.data.source.kind === "user") {
+      inputSeen = true;
+      latest = event.data.id;
+    }
+  }
+  return latest && !completed.has(latest) ? latest : undefined;
 }

@@ -54,6 +54,29 @@ func (f *fakeRuntimeStore) ClaimChannelInput(_ context.Context, scope db.Channel
 	return row, true, nil
 }
 
+func (f *fakeRuntimeStore) HoldPairingOAuth(_ context.Context, scope db.ChannelInputScope, id, owner, patch string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	row := f.inputs[id]
+	if row.LeaseOwner != owner || row.State != "buffering" || f.inputKeys[inputStoreKey(scope, row.MessageID)] != id {
+		return db.ErrInvalidState
+	}
+	var msg channelMessage
+	if err := json.Unmarshal([]byte(row.Payload), &msg); err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(patch), &msg); err != nil {
+		return err
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	row.State, row.Payload, row.LeaseOwner, row.LeaseUntil = "pairing_wait", string(data), "", time.Now()
+	f.inputs[id] = row
+	return nil
+}
+
 func (f *fakeRuntimeStore) HasWaitingChannelPairingInput(_ context.Context, scope db.ChannelInputScope, input db.ChannelPairingResume) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

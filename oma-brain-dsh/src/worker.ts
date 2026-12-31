@@ -20,6 +20,7 @@ declare module "@deepseek-ai/cordis" {
 
 export interface WorkerOptions {
   maxSessions: number;
+  maxActiveSessions?: number;
   claimConcurrency: number;
   shutdownDrainMs?: number;
 }
@@ -28,6 +29,7 @@ export async function startWorkers(
   ctx: Context, api: OmaApi, client: CcrClient, claims: ClaimClient, options: WorkerOptions,
 ): Promise<void> {
   const { maxSessions } = options;
+  const maxActiveSessions = Math.min(maxSessions, options.maxActiveSessions ?? maxSessions);
   const abort = new AbortController();
   const sessions = new Map<string, CcrSession>();
   const running = new Set<Promise<void>>();
@@ -39,7 +41,7 @@ export async function startWorkers(
     for (const wake of waiters) wake();
   };
   const slotFreed = (signal: AbortSignal) => new Promise<void>((resolve) => {
-    const timer = setTimeout(done, 1_000);
+    const timer = setTimeout(done, 150);
     function done() {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);
@@ -88,8 +90,8 @@ export async function startWorkers(
     await retire(session, reason);
     if (task) await releaseClaim(claims, task, "idle");
   };
-  const capacity = new SessionCapacity(maxSessions, sessions, retiring, (idle) => watch(retireIdle(idle, "capacity"), idle.id));
-  const admit = async (value: unknown, stage: (stage: TaskAdmissionStage) => void) => {
+  const capacity = new SessionCapacity(maxSessions, sessions, retiring, (idle) => watch(retireIdle(idle, "capacity"), idle.id), maxActiveSessions);
+  const admit = async (value: unknown, stage: (stage: TaskAdmissionStage) => void, releaseClaiming: () => void) => {
     abort.signal.throwIfAborted();
     stage("validate_assignment");
     validateBrainTask(value);
@@ -100,6 +102,7 @@ export async function startWorkers(
       await retire(existing, "superseded");
     }
     const releaseSlot = capacity.reserve();
+    releaseClaiming();
     let session: CcrSession;
     try {
       stage("register_worker");
@@ -113,7 +116,14 @@ export async function startWorkers(
       releaseSlot();
     }
     try {
-      await openWorkerSession(session, client, (task) => watch(task, session.id), (opened) => retire(opened, "inbound_ended"), stage);
+      await openWorkerSession(
+        session,
+        client,
+        (task) => watch(task, session.id),
+        (opened) => retire(opened, "inbound_ended"),
+        stage,
+        (parked) => retireIdle(parked, "idle"),
+      );
     } catch (error) {
       await retire(session, "admission_failed");
       throw error;
@@ -136,12 +146,15 @@ export async function startWorkers(
   };
   ctx.on("oma/shutdown-drain", () => draining ??= drainSessions());
   ctx.effect(() => async () => {
-    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxSessions);
+    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxActiveSessions);
     abort.abort();
     clearInterval(timer);
-    const current = [...sessions.values()];
-    const handoff = current.filter((session) => session.busy).map(claimedTask).filter((task) => task !== undefined);
-    const idle = current.filter((session) => !session.busy && !session.abort.signal.aborted && !retiring.has(session.id))
+    const current = [...sessions.values()].filter((session) => !session.initializing);
+    const active = current.filter((session) => !session.abort.signal.aborted && !retiring.has(session.id));
+    const parked = new Set(active.filter((session) => session.parkedOnApproval));
+    const handoff = current.filter((session) => session.busy && !parked.has(session))
+      .map(claimedTask).filter((task) => task !== undefined);
+    const idle = active.filter((session) => !session.busy || parked.has(session))
       .map(claimedTask).filter((task) => task !== undefined);
     for (const session of sessions.values()) session.stop();
     await Promise.allSettled(handoff.map((task) => releaseClaim(claims, task, "shutdown")));
@@ -157,7 +170,11 @@ export async function startWorkers(
   await ready.promise;
   console.info("oma-brain-dsh ready");
   brainMetrics().sessionsActive.add(0);
-  brainMetrics().sessionsCapacity.add(maxSessions);
+  brainMetrics().sessionsCapacity.add(maxActiveSessions);
   capacityReported = true;
-  workerDiagnostic("info", "oma_brain_ready", { max_sessions: maxSessions, claim_concurrency: options.claimConcurrency });
+  workerDiagnostic("info", "oma_brain_ready", {
+    max_sessions: maxSessions,
+    max_active_sessions: maxActiveSessions,
+    claim_concurrency: options.claimConcurrency,
+  });
 }

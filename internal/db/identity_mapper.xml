@@ -240,6 +240,12 @@
         WHERE workspace_uuid = #{workspaceUUID} AND identity_uuid = #{identityUUID} AND status = 'active'
     </update>
 
+    <update id="FillActorName" result="rows">
+        UPDATE identities SET display_name = #{name}, updated_at = now()
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{identityUUID} AND deleted_at IS NULL
+        AND external_subject_id = #{actorID} AND display_name = external_subject_id
+    </update>
+
     <select id="FindActorIdentity" result="optional" resultType="IdentityRecord">
         SELECT <include refid="identityColumns"/>
         FROM identities

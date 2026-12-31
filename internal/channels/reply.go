@@ -2,9 +2,12 @@ package channels
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -13,17 +16,19 @@ import (
 )
 
 type replyRunner struct {
-	worker       *channelWorker
-	presentation db.ChannelRecord
-	task         *channelReplyTask
-	msg          *channelMessage
-	reply        channelReply
-	stream       channelReplyStream
-	seen         map[string]struct{}
-	closed       bool
-	oauthCards   map[string]string
-	previewDirty bool
-	lastUpdate   time.Time
+	worker         *channelWorker
+	presentation   db.ChannelRecord
+	task           *channelReplyTask
+	msg            *channelMessage
+	reply          channelReply
+	stream         channelReplyStream
+	seen           map[string]struct{}
+	closed         bool
+	oauthCards     map[string]string
+	dirty          bool
+	lastUpdate     time.Time
+	nextUpdateAt   time.Time
+	updateFailures int
 }
 
 func newReplyRunner(worker *channelWorker, task *channelReplyTask, msg *channelMessage) *replyRunner {
@@ -93,10 +98,8 @@ func (r *replyRunner) receiveSubscription(ctx context.Context, sub SessionEventS
 	for {
 		event, err := sub.ReceiveUntil(ctx, ticker.C)
 		if errors.Is(err, sessions.ErrStreamHeartbeat) {
-			if r.previewDirty && r.stream != nil {
-				if err := r.update(ctx); err != nil {
-					return false, cursor, started, err
-				}
+			if err := r.flushHeartbeat(ctx); err != nil {
+				return false, cursor, started, err
 			}
 			if time.Since(lastMaintenance) < channelReplyMaintenanceInterval {
 				continue
@@ -143,10 +146,11 @@ func (r *replyRunner) receiveSubscription(ctx context.Context, sub SessionEventS
 			}
 		}
 		if value.ID == r.task.inputEventID {
+			r.reply.startedAt = event.ProcessedAt
 			started = true
 			continue
 		}
-		done, err := r.consumeEvent(ctx, value)
+		done, err := r.consumeEventWithReplay(ctx, value, event.Replaying)
 		if err != nil || done {
 			return done, cursor, started, err
 		}
@@ -165,16 +169,20 @@ func (r *replyRunner) open(ctx context.Context) error {
 		return err
 	}
 	r.stream = opened
-	if r.task.delivery != nil && r.task.delivery.ArtifactDelivery != "" {
-		var receipts channelArtifactDelivery
-		if err := json.Unmarshal([]byte(r.task.delivery.ArtifactDelivery), &receipts); err != nil {
+	if isDirectTopicScope(r.msg.ChatType, r.task.scopeKey) {
+		r.msg.ThreadReplyTo = opened.Receipt()
+	}
+	if r.task.delivery != nil {
+		receipts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery)
+		if err != nil {
 			return err
 		}
 		r.oauthCards = receipts.OAuthCards
-	}
-	if r.task.delivery != nil {
 		r.presentation.IncludeThinking = r.task.delivery.IncludeThinking
 		r.presentation.IncludeToolCalls = r.task.delivery.IncludeToolCalls
+	}
+	if r.task.resumed && !r.dirty {
+		return nil
 	}
 	return r.update(ctx)
 }
@@ -188,6 +196,10 @@ func (r *replyRunner) close(ctx context.Context) error {
 }
 
 func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, error) {
+	return r.consumeEventWithReplay(ctx, event, false)
+}
+
+func (r *replyRunner) consumeEventWithReplay(ctx context.Context, event omaEvent, replaying bool) (bool, error) {
 	if r.task.inputEventID != "" && event.Type == "user.message" {
 		if event.ID == r.task.inputEventID {
 			return false, nil
@@ -196,6 +208,7 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 		if own && (len(event.ProcessedAt) == 0 || string(event.ProcessedAt) == "null") {
 			return false, nil
 		}
+		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
 		if err := r.settleOAuthCards(ctx, event); err != nil {
 			return false, err
@@ -225,20 +238,20 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 	}
 	r.seen[event.ID] = struct{}{}
 	if terminalEvent(event) {
+		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
+		r.task.normalEnd = event.Type == "session.status_idle" && stopReason(event) == "end_turn" && !r.reply.interrupted
 	}
-	if err := r.write(ctx, event); err != nil {
+	if err := r.writeEvent(ctx, event, replaying); err != nil {
 		return false, err
 	}
 	if terminalEvent(event) {
-		task := r.task
-		task.normalEnd = event.Type == "session.status_idle" && stopReason(event) == "end_turn" && !r.reply.interrupted
 		return true, nil
 	}
 	return false, nil
 }
 
-func (r *replyRunner) write(ctx context.Context, event omaEvent) error {
+func (r *replyRunner) writeEvent(ctx context.Context, event omaEvent, replaying bool) error {
 	switch event.Type {
 	case "agent.tool_use", "agent.mcp_tool_use", "agent.custom_tool_use":
 		r.task.usedTools = true
@@ -250,10 +263,64 @@ func (r *replyRunner) write(ctx context.Context, event omaEvent) error {
 	if !changed {
 		return nil
 	}
-	if err := r.open(ctx); err != nil {
+	r.dirty = true
+	mustFlush := terminalEvent(event) || (!replaying && (event.Type == "user.interrupt" || len(r.reply.interactions) > 0))
+	if mustFlush {
+		if err := r.open(ctx); err != nil {
+			return err
+		}
+		return r.update(ctx)
+	}
+	if replaying {
+		return nil
+	}
+	if r.stream == nil {
+		return r.open(ctx)
+	}
+	return r.maybeUpdate(ctx)
+}
+
+func (r *replyRunner) flushHeartbeat(ctx context.Context) error {
+	if !r.dirty {
+		return nil
+	}
+	if r.stream == nil {
+		return r.open(ctx)
+	}
+	if r.reply.ended || len(r.reply.interactions) > 0 {
+		return r.update(ctx)
+	}
+	return r.maybeUpdate(ctx)
+}
+
+func (r *replyRunner) maybeUpdate(ctx context.Context) error {
+	if !r.dirty || r.stream == nil {
+		return nil
+	}
+	if !r.lastUpdate.IsZero() && time.Since(r.lastUpdate) < channelPreviewUpdateInterval {
+		return nil
+	}
+	if r.updateFailures > 0 && time.Now().Before(r.nextUpdateAt) {
+		return nil
+	}
+	return r.tryUpdate(ctx)
+}
+
+func (r *replyRunner) tryUpdate(ctx context.Context) error {
+	view := r.reply.view()
+	if err := r.detachOAuthCard(ctx, &view); err != nil {
 		return err
 	}
-	return r.update(ctx)
+	if err := r.stream.Update(ctx, view); err != nil {
+		if ctx.Err() != nil || errors.Is(err, db.ErrInvalidState) || errors.Is(err, contracts.ErrReplyUpdatePermanent) {
+			return err
+		}
+		r.updateFailures++
+		r.nextUpdateAt = time.Now().Add(intermediateUpdateBackoff(r.updateFailures))
+		return nil
+	}
+	r.markUpdated()
+	return nil
 }
 
 func (r *replyRunner) update(ctx context.Context) error {
@@ -261,21 +328,100 @@ func (r *replyRunner) update(ctx context.Context) error {
 	if err := r.detachOAuthCard(ctx, &view); err != nil {
 		return err
 	}
+	if view.Ended && r.task.normalEnd && hasFinalTextBlock(view) {
+		if notifier, ok := r.worker.adapter.(contracts.FinalReplyNotifier); ok {
+			summary := view
+			summary.Blocks = nil
+			if err := updateChannelReply(ctx, r.stream, summary); err != nil {
+				return err
+			}
+			if err := r.deliverFinalReply(ctx, notifier, view); err != nil {
+				if durable, ok := r.stream.(*durableReplyStream); ok {
+					durable.finalAccepted = false
+				}
+				return err
+			}
+			r.markUpdated()
+			return nil
+		}
+	}
 	if err := updateChannelReply(ctx, r.stream, view); err != nil {
 		return err
 	}
-	r.lastUpdate = time.Now()
-	r.previewDirty = false
+	r.markUpdated()
 	return nil
 }
 
+func (r *replyRunner) deliverFinalReply(ctx context.Context, notifier contracts.FinalReplyNotifier, view contracts.Reply) error {
+	if r.task.delivery != nil {
+		if artifacts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery); err == nil && artifacts.FinalMessageID != "" {
+			return nil
+		}
+	}
+	finalView := view
+	finalView.DeliveryKey = finalReplyDeliveryKey(r.task.inputEventID)
+	finalView.StopValue = nil
+	finalView.Interactions = nil
+	var messageID string
+	err := retryChannelDelivery(ctx, func() error {
+		var sendErr error
+		messageID, sendErr = notifier.SendFinalReply(ctx, r.msg, finalView)
+		return sendErr
+	})
+	if err != nil {
+		return err
+	}
+	if r.task.delivery != nil && messageID != "" {
+		if artifacts, err := loadArtifactDelivery(r.task.delivery.ArtifactDelivery); err == nil {
+			artifacts.FinalMessageID = messageID
+			_ = r.worker.saveArtifactDelivery(ctx, r.task, &artifacts)
+		}
+	}
+	return nil
+}
+
+func hasFinalTextBlock(view contracts.Reply) bool {
+	for _, block := range view.Blocks {
+		if block.Tool == nil && strings.TrimSpace(block.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func finalReplyDeliveryKey(inputEventID string) string {
+	if inputEventID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("final:" + inputEventID))
+	return fmt.Sprintf("final-%x", sum[:16])
+}
+
+func (r *replyRunner) markUpdated() {
+	now := time.Now()
+	r.lastUpdate = now
+	r.nextUpdateAt = now.Add(channelPreviewUpdateInterval)
+	r.updateFailures = 0
+	r.dirty = false
+}
+
+func intermediateUpdateBackoff(failures int) time.Duration {
+	shift := min(max(failures-1, 0), 4)
+	delay := time.Second << shift
+	return min(delay, 10*time.Second)
+}
+
 func updateChannelReply(ctx context.Context, stream channelReplyStream, view contracts.Reply) error {
+	return retryChannelDelivery(ctx, func() error { return stream.Update(ctx, view) })
+}
+
+func retryChannelDelivery(ctx context.Context, fn func() error) error {
 	for attempt := range channelAskAttempts {
-		err := stream.Update(ctx, view)
+		err := fn()
 		if err == nil {
 			return nil
 		}
-		if attempt == channelAskAttempts-1 {
+		if errors.Is(err, contracts.ErrReplyUpdatePermanent) || errors.Is(err, db.ErrInvalidState) || attempt == channelAskAttempts-1 {
 			return err
 		}
 		select {
@@ -304,14 +450,23 @@ func (r *replyRunner) consumeHistory(ctx context.Context, events []omaEvent) (bo
 	for _, event := range events {
 		if !started {
 			if event.ID == r.task.inputEventID && string(event.ProcessedAt) != "null" {
+				r.reply.startedAt = event.processedTime()
 				started = true
 			}
 			continue
 		}
-		done, err := r.consumeEvent(ctx, event)
+		done, err := r.consumeEventWithReplay(ctx, event, true)
 		if err != nil || done {
 			return done, err
 		}
 	}
 	return false, nil
+}
+
+func (event omaEvent) processedTime() time.Time {
+	var at time.Time
+	if err := json.Unmarshal(event.ProcessedAt, &at); err != nil {
+		return time.Time{}
+	}
+	return at
 }

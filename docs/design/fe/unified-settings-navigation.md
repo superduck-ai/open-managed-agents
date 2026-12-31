@@ -25,7 +25,9 @@
 
 进入设置时侧栏导航从右侧 24px 淡入，返回应用时从左侧 24px 淡入，两者统一为 240ms ease-out。动画绑定到实际的 settings/main 导航容器，只在进入/离开设置或切换组织时重放；设置子页之间切换保持同一导航实例，不重放入场动画。系统开启减少动态效果时均关闭动画。
 
-页面目录集中在 `shared/navigation/`（`navigation.ts`、`navigation-paths.ts`、`settings-navigation.ts`），供侧栏、搜索和页面访问判断共用；顶栏位于 `features/console-topbar/`，外壳样式位于 `shared/ui/console-navigation.css`，响应式折叠位于 `shared/hooks/use-responsive-sidebar.ts`，文档链接统一由 `shared/documentation.ts` 生成。共享目录不反向依赖功能页面或应用外壳。权限谓词位于 `shared/permissions/`，导航目录负责路由到权限的映射。组织资料和工作区目录需要当前组织的 `organization:manage`，成员需要 `members:manage`；用量和成本分别需要 `usage:view`、`cost:view`。无可访问子页的分组不显示。直达受限页面展示无权限状态，后端鉴权继续作为最终边界。
+页面目录集中在 `shared/navigation/`（`navigation.ts`、`navigation-paths.ts`、`settings-navigation.ts`），供侧栏、搜索和页面访问判断共用；顶栏位于 `features/console-topbar/`，外壳样式位于 `shared/ui/console-navigation.css`，响应式折叠位于 `shared/hooks/use-responsive-sidebar.ts`，文档链接统一由 `shared/documentation.ts` 生成。共享目录不反向依赖功能页面或应用外壳。权限谓词位于 `shared/permissions/`，导航目录负责路由到权限的映射。成员页需要当前组织的 `members:view`，工作区目录需要 `workspaces:view`，组织资料需要 `workspaces:view` 或 `members:view`（普通成员可只读查看成员及待处理邀请、自己有权限的活跃工作区与组织资料；既有 `workspace_admin` 也可对其管辖的非默认工作区增删成员；邀请管理、组织角色修改、工作区新建/编辑/归档及组织资料修改均仅限具备 `organization:manage` / `members:manage` 的组织管理员）；用量和成本分别需要 `usage:view`、`cost:view`。无可访问子页的分组不显示。直达受限页面展示无权限状态，后端鉴权继续作为最终边界。
+
+成员管理统一收口在 `/settings/members`，不再保留独立的旧 `/members` 工作区成员页。工具栏提供工作区筛选器，默认「全部」展示组织成员与待处理邀请；选择非默认未归档工作区时 URL 同步为 `/settings/members?workspace={workspaceId}` 并切换为该工作区成员目录。组织管理员在顶栏可打开「添加到工作区」与「邀请加入组织」弹窗：邀请弹窗只授予组织角色并在选择普通用户时提示默认仅可访问 Default 工作区；「添加到工作区」弹窗选择目标非默认工作区与组织候选成员，统一以 `workspace_user` 显式授权，UI 不暴露 `workspace_admin` 角色切换。工作区视图中继承的组织管理员显示为只读「管理员（继承）」，普通显式成员显示为「成员」并支持「移出工作区」，确认文案明确区分移出组织与移出工作区。工作区目录 `/settings/workspaces` 的未归档行操作菜单提供「管理成员」/「查看成员」直达 `/settings/members?workspace={workspaceId}`（Default 跳转 `/settings/members`）。切换组织时清除 URL 中的 `?workspace=` 参数。
 
 LLM 模型只有 `/settings/llm` 一个规范设置入口，展示组织全部 Provider，不提供工作区或组织范围切换。所有组织成员可查看、使用和创建；每条连接由后端 `can_manage` 决定管理按钮，创建者用户名在目录中展示。旧 `/llm-models`、`/settings/llm/organization`、`/settings/workspaces/{workspaceId}/llm` 和 `/workspaces/{workspaceId}/llm-models` 替换跳转到规范地址，保留查询及 hash；旧工作区地址先选择指定工作区。切换工作区保留模型目录与草稿，切换组织重置。快速开始只接受当前工作区 `agent-quickstart` 的站内返回地址。旧成员链接跳到组织成员；旧工作区遥测链接跳到组织遥测目标，跳转前也使用组织遥测对应的设置分组、面包屑和作用范围。旧链接重定向保留查询参数及 URL hash；hash 按路由器解析后的原值透传，不再二次编码，避免 `%25`、`%5C` 等被保留的转义序列被重复编码。MCP 隧道、Webhooks 和 API 密钥保持现有 URL 与 API，不能因为 URL 以 `/settings/workspaces/` 开头就将它们视为组织工作区目录。
 
@@ -51,7 +53,7 @@ LLM 模型只有 `/settings/llm` 一个规范设置入口，展示组织全部 P
 - 输入防抖 200ms，异步结果不沿用旧查询。部分资源失败或查询出错时显示重试提示，并隐藏“无匹配结果”空态，不把失败当作无结果。
 - 每条结果固定 44px，使用对应模块图标，一行显示名称和上下文，长内容省略。页面结果显示所属分组，顶级控制台页面不附加上下文；资源结果显示资源类型（如“环境”“智能体”）。两者都不重复当前工作区名，避免把类型或范围误读为名称或状态。页面权限过滤也适用于最近访问。
 - 搜索输入区使用整行样式，右侧提供关闭按钮，底栏仅显示选择、打开、关闭快捷键引导。弹层桌面最大宽度 672px，1100px 以内收紧为 600px，手机保留两侧 12px 留白。结果区高度随视口收紧到 400px、352px 或 320px 上限。
-- ⌘/Ctrl+K 开关、Escape 关闭、方向键与 Home/End 由 cmdk 处理。选择到边界不循环，滚动保持在结果列表内。鼠标和键盘共用同一选中状态，无独立 hover 高亮。
+- Apple 平台（macOS/iOS）仅由 `⌘+K` 开关，非 Apple 平台仅由 `Ctrl+K` 开关，避免在 macOS 上拦截原生 `Ctrl+K` 行尾删除快捷键；额外修饰键（`Shift`/`Alt`/`Ctrl+Meta`）与 IME 组合态忽略，长按重复阻止默认行为但不反复开关。快捷键徽标与全局监听共用 `shared/lib/platform.ts` 的平台判定（优先 `userAgentData.platform`，回退 `navigator.platform` 与 `navigator.userAgent`）。`<Command>` 关闭 `vimBindings`，避免聚焦搜索输入框时 `cmdk` 拦截 `Ctrl+K`（含修饰键组合及非 Apple 平台长按重复）或跳动选中项；Escape 关闭、方向键与 Home/End 由 cmdk 处理。选择到边界不循环，滚动保持在结果列表内。鼠标和键盘共用同一选中状态，无独立 hover 高亮。
 - 查询保留到下次打开，最近访问仅保存在内存，切换账号/组织/工作区后清除。
 
 邀请列表每 60 秒刷新一次，打开通知弹层时主动刷新。处理成功后取消进行中的列表查询，移除已处理项并失效重取，迟到的旧响应由 TanStack Query 的取消机制丢弃。邀请详情打开时初始焦点落在弹窗容器，用户需主动选择接受或拒绝；关闭后焦点返回通知按钮。
@@ -60,7 +62,7 @@ LLM 模型只有 `/settings/llm` 一个规范设置入口，展示组织全部 P
 
 ## 验证
 
-覆盖目录归属、普通用户/组织管理员权限、直接访问受限页、历史返回、分组展开与页面选择、旧链接、工作区切换、响应式分组、手机抽屉和邀请失败/数量更新。旧链接重定向逐一核对查询参数与 hash 原样保留，含空格与 `%25` 等转义序列不被二次编码；设置子页切换断言导航实例不重挂载、选中分组跟随当前页。搜索覆盖文档索引排除 API、真实接口范围、结果高度、键盘滚动和单一焦点，以及资源失败时出现重试而非空态。
+覆盖目录归属、普通用户/组织管理员权限、直接访问受限页、历史返回、分组展开与页面选择、旧链接、工作区切换、响应式分组、手机抽屉和邀请失败/数量更新。旧链接重定向逐一核对查询参数与 hash 原样保留，含空格与 `%25` 等转义序列不被二次编码；设置子页切换断言导航实例不重挂载、选中分组跟随当前页。搜索覆盖文档索引排除 API、真实接口范围、结果高度、键盘滚动和单一焦点、跨平台 `⌘+K`/`Ctrl+K` 隔离与修饰键/IME 防护，以及资源失败时出现重试而非空态。
 
 浏览器验证使用本地开发版和独立接口测试数据；不等同于真实后端写入或生产验收。桌面展开、图标栏、手机、中英文和明暗主题分别检查。无需运行 verify-be。
 

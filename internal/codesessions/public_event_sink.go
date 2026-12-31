@@ -19,6 +19,7 @@ type CodeSessionStreamRoute struct {
 // 接口保留在 codesessions 包内，避免 Service 反向依赖具体 API/传输层。
 type PublicEventSink interface {
 	ProcessCodeSessionInputs(ctx context.Context, codeSession db.CodeSession, epoch int64, inputIDs []string) error
+	PublishBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, payloads []json.RawMessage) error
 	PublishCodeSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error
 	PublishCodeSessionStreamEvent(ctx context.Context, route CodeSessionStreamRoute, workerEpoch int64, payload json.RawMessage) error
 }

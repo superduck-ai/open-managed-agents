@@ -278,7 +278,7 @@ func TestBuildEnvironmentManagerPayloadAndCommand(t *testing.T) {
 		t.Fatalf("environment leaked upstream model credentials: %#v", environment)
 	}
 
-	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg)
+	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg, nil)
 	for _, want := range []string{
 		"environment-manager binary missing or not executable: /usr/local/bin/environment-manager",
 		"Claude binary missing or not executable: /opt/claude path/bin/claude",
@@ -312,7 +312,7 @@ func TestBuildEnvironmentManagerPayloadAndCommand(t *testing.T) {
 	}
 	if strings.Contains(allCommands, "nohup") ||
 		strings.Contains(allCommands, "environment-manager.v0.json") ||
-		strings.Contains(allCommands, "rm -f") {
+		strings.Contains(strings.Replace(allCommands, shellQuote(aptCATrustScript), "", 1), "rm -f") {
 		t.Fatalf("command should rely on E2B background stdin without a temporary payload file:\n%s", allCommands)
 	}
 	if strings.Contains(allCommands, "installed managed agent skills") ||
@@ -448,6 +448,29 @@ func buildEnvironmentManagerPayloadStartupContext(t *testing.T, sessionConfig js
 	return body["startup_context"].(map[string]any)
 }
 
+func TestManagedAgentSessionConfigPublishesModelEffort(t *testing.T) {
+	session := db.Session{AgentSnapshot: json.RawMessage(`{"model":{"id":"claude-sonnet-4-6","effort":{"type":"low"}}}`)}
+	raw, err := managedAgentSessionConfig(session, mustResolveRuntimeResources(t, nil), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["model"] != "claude-sonnet-4-6" || body["model_effort"] != "low" {
+		t.Fatalf("session config = %s", raw)
+	}
+	session.AgentSnapshot = json.RawMessage(`{"model":"claude-sonnet-4-6"}`)
+	raw, err = managedAgentSessionConfig(session, mustResolveRuntimeResources(t, nil), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "model_effort") {
+		t.Fatalf("default effort leaked: %s", raw)
+	}
+}
+
 func TestManagedAgentSessionConfigDefersMCPBuildUntilLaunch(t *testing.T) {
 	session := db.Session{
 		AgentSnapshot: json.RawMessage(`{
@@ -569,11 +592,11 @@ func testGitRepository(raw json.RawMessage) *db.SessionResourceGitHubRepository 
 func TestEnvironmentManagerShellCommandExportsTunnelOnlyWhenSessionPortsEnabled(t *testing.T) {
 	cfg := config.Config{}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	if command := environmentManagerShellCommand("cse_disabled", cfg); strings.Contains(command, "TUNNEL_ENABLED") {
+	if command := environmentManagerShellCommand("cse_disabled", cfg, nil); strings.Contains(command, "TUNNEL_ENABLED") {
 		t.Fatalf("disabled session ports exported tunnel flag:\n%s", command)
 	}
-	cfg.SessionPorts.DomainSuffix = "preview.localhost"
-	command := environmentManagerShellCommand("cse_enabled", cfg)
+	cfg.SessionPorts.HostPattern = "*.preview.localhost"
+	command := environmentManagerShellCommand("cse_enabled", cfg, nil)
 	if !strings.Contains(command, "\nexport TUNNEL_ENABLED=true\n") {
 		t.Fatalf("enabled session ports did not export tunnel flag:\n%s", command)
 	}

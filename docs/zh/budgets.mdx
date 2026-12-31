@@ -24,7 +24,7 @@ SESSION_ID=$(printf '%s' "$session" | jq -er '.id')
 
 ## 计量与触顶
 
-OMA 按配置的模型价格计算输入、输出和缓存令牌费用；模型请求费用按请求舍入到美分。网络搜索按每次 1 美分计量，活动时间按每小时 8 美分计算并舍入到美分。会话返回的 `usage.list_cost` 是这些费用的累计值；它用于预算判断，不一定等于供应商实际账单。
+OMA 按每次模型请求上的价格快照计算输入、输出和缓存 Token，并按工具结果里记录的单价计算成功的网页搜索。会话离开 running 时，按 `runtime_cost.usd_per_hour` 把沙箱运行费用冻进 `usage.runtime_cost_usd`。`usage.list_cost` 是模型、工具和运行费用之和，以美元表示并保留 6 位小数。预算上限仍是整数美分。
 
 工作进程事件持久化后，OMA 汇总使用量。达到预算时会产生 `session.usage` 和 `stop_reason` 为 `budget_reached` 的 `session.status_idle`。由于检查发生在请求完成后，最终累计成本可能超过预算。达到上限后，新的 `user.message` 等启动工作事件会被拒绝；工具确认、工具结果和中断等用于结算已有工作的事件仍可提交。
 

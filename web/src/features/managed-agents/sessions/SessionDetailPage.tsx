@@ -118,6 +118,7 @@ import {
 import { SessionHeaderSummary } from './SessionHeaderSummary';
 import { latestSessionIdlePresentationState } from './sessionExecutionState';
 import { buildSessionEntriesByLane } from './sessionLaneEntries';
+import { useSessionContext } from './useSessionContext';
 import { SessionMessageComposer } from './SessionMessageComposer';
 import { SessionStartState } from './SessionStartState';
 import { SessionOutputFiles } from './SessionOutputFiles';
@@ -333,7 +334,11 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
             : currentSession,
         );
       }
-      if (type === 'session.thread_created' || type === 'session.status_idle') {
+      if (
+        type === 'session.thread_created' ||
+        type.startsWith('session.thread_status_') ||
+        type === 'session.status_idle'
+      ) {
         refreshSessionThreads();
       }
       if (sessionIsToolResultEvent(event)) {
@@ -437,6 +442,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     sessionId: session?.id ?? null,
     workspaceId: activeWorkspaceId,
     threads,
+    selectedThreadId: activeLane,
     includeArchivedThreads: showArchivedLanes,
     live: sessionShouldStreamEvents(session),
     onPrimaryEvent: handlePrimaryStreamEvent,
@@ -489,6 +495,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     () => buildSessionEventsByLane(lanes, events, laneIdByThreadId),
     [events, laneIdByThreadId, lanes],
   );
+  const mainLane = activeLane === SESSION_MAIN_LANE_ID;
+  const composerUsage = useSessionContext(session, eventsByLaneId.get(SESSION_MAIN_LANE_ID), mainLane);
   const entriesByLaneId = useMemo(
     () => buildSessionEntriesByLane(lanes, events, eventsByLaneId, traceStartMs, msg),
     [events, eventsByLaneId, lanes, msg, traceStartMs],
@@ -873,6 +881,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
               composer={
                 <SessionMessageComposer
                   key={`${activeWorkspaceId}:${session.id}`}
+                  usage={composerUsage}
                   acceptingMessages={conversationState.acceptingMessages}
                   awaitingAction={requiresActionEventIDs.size > 0}
                   disabled={conversationState.composerDisabled}
@@ -904,7 +913,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                   session={session}
                   workspaceId={activeWorkspaceId}
                   refreshKey={refreshKey}
-                  mainLane={activeLane === SESSION_MAIN_LANE_ID}
+                  mainLane={mainLane}
                   filtered={hasFilter}
                 >
                   {children}

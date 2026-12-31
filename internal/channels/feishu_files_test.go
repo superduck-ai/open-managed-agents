@@ -323,6 +323,8 @@ func attachFeishuStub(t *testing.T, worker *channelWorker) *feishuStub {
 			_, _ = w.Write([]byte(`{"code":0,"data":{"file_key":"file_key_1"}}`))
 		case "/open-apis/im/v1/images":
 			_, _ = w.Write([]byte(`{"code":0,"data":{"image_key":"image_key_1"}}`))
+		case "/open-apis/im/v1/messages":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_final_1"}}`))
 		default:
 			_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
 		}

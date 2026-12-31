@@ -35,6 +35,13 @@ type ChannelPairingResume struct {
 	PairingID string
 }
 
+type ChannelOAuthResume struct {
+	Scope    ChannelInputScope
+	ActorID  string
+	ChatID   string
+	Provider string
+}
+
 type ChannelInputBatch struct {
 	MessageIDs []string
 	ScopeKey   string
@@ -48,8 +55,48 @@ type ChannelInputAdvance struct {
 	InputEventID      string
 }
 
+func (d *DB) ChannelOAuthOrigin(ctx context.Context, scope ChannelInputScope, scopeKey, sessionID string) (ChannelInput, error) {
+	row, found, err := NewChannelInputMapper(d.mapperDB).OAuthOrigin(ctx, scope, scopeKey, sessionID)
+	if err == nil && !found {
+		return row, ErrNotFound
+	}
+	return row, err
+}
+
+func (d *DB) EnqueueChannelOAuthTurn(ctx context.Context, scope ChannelInputScope, input ChannelInput) error {
+	_, fresh, err := d.ReceiveChannelInput(ctx, scope, input)
+	if err != nil || fresh {
+		return err
+	}
+	queued, err := NewChannelInputMapper(d.mapperDB).HasOAuthTurn(ctx, scope, input.ScopeKey, input.MessageID)
+	if err == nil && !queued {
+		return ErrInvalidState
+	}
+	return err
+}
+
+func (scope ChannelInputScope) lockKey(scopeKey string) string {
+	return "channel-input/" + scope.OrganizationUUID + "/" + scope.WorkspaceUUID + "/" + scope.ChannelUUID + "/" + scopeKey
+}
+
 func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error) {
-	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
+	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input, scope.lockKey(input.ScopeKey))
+}
+
+type ChannelActorUnionID struct {
+	ActorID string `db:"actor_id"`
+	UnionID string `db:"union_id"`
+}
+
+func (d *DB) ListChannelActorUnionIDs(ctx context.Context, scope ChannelInputScope, actorIDs []string) ([]ChannelActorUnionID, error) {
+	if len(actorIDs) == 0 {
+		return nil, nil
+	}
+	return NewChannelInputMapper(d.mapperDB).ListActorUnionIDs(ctx, scope, actorIDs)
+}
+
+func (d *DB) FindChannelDirectChat(ctx context.Context, scope ChannelInputScope, channelID, actorID string) (string, error) {
+	return NewChannelInputMapper(d.mapperDB).FindDirectChat(ctx, scope, channelID, actorID)
 }
 
 func (d *DB) ClaimChannelInput(ctx context.Context, scope ChannelInputScope, inputUUID, owner string) (ChannelInput, bool, error) {
@@ -82,8 +129,8 @@ func (d *DB) ResumeChannelInputAfterPairing(ctx context.Context, scope ChannelIn
 	return NewChannelInputMapper(d.mapperDB).ResumeAfterPairing(ctx, scope, input)
 }
 
-func (d *DB) ResumeOAuthWaiters(ctx context.Context, scope ChannelInputScope, input ChannelPairingResume, provider string) ([]ChannelInput, error) {
-	return NewChannelInputMapper(d.mapperDB).ResumeOAuthWaiters(ctx, scope, input, provider)
+func (d *DB) ResumeOAuthWaiters(ctx context.Context, scope ChannelInputScope, input ChannelPairingResume, chatID, provider string) ([]ChannelInput, error) {
+	return NewChannelInputMapper(d.mapperDB).ResumeOAuthWaiters(ctx, scope, input, chatID, provider)
 }
 
 func (d *DB) PrepareChannelInputBatch(ctx context.Context, scope ChannelInputScope, owner string, batch ChannelInputBatch) (ChannelInput, error) {

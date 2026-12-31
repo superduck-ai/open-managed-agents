@@ -23,6 +23,7 @@ func TestInterruptedTurnIdleBoundaryPostgres(t *testing.T) {
 	ctx, database, _ := newIsolatedMigrationTestDatabase(t, databaseURL)
 	_, err := database.ExecContext(ctx, `CREATE TABLE session_events (
  id bigint generated always as identity, workspace_uuid uuid, session_external_id text,
+ session_uuid uuid,thread_uuid uuid,claim_exhausted boolean NOT NULL DEFAULT false,
  thread_external_id text,event_type text,payload jsonb DEFAULT '{}',processed_at timestamptz,deleted_at timestamptz
  )`)
 	if err != nil {
@@ -75,7 +76,7 @@ func TestInterruptedTurnIdleBoundaryPostgres(t *testing.T) {
 				}
 			}
 			source := SessionEvent{ProcessedAt: now.Add(2 * time.Second)}
-			_, apply, err := resolveIdleStopReasonTx(ctx, yourbatis.NewDB(database, yourbatis.DialectPostgres), Session{WorkspaceUUID: workspace, ExternalID: "session"}, SessionThread{ExternalID: "thread", Status: "running"}, &source, &sessionStopReason{Type: "end_turn"})
+			_, apply, err := resolveIdleStopReasonTx(ctx, yourbatis.NewDB(database, yourbatis.DialectPostgres), Session{WorkspaceUUID: workspace, ExternalID: "session"}, SessionThread{ExternalID: "thread", Status: "running"}, "code", &source, &sessionStopReason{Type: "end_turn"})
 			if err != nil || apply != tc.wantApply {
 				t.Fatalf("apply=%t want=%t err=%v", apply, tc.wantApply, err)
 			}

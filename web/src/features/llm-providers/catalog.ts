@@ -1,4 +1,4 @@
-import type { LLMProvider } from './api';
+import type { LLMModel, LLMProvider } from './api';
 
 type MessageFormatter = (id: string, defaultMessage: string, values?: Record<string, string>) => string;
 
@@ -74,16 +74,13 @@ const PROVIDER_ERROR_MESSAGES: Record<string, { id: string; defaultMessage: stri
   },
 };
 
-export const ALL_PROVIDERS_ID = 'all';
+export const MAX_PROVIDER_MODELS = 100;
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-export type CatalogModel = {
-  id: string;
-  name?: string;
-  qualifiedId: string;
-  providerId: string;
-  providerName: string;
+export type CatalogGroup = {
+  provider: LLMProvider;
+  models: LLMModel[];
 };
 
 export function qualifiedModelId(slug: string, modelId: string): string {
@@ -94,89 +91,19 @@ export function isValidSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
 }
 
-export function catalogModels(providers: LLMProvider[]): CatalogModel[] {
-  return providers.flatMap((provider) =>
-    provider.models.map(({ id: modelId, name }) => ({
-      ...(name ? { name } : {}),
-      id: modelId,
-      qualifiedId: qualifiedModelId(provider.slug, modelId),
-      providerId: provider.id,
-      providerName: provider.name,
-    })),
-  );
-}
-
-export function filterCatalogModels(models: CatalogModel[], query: string): CatalogModel[] {
+export function groupCatalogProviders(providers: LLMProvider[], query: string): CatalogGroup[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return models;
-  }
-  return models.filter(
-    (model) =>
-      model.qualifiedId.toLowerCase().includes(needle) ||
-      model.providerName.toLowerCase().includes(needle) ||
-      Boolean(model.name?.toLowerCase().includes(needle)),
-  );
-}
-
-export function modelsForProvider(models: CatalogModel[], providerId: string): CatalogModel[] {
-  if (providerId === ALL_PROVIDERS_ID) {
-    return models;
-  }
-  return models.filter((model) => model.providerId === providerId);
-}
-
-export type CatalogGroup = {
-  providerId: string;
-  providerName: string;
-  models: CatalogModel[];
-};
-
-export function groupCatalogModels(
-  models: CatalogModel[],
-  providers: LLMProvider[],
-  includeEmptyProviders: boolean,
-): CatalogGroup[] {
-  const byProvider = new Map<string, CatalogModel[]>();
-  for (const model of models) {
-    const rows = byProvider.get(model.providerId);
-    if (rows) {
-      rows.push(model);
-    } else {
-      byProvider.set(model.providerId, [model]);
+  return providers.flatMap((provider) => {
+    const { name, slug, models } = provider;
+    if (!needle || name.toLowerCase().includes(needle) || slug.toLowerCase().includes(needle)) {
+      return [{ provider, models }];
     }
-  }
-  const groups = providers.flatMap((provider) => {
-    const rows = byProvider.get(provider.id) ?? [];
-    if (!includeEmptyProviders && rows.length === 0) {
-      return [];
-    }
-    return [
-      {
-        providerId: provider.id,
-        providerName: provider.name,
-        models: rows,
-      },
-    ];
+    const matches = models.filter(
+      (model) =>
+        qualifiedModelId(slug, model.id).toLowerCase().includes(needle) || model.name?.toLowerCase().includes(needle),
+    );
+    return matches.length ? [{ provider, models: matches }] : [];
   });
-  return groups;
-}
-
-export function resolvedProviderSelection(providers: LLMProvider[], providerId: string): string {
-  if (providerId === ALL_PROVIDERS_ID) {
-    return ALL_PROVIDERS_ID;
-  }
-  if (providers.some((provider) => provider.id === providerId)) {
-    return providerId;
-  }
-  return providers.length === 1 ? providers[0].id : ALL_PROVIDERS_ID;
-}
-
-export function addableModelId(query: string, models: CatalogModel[]): string {
-  if (query === '') {
-    return '';
-  }
-  return models.some((model) => model.id === query) ? '' : query;
 }
 
 export function providerHost(baseUrl: string): string {
@@ -185,16 +112,6 @@ export function providerHost(baseUrl: string): string {
   } catch {
     return baseUrl;
   }
-}
-
-export function providerInput(provider: LLMProvider, modelIds: string[]) {
-  return {
-    name: provider.name,
-    slug: provider.slug,
-    api_backend: provider.api_backend,
-    base_url: provider.base_url,
-    models: modelIds.map((id) => provider.models.find((model) => model.id === id) ?? { id }),
-  };
 }
 
 export function readableError(error: unknown, msg: MessageFormatter) {

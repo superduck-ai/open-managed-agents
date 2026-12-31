@@ -9,7 +9,7 @@ import * as LlmAiSdk from "./llm-ai-sdk/index.ts";
 import { omaModelOptions } from "./model.ts";
 import { startWorkers } from "./worker.ts";
 import { BrainClaimClient } from "./claim.ts";
-import { required, readBrainClaimOptions, readCcrHeartbeatOptions, readShutdownDrainMs } from "./config.ts";
+import { required, readBrainClaimOptions, readCcrHeartbeatOptions, readMaxActiveSessions, readShutdownDrainMs } from "./config.ts";
 import { checkWritableDirectory, resolveTranscriptRoot } from "./storage.ts";
 
 export const name = "oma-brain";
@@ -44,6 +44,7 @@ export async function apply(ctx: Context): Promise<void> {
   const maxSessions = Number(process.env.OMA_BRAIN_MAX_SESSIONS ?? "8");
   if (!Number.isSafeInteger(maxSessions) || maxSessions < 1)
     throw new Error("OMA_BRAIN_MAX_SESSIONS must be positive");
+  const maxActiveSessions = readMaxActiveSessions(maxSessions);
   const claim = readBrainClaimOptions();
   const shutdownDrainMs = readShutdownDrainMs();
   const api = new OmaApi(base.replace(/\/$/, ""));
@@ -51,6 +52,11 @@ export async function apply(ctx: Context): Promise<void> {
   const claims = new BrainClaimClient(api, claim.token, crypto.randomUUID());
   await ctx.plugin({
     inject: ["ccrv2"],
-    apply: (scope: Context) => startWorkers(scope, api, client, claims, { maxSessions, claimConcurrency: claim.concurrency, shutdownDrainMs }),
+    apply: (scope: Context) => startWorkers(scope, api, client, claims, {
+      maxSessions,
+      maxActiveSessions,
+      claimConcurrency: claim.concurrency,
+      shutdownDrainMs,
+    }),
   });
 }

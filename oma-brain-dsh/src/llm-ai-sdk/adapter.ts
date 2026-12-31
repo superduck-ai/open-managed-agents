@@ -2,8 +2,8 @@ import type { LanguageModelV4StreamResult } from "@ai-sdk/provider";
 import { LlmAdapter, type GenerateOptions, type LlmImageRequestPricing, type LlmResolvedModelInfo, type StreamChunk } from "@deepseek-ai/dsh-llm";
 import { imagePricing } from "./images.ts";
 import { callOptions } from "./prompt.ts";
-import type { AiSdkAdapterOptions } from "./route.ts";
-import { AiSdkStream, modelError } from "./stream.ts";
+import type { AiSdkAdapterOptions, AiSdkRoute } from "./route.ts";
+import { AiSdkStream, modelError, type ModelErrorContext } from "./stream.ts";
 
 export class AiSdkAdapter extends LlmAdapter {
   constructor(private readonly options: AiSdkAdapterOptions) { super(); }
@@ -19,22 +19,28 @@ export class AiSdkAdapter extends LlmAdapter {
   async *stream(request: GenerateOptions): AsyncIterable<StreamChunk> {
     request.signal?.throwIfAborted();
     const route = this.options.route(request);
+    const context = modelErrorContext(request, route);
     let result: LanguageModelV4StreamResult;
     try {
       const build = () => callOptions(this.options.history?.(request) ?? request, route, this.options.attachments);
       const call = await (this.options.callScope ? this.options.callScope(request, build) : build());
       this.options.onCallStart?.(request);
       result = await route.model.doStream(call);
-    } catch (error) { throw modelError(error, request.signal); }
+    } catch (error) { throw modelError(error, request.signal, context); }
     const body = result.request?.body;
     if (body && typeof body === "object") this.options.onRequestBody?.(request, body as Record<string, unknown>);
     const headers = result.response?.headers;
     const requestID = headers?.["request-id"] ?? headers?.["x-request-id"];
     if (requestID) this.options.onRequestID?.(request, requestID);
-    yield* this.read(request, new AiSdkStream(route.replayFormat, requestID), result);
+    yield* this.read(request, new AiSdkStream(route.replayFormat, requestID, context), result, context);
   }
 
-  private async *read(request: GenerateOptions, stream: AiSdkStream, result: LanguageModelV4StreamResult): AsyncIterable<StreamChunk> {
+  private async *read(
+    request: GenerateOptions,
+    stream: AiSdkStream,
+    result: LanguageModelV4StreamResult,
+    context: ModelErrorContext,
+  ): AsyncIterable<StreamChunk> {
     const reader = result.stream.getReader();
     const cancel = () => { reader.cancel(request.signal?.reason).catch(() => undefined); };
     request.signal?.addEventListener("abort", cancel, { once: true });
@@ -47,10 +53,22 @@ export class AiSdkAdapter extends LlmAdapter {
       request.signal?.throwIfAborted();
       yield* stream.finish();
     } catch (error) {
-      throw modelError(error, request.signal);
+      throw modelError(error, request.signal, context);
     } finally {
       request.signal?.removeEventListener("abort", cancel);
       cancel();
     }
   }
+}
+
+function modelErrorContext(request: GenerateOptions, route: AiSdkRoute): ModelErrorContext {
+  const backend = route.replayFormat === "oma-messages-v1" ? "messages"
+    : route.replayFormat === "oma-responses-v1" ? "responses"
+    : route.replayFormat === "oma-chat-completions-v1" ? "chat_completions"
+    : undefined;
+  return {
+    model: request.model,
+    backend,
+    reasoningEffort: typeof request.reasoningEffort === "string" ? request.reasoningEffort : undefined,
+  };
 }

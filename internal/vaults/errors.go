@@ -103,6 +103,29 @@ func injectionRejected(cause error) error {
 	return fmt.Errorf("%w: %w", ErrInjectionRejected, cause)
 }
 
+type EnvOAuthAuthorizationRequiredError struct {
+	ProviderKey       string
+	SecretName        string
+	VaultID           string
+	CredentialID      string
+	CredentialVersion int64
+	Cause             error
+}
+
+func (e *EnvOAuthAuthorizationRequiredError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %s", ErrSubstitutionRejected, e.Cause)
+	}
+	return ErrSubstitutionRejected.Error()
+}
+
+func (e *EnvOAuthAuthorizationRequiredError) Unwrap() []error {
+	if e.Cause != nil {
+		return []error{ErrSubstitutionRejected, ErrEnvOAuthReauthorizationRequired, e.Cause}
+	}
+	return []error{ErrSubstitutionRejected, ErrEnvOAuthReauthorizationRequired}
+}
+
 func substitutionRejected(cause error) error {
 	if cause == nil {
 		return ErrSubstitutionRejected
@@ -179,10 +202,6 @@ func invalidRequest(err error) error {
 
 func internalError(message string, cause error) error {
 	return apperr.New(apperr.Internal, message, cause)
-}
-
-func vaultBetaRequired() error {
-	return apperr.New(apperr.InvalidArgument, "Vaults API requires beta=true", nil)
 }
 
 func routeNotFound() error {

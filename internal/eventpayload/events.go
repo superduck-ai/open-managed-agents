@@ -162,15 +162,15 @@ func (s *Store) GetSessionEvent(ctx context.Context, workspaceUUID, sessionID, e
 }
 
 func (s *Store) AppendSessionEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage) (db.SessionEventChanges, error) {
-	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, false, nil, nil, nil)
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, nil, nil, nil, nil, nil)
 }
 
 func (s *Store) AppendSessionInputRequest(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage, request db.SessionInputRequest) (db.SessionEventChanges, error) {
-	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, false, nil, &request, nil)
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, nil, nil, &request, nil, nil)
 }
 
-func (s *Store) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage, request *db.SessionInputRequest, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
-	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, false, nil, request, enqueueTitle)
+func (s *Store) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage, request *db.SessionInputRequest, oauthTurn *db.ChannelOAuthTurnGuard, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, nil, nil, request, oauthTurn, enqueueTitle)
 }
 
 func (s *Store) FindSessionInputRequest(ctx context.Context, session db.Session, request db.SessionInputRequest) (db.SessionEventChanges, bool, error) {
@@ -183,14 +183,23 @@ func (s *Store) FindSessionInputRequest(ctx context.Context, session db.Session,
 }
 
 func (s *Store) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent) (db.SessionEventChanges, error) {
-	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, true, nil, nil, nil)
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, s.database.AppendSessionEventsIfAbsent, nil, nil, nil, nil)
+}
+
+func (s *Store) AppendBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, events []db.SessionEvent) (db.SessionEventChanges, error) {
+	appendFailure := func(ctx context.Context, _, _ string, prepared []db.SessionEvent) (db.SessionEventChanges, error) {
+		return s.database.AppendBrainClaimFailure(ctx, claim, prepared)
+	}
+	return s.appendPublic(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, nil, appendFailure, nil, nil, nil, nil)
 }
 
 func (s *Store) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error) {
-	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, false, &transition, nil, nil)
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, nil, &transition, nil, nil, nil)
 }
 
-func (s *Store) appendPublic(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage, ifAbsent bool, transition *db.SessionBudgetTransition, request *db.SessionInputRequest, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
+type appendSessionHistory func(context.Context, string, string, []db.SessionEvent) (db.SessionEventChanges, error)
+
+func (s *Store) appendPublic(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, outcomes json.RawMessage, appendHistory appendSessionHistory, transition *db.SessionBudgetTransition, request *db.SessionInputRequest, oauthTurn *db.ChannelOAuthTurnGuard, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
 	session, found, err := s.database.GetSession(ctx, workspaceUUID, sessionID)
 	if err != nil {
 		return db.SessionEventChanges{}, err
@@ -198,7 +207,7 @@ func (s *Store) appendPublic(ctx context.Context, workspaceUUID, sessionID strin
 	if !found {
 		return db.SessionEventChanges{}, db.ErrNotFound
 	}
-	if ifAbsent {
+	if appendHistory != nil {
 		events, err = s.skipPersistedLargeEvents(ctx, workspaceUUID, sessionID, events)
 		if err != nil {
 			return db.SessionEventChanges{}, err
@@ -211,10 +220,10 @@ func (s *Store) appendPublic(ctx context.Context, workspaceUUID, sessionID strin
 	var changes db.SessionEventChanges
 	if transition != nil {
 		changes, err = s.database.AppendSessionBudgetReachedEvents(ctx, workspaceUUID, sessionID, prepared, *transition)
-	} else if ifAbsent {
-		changes, err = s.database.AppendSessionEventsIfAbsent(ctx, workspaceUUID, sessionID, prepared)
+	} else if appendHistory != nil {
+		changes, err = appendHistory(ctx, workspaceUUID, sessionID, prepared)
 	} else {
-		changes, err = s.database.AppendSessionUserEvents(ctx, workspaceUUID, sessionID, prepared, outcomes, request, enqueueTitle)
+		changes, err = s.database.AppendSessionUserEvents(ctx, workspaceUUID, sessionID, prepared, outcomes, request, oauthTurn, enqueueTitle)
 	}
 	if err != nil {
 		return db.SessionEventChanges{}, err

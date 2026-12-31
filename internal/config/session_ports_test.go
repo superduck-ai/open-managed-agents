@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,8 +12,15 @@ import (
 
 func TestValidateSessionPortsRejectsInvalidSettings(t *testing.T) {
 	for name, mutate := range map[string]func(*SessionPortsConfig){
-		"uppercase domain":         func(c *SessionPortsConfig) { c.DomainSuffix = "Preview.Example.com" },
-		"empty label":              func(c *SessionPortsConfig) { c.DomainSuffix = "preview..example.com" },
+		"uppercase domain":         func(c *SessionPortsConfig) { c.HostPattern = "*.Preview.Example.com" },
+		"empty label":              func(c *SessionPortsConfig) { c.HostPattern = "*.preview..example.com" },
+		"no wildcard":              func(c *SessionPortsConfig) { c.HostPattern = "preview.example.com" },
+		"wildcard only":            func(c *SessionPortsConfig) { c.HostPattern = "*" },
+		"wildcard not leading":     func(c *SessionPortsConfig) { c.HostPattern = "oma-*.example.com" },
+		"second wildcard":          func(c *SessionPortsConfig) { c.HostPattern = "*.*.example.com" },
+		"wildcard without joiner":  func(c *SessionPortsConfig) { c.HostPattern = "*oma.example.com" },
+		"dash at label end":        func(c *SessionPortsConfig) { c.HostPattern = "*-.example.com" },
+		"address label too long":   func(c *SessionPortsConfig) { c.HostPattern = "*-" + strings.Repeat("a", 31) + ".example.com" },
 		"scheme":                   func(c *SessionPortsConfig) { c.URLScheme = "ftp" },
 		"url port":                 func(c *SessionPortsConfig) { c.URLPort = 70000 },
 		"blocked port":             func(c *SessionPortsConfig) { c.BlockedPorts = []int{0} },
@@ -22,7 +30,7 @@ func TestValidateSessionPortsRejectsInvalidSettings(t *testing.T) {
 		"max websockets":           func(c *SessionPortsConfig) { c.MaxWebSockets = 0 },
 		"concurrency":              func(c *SessionPortsConfig) { c.MaxConcurrentRequests = 0 },
 		"response idle":            func(c *SessionPortsConfig) { c.ResponseIdleTimeout = 0 },
-		"prod without labelkey":    func(c *SessionPortsConfig) { c.DomainSuffix = "preview.example.com"; c.LabelKeyFile = "" },
+		"prod without labelkey":    func(c *SessionPortsConfig) { c.HostPattern = "*.preview.example.com"; c.LabelKeyFile = "" },
 		"listen without advertise": func(c *SessionPortsConfig) { c.InternalListenAddr = ":38090" },
 		"advertise without listen": func(c *SessionPortsConfig) { c.InternalAdvertiseAddr = "10.0.0.1:38090" },
 		"advertise without host": func(c *SessionPortsConfig) {
@@ -34,7 +42,7 @@ func TestValidateSessionPortsRejectsInvalidSettings(t *testing.T) {
 			c.InternalAdvertiseAddr = "10.0.0.1:38090"
 		},
 		"forwarding without label key": func(c *SessionPortsConfig) {
-			c.DomainSuffix = "preview.example.com"
+			c.HostPattern = "*.preview.example.com"
 			c.LabelKeyFile = ""
 			c.InternalListenAddr = ":38090"
 			c.InternalAdvertiseAddr = "10.0.0.1:38090"
@@ -46,6 +54,24 @@ func TestValidateSessionPortsRejectsInvalidSettings(t *testing.T) {
 			mutate(&cfg)
 			if err := validateSessionPorts(EnvironmentProd, cfg); err == nil {
 				t.Fatalf("accepted %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestValidateSessionPortsAcceptsHostPatterns(t *testing.T) {
+	for _, pattern := range []string{
+		"*.preview.example.com",
+		"*.preview.localhost",
+		"*-oma.example.com",
+		"*-" + strings.Repeat("a", 30) + ".example.com",
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			cfg := defaultSessionPortsConfig()
+			cfg.HostPattern = pattern
+			cfg.LabelKeyFile = "/run/secrets/label"
+			if err := validateSessionPorts(EnvironmentProd, cfg); err != nil {
+				t.Fatalf("rejected %q: %v", pattern, err)
 			}
 		})
 	}
@@ -63,7 +89,7 @@ func TestSessionPortsDefaultsAndYAMLOverrides(t *testing.T) {
 		t.Fatalf("disabled defaults rejected: %v", err)
 	}
 	input := newYAMLConfig()
-	if err := yaml.Unmarshal([]byte("session_ports:\n  domain_suffix: preview.localhost\n  url_scheme: http\n  url_port: 38080\n  blocked_ports: [9229]\n"), &input); err != nil {
+	if err := yaml.Unmarshal([]byte("session_ports:\n  host_pattern: '*.preview.localhost'\n  url_scheme: http\n  url_port: 38080\n  blocked_ports: [9229]\n"), &input); err != nil {
 		t.Fatal(err)
 	}
 	got := input.resolve().SessionPorts
@@ -99,7 +125,7 @@ func TestLabelKeyFileResolvesLikeOtherFileSettings(t *testing.T) {
 
 func TestSessionPortForwardingDevRequiresLabelKey(t *testing.T) {
 	cfg := defaultSessionPortsConfig()
-	cfg.DomainSuffix = "preview.localhost"
+	cfg.HostPattern = "*.preview.localhost"
 	cfg.InternalListenAddr = ":38090"
 	cfg.InternalAdvertiseAddr = "10.0.0.1:38090"
 	if err := validateSessionPorts(EnvironmentDev, cfg); err == nil {
@@ -110,7 +136,7 @@ func TestSessionPortForwardingDevRequiresLabelKey(t *testing.T) {
 		t.Fatalf("forwarding config rejected: %v", err)
 	}
 	if (SessionPortsConfig{InternalListenAddr: ":38090"}).ForwardingEnabled() {
-		t.Fatal("forwarding enabled without domain_suffix")
+		t.Fatal("forwarding enabled without host_pattern")
 	}
 }
 

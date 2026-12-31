@@ -1,17 +1,26 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
-import { ChevronDown } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Check, ChevronDown, X } from 'lucide-react';
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { RESOURCE_ID_PATTERNS, useAsyncResourcePicker } from '../../../shared/hooks/use-async-resource-picker';
 import { useI18n } from '../../../shared/i18n';
+import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
 import { Button } from '../../../shared/ui/button';
+import { ButtonGroup } from '../../../shared/ui/button-group';
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuTrigger,
 } from '../../../shared/ui/dropdown-menu';
-import { listAgentVersions, retrieveAgent } from '../../managed-agents/api';
-import { listAgentPickerPage } from '../../managed-agents/agents/agent-picker-api';
+import { listAgents, listAgentVersions, retrieveAgent, searchAgentsByNamePage } from '../../managed-agents/api';
+import type { AgentApiResponse } from '../../managed-agents/types';
 import { ScopeCombobox, type ScopeOption } from './ScopeCombobox';
+
+const OBSERVABILITY_AGENT_PAGE_LIMIT = 20;
+
+const getAgentId = (agent: AgentApiResponse) => agent.id;
+const getAgentLabel = (agent: AgentApiResponse) => agent.name || agent.id;
+const isAgentArchived = (agent: AgentApiResponse) => Boolean(agent.archived_at);
 
 function AgentVariable({
   workspaceId,
@@ -23,43 +32,75 @@ function AgentVariable({
   onChange: (agentId: string) => void;
 }) {
   const { msg } = useI18n();
-  const [search, setSearch] = useState('');
-  const [debouncedSearch, setDebouncedSearch] = useState('');
-  useEffect(() => {
-    const timer = window.setTimeout(() => setDebouncedSearch(search.trim()), 300);
-    return () => window.clearTimeout(timer);
-  }, [search]);
-  const agents = useQuery({
-    queryKey: ['observability-agents', workspaceId, debouncedSearch],
-    queryFn: () => listAgentPickerPage(workspaceId, debouncedSearch),
-    enabled: !!workspaceId,
-    placeholderData: keepPreviousData,
+  const [open, setOpen] = useState(false);
+  const selectedIds = useMemo(() => (agentId ? [agentId] : []), [agentId]);
+
+  const listPage = useCallback((page: string | null) => listAgents(workspaceId, page), [workspaceId]);
+  const searchPage = useCallback(
+    (search: string, page: string | null) =>
+      searchAgentsByNamePage(workspaceId, search, OBSERVABILITY_AGENT_PAGE_LIMIT, page),
+    [workspaceId],
+  );
+  const retrieveById = useCallback((id: string) => retrieveAgent(id, workspaceId), [workspaceId]);
+
+  const picker = useAsyncResourcePicker({
+    scopeKey: workspaceId,
+    queryKeyPrefix: ['observability-agents'],
+    enabled: open,
+    selectedIds,
+    listPage,
+    searchPage,
+    retrieveById,
+    exactIdPattern: RESOURCE_ID_PATTERNS.agent,
+    getId: getAgentId,
+    getLabel: getAgentLabel,
+    isArchived: isAgentArchived,
   });
-  const listed = agents.data?.data ?? [];
-  const selected = useQuery({
-    queryKey: ['observability-agent', workspaceId, agentId],
-    queryFn: () => retrieveAgent(agentId, workspaceId),
-    enabled: !!agentId && !agents.isPending && !listed.some((agent) => agent.id === agentId),
-    retry: false,
-  });
-  const option = (agent: { id: string; name?: string | null }) => ({
-    value: agent.id,
-    label: agent.name || agent.id,
-    description: agent.id,
-  });
+
+  const label = msg('observability.agent', 'Agent');
+  const allLabel = msg('observability.allAgents', 'All agents');
+
   return (
-    <ScopeCombobox
-      label={msg('observability.agent', 'Agent')}
-      value={agentId}
-      allLabel={msg('observability.allAgents', 'All agents')}
-      searchPlaceholder={msg('observability.searchAgents', 'Search agents')}
-      emptyLabel={msg('observability.noAgents', 'No agents found')}
-      options={listed.map(option)}
-      selectedOption={selected.data && option(selected.data)}
-      loading={agents.isPending}
-      onSearchChange={setSearch}
-      onChange={onChange}
-    />
+    <ButtonGroup>
+      <AsyncResourceSelect
+        ariaLabel={label}
+        picker={picker}
+        getId={getAgentId}
+        getLabel={getAgentLabel}
+        selectedIds={selectedIds}
+        open={open}
+        onOpenChange={setOpen}
+        onSelect={(nextId) => onChange(nextId === '__all__' ? '' : nextId)}
+        placeholder={allLabel}
+        allOption={{ value: '__all__', label: allLabel }}
+        triggerClassName="h-9 w-52 justify-between font-normal"
+        contentClassName="w-80"
+        renderOption={(agent, selected) => (
+          <>
+            <Check className={selected ? 'size-3.5 opacity-100' : 'size-3.5 opacity-0'} aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{agent.name || agent.id}</span>
+            <span className="max-w-32 shrink-0 truncate font-mono text-xs text-muted-foreground">{agent.id}</span>
+          </>
+        )}
+        messages={{
+          searchPlaceholder: msg('observability.searchAgents', 'Search agents'),
+          noneExist: msg('observability.noAgents', 'No agents found'),
+          noMatch: msg('observability.noAgents', 'No agents found'),
+          loadMore: msg('managedAgents.agentPicker.more', 'Load more'),
+        }}
+      />
+      {agentId ? (
+        <Button
+          type="button"
+          variant="outline"
+          size="icon"
+          aria-label={msg('observability.clearFilter', 'Clear {label}', { label })}
+          onClick={() => onChange('')}
+        >
+          <X aria-hidden />
+        </Button>
+      ) : null}
+    </ButtonGroup>
   );
 }
 

@@ -1,6 +1,5 @@
 import { WorkspaceApiKeysContent } from '../settings/WorkspaceApiKeysPage';
 import { WorkspaceWebhooksContent } from '../settings/WorkspaceWebhooksPage';
-import { WorkspaceMembersPage } from '../settings/WorkspaceMembersPage';
 import { BatchesPage } from './batches';
 import {
   ClaudeCodeSettingsPage,
@@ -46,8 +45,6 @@ export function DashboardPage({ section = 'dashboard' }: DashboardPageProps) {
       return <SkillsPage initialSkillId={currentSkillId()} />;
     case 'batches':
       return <BatchesPage />;
-    case 'members':
-      return <WorkspaceMembersPage />;
     case 'limits':
     case 'service-accounts':
     case 'privacy-controls':

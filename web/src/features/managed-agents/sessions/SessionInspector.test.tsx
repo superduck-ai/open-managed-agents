@@ -78,6 +78,32 @@ describe('SessionInspector', () => {
     expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
   });
 
+  test('counts all cache writes when the snapshot lacks a TTL breakdown', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+    const usage = {
+      input_tokens: 1000,
+      output_tokens: 1000,
+      cache_read_input_tokens: 1000,
+      cache_creation_input_tokens: 1000,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+    };
+    renderInspector({ session: { ...session(), usage } });
+    await act(async () => Promise.resolve());
+    expect(screen.getByText('Total tokens').parentElement?.textContent).toContain('4,000');
+    expect(screen.getByText('Cache hit').parentElement?.textContent).toContain('33%');
+  });
+
+  test('shows cumulative tokens and cache hit without any cost points', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+    renderInspector({
+      session: { ...session(), usage: { input_tokens: 9248, output_tokens: 3628, cache_read_input_tokens: 79360 } },
+    });
+    await act(async () => Promise.resolve());
+    expect(screen.getByText('92,236')).toBeTruthy();
+    expect(screen.getByText('90%')).toBeTruthy();
+    expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
+  });
+
   test('renders cumulative session cost and usage snapshots with event linkage', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
     const onHoverEvent = mock(() => {});
@@ -94,7 +120,7 @@ describe('SessionInspector', () => {
           cache_read_input_tokens: 30,
           cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 5 },
           list_cost: { amount: '125', currency: 'USD' },
-          active_seconds: 2.5,
+          session_active_milliseconds: 2500,
           server_tool_use: { web_search_requests: 3 },
         },
       },
@@ -108,7 +134,7 @@ describe('SessionInspector', () => {
           cache_read_input_tokens: 35,
           cache_creation: { ephemeral_5m_input_tokens: 45, ephemeral_1h_input_tokens: 5 },
           list_cost: { amount: '175', currency: 'USD' },
-          active_seconds: 4,
+          session_active_milliseconds: 4000,
           server_tool_use: { web_search_requests: 4 },
         },
       },

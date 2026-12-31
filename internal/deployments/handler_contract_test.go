@@ -366,3 +366,34 @@ func TestNormalizeInitialEvents(t *testing.T) {
 		}
 	})
 }
+
+func TestDeploymentAPIContractAcceptsValidAnthropicVersions(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version string
+		beta    string
+		want    bool
+	}{
+		{name: "2023-06-01", version: "2023-06-01", beta: managedAgentsBeta, want: true},
+		{name: "2026-10-21", version: "2026-10-21", beta: managedAgentsBeta, want: true},
+		{name: "missing version", version: "", beta: managedAgentsBeta, want: false},
+		{name: "malformed version", version: "not-a-date", beta: managedAgentsBeta, want: false},
+		{name: "missing beta", version: "2026-10-21", beta: "", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, "/v1/deployments", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.version != "" {
+				req.Header.Set("anthropic-version", tc.version)
+			}
+			if tc.beta != "" {
+				req.Header.Set("anthropic-beta", tc.beta)
+			}
+			if got := deploymentAPIContractEnabled(req); got != tc.want {
+				t.Fatalf("deploymentAPIContractEnabled() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

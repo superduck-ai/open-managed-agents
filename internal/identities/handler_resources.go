@@ -15,13 +15,23 @@ type configBody struct {
 	DisabledVaults json.RawMessage `json:"disabled_vaults"`
 }
 
+type pairingVersion struct {
+	value   *int
+	present bool
+}
+
+func (v *pairingVersion) UnmarshalJSON(data []byte) error {
+	v.present = true
+	return json.Unmarshal(data, &v.value)
+}
+
 type pairingBody struct {
-	Code         string `json:"code"`
-	PairingID    string `json:"pairing_id"`
-	IdentityID   string `json:"identity_id"`
-	AgentID      string `json:"agent_id"`
-	AgentVersion *int   `json:"agent_version"`
-	Revision     int64  `json:"revision"`
+	Code         string         `json:"code"`
+	PairingID    string         `json:"pairing_id"`
+	IdentityID   string         `json:"identity_id"`
+	AgentID      string         `json:"agent_id"`
+	AgentVersion pairingVersion `json:"agent_version"`
+	Revision     int64          `json:"revision"`
 }
 
 func (h *Handler) configs(w http.ResponseWriter, r *http.Request) error {
@@ -140,7 +150,7 @@ func (h *Handler) completePairing(w http.ResponseWriter, r *http.Request) error 
 		return invalid("请求格式无效", err)
 	}
 	view, err := h.service.CompletePairing(r.Context(), principal, PairingWrite{
-		Code: body.Code, PairingID: body.PairingID, IdentityID: body.IdentityID, AgentID: body.AgentID, AgentVersion: body.AgentVersion,
+		Code: body.Code, PairingID: body.PairingID, IdentityID: body.IdentityID, AgentID: body.AgentID, AgentVersion: body.AgentVersion.value,
 	})
 	if err != nil {
 		return err
@@ -159,7 +169,8 @@ func (h *Handler) updatePairing(w http.ResponseWriter, r *http.Request) error {
 		return invalid("请求格式无效", err)
 	}
 	view, err := h.service.UpdatePairing(r.Context(), principal, chi.URLParam(r, "pairing_id"), PairingWrite{
-		IdentityID: body.IdentityID, AgentID: body.AgentID, AgentVersion: body.AgentVersion, Revision: body.Revision,
+		IdentityID: body.IdentityID, AgentID: body.AgentID, AgentVersion: body.AgentVersion.value, Revision: body.Revision,
+		ClearAgentVersion: body.AgentVersion.present && body.AgentVersion.value == nil,
 	})
 	if err != nil {
 		return err

@@ -162,8 +162,14 @@ type SessionUsageIncrement struct {
 	CacheReadInputTokens       *int64
 }
 
+const (
+	SessionSortByCreatedAt = "created_at"
+	SessionSortByUpdatedAt = "updated_at"
+)
+
 type SessionPageCursor struct {
 	CreatedAt time.Time
+	UpdatedAt time.Time
 	UUID      string
 }
 
@@ -181,6 +187,7 @@ type ListSessionsPageParams struct {
 	Limit           int
 	Cursor          *SessionPageCursor
 	Order           string
+	SortBy          string
 	IncludeArchived bool
 	AgentExternalID string
 	AgentVersion    *int
@@ -301,7 +308,7 @@ func (d *DB) CreateSessionWithEvents(ctx context.Context, input CreateSessionInp
 		if txErr != nil || len(events) == 0 {
 			return txErr
 		}
-		batch, txErr := insertSessionHistoryTx(ctx, executor, session, events)
+		batch, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
@@ -327,6 +334,15 @@ func (d *DB) CreateSessionWithEvents(ctx context.Context, input CreateSessionInp
 func (d *DB) GetSession(ctx context.Context, workspaceUUID string, externalID string) (Session, bool, error) {
 	mapper := NewSessionMapper(d.mapperDB)
 	row, found, err := mapper.FindByExternalID(ctx, workspaceUUID, externalID)
+	if err != nil || !found {
+		return Session{}, found, err
+	}
+	return row.session(), true, nil
+}
+
+func (d *DB) GetSessionCore(ctx context.Context, workspaceUUID string, externalID string) (Session, bool, error) {
+	mapper := NewSessionMapper(d.mapperDB)
+	row, found, err := mapper.FindByExternalIDWithoutActivity(ctx, workspaceUUID, externalID)
 	if err != nil || !found {
 		return Session{}, found, err
 	}
@@ -366,7 +382,7 @@ func (d *DB) UpdateSession(ctx context.Context, next Session, event SessionEvent
 		if err != nil {
 			return err
 		}
-		write, err := insertSessionEventTx(ctx, executor, &updated, primary.thread(), event)
+		write, err := insertSessionEventTx(ctx, executor, &updated, primary.thread(), event, d.RuntimeUSDPerHour())
 		stored = write.Event
 		return err
 	})
@@ -443,7 +459,7 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 	var changed bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var err error
-		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, true); err != nil {
+		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, true, d.RuntimeUSDPerHour()); err != nil {
 			return err
 		}
 		row, err := NewSessionMapper(executor).Archive(ctx, workspaceUUID, externalID)
@@ -475,7 +491,7 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 	var removal SessionRemoval
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var err error
-		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, false); err != nil {
+		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, false, d.RuntimeUSDPerHour()); err != nil {
 			return err
 		}
 		sessionMapper := NewSessionMapper(executor)
@@ -652,7 +668,7 @@ func (d *DB) ArchiveSessionThread(ctx context.Context, workspaceUUID string, ses
 			result, err := insertSessionEventsTx(ctx, executor, session, []SessionEvent{{
 				UUID: uuid.NewV4().String(), ExternalID: eventID, EventType: "session.thread_status_terminated",
 				ThreadExternalID: &threadExternalID, StatusThreadID: threadExternalID, CreatedAt: now, ProcessedAt: now,
-			}})
+			}}, d.RuntimeUSDPerHour())
 			if err != nil {
 				return err
 			}
@@ -770,15 +786,15 @@ func (d *DB) AppendSessionEvents(
 	events []SessionEvent,
 	outcomeEvaluations json.RawMessage,
 ) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil, nil)
 }
 
 func (d *DB) AppendSessionInputRequest(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomeEvaluations json.RawMessage, request SessionInputRequest) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil, nil)
 }
 
-func (d *DB) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomes json.RawMessage, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, enqueueTitle)
+func (d *DB) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomes json.RawMessage, request *SessionInputRequest, oauthTurn *ChannelOAuthTurnGuard, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, oauthTurn, enqueueTitle)
 }
 
 type SessionBudgetTransition struct {
@@ -787,10 +803,10 @@ type SessionBudgetTransition struct {
 }
 
 func (d *DB) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, transition SessionBudgetTransition) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil, nil)
 }
 
-func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
+func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, oauthTurn *ChannelOAuthTurnGuard, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -808,6 +824,11 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
 		}
+		if oauthTurn != nil {
+			if txErr := validateChannelOAuthTurnTx(ctx, executor, session, *oauthTurn); txErr != nil {
+				return txErr
+			}
+		}
 		if transition != nil {
 			if len(session.Budget) == 0 || session.BudgetReachedAt != nil || !bytes.Equal(session.Budget, transition.Budget) {
 				return nil
@@ -816,7 +837,7 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 				return txErr
 			}
 		}
-		result, txErr := insertSessionEventsTx(ctx, executor, session, events)
+		result, txErr := insertSessionEventsTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
@@ -850,6 +871,14 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 }
 
 func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID string, sessionExternalID string, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil)
+}
+
+func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim)
+}
+
+func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -860,7 +889,16 @@ func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID stri
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
 		}
-		result, txErr := insertSessionHistoryTx(ctx, executor, session, events)
+		if claim != nil {
+			held, err := NewCodeSessionClaimMapper(executor).LockExhausted(ctx, workspaceUUID, session.UUID, claim.CodeSessionUUID, claim.WorkerEpoch)
+			if err != nil {
+				return err
+			}
+			if !held {
+				return ErrPreconditionFailed
+			}
+		}
+		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
@@ -888,6 +926,88 @@ func (d *DB) GetSessionEvent(ctx context.Context, workspaceUUID string, sessionE
 	mapper := NewSessionEventMapper(d.mapperDB)
 	row, err := mapper.FindByExternalID(ctx, workspaceUUID, sessionExternalID, eventExternalID)
 	return row.event(), mapNoRows(err)
+}
+
+type CodeSessionQuestionResultState struct {
+	CodeSession            CodeSession
+	PrimaryThreadID        string
+	Anchor                 *SessionEvent
+	Answer                 *SessionEvent
+	InterruptedAfterAnchor bool
+}
+
+func (d *DB) GetCodeSessionQuestionResultState(
+	ctx context.Context,
+	organizationUUID string,
+	workspaceUUID string,
+	codeSessionExternalID string,
+	sessionExternalID string,
+	workerEpoch int64,
+	anchorExternalID string,
+) (CodeSessionQuestionResultState, error) {
+	if workerEpoch <= 0 {
+		return CodeSessionQuestionResultState{}, ErrWorkerEpochMismatch
+	}
+	var state CodeSessionQuestionResultState
+	err := d.mapperDB.TransactionOptions(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(executor yourbatis.Executor) error {
+		codeRow, found, err := NewCodeSessionMapper(executor).FindScopedByExternalID(ctx, organizationUUID, workspaceUUID, codeSessionExternalID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if sessionExternalID != "" && codeRow.SessionExternalID != sessionExternalID {
+			return ErrNotFound
+		}
+		if codeRow.Status != "active" {
+			return ErrInvalidState
+		}
+		if codeRow.CurrentWorkerEpoch != workerEpoch {
+			return ErrWorkerEpochMismatch
+		}
+		primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, workspaceUUID, codeRow.SessionExternalID)
+		if err != nil {
+			return mapNoRows(err)
+		}
+		state.CodeSession = codeRow.session()
+		state.PrimaryThreadID = primaryRow.ExternalID
+		eventMapper := NewSessionEventMapper(executor)
+		anchorRow, anchorFound, err := eventMapper.FindPrimaryEventByExternalID(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		if !anchorFound {
+			return nil
+		}
+		anchor := anchorRow.event()
+		state.Anchor = &anchor
+		answerRow, answerFound, err := eventMapper.FindQuestionAnswer(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		if answerFound {
+			answer := answerRow.event()
+			state.Answer = &answer
+		}
+		interrupted, err := eventMapper.HasQuestionWindowInterrupt(ctx, workspaceUUID, codeRow.SessionUUID, primaryRow.UUID, anchorExternalID)
+		if err != nil {
+			return err
+		}
+		state.InterruptedAfterAnchor = interrupted
+		return nil
+	})
+	if err != nil {
+		return CodeSessionQuestionResultState{}, err
+	}
+	return state, nil
+}
+
+func (d *DB) HasSettledToolControlInput(ctx context.Context, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID string) (bool, error) {
+	if inputEventID == "" || toolRef == "" {
+		return false, nil
+	}
+	return NewSessionEventMapper(d.mapperDB).HasSettledToolControlInput(ctx, workspaceUUID, sessionUUID, inputEventID, toolRef, altToolRef, ownerThreadID)
 }
 
 func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEventsPageParams) ([]SessionEvent, bool, error) {

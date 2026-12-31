@@ -101,6 +101,14 @@ Runner 在 brain 模式下把 `metadata.config.worker_transport` 写为 `claim`�
 
 Brain 会话收到新输入时不再通过 sandbox 续期路径延长 worker 租约或安排 Work 恢复；沙箱由工具调用提交入口按需准备。
 
+### AskUserQuestion 与 requires_action 跨重启恢复
+
+当 Brain 在等待 `AskUserQuestion`（或确认审批）期间发生重启、SIGTERM 或崩溃时，服务端和 DSH 以现有公开 `session_events`、待审批元数据、epoch 租约与私有 DSH 日志为唯一事实来源完成恢复，不新增公开 `/v1` 契约或数据库迁移：
+
+- **在线交接与唤醒**：用户提交工具确认、`user.custom_tool_result`、`user.tool_result` 或未结案中断时，`insertSessionEventsTx` 在提交公开事件的同一事务内先为活跃 `claim` 会话登记领取请求（防止提交后、发布前进程崩溃导致离线会话死锁）；随后 `sendToolDecision` 在 `claim` 模式下设置唤醒标记，`publishControlResponse` 在行锁内按规范公开 ID、请求 ID、provider call、事件类型与归一化线程归属重新校验待审批条目，不因并发 `worker_epoch` 递增而误拒，若待审批键已被快路径恢复结案且对应输入事件已落库结案则幂等返回成功，同时保留自动策略决定的严格 epoch 校验。转发 `control_request`/`interrupt` 时单独触发唤醒，若目标线程已在更新的 `user.message` 轮次则跳过过时中断发布；成功发布后的同一行锁事务中按中断事件创建时间仅清除目标作用域中不晚于该中断的待审批键，并按实际被移除的 `request_id` 清理 `worker_requires_action_details`，避免误清其他线程或后续轮次的新审批。
+- **停靠释放与关闭抑制**：SIGTERM 时 DSH 在取消前快照仅等待用户确认的会话（`parkedOnApproval`：存在 `confirmation` 审批、无在途派发或模型请求、无未暂停子线程），停止后以 `idle` 释放领取（活跃工作仍以 `shutdown` 交还）。`CcrSession.stop()` 显式标记停机状态，抑制延迟取消（`SHUTDOWN_CANCEL`）导致的审批 `finally` 状态覆盖及 `afterRun`/`replay` 提前完成、发布与 ACK，同时保留底层持久化/租约异常并拒绝 `receive()`。
+- **离线恢复接口与单次续跑**：新增 Worker 专用只读端点 `GET /v1/code/sessions/{code_session_id}/worker/question-result?worker_epoch=N&call_id=X`（`Cache-Control: no-store`，严格校验当前正 epoch 与租户/会话归属，仅暴露主线程 `AskUserQuestion` 的回答内容块、`is_error` 与输入窗口内中断标记，对非 `AskUserQuestion` 或 `RequestOAuth` 返回 `not_requested`，还原外置大对象失败返回非 2xx）。DSH 在根会话 `agents.resume()` 前查询开放步中的所有 `AskUserQuestion` 调用：任一仍为 `pending` 时若存在运行中子线程先修复并发布子线程空闲状态再停靠（保持无入站流回调并保留中断子线程标记供重开后抑制根续跑），随后抛出 `SessionParkedError` 并通过 `retireIdle` 释放 `idle` 且不写根状态或打开入站流；全部落定后按实时相同 `validatedExternalToolResult`、校验与拒答兜底逻辑写入 `tool/result`、落盘并复制到远端，再交由原生恢复。`replay()` 仅在最后实质结果为已验证的 `AskUserQuestion` 回答或拒答、无子线程/根中断或预算暂停、同步无不安全兄弟工具且其后无新的 `step/start` 时，使用确定性 `MessageId` 去重入队并续跑一次，在 Worker 模式下通过任务跟踪器后台执行不阻塞领取循环且避免停机重复释放；`receive()` 在检查重复输入前等待后台恢复续跑完成，确保重投原输入在续跑结束后正确 ACK 且后续新输入按序执行；停机释放列表排除仍在 `initializing` 阶段的会话，由 `claim.ts` 统一负责准入释放；`beforeModelRequest` 在实时和恢复回答后均强制先复制 `step/start` 再发模型请求；重投或未匹配的 `control_response` 仅确认不提前写 `idle`。缺失 `oma_published_events` 水位时推迟到 `runtime.open()` 之后仅对未完成输入（无 `plugin:oma/input-completion`）补发未发布后缀，不重复发布已完成输入。
+
 ## 活跃会话输入
 
 遵循 CMA 的输入队列契约：正常 running/rescheduling 时接收 `user.message`，不再返回忙时 409；同一请求也可以提交多条消息。输入在已有 `session_events` 中持久化，排队期间 `processed_at` 为 null。迁移 80 恢复该列可空，不增加表。
@@ -135,7 +143,7 @@ DSH 开始模型执行前等待首个 `processing` 回执确认；后端通过�
 
 启动数据统一放在 `code_sessions.metadata.config`。公共 `GET /v2/sessions/{id}` 返回 `{ "session_context": { ... } }`。执行端必须从 `session_context` 对象读取以下字段；缺失或非对象的响应应拒绝启动：
 
-- `cwd`、`model`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。
+- `cwd`、`model`、`model_effort`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。`model_effort` 仅在会话 Agent 快照含合法 `model.effort` 时出现，取值为 `low`、`medium`、`high`、`xhigh` 或 `max`。Brain 把它写入启动配置。服务端通过统一解析器按该路由的 `(upstream_model_id, api_backend)` 发布 `efforts` 字符串数组：命中人工目录时发布精确子集，未命中或未配置目录时发布 5 档透传列表 `["low","medium","high","xhigh","max"]`（永不发 `[]` 或 `null`），且不设默认值，因此只有显式选择才会进入请求。Messages 写成 `output_config.effort`，Chat Completions 写成 `reasoning_effort`，Responses 写成 `reasoning.effort`。档位不在列表里时，请求不带该参数；省略时不改写提供商默认。当携带 `reasoningEffort` 的请求收到上游 HTTP 400/422 明确拒绝 effort 参数时，Brain 不重试也不静默降级，直接以 `UNSUPPORTED_EFFORT` 结束本轮，并向用户输出包含模型引用、协议后端与档位名的安全可操作提示（不泄露上游原始响应体或凭据），而不吞为通用失败兜底；无关 400/422 仍按普通 `HTTP_ERROR` 处理。会话 `model` 覆盖会整体替换模型对象，因此覆盖里省略 effort 不会保留智能体原来的级别。档位在 step 开始前通过 `model.select()` 写入；`agent/request` 不改已经确定的档位。每次用户输入开始前先按当前目录重选。`set_model` 同样按新模型目录重选：仍列出原档位就保留，否则后续请求不带该参数。同一次 step 内目录刚拿掉已选定的档位时，这一次请求仍发送进入 step 时的档位，模型信息暂时仍声明该档位，避免这一步被拒绝。请求回调先固定本次正文，再记录下一步的选择。
 - `runtime_skills`：Skill 名称、描述、固定版本及沙箱内 `SKILL.md` 路径。Brain 的 OMA Skill provider 通过内部 Session Skills 接口读取相同快照，以 DSH 原生 `skill` 工具加载；目录以持久化 user-role 消息发布，不进入 system prompt。详见 [Skill 运行时](managed-agent-skills-runtime.md)。
 - `runtime_tools`：从 Session 固化的工具配置解析出的内置工具白名单，使用 DSH 工具名。禁用工具不列入，需审批工具仍列入；没有内置 toolset 时返回空数组。
 - `subagents`：由会话 Agent 快照中的固定版本引用解析出的子 Agent 定义及工具权限。
@@ -211,7 +219,7 @@ DSH 对沙箱 MCP 先尝试 `server/discover` 协商 2026-07-28，旧版服务�
 
 网关在请求进入处理函数时设置 `X-Oma-Sandbox-Not-Forwarded: true`，在向沙箱发出请求前移除；若转发失败且 `httptrace` 未观测到建立连接（例如沙箱刚过期或重建导致连接被拒、DNS 失败），网关重新设置该标记，因为沙箱不可能收到请求。连接一旦建立，写到一半失败或响应丢失都不带标记，由 DSH 按未知结果处理；`WroteRequest` 回调发生在刷新到网络之前，不能证明请求没有到达沙箱。`tools/call` 的响应写超时延长到 15 分钟，覆盖 Bash 600 秒上限加沙箱准备时间，避免服务端 10 分钟 `WriteTimeout` 截断长命令结果。DSH 只信任 `tools/call` 响应上的该标记，收到时记为失败工具结果，文案包含最多 500 字符的网关错误，不记为未知结果、不 block 会话；工具已执行但返回非 text 内容时同样记为失败结果。
 
-非 `notifications/*` 请求在转发前使用 provider `SetTimeout` 唤醒并续期沙箱，随后解析 MCP endpoint。续期按 provider 沙箱 ID 在进程内节流：同一沙箱在 `e2b.sandbox_timeout` 的 1/3 内已成功续期（包括 worker 心跳路径）时跳过，失败的续期不计入；因此转发时沙箱剩余寿命至少为 2/3 TTL，长时间工具调用仍由心跳续期。多实例各自节流，最坏情况每实例一次续期。E2B 非本地端口模式下，服务 host 由沙箱 ID 和端口确定，provider 按沙箱 ID 与端口缓存 5 分钟，避免每次请求都调用 `Connect`；本地端口查询模式不缓存。Brain 沙箱启动 `environment-manager task-run`，设置 `ENVRUNNER_SKIP_CLAUDE_CODE=true`；Manager 初始化工作目录并在同一进程中启动 `/mcp`，不运行独立的 `mcp-server` CLI。启动命令清空 `MCP_ALLOWED_HOSTS`，使 E2B 动态服务域名可以通过 Go 网关访问，Rust 仍拒绝未经允许的浏览器 Origin。沙箱网关仅转发新版协议需要的 MCP 请求头和可选参数头，不发送旧版 MCP 会话头及 OMA 自定义 client ID、scope。未知执行结果留在 DSH 私有日志中处理，不写后端 Brain blocked 状态。
+非 `notifications/*` 请求在转发前使用 provider `SetTimeout` 唤醒并续期沙箱，随后解析 MCP endpoint。续期按 provider 沙箱 ID 在进程内节流：同一沙箱在 `e2b.sandbox_timeout` 的 1/3 内已成功续期（包括 worker 心跳路径）时跳过，失败的续期不计入；记录的时间取发起续期前的时间，同一沙箱只保留较新的记录，因此始终是 TTL 设置时间的下界。Runner 准备沙箱时也会返回 TTL 最近一次被设置的时间下界并计入节流：复用或加入已有沙箱时为本次续期时间，本次新建时为沙箱记录的创建时间，新建沙箱因此不再额外续期；沙箱准备租约在开始时校验状态，只有距沙箱记录创建已超过 1/3 TTL 时才调用 `SetTimeout`，之后每 1/3 TTL 续期；因此转发时沙箱剩余寿命至少为 2/3 TTL，长时间工具调用仍由心跳续期。多实例各自节流，最坏情况每实例一次续期。E2B 非本地端口模式下，服务 host 由沙箱 ID 和端口确定，provider 按沙箱 ID 与端口缓存 5 分钟，避免每次请求都调用 `Connect`；本地端口查询模式不缓存。Brain 沙箱启动 `environment-manager task-run`，设置 `ENVRUNNER_SKIP_CLAUDE_CODE=true`；Manager 初始化工作目录并在同一进程中启动 `/mcp`，不运行独立的 `mcp-server` CLI。启动命令清空 `MCP_ALLOWED_HOSTS`，使 E2B 动态服务域名可以通过 Go 网关访问，Rust 仍拒绝未经允许的浏览器 Origin。沙箱网关仅转发新版协议需要的 MCP 请求头和可选参数头，不发送旧版 MCP 会话头及 OMA 自定义 client ID、scope。未知执行结果留在 DSH 私有日志中处理，不写后端 Brain blocked 状态。
 
 本地协议联调可启动 Rust Manager，将其嵌入式 `/mcp` 地址设为 `OMA_RUST_MCP_URL`，运行 `TestProbeSandboxMCPReadyAgainstRustServer` 和 `TestBrainMCPRustServerInterop`；两项分别覆盖 Go 创建阶段的探测和 Go 网关到真实 Rust 工具的转发。同一地址也用于 DSH 的 `tests/sandbox-contract.test.ts`：它通过 `tools/list` 读取真实 server 的工具 schema，按类型、枚举、必填项和 `additionalProperties` 与 DSH 内置定义逐项比对，防止两份工具契约漂移；未设置 `OMA_RUST_MCP_URL` 时跳过。
 
@@ -272,6 +280,10 @@ DSH 的工具执行屏障直接建立在原生日志上：在工具体执行前�
 普通输入先报告 processing。`agent/request` 钩子早于原生消息接纳，仅用于权限更新和必要的取消检查；不拦截 `llm/stream`，主线程和子线程均不在模型请求前无条件等待复制或排空公开输出。原生日志后台复制，工具执行、公开事件发布和 ACK 仍等待确认；确认前崩溃可能需要重新请求模型。已在原生日志中的输入重投不重新执行模型或工具，待原生结果及公开输出确认后再次 ACK。运行中的同一输入重投不提前 ACK，由原执行路径完成确认。
 
 公开消息、工具结果和回合终态直接从原生 Header/Event 重建。恢复只补发发布水位之后的事件，保持同一公开 UUID，重叠部分由服务端幂等去重。水位保存在 worker metadata 的 `oma_published_events`，按主线程和子线程 ID 记录已发布到的原生日志事件数；每轮结束的发布确认后和恢复时的补发确认后各写入一次，写入落后只会多补发。恢复仍扫描完整本地日志重建输入身份、工具名和未完成输入，不依赖水位。metadata 中没有水位的存量会话把领取时已有的日志视为已发布，只补发恢复期间新增的事件和未完成输入的终态；水位存在但缺少某个线程时，该线程从头补发。主线程消息身份使用输入 ID 与原生 turn/step，子线程使用原生 turn/step 和事件 seq，不依赖重启时的主输入。工具结果产生后主动异步发布待发队列，发布仍先等待原生日志远程确认，不等待下一次模型请求或整轮结束，因此模型继续生成时界面也能看到工具完成。每批持久公开输出在发送前等待捕获时已有的流式预览确认，避免工具触发的后台发布越过先前预览；不等待之后产生的预览，也不逐帧串行等待 HTTP。发送失败保留进程内队列并重试，成功后仅消费本批捕获的队列前缀，保留等待期间新产生的事件。工具名按同一线程的原生 assistant/message 和 tool/call 推导。控制响应、进度、压缩提示及未写入原生模型日志的临时通知依赖服务端已接收事件和当前进程重试，不承诺在进程崩溃后重建。
+
+主线程在 checkpoint 时读取 DeepSeek Harness TokenMeter 的 `contextPressure` 和 `contextBreakdown`。预计已用量优先取 `projectedTokens`，缺失时取 `pressureTokens`，容量取 `contextWindow`。系统提示词、工具定义和对话消息使用原生估算值，合计可能与以模型用量为基准的预计已用量不同。这五个数值通过现有 Worker metadata 的 `oma_context_usage` 随追踪信息一起去重上报。主线程处理实时事件和回放时都按请求模型区分用量。切换模型后，收到新模型带用量的回复之前不展示旧读数。缺少读数、请求模型与当前配置不一致或投影异常时清除此键。回合结束时随发布水位再次确认快照，再更新空闲状态。计量不参与计费、预算或回合完成判断。
+
+Console 通过 `GET /api/console/organizations/{orgUuid}/workspaces/{workspaceId}/sessions/{session_id}/context` 读取快照，复用工作区资源权限与 Session 读取授权。只返回五个数字，旧会话无快照或数据无效时返回 `null`。不回传其他 Worker 元数据，不改变公开 Session 或事件定义。单测对照原生投影，并检查切换模型、投影失败和字段过滤行为。
 
 CCRv2 传输层的旧 subtype envelope、Brain/Grok checkpoint、独立交付快照和批量 dsh_log 仍由协议适配层拒绝，不自动迁移。原生 JSONL 内的 Header 和 Event 则统一交给 dsh 原生格式校验：保留可忽略的未知扩展，拒绝原生不支持的必需事件，不按平台专属类型名称增设判断。Header 的缺省值和规范化直接采用原生 JSONL 回读结果，Brain 不手工补字段。主线程、子线程和已有本地日志遵循同一原生规则。
 
@@ -443,17 +455,17 @@ Every ordinary model step flushes the local JSONL journal. Before an ordinary ro
 
 Regression coverage checks 100 clean flushes after approximately 4 MiB of history produce zero backend writes and a subsequent dirty flush sends only the new event; this is an in-process contract check, not a production latency benchmark.
 
-Model configuration comes from the unified provider catalog introduced on main. `GET /v2/sessions/{id}` publishes tenant-scoped `session_context.models`, containing each route's `id`, `api_backend`, optional `context_window`, `max_output_tokens`, `input_modalities` and `image_input`. Brain consumes this catalog directly at registration and refresh, with no temporary capacity map or additional database lookup. Qualified IDs and available unambiguous legacy aliases retain the catalog's keys. Provider credentials and upstream URLs remain on the server.
+Model configuration comes from the unified provider catalog introduced on main. `GET /v2/sessions/{id}` publishes tenant-scoped `session_context.models`, containing each route's `id`, `api_backend`, optional `context_window`, `max_output_tokens`, `input_modalities` and `image_input`. Before publication the [model capabilities catalog](model-capabilities-catalog.md) fills both capacities only when the provider entry sets neither, and fills `input_modalities` independently, matched by upstream model ID, so Brain receives effective values without its own lookup. Brain consumes this catalog directly at registration and refresh, with no temporary capacity map or additional database lookup. Qualified IDs and available unambiguous legacy aliases retain the catalog's keys. Provider credentials and upstream URLs remain on the server.
 
 The per-request callback is `refreshSessionContext`, shared by root and child requests with the child's thread header when applicable. It reads model configs and runtime tool permissions in one request, validates both before replacing either, then updates the session-owned model metadata and returns the tool permissions for the runtime to apply. Invalid model configs or permissions stop that turn before calling the model; they do not silently retain a stale budget or partially apply the other field. A later turn can retry after the server returns valid context. Missing optional model configs clear the previous metadata, matching registration semantics.
 
 Each root session registers a DSH adapter under the internal provider route `oma:<session_id>`. Its model-info callback reads that session's assignment by the exact requested model ID, returning the selected catalog entry's context window, output limit and input modalities. Children use the same session-owned provider route and select their own model entry. This keeps identical model names in different tenants from sharing limits through the process-wide DSH adapter registry. The registration belongs to the root's plugin scope and is released with that scope. The model token, HTTP backend and upstream model string continue to use the existing OMA proxy route.
 
-Ordinary agent request configuration binds the session-owned provider and replaces any logged previous-model output budget with the currently selected model's `max_output_tokens`, or the shared default when omitted. CCR records the root's choice through `agent.model.select({ provider, model })` before step preparation. The native `model/selection` event persists that choice, and opening a restored runtime reapplies worker metadata before another step starts. Children use their own configured model without inheriting the root's selection. Thus set_model, configuration refresh and session restoration do not reuse a previous model's cap. Adapter metadata and the actual Messages/Chat Completions request use the same source. Auxiliary compaction requests bypass this hook and receive their output ceiling from the OMA route before SDK serialization. The generic AI SDK adapter still supports caller-specified request caps, with an optional route ceiling taking precedence when supplied.
+Ordinary agent request configuration binds the session-owned provider and replaces any logged previous-model output budget with the automatic budget fitted to the selected model's context window. CCR records the root's choice through `agent.model.select({ provider, model })` before step preparation. The native `model/selection` event persists that choice, and opening a restored runtime reapplies worker metadata before another step starts. Children use their own configured model without inheriting the root's selection. Thus set_model, configuration refresh and session restoration do not reuse a previous model's cap. Adapter metadata and the actual Messages/Chat Completions request use the same source. Auxiliary compaction requests bypass this hook and receive their output ceiling from the OMA route before SDK serialization. The generic AI SDK adapter still supports caller-specified request caps, with an optional route ceiling taking precedence when supplied.
 
 `SessionRuntime` owns the single final `configureModel` call for each ordinary request. DSH fixes the selected provider and model when step preparation begins. Within `agent/request`, the order is session-context refresh, journal flush, protocol `beforeRequest`, native request-config resolution, then `configureModel` to bind the selected model's budget. This hook does not override the prepared route. CCR owns root selection and restoration; it does not bind the budget again. Children use the same runtime budget-binding path with their own selection. Regression tests count one binding per model request across root calls, children, model switching and restoration, and verify invalid refreshes leave the previous context unchanged without sending a model request.
 
-Model-specific `context_window` and `max_output_tokens` take precedence. When a capacity is omitted, Brain follows main's shared defaults of 262144 context tokens and 32768 output tokens, without model-limit environment variables. Removing a configured limit replaces any stale ordinary-request budget with the shared default. The adapter metadata, runtime request budget and both API routes read the same unified catalog. Native step preparation captures the next model choice before prompt assembly. Model-switch pressure checks require target-model context capacity and compact history when necessary before the request proceeds; a failed check preserves the previous request header. Bounded overflow recovery remains available for a request rejected by the upstream context limit.
+Model-specific `context_window` and `max_output_tokens` take precedence, whether saved on the provider entry or supplied by the capabilities catalog. When a capacity is still omitted, Brain uses 262144 context tokens and 32768 output tokens as inputs to the native compaction check. Removing a configured limit recomputes the automatic budget for the remaining configuration. The adapter metadata, runtime request budget and both API routes read the same unified catalog. Native step preparation captures the next model choice before prompt assembly. Model-switch pressure checks require target-model context capacity and compact history when necessary before the request proceeds; a failed check preserves the previous request header. Bounded overflow recovery remains available for a request rejected by the upstream context limit.
 
 ```mermaid
 flowchart LR
@@ -478,8 +490,8 @@ Brain sandbox startup forwards the server-resolved Git source URL, checkout ref 
 
 统一模型配置使用 `session_context.models`，替换旧 `model_backends`。Server 与 Brain 必须成对更新：先停止接收新会话并等待现有任务结束，停止旧 Brain 与所有旧 Server，再执行数据库迁移并启动新版 Server、Brain。不能按混合版本滚动发布；旧 Brain 读取不到 `model_backends` 时可能按 Messages 路由，新 Brain 读取旧 Server 时同样可能回退。回滚也须同步恢复 Server、Brain 和数据库结构，迁移前需备份模型参数。
 
-Provider 的 `api_backend` 决定 Brain 模型适配器，当前支持 `messages` 和 `chat_completions`。
-`GET /v2/sessions/{id}` 为 claim transport 在 `session_context.models` 返回当前组织的
+Provider 的 `api_backend` 决定 Brain 模型适配器，当前支持 `messages`、`chat_completions` 和 `responses`。
+`GET /v2/sessions/{id}` 为 claim transport 在 `session_context.models` 返回当前组织 的
 模型路由索引，每项包含模型参数和 Provider 的 api_backend，不包含上游 URL 或 Key。映射构建失败返回 500 `api_error`，
 公开文案为 `Could not resolve model API backends`；MCP 配置构建失败保留独立的 MCP 错误文案。
 子 Agent 继承与覆盖模型、运行时切换模型均按实际
@@ -502,10 +514,10 @@ DSH 仍使用 provider `oma`，它表示平台模型适配器，不是用户配�
 可能使旧映射失效，此时明确报错并要求重新加载会话配置，不静默切换协议或自动重发。
 
 Brain 只依赖 Vercel AI SDK 的 provider 层：`@ai-sdk/anthropic` 处理 Messages，
-`@ai-sdk/openai-compatible` 处理 Chat Completions，二者都输出同一种 `LanguageModelV4`
+`@ai-sdk/openai-compatible` 处理 Chat Completions，`@ai-sdk/openai` 处理 Responses，三者都输出同一种 `LanguageModelV4`
 stream part，并精确锁定版本。Brain 不引入 `ai` 核心包，也不使用其 `streamText`、重试或
 工具执行循环；只调用 `doStream`，SSE 解析、协议字段编码和分片工具参数累积由 SDK 负责。
-两种 provider 都以字符串追加累积工具参数，大参数流保持线性耗时，
+三种 provider 都以字符串追加累积工具参数，大参数流保持线性耗时，
 `chat-completions.test.ts` 用 400 KB 参数守住该性质。
 
 ### 通用 adapter 与 OMA 配置的边界
@@ -520,7 +532,7 @@ stream part，并精确锁定版本。Brain 不引入 `ai` 核心包，也不使
   与 `onCallStart`、`onRequestBody`、`onMessageID` 回调。
 - `prompt.ts`：把 DSH 历史转换为 AI SDK prompt。系统提示合并为首条 system 消息；
   工具调用参数解析失败时保留 `__unparsedToolInput` 占位对象；工具结果支持文本与原生图片，
-  错误结果映射为 `error-text`。Messages 图片保留在 tool_result 内，Chat 图片在连续工具结果后投影为 user 内容。需要签名的路由只在同格式 replay 带有 `signature` 或
+  错误结果映射为 `error-text`。Messages 图片保留在 tool_result 内，Chat 图片在连续工具结果后投影为 user 内容。Messages 的已选档位写入 `providerOptions.anthropic.effort`，由 SDK 序列化为 `output_config.effort`；这条路由不把 AI SDK 的通用 `reasoning` 交给 `@ai-sdk/anthropic`，避免它按模型名改写成 `thinking.budget_tokens`。Chat 仍传递该通用参数，由兼容 SDK 写成 `reasoning_effort`。Responses 也传递该通用参数；`@ai-sdk/openai` 只对 o 系列和 gpt-5 及以上把档位写入 `reasoning.effort`。Responses 路由在交给传输层之前，若正文还没有 `reasoning.effort`，就补上已选档位，不启用 `forceReasoning`，因此不改 system 消息角色，也不去掉 `temperature`。传输层只转发已经定稿的正文。需要签名的路由只在同格式 replay 带有 `signature` 或
   `redactedData` 时回传 thinking，否则降级为文本；其他路由以 reasoning 回传
   （Chat 为 `reasoning_content`）。temperature 与 stop 原样传递，每次调用附带 DSH
   `attributionHeaders()`。
@@ -537,8 +549,8 @@ OMA 侧只提供配置，由 `plugin.ts` 以 `providers: ["oma"]` 加载插件�
 - `model-provider.ts`：按会话取得 assignment 与实际模型的 backend，每次请求用当前 model token
   创建 provider，Messages 使用 `authToken`（Bearer），Chat 使用 `apiKey`（Bearer）。自定义 fetch
   只允许向对应 Go 代理路径发送 POST，删除 `x-api-key`，为子 Agent 设置
-  `X-Claude-Code-Agent-Id`，禁止重定向，流空闲超时 300 秒。两种协议的普通请求均按调用方显式 `maxTokens`、模型
-  `max_output_tokens`、32768 的顺序选择输出上限。Messages 关闭 SDK 默认的
+  `X-Claude-Code-Agent-Id`，禁止重定向，流空闲超时 300 秒。两种协议的普通请求使用当前模型的[自动输出预算](#默认输出预算)。
+  直接调用适配器且指定 `maxTokens` 时优先使用该值。Messages 关闭 SDK 默认的
   `eager_input_streaming`；Chat 把 `max_tokens` 改名为 `max_completion_tokens`，未配置时也发送默认上限。
 - `chat-reasoning.ts`：Chat 响应进入 AI SDK 前按与 Go 相同的规则规范化 reasoning 字段，
   只保留 `reasoning_content`，弥补 SDK 只识别 `reasoning_content ?? reasoning` 的差异。
@@ -571,9 +583,17 @@ HTTP 与流内错误、取消、工具分片、大参数线性耗时、用量尾
 
 ### 默认输出预算
 
-Messages 和 Chat Completions 的默认输出预算均为 32768 token，与通用 DeepSeek Harness 默认值一致，不按具体模型名称猜测。模型配置的 `max_output_tokens` 覆盖默认值，普通调用方显式 `maxTokens` 优先级最高。`purpose=compaction` 的摘要请求额外受当前模型输出上限约束，实际预算为显式请求值与模型上限的较小值，模型未配置上限时使用 32768。Chat 请求始终携带选定的 `max_completion_tokens` 上限。推理内容与最终正文共享输出预算；预算只声明单次请求上限，不扩大上游能力，也不能将截断结果视为成功。
+Messages 和 Chat Completions 使用同一套自动预算。Brain 取模型的 `max_output_tokens`（缺省 32768）作为候选上限，按当前上下文窗口（缺省 262144）调用原生压缩校验。候选值过大时，选择能通过校验的最大正整数。若连 1 token 都无法通过，则保留候选值并沿用原生告警。模型目录中的声明值保持不变。
 
-升级影响：未配置逐模型上限时，Messages 的默认输出上限由 943718 降为 32768，Chat Completions 由省略上限改为默认发送 32768。需要保留更大输出预算的模型应显式配置 `max_output_tokens`。
+| 上下文窗口 | 声明输出上限 | 普通请求自动预算 | 元数据 `defaultMaxTokens` |
+| --- | --- | --- | --- |
+| 缺省 | 缺省 | 32768 | 省略 |
+| 100000 | 缺省 | 21980 | 21980 |
+| 200000 | 199999 | 121980 | 121980 |
+
+配置了输出上限或自动预算发生下调时，`defaultMaxTokens` 报告有效的自动预算。会话每轮按当前模型重新绑定预算。直接调用适配器时，普通请求显式传入的 `maxTokens` 优先。Chat 通过 `max_completion_tokens` 发送选定的上限，推理和正文共享预算。
+
+`purpose=compaction` 的摘要请求使用独立上限，取请求预算和模型声明上限（缺省 32768）的较小值。上表最后一行中，摘要请求 65536 token 时仍可使用 65536。
 
 ## 懒加载沙箱的 Provider 过期恢复
 
@@ -597,5 +617,24 @@ Brain 保持运行而沙箱已被 Provider 删除时，下一次 MCP 调用先�
 服务端通过 `externalResult` 返回结果，不再兼容旧 Claude Code 的 `updatedInput.answers`。
 不新增依赖、接口或存储；取消、线程归属、epoch 与恢复沿用现有机制。
 
+## 会话关闭与复制确认
+
+关闭会话时，先停止并等待子 Agent，再确认根会话及子线程的原生日志复制队列，之后才销毁根 Agent 和共享沙箱 Provider；根 Agent 销毁后再次刷新并排空复制队列，保留关闭期间产生的最终事件。复制失败仍完成资源清理并返回错误，不能在工具结果尚未确认时提前销毁共享 Provider。
+
+## 运行时标价与预算
+
+`GET /v2/sessions/{id}` 在已有 ingress 和线程权限校验后返回 `session_context.billing`。Brain 注册时保存到 `assignment.launch.billing`，每次请求前与工具权限一起刷新。字段包含共享会话预算、累计费用、剩余金额、触顶状态，以及主模型和配置子模型的价格快照；未知价格为 null，不向 Worker 暴露完整目录或凭据。
+
+对于 Messages、Chat Completions 和 Responses，模型代理用 `X-Oma-Session-Budget: reached` 标记预算拒绝。Brain 保留原请求并查询会话预算状态，提高或移除预算后重发同一请求。旧日志中的 `budget_paused` 完成记录和预算终止事件仍能重放，不额外发布通用失败或成功结果。`model_price_unavailable` 停止当前请求，价格恢复后可重新发起输入。子线程共用会话预算，最终费用以服务端请求结算为准。
+
+## 供应商限流与重试
 
 供应商 HTTP429 的明确 `concurrency allocated quota exceeded. please try again later.` 并发限流信息按 `RATE_LIMIT` 处理，复用每步最多4次的现有有限退避和 Retry-After 上限。其他真实账户余额、credit 或 insufficient_quota 耗尽继续为不可重试 `QUOTA`，400工具输入错误和 context overflow 也不变。回归使用同一真实供应商文字通过实际 HTTP适配器及完整 Brain 重试流程验证，原失败及尝试不会改判或重置。
+
+### Responses 适配
+
+Provider backend 支持 `responses`，通过原生 OpenAI provider 调用 `/v1/responses`，显式 `store=false`。重放格式为 `oma-responses-v1`；工具结果通过 `function_call_output` 续接，未提供的 finish reason 不写入重放对象。原生运行时回归覆盖实际工具执行及下一轮响应。代理解析终态用量与费用并结算会话预算，公开输出使用与 Brain 一致的响应 ID 与内容块索引，沿用稳定 ID 去重。
+
+### Responses 加密推理重放
+
+Responses 使用 `store: false` 时，Brain 将推理块的 `itemId` 与 `reasoningEncryptedContent` 写入重放状态，工具执行后的下一轮和会话恢复均通过 SDK 的 OpenAI provider options 还原。仅 `oma-responses-v1` 格式读取这些字段，避免跨协议重放；Anthropic 签名和隐藏推理仍使用原有状态字段。

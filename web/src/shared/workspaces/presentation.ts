@@ -22,6 +22,13 @@ export function workspaceApiKeysPath(workspaceId: string) {
   return `/settings/workspaces/${encodeURIComponent(workspaceId || 'default')}/keys`;
 }
 
+export function workspaceMembersPath(workspaceId?: string) {
+  if (!workspaceId || workspaceId === 'default') {
+    return '/settings/members';
+  }
+  return `/settings/members?workspace=${encodeURIComponent(workspaceId)}`;
+}
+
 export function workspaceWebhooksPath(workspaceId: string) {
   return `/settings/workspaces/${encodeURIComponent(workspaceId || 'default')}/webhooks`;
 }

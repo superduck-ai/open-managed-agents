@@ -1,18 +1,12 @@
-import { useQuery } from '@tanstack/react-query';
-
 import { memoryAttachResources } from '../managed-agents/resources/memory-attach';
+import { ManagedVaultSelectField } from '../managed-agents/resources/vault-select-field';
 import { sessionFileResourcePayload } from '../managed-agents/sessions/file-resource-form';
 import { SessionFileResourcesField } from '../managed-agents/sessions/SessionFileResourcesField';
 import type { MemoryAttachFormValue, SessionFileResourceFormValue } from '../managed-agents/types';
 import { useI18n } from '../../shared/i18n';
-import { Button } from '../../shared/ui/button';
-import { Label } from '../../shared/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../shared/ui/select';
-import { listTaskEntities } from './taskOptions';
 
 export function TaskMountFields({
   workspaceId,
-  enabled,
   vaultIds,
   files,
   memories,
@@ -21,7 +15,7 @@ export function TaskMountFields({
   onMemories,
 }: {
   workspaceId: string;
-  enabled: boolean;
+  enabled?: boolean;
   vaultIds: string[];
   files: SessionFileResourceFormValue[];
   memories: MemoryAttachFormValue[];
@@ -30,60 +24,16 @@ export function TaskMountFields({
   onMemories: (memories: MemoryAttachFormValue[]) => void;
 }) {
   const { msg } = useI18n();
-  const vaults = useQuery({
-    queryKey: ['evaluation-vaults', workspaceId],
-    queryFn: () => listTaskEntities('credential-vaults', workspaceId),
-    enabled,
-  });
-  const stores = useQuery({
-    queryKey: ['evaluation-memory-stores', workspaceId],
-    queryFn: () => listTaskEntities('memory-stores', workspaceId),
-    enabled,
-  });
-  const vaultOptions = (vaults.data ?? []).map((item) => ({ id: item.id, label: entityLabel(item) }));
   return (
     <div className="grid gap-5">
-      <div className="grid gap-2">
-        <Label>{msg('evaluations.vaultsOptional', 'Credential vaults, optional')}</Label>
-        <Select
-          value={null}
-          items={vaultOptions.map((item) => ({ value: item.id, label: item.label }))}
-          onValueChange={(id) => {
-            if (id && !vaultIds.includes(id)) onVaultIds([...vaultIds, id]);
-          }}
-          emptyLabel={msg('evaluations.emptyVaults', 'No credential vaults yet')}
-        >
-          <SelectTrigger
-            aria-label={msg('evaluations.vaultsOptional', 'Credential vaults, optional')}
-            className="w-full"
-          >
-            <SelectValue placeholder={msg('evaluations.chooseVaults', 'Choose one or more credential vaults')} />
-          </SelectTrigger>
-          <SelectContent>
-            {vaultOptions.map((item) => (
-              <SelectItem key={item.id} value={item.id}>
-                {item.label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {vaultIds.length > 0 ? (
-          <ul className="flex flex-wrap gap-2">
-            {vaultIds.map((id) => (
-              <li key={id}>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => onVaultIds(vaultIds.filter((item) => item !== id))}
-                >
-                  {vaultOptions.find((item) => item.id === id)?.label ?? id}
-                </Button>
-              </li>
-            ))}
-          </ul>
-        ) : null}
-      </div>
+      <ManagedVaultSelectField
+        label={msg('evaluations.vaultsOptional', 'Credential vaults, optional')}
+        placeholder={msg('evaluations.chooseVaults', 'Choose one or more credential vaults')}
+        presentation="select"
+        workspaceId={workspaceId}
+        selectedIds={vaultIds}
+        onChange={onVaultIds}
+      />
       <section className="grid gap-3">
         <div className="grid gap-1">
           <h3 className="text-sm font-medium">{msg('evaluations.resources', 'Resources')}</h3>
@@ -98,7 +48,6 @@ export function TaskMountFields({
           workspaceId={workspaceId}
           onChange={onFiles}
           memoryAttaches={memories}
-          memoryStoreOptions={(stores.data ?? []).map((item) => ({ id: item.id, label: entityLabel(item) }))}
           onMemoryAttachesChange={onMemories}
         />
       </section>
@@ -111,8 +60,4 @@ export function taskMountResources(files: SessionFileResourceFormValue[], memori
     ...files.filter((file) => file.fileId.trim()).map(sessionFileResourcePayload),
     ...memoryAttachResources(memories),
   ];
-}
-
-function entityLabel(item: { id: string; name?: unknown }) {
-  return typeof item.name === 'string' && item.name ? item.name : item.id;
 }

@@ -192,6 +192,13 @@ export function CredentialMcpServerField({
     );
   }
 
+  const searchNeedle = search.trim().toLowerCase();
+  const visibleDirectoryOptions = searchNeedle
+    ? directoryOptions.filter((option) =>
+        [option.label, option.secondary, option.id].some((field) => field?.toLowerCase().includes(searchNeedle)),
+      )
+    : directoryOptions;
+
   return (
     <div>
       <Label htmlFor={fieldId} className="text-sm font-medium text-foreground">
@@ -232,7 +239,7 @@ export function CredentialMcpServerField({
           <Command
             label={msg('managedAgents.credentialVaults.credentialDialog.mcpDirectorySearch', 'Search MCP directory...')}
             className="rounded-none bg-transparent"
-            shouldFilter
+            shouldFilter={false}
           >
             <CommandInput
               value={search}
@@ -248,7 +255,7 @@ export function CredentialMcpServerField({
                 {msg('managedAgents.credentialVaults.credentialDialog.mcpDirectoryEmpty', 'No MCP servers found.')}
               </CommandEmpty>
               <CommandGroup>
-                {directoryOptions.map((option) => (
+                {visibleDirectoryOptions.map((option) => (
                   <CommandItem
                     key={option.id}
                     value={`${option.label} ${option.id} ${option.secondary ?? ''}`}
@@ -269,7 +276,7 @@ export function CredentialMcpServerField({
                   </CommandItem>
                 ))}
                 <CommandItem
-                  value={`${customLabel} ${CUSTOM_MCP_SERVER_OPTION_ID} ${search}`}
+                  value={CUSTOM_MCP_SERVER_OPTION_ID}
                   onSelect={() => {
                     const draft = looksLikeMcpServerUrl(search) ? normalizeMcpServerDraft(search) : search.trim();
                     setCustomDraft(draft);

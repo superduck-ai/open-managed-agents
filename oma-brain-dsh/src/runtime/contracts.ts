@@ -3,7 +3,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import type { Payload } from "../json.ts";
-import type { LlmCallConfig, LlmFailure } from "@deepseek-ai/dsh-llm";
+import type { LlmCallConfig, LlmFailure, ReasoningEffortId } from "@deepseek-ai/dsh-llm";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 
 export const MAX_LIVE_SUBAGENT_THREADS = 25;
@@ -13,6 +13,7 @@ export interface SubagentDefinition {
   description: string;
   systemPrompt: string;
   model?: string;
+  effort?: string;
   tools?: string[];
 }
 
@@ -27,6 +28,7 @@ export interface SubagentThread {
   name: string;
   systemPrompt: string;
   model: string;
+  effort?: string;
   tools?: string[];
   status: "idle" | "running" | "terminated";
 }
@@ -34,13 +36,14 @@ export interface SubagentThread {
 /** Runtime facts; protocol adapters choose wire names, IDs and envelopes. */
 export type SubagentEvent =
   | { kind: "created" | "running" | "terminated"; thread: SubagentThread }
-  | { kind: "idle"; thread: SubagentThread; completed: boolean }
+  | { kind: "idle"; thread: SubagentThread; completed: boolean; errorText?: string }
   | { kind: "message-sent" | "report-received"; thread: SubagentThread; text: string };
 
 /** Awaited storage, policy and event adapters for child orchestration. */
 export interface SubagentBridge {
   validateThread?(threadId: string, signal: AbortSignal, allowRunning?: boolean): Promise<void>;
   archivedThreads?(threadIds: string[], signal: AbortSignal): Promise<string[]>;
+  consumeThreadError?(threadId: string): string | undefined;
   threads(): SubagentThread[];
   restoreThreads?(): Promise<void>;
   bindPersistence(threadId: string): void;
@@ -68,6 +71,27 @@ export type ToolPermissions = Record<string, ToolPermission>;
 
 export class ToolNotForwardedError extends Error {}
 
+export class SessionParkedError extends Error {
+  constructor(message = "Session is parked waiting for user action") {
+    super(message);
+  }
+}
+
+export type RecoveredQuestionResult =
+  | { status: "pending" }
+  | { status: "interrupted" }
+  | { status: "not_requested" }
+  | { status: "answered"; content: { type: string; text?: string }[]; is_error: boolean; interrupted_after: boolean };
+
+export function validatedExternalToolResult(value: unknown): { content: { type: "text"; text: string }[]; isError: boolean } {
+  const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  if (typeof result.isError !== "boolean" || !Array.isArray(result.content) || !result.content.length
+    || result.content.some((block: unknown) => !block || typeof block !== "object" || (block as Record<string, unknown>).type !== "text" || typeof (block as Record<string, unknown>).text !== "string")) {
+    throw new Error("Invalid external tool result");
+  }
+  return { content: result.content as { type: "text"; text: string }[], isError: result.isError };
+}
+
 export const SHUTDOWN_CANCEL = { kind: "hook", reason: "oma-worker-shutdown", deferToolResults: true } as const;
 
 export function isShutdownCancel(reason: unknown): boolean {
@@ -83,6 +107,8 @@ export interface ThreadMcpContext {
 export interface SandboxRecovery {
   interrupt: AbortSignal;
   blocking(): void;
+  questionResult?(callId: string, signal: AbortSignal): Promise<RecoveredQuestionResult>;
+  onQuestionRecovered?(callId: string, outcome: { verified: boolean; interrupted: boolean }): void;
 }
 
 /** Host-provided sandbox readiness and execution. Resource creation belongs to the provider service. */
@@ -107,6 +133,10 @@ export interface SessionRuntimeConfig {
   id: string;
   provider: string;
   model: string;
+  modelEffort?: string;
+  reasoningEffort?: ReasoningEffortId;
+  modelEfforts?(model: string): readonly string[] | undefined;
+  retainModelEffort?(model: string, effort: string): void;
   workDir: string;
   systemPrompt: string;
   /** Mount root-session services before tool registration. Children share these services. */

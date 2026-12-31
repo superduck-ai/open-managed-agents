@@ -25,7 +25,9 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
@@ -43,11 +45,12 @@ var (
 )
 
 type Handler struct {
-	webhooks     webhookEnqueuer
-	db           *db.DB
-	deployments  *deployments.Store
-	errorAdapter *httpapi.ErrorAdapter
-	router       chi.Router
+	webhooks          webhookEnqueuer
+	db                *db.DB
+	deployments       *deployments.Store
+	modelCapabilities *modelcaps.Store
+	errorAdapter      *httpapi.ErrorAdapter
+	router            chi.Router
 }
 
 type agentResponse struct {
@@ -125,6 +128,11 @@ func NewHandler(database *db.DB, deploymentStore *deployments.Store, logger *slo
 	router.Post("/{agent_id}/archive", wrap(h.archiveRoute))
 	router.Get("/{agent_id}/versions", wrap(h.versionsRoute))
 	h.router = router
+	return h
+}
+
+func (h *Handler) WithModelCapabilities(capabilities *modelcaps.Store) *Handler {
+	h.modelCapabilities = capabilities
 	return h
 }
 
@@ -830,7 +838,7 @@ func (h *Handler) normalizeConfiguredModel(
 	if err != nil {
 		return normalizedAgentModel{}, err
 	}
-	canonicalID, err := llmproviders.CanonicalModelID(ctx, h.db, organizationUUID, model.ID)
+	selected, err := llmproviders.LookupConfiguredModel(ctx, h.db, organizationUUID, model.ID)
 	if errors.Is(err, llmproviders.ErrModelNotConfigured) {
 		return normalizedAgentModel{}, fmt.Errorf("model %q is not configured for this workspace", model.ID)
 	}
@@ -840,7 +848,13 @@ func (h *Handler) normalizeConfiguredModel(
 	if err != nil {
 		return normalizedAgentModel{}, configuredModelError(err)
 	}
-	model.ID = canonicalID
+	model.ID = selected.QualifiedModelID()
+	if model.Effort == nil {
+		return model, nil
+	}
+	if err := RejectUnsupportedModelEffort(h.modelCapabilities, selected.UpstreamModelID, selected.Provider.APIBackend, model.Effort.Type); err != nil {
+		return normalizedAgentModel{}, err
+	}
 	return model, nil
 }
 
@@ -927,8 +941,8 @@ func normalizeSkills(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &skills); err != nil {
 		return nil, errors.New("skills must be an array")
 	}
-	if len(skills) > 20 {
-		return nil, errors.New("skills must contain at most 20 skills")
+	if len(skills) > skillsapi.MaxSessionSkills {
+		return nil, fmt.Errorf("skills must contain at most %d skills", skillsapi.MaxSessionSkills)
 	}
 	normalized := make([]map[string]string, 0, len(skills))
 	for _, skill := range skills {

@@ -20,7 +20,7 @@ const (
 	rcloneReadyPath           = rcloneStateDirectory + "/ready"
 	rcloneUploadsDestination  = "/mnt/session/uploads"
 	rcloneSkillsDestination   = "/root/.claude/skills"
-	rcloneReadyPollInterval   = 200 * time.Millisecond
+	rcloneReadyPollInterval   = 50 * time.Millisecond
 	rcloneReadyTimeout        = 20 * time.Second
 	rcloneCommandGraceTimeout = 5 * time.Second
 	rcloneConfigCleanupTries  = 3

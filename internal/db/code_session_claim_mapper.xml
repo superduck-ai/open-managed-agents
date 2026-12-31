@@ -4,6 +4,170 @@
         "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <mapper namespace="CodeSessionClaimMapper">
+    <sql id="retryBackoff">
+        LEAST(5 * POWER(2, GREATEST(worker_claim_attempts - 1, 0)), 300) * INTERVAL '1 second'
+    </sql>
+
+    <sql id="releasedIdleClaim">
+        worker_claim_requested_at IS NULL
+        AND worker_claimed_by IS NOT NULL
+        AND worker_lease_expires_at IS NULL
+        AND worker_registered_at IS NOT NULL
+        AND NOT worker_turn_started
+    </sql>
+
+    <sql id="orphanRequiresAction">
+        s.status = 'idle'
+        AND s.archived_at IS NULL
+        AND NOT EXISTS (
+            SELECT 1
+            FROM (
+                SELECT entry.k, entry.v
+                FROM jsonb_each(
+                    CASE WHEN jsonb_typeof(cs.worker_external_metadata) = 'object'
+                         THEN cs.worker_external_metadata
+                         ELSE CAST('{}' AS jsonb)
+                    END
+                ) AS entry(k, v)
+                WHERE jsonb_typeof(entry.v) = 'object'
+                  AND jsonb_typeof(entry.v-&gt;'public_event_id') = 'string'
+                  AND jsonb_typeof(entry.v-&gt;'request_id') = 'string'
+                  AND jsonb_typeof(entry.v-&gt;'provider_tool_use_id') = 'string'
+                  AND COALESCE(entry.v-&gt;&gt;'public_event_id', '') &lt;&gt; ''
+                  AND COALESCE(entry.v-&gt;&gt;'request_id', '') &lt;&gt; ''
+                  AND COALESCE(entry.v-&gt;&gt;'provider_tool_use_id', '') &lt;&gt; ''
+                  AND (
+                      (
+                          entry.k = 'managed_agent_tool_permission_request'
+                          AND (cs.worker_external_metadata -&gt; ('managed_agent_tool_permission_request:' || (entry.v-&gt;&gt;'public_event_id'))) IS NULL
+                      )
+                      OR entry.k = 'managed_agent_tool_permission_request:' || (entry.v-&gt;&gt;'public_event_id')
+                  )
+            ) AS req
+            LEFT JOIN LATERAL (
+                SELECT a.id, a.event_type
+                FROM session_events a
+                WHERE a.workspace_uuid = cs.workspace_uuid
+                  AND a.session_uuid = cs.session_uuid
+                  AND a.external_id = req.v-&gt;&gt;'public_event_id'
+                  AND a.deleted_at IS NULL
+                LIMIT 1
+            ) anchor ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT t.external_id
+                FROM session_threads t
+                WHERE t.workspace_uuid = cs.workspace_uuid
+                  AND t.session_uuid = cs.session_uuid
+                  AND t.parent_thread_uuid IS NULL
+                  AND t.deleted_at IS NULL
+                ORDER BY t.created_at ASC, t.uuid ASC
+                LIMIT 1
+            ) primary_thread ON TRUE
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM session_events ans
+                WHERE ans.workspace_uuid = cs.workspace_uuid
+                  AND ans.session_uuid = cs.session_uuid
+                  AND ans.deleted_at IS NULL
+                  AND ans.event_type IN ('user.custom_tool_result', 'user.tool_confirmation', 'user.tool_result')
+                  AND ans.tool_use_id IS NOT NULL
+                  AND ans.tool_use_id IN (
+                      req.v-&gt;&gt;'public_event_id',
+                      'sevt_' || encode(substring(sha256(
+                          convert_to(cs.external_id, 'UTF8')
+                          || CAST('\x00' AS bytea) || convert_to('public', 'UTF8')
+                          || CAST('\x00' AS bytea) || convert_to('tool_use', 'UTF8')
+                          || CAST('\x00' AS bytea) || convert_to(req.v-&gt;&gt;'provider_tool_use_id', 'UTF8')
+                          || CASE WHEN COALESCE(req.v-&gt;&gt;'session_thread_id', '') &lt;&gt; ''
+                                  THEN CAST('\x00' AS bytea) || convert_to('thread', 'UTF8') || CAST('\x00' AS bytea) || convert_to(req.v-&gt;&gt;'session_thread_id', 'UTF8')
+                                  ELSE CAST('\x' AS bytea)
+                             END
+                      ) from 1 for 16), 'hex')
+                  )
+                  AND (
+                      (COALESCE(NULLIF(req.v-&gt;&gt;'event_type', ''), anchor.event_type, '') = 'agent.custom_tool_use' AND ans.event_type = 'user.custom_tool_result')
+                      OR (COALESCE(NULLIF(req.v-&gt;&gt;'event_type', ''), anchor.event_type, '') = 'agent.mcp_tool_use' AND ans.event_type = 'user.tool_confirmation')
+                      OR (COALESCE(NULLIF(req.v-&gt;&gt;'event_type', ''), anchor.event_type, '') = 'agent.tool_use' AND ans.event_type IN ('user.tool_confirmation', 'user.tool_result'))
+                      OR COALESCE(NULLIF(req.v-&gt;&gt;'event_type', ''), anchor.event_type, '') = ''
+                  )
+                  AND (
+                      (anchor.id IS NOT NULL AND ans.id &gt; anchor.id)
+                      OR (anchor.id IS NULL AND (COALESCE(req.v-&gt;&gt;'requested_at', '') = '' OR ans.created_at &gt;= CAST(req.v-&gt;&gt;'requested_at' AS timestamptz)))
+                  )
+                  AND (
+                      (
+                          COALESCE(ans.payload-&gt;&gt;'session_thread_id', '') = ''
+                          AND (
+                              ans.thread_external_id IS NULL
+                              OR ans.thread_external_id = primary_thread.external_id
+                              OR ans.thread_external_id = COALESCE(NULLIF(req.v-&gt;&gt;'session_thread_id', ''), primary_thread.external_id)
+                          )
+                      )
+                      OR ans.payload-&gt;&gt;'session_thread_id' = COALESCE(NULLIF(req.v-&gt;&gt;'session_thread_id', ''), primary_thread.external_id)
+                  )
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM session_events intr
+                WHERE intr.workspace_uuid = cs.workspace_uuid
+                  AND intr.session_uuid = cs.session_uuid
+                  AND intr.deleted_at IS NULL
+                  AND intr.event_type = 'user.interrupt'
+                  AND (
+                      (anchor.id IS NOT NULL AND intr.id &gt; anchor.id)
+                      OR (anchor.id IS NULL AND COALESCE(req.v-&gt;&gt;'requested_at', '') &lt;&gt; '' AND intr.created_at &gt;= CAST(req.v-&gt;&gt;'requested_at' AS timestamptz))
+                  )
+                  AND (
+                      (
+                          COALESCE(intr.payload-&gt;&gt;'session_thread_id', '') = ''
+                          AND (
+                              intr.thread_external_id IS NULL
+                              OR intr.thread_external_id = primary_thread.external_id
+                              OR intr.thread_external_id = COALESCE(NULLIF(req.v-&gt;&gt;'session_thread_id', ''), primary_thread.external_id)
+                          )
+                      )
+                      OR intr.payload-&gt;&gt;'session_thread_id' = COALESCE(NULLIF(req.v-&gt;&gt;'session_thread_id', ''), primary_thread.external_id)
+                      OR (
+                          intr.payload-&gt;&gt;'session_thread_id' = cs.external_id
+                          AND COALESCE(NULLIF(req.v-&gt;&gt;'session_thread_id', ''), primary_thread.external_id) = primary_thread.external_id
+                      )
+                  )
+            )
+        )
+        AND (
+            cs.worker_status = 'requires_action'
+            OR (
+                cs.worker_status = 'running'
+                AND (
+                    SELECT e.event_type = 'session.thread_status_idle'
+                       AND e.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'requires_action'
+                    FROM session_events e
+                    WHERE e.workspace_uuid = cs.workspace_uuid
+                      AND e.session_uuid = cs.session_uuid
+                      AND e.deleted_at IS NULL
+                      AND e.event_type IN (
+                          'session.thread_status_running',
+                          'session.thread_status_idle',
+                          'session.thread_status_rescheduled',
+                          'session.thread_status_terminated'
+                      )
+                      AND e.payload-&gt;&gt;'session_thread_id' = (
+                          SELECT t.external_id
+                          FROM session_threads t
+                          WHERE t.workspace_uuid = cs.workspace_uuid
+                            AND t.session_uuid = cs.session_uuid
+                            AND t.parent_thread_uuid IS NULL
+                            AND t.deleted_at IS NULL
+                          ORDER BY t.created_at ASC, t.uuid ASC
+                          LIMIT 1
+                      )
+                    ORDER BY e.id DESC
+                    LIMIT 1
+                ) IS TRUE
+            )
+        )
+    </sql>
+
     <select id="LockNextClaimable" result="optional" resultType="codeSessionClaimCandidateRow">
         SELECT cs.uuid, cs.external_id, cs.organization_uuid, cs.workspace_uuid, cs.session_external_id,
                cs.current_worker_epoch, cs.worker_claim_attempts, cs.worker_claim_requested_at,
@@ -21,8 +185,13 @@
           AND (cs.worker_claim_expires_at IS NULL OR cs.worker_claim_expires_at &lt;= NOW())
           AND (cs.worker_lease_expires_at IS NULL
                OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' &lt; NOW())
-          AND (cs.worker_claim_requested_at IS NOT NULL OR s.status IN ('running', 'rescheduling'))
-        ORDER BY COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
+          AND (
+              cs.worker_claim_requested_at IS NOT NULL
+              OR s.status IN ('running', 'rescheduling')
+              OR (<include refid="orphanRequiresAction"/>)
+          )
+        ORDER BY (cs.worker_claim_requested_at IS NULL) ASC,
+                 COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
         LIMIT 1
         FOR UPDATE OF cs SKIP LOCKED
     </select>
@@ -32,6 +201,7 @@
         SET current_worker_epoch = current_worker_epoch + 1,
             oauth_access_token_hash = #{params.OAuthAccessTokenHash,sensitive=true},
             worker_lease_expires_at = NULL,
+            worker_registered_at = NULL,
             connection_status = 'disconnected',
             idle_since = NULL,
             worker_claimed_by = #{params.WorkerID},
@@ -46,7 +216,7 @@
         UPDATE code_sessions
         SET current_worker_epoch = current_worker_epoch + CASE WHEN worker_claimed_by IS NULL THEN 0 ELSE 1 END,
             worker_claimed_by = NULL,
-            worker_claim_requested_at = NULL,
+            worker_claim_requested_at = CASE WHEN worker_claimed_by IS NULL THEN worker_claim_requested_at END,
             worker_lease_expires_at = NULL,
             connection_status = 'disconnected',
             worker_claim_expires_at = #{holdUntil},
@@ -55,6 +225,18 @@
         RETURNING current_worker_epoch
     </update>
 
+    <select id="LockExhausted" result="scalar" resultType="bool">
+        SELECT EXISTS (
+            SELECT 1 FROM code_sessions
+            WHERE workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID}
+              AND uuid = #{codeSessionUUID} AND current_worker_epoch = #{epoch}
+              AND status = 'active' AND deleted_at IS NULL
+              AND worker_claimed_by IS NULL AND worker_claim_attempts > 0
+              AND worker_claim_expires_at IS NOT NULL
+            FOR UPDATE
+        ) AS held
+    </select>
+
     <update id="ResetExhausted" result="rows">
         UPDATE code_sessions
         SET worker_claim_attempts = 0,
@@ -62,7 +244,7 @@
             updated_at = NOW()
         WHERE uuid = #{uuid}
           AND current_worker_epoch = #{epoch}
-          AND worker_claim_requested_at IS NULL
+          AND worker_claimed_by IS NULL
     </update>
 
     <update id="FailPermanently" result="returning" resultType="failedCodeSessionClaimRow">
@@ -80,17 +262,17 @@
           AND worker_claimed_by = #{params.WorkerID}
           AND status = 'active'
           AND deleted_at IS NULL
-        RETURNING uuid, current_worker_epoch
+        RETURNING uuid, current_worker_epoch, workspace_uuid, session_external_id
     </update>
 
     <update id="Release" result="rows">
-        UPDATE code_sessions
+        UPDATE code_sessions cs
         SET worker_lease_expires_at = NULL,
             connection_status = 'disconnected',
             <choose>
                 <when test="params.Kind == 'retry'">
                     worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
-                    worker_claim_expires_at = NOW() + LEAST(5 * POWER(2, GREATEST(worker_claim_attempts - 1, 0)), 300) * INTERVAL '1 second',
+                    worker_claim_expires_at = NOW() + <include refid="retryBackoff"/>,
                 </when>
                 <when test="params.Kind == 'handoff'">
                     worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
@@ -98,7 +280,27 @@
                     worker_claim_attempts = GREATEST(worker_claim_attempts - 1, 0),
                 </when>
                 <otherwise>
-                    worker_claim_expires_at = NOW(),
+                    worker_claim_expires_at = CASE
+                        WHEN worker_claim_requested_at IS NULL
+                          AND NOT worker_turn_started
+                          AND EXISTS (
+                              SELECT 1 FROM sessions s
+                              WHERE s.uuid = cs.session_uuid
+                                AND s.organization_uuid = cs.organization_uuid
+                                AND s.workspace_uuid = cs.workspace_uuid
+                                AND s.deleted_at IS NULL
+                                AND (
+                                    s.status IN ('running', 'rescheduling')
+                                    OR (<include refid="orphanRequiresAction"/>)
+                                )
+                          )
+                        THEN NOW() + <include refid="retryBackoff"/>
+                        ELSE NOW()
+                    END,
+                    worker_claim_attempts = CASE
+                        WHEN worker_claim_requested_at IS NOT NULL AND worker_registered_at IS NOT NULL THEN 0
+                        ELSE worker_claim_attempts
+                    END,
                 </otherwise>
             </choose>
             updated_at = NOW()
@@ -116,15 +318,33 @@
           AND deleted_at IS NULL
     </select>
 
+    <sql id="requestClaimReset">
+        worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
+        worker_claim_expires_at = CASE WHEN <include refid="releasedIdleClaim"/> THEN NULL ELSE worker_claim_expires_at END,
+        worker_claim_attempts = CASE WHEN <include refid="releasedIdleClaim"/> THEN 0 ELSE worker_claim_attempts END,
+        updated_at = NOW()
+    </sql>
+
     <update id="Request" result="rows">
         UPDATE code_sessions
-        SET worker_claim_trace_parent = CASE WHEN worker_claim_requested_at IS NULL THEN #{traceParent} ELSE worker_claim_trace_parent END,
-            worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
-            updated_at = NOW()
+        SET worker_claim_trace_parent = CASE WHEN worker_claim_requested_at IS NULL OR worker_claim_trace_parent IS NULL THEN #{traceParent} ELSE worker_claim_trace_parent END,
+            <include refid="requestClaimReset"/>
         WHERE organization_uuid = #{organizationUUID}
           AND workspace_uuid = #{workspaceUUID}
           AND external_id = #{externalID}
           AND status = 'active'
           AND deleted_at IS NULL
+    </update>
+
+    <update id="RequestIfClaimTransport" result="rows">
+        UPDATE code_sessions
+        SET worker_claim_trace_parent = CASE WHEN worker_claim_requested_at IS NULL THEN NULL ELSE worker_claim_trace_parent END,
+            <include refid="requestClaimReset"/>
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND external_id = #{externalID}
+          AND status = 'active'
+          AND deleted_at IS NULL
+          AND metadata #&gt;&gt; '{config,worker_transport}' = 'claim'
     </update>
 </mapper>

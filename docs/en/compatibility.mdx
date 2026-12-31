@@ -9,21 +9,22 @@ OMA is an open-source, self-hosted agent control plane. It provides stable resou
 
 | Area | OMA status | Notes |
 | --- | --- | --- |
-| Agents, versions, archive | Supported | `/v1/agents?beta=true` |
-| Environments | Supported | `cloud` and `self_hosted`; you provide the sandbox infrastructure |
-| Sessions, threads, events | Supported | History, SSE, client events, confirmations, and custom tool results |
-| Files, GitHub, memory | Supported | Mounted as session resources |
+| Agents, versions, archive | Supported | `/v1/agents`; compatible with `ant apply` and official Go/Python/TypeScript SDKs |
+| Environments | Supported | `cloud` and `self_hosted` environment configurations |
+| Sessions, threads, events, connect | Supported | History, SSE (`Last-Event-ID`, `event_deltas[]`), `ant beta:sessions connect` (terminal and `--web`), confirmations, and custom tool results |
+| Files, GitHub, memory | Supported | Uploaded files are `downloadable=false`; session-scoped generated outputs are downloadable via `files` |
 | Tools, MCP, skills | Supported | URL MCP, built-in/custom tools, versioned skill packages |
 | Vaults | Supported | MCP OAuth, static bearer, and environment variable credentials |
 | Multi-agent | Supported | Coordinator with up to 20 resolved agent references |
-| Scheduled deployments | Supported | Five-field POSIX cron, IANA timezone, and manual runs |
+| Scheduled deployments | Supported | Five-field POSIX cron, IANA timezone, and manual runs; accepts valid `YYYY-MM-DD` `anthropic-version` headers |
 | Webhooks | Supported | A defined subset of session, thread, and vault events |
 | Session cost budgets | Supported | Metered using configured model prices and usage; in-flight requests can exceed the limit |
+| `ant auth login` (OAuth), `user_profiles`, automatic Outcomes grading, Dreams, Environment Key issuance API | Not yet supported | Use `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` with `ant` and official SDKs |
 
 ## SDK compatibility rules
 
 - Public SDK resources live under `/v1`; `/api`, `/auth`, and `/web-api` are console contracts.
-- Both `Authorization: Bearer` and `X-Api-Key` are accepted.
+- Both `Authorization: Bearer` and `X-Api-Key` are accepted. If an API-key or service-credential client sends `anthropic-workspace-id`, it must match the credential's workspace. API-key and service-credential authenticated `/v1` responses emit `anthropic-organization-id` and `anthropic-workspace-id`.
 - Beta activation differs by resource; `?beta=true` is not a universal replacement for beta headers.
 - `POST /v1/messages` resolves an organization Provider by the requested model ID. Qualified IDs take precedence; bare IDs must identify exactly one Provider in the organization. OMA uses workspace-scoped client authentication and never forwards the caller's API key.
 - Model IDs are sent unchanged. OMA does not provide Claude-name aliases, mappings, or a default upstream.

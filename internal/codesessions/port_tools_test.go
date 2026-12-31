@@ -22,7 +22,7 @@ func portToolSettings(t *testing.T) *sessionports.Settings {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sessionports.NewWithCodec(config.SessionPortsConfig{DomainSuffix: "preview.example.com", URLScheme: "https", BlockedPorts: []int{9229}}, 3001, codec)
+	return sessionports.NewWithCodec(config.SessionPortsConfig{HostPattern: "*.preview.example.com", URLScheme: "https", BlockedPorts: []int{9229}}, 3001, codec)
 }
 
 func TestSessionPortAddressRejectsUnavailablePorts(t *testing.T) {

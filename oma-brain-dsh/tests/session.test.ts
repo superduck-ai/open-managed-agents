@@ -1,6 +1,7 @@
 import { nativeOutcomes, completedInputs } from "./session-log.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
@@ -54,6 +55,64 @@ function toolsWithText(text: string, ...calls: string[]): Payload[] {
 }
 
 describe("original dsh loop over CCRv2", () => {
+  test("a failed context projection does not block the reply", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("done")];
+    const { session } = await open(b);
+    const snapshot = spyOn(SessionProjectionRegistry.prototype, "snapshot").mockImplementation(() => {
+      throw new Error("unavailable");
+    });
+    try {
+      await session.receive("without_meter", { content: "hello" });
+      expect(snapshot).toHaveBeenCalled();
+      expect(b.publicLog.get("without_meter_result")?.is_error).toBe(false);
+      expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    } finally {
+      snapshot.mockRestore();
+    }
+  });
+
+  test("a failed request after switching models cannot reuse the previous usage", async () => {
+    const b = backend();
+    b.a.launch.models!.other = { ...b.a.launch.models!["test-model"]!, context_window: 128000 };
+    const { session } = await open(b);
+    await session.receive("initial", { content: "hello" });
+    expect(b.workerMetadata.oma_context_usage).toBeDefined();
+    await session.receive("change", {
+      type: "control_request", request_id: "change", request: { subtype: "set_model", model: "other" },
+    });
+    b.onModel = async () => Response.json({ type: "error", error: { type: "invalid_request_error", message: "failed" } }, { status: 400 });
+    await session.receive("failed", { content: "continue" });
+    expect(b.publicLog.get("failed_failed_result")?.is_error).toBe(true);
+    expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    b.onModel = async () => textEvents("ok");
+    await session.receive("retry", { content: "retry" });
+    expect(b.workerMetadata.oma_context_usage).toMatchObject({ capacity: 128000 });
+  });
+
+  test("publishes only the main session's native context counts once usage exists", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("first")];
+    const { ctx, session } = await open(b);
+    expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    await session.receive("native_context", { content: "hello" });
+    const root = session.handle!.agent.session;
+    const { contextPressure, contextBreakdown } = ctx.sessionProjections
+      .snapshot(root, ["contextPressure", "contextBreakdown"]).values;
+    expect(contextPressure?.projectedTokens).toBeGreaterThan(0);
+    expect(b.workerMetadata.oma_context_usage).toEqual({
+      used: contextPressure!.projectedTokens,
+      capacity: contextPressure!.contextWindow,
+      system_tokens: contextBreakdown!.systemTokens,
+      tools_tokens: contextBreakdown!.toolsTokens,
+      message_tokens: contextBreakdown!.messageTokens,
+    });
+    await session.receive("change_model", {
+      type: "control_request", request_id: "change", request: { subtype: "set_model", model: "other" },
+    });
+    await eventually(() => b.workerMetadata.oma_context_usage === undefined);
+  });
+
   test("configured context windows reach the native request context and refresh on the next turn", async () => {
     const b = backend();
     b.a.launch.models!["test-model"]!.context_window = 1000000;
@@ -339,6 +398,74 @@ describe("original dsh loop over CCRv2", () => {
     await turn;
     expect((await nativeOutcomes(session)).call_1).toEqual({ text: "drained\n", failed: false });
     expect(session.abort.signal.aborted).toBe(false);
+  });
+
+  test("上下文报告预算触顶时保留原输入，等待模型代理恢复", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("resumed")];
+    const route = b.route.bind(b);
+    const sessionPath = `/v2/sessions/${b.a.session_id}`;
+    const probed = Promise.withResolvers<void>();
+    const releaseBudget = Promise.withResolvers<void>();
+    let available = false;
+    const money = (amount: string) => ({ amount, currency: "USD" });
+    b.route = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === `${sessionPath}/budget` && request.method === "HEAD") {
+        probed.resolve();
+        await releaseBudget.promise;
+        return new Response(null, { status: 204, headers: { "X-Oma-Session-Budget": "available" } });
+      }
+      if (path === "/v1/messages" && !available)
+        return new Response(null, { status: 400, headers: { "X-Oma-Session-Budget": "reached" } });
+      const response = await route(request);
+      if (path !== sessionPath) return response;
+      const body: Payload = await response.json();
+      body.session_context.billing = {
+        budget: { type: "limit", max_list_cost: money("1") }, usage: money("1"), remaining: money("0"),
+        budget_reached: true, observed_at: new Date().toISOString(), pricing: {}, calculation_policy: "server_authoritative",
+      };
+      return Response.json(body);
+    };
+    const { session, api } = await open(b);
+    const turn = session.receive("budget_wait", { message: { content: "hi" } });
+    try {
+      const phase = await Promise.race([probed.promise.then(() => "waiting"), turn.then(() => "finished")]);
+      expect(phase).toBe("waiting");
+      expect(b.requests).toHaveLength(0);
+      expect(b.timeline.some((event) => event.type === "input.ack")).toBe(false);
+      expect(api.assignment(b.a.session_id).launch.billing?.budget_reached).toBe(true);
+    } finally {
+      available = true;
+      releaseBudget.resolve();
+      await turn;
+    }
+    expect(b.requests).toHaveLength(1);
+    expect(b.publicLog.get("budget_wait_result")?.is_error).toBe(false);
+    expect(b.timeline.filter((event) => event.type === "input.ack")).toEqual([{ type: "input.ack", inputId: "budget_wait" }]);
+  });
+
+  test("预算门禁不重试、不发布失败结果，恢复后接受新输入", async () => {
+    const b = backend();
+    const route = b.route.bind(b);
+    let paused = true;
+    let attempts = 0;
+    b.route = async (request) => {
+      if (new URL(request.url).pathname === "/v1/messages" && paused) {
+        attempts++;
+        return Response.json({ error: { type: "invalid_request_error", code: "session_budget_reached", message: "budget reached" } }, { status: 400 });
+      }
+      return route(request);
+    };
+    const { session } = await open(b);
+    await session.receive("budget_pause", { message: { content: "hi" } });
+    expect(attempts).toBe(1);
+    expect(b.publicLog.has("budget_pause_failed_result")).toBe(false);
+    expect(b.publicLog.has("budget_pause_result")).toBe(false);
+    expect(session.receivedInputIds.has("budget_pause")).toBe(true);
+    paused = false;
+    await session.receive("budget_resume", { message: { content: "continue" } });
+    expect(b.publicLog.get("budget_resume_result")?.is_error).toBe(false);
   });
 
   test("provider HTTP 402 publishes a safe quota error before ACK and a later turn can recover", async () => {

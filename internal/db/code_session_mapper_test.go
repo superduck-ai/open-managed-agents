@@ -168,6 +168,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"metadata"},
 			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "CASE WHEN $2 THEN NULL", "workspace_uuid = $3", "external_id = $4", "deleted_at IS NULL"},
 		}},
+		{"reset stopped worker tool metadata", mapperBuilderContract{
+			statement: codeSessionMapperResetStoppedWorkerToolMetadataStatement,
+			bound:     buildCodeSessionMapperResetStoppedWorkerToolMetadata(yourbatis.DialectPostgres, "workspace-uuid", "codeses_test", []byte(`{"task_summary":"keep"}`)),
+			wantID:    "CodeSessionMapper.ResetStoppedWorkerToolMetadata", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"metadata", "workspaceUUID", "externalID"},
+			wantSensitiveArgumentNames: []string{"metadata"},
+			wantSQLFragments:           []string{"UPDATE code_sessions", "CAST($1 AS jsonb)", "worker_requires_action_details = NULL", "CASE WHEN worker_status = 'requires_action' THEN 'idle' ELSE worker_status END", "workspace_uuid = $2", "external_id = $3", "deleted_at IS NULL"},
+		}},
 		{"update worker state", mapperBuilderContract{
 			statement: codeSessionMapperUpdateWorkerStateStatement,
 			bound: buildCodeSessionMapperUpdateWorkerState(yourbatis.DialectPostgres, updateCodeSessionWorkerStateParams{
@@ -177,10 +185,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionMapper.UpdateWorkerState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
 				"params.WorkerStatus", "params.Now", "params.WorkerStatus", "params.TurnStarted", "params.RequiresActionDetails", "params.ExternalMetadata",
-				"params.Now", "params.Now", "params.Now", "params.UUID",
+				"params.Now", "params.Now", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.Now", "params.UUID",
 			},
 			wantSensitiveArgumentNames: []string{"params.RequiresActionDetails", "params.ExternalMetadata"},
-			wantSQLFragments:           []string{"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)", "RETURNING uuid"},
+			wantSQLFragments: []string{
+				"worker_turn_started = worker_turn_started OR $4", "worker_requires_action_details = CAST($5 AS jsonb)",
+				"WHEN worker_turn_started OR $9 OR $10 THEN 0 ELSE worker_claim_attempts END",
+				"WHEN $11 OR $12 THEN NULL ELSE worker_claim_requested_at END", "RETURNING uuid",
+			},
 		}},
 	}
 	for _, test := range tests {
@@ -245,18 +257,32 @@ func TestCodeSessionEventMapperBuilderContracts(t *testing.T) {
 }
 
 func TestCodeSessionInternalEventMapperBuildsScopePages(t *testing.T) {
-	for _, subagents := range []bool{false, true} {
-		bound := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
-			WorkspaceUUID: "workspace-uuid", CodeSessionExternalID: "codeses_test",
-			Subagents: subagents, AfterSequence: 10, Limit: 501,
+	for _, tc := range []struct {
+		name            string
+		codeSessionUUID string
+		subagents       bool
+		wantIDArg       string
+		wantIDSQL       string
+		wantAgentSQL    string
+	}{
+		{"external_root", "", false, "params.CodeSessionExternalID", "e.code_session_external_id = $4", "e.agent_id IS NULL"},
+		{"external_subagents", "", true, "params.CodeSessionExternalID", "e.code_session_external_id = $4", "e.agent_id IS NOT NULL"},
+		{"uuid_root", "cs-uuid", false, "params.CodeSessionUUID", "e.code_session_uuid = $4", "e.agent_id IS NULL"},
+		{"uuid_subagents", "cs-uuid", true, "params.CodeSessionUUID", "e.code_session_uuid = $4", "e.agent_id IS NOT NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
+				WorkspaceUUID: "workspace-uuid", CodeSessionUUID: tc.codeSessionUUID, CodeSessionExternalID: "codeses_test",
+				Subagents: tc.subagents, AfterSequence: 10, Limit: 501,
+			})
+			assertMapperArgumentNames(t, bound, []string{
+				"params.WorkspaceUUID", tc.wantIDArg, "params.WorkspaceUUID", tc.wantIDArg, "params.AfterSequence", "params.Limit",
+			})
+			assertMapperSQLContains(t, bound, tc.wantIDSQL)
+			assertMapperSQLContains(t, bound, tc.wantAgentSQL)
+			assertMapperSQLContains(t, bound, "b.agent_id IS NOT DISTINCT FROM e.agent_id")
+			assertMapperSQLContains(t, bound, "GREATEST( CAST($5 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
 		})
-		assertMapperArgumentNames(t, bound, []string{
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
-			"params.AfterSequence", "params.Limit",
-		})
-		assertMapperSQLContains(t, bound, "b.agent_id IS NOT DISTINCT FROM e.agent_id")
-		assertMapperSQLContains(t, bound, "GREATEST( CAST($9 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
 	}
 }
 

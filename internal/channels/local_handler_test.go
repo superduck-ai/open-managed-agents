@@ -56,6 +56,7 @@ func TestConsoleOnlyChannelRoutesRejectAPIKey(t *testing.T) {
 		{http.MethodGet, "/agents/agt/channels/settings", agent},
 		{http.MethodPost, "/agents/agt/channels/settings", agent},
 		{http.MethodDelete, "/agents/agt/channels/chn", agent},
+		{http.MethodPost, "/agents/agt/channels/chn/session_actor_names", agent},
 		{http.MethodGet, "/agents/agt/channels/chn/pairings", agent},
 		{http.MethodPost, "/agents/agt/channels/chn/pairings/pair", agent},
 		{http.MethodGet, "/channels/chn/qr", workspace},
@@ -134,6 +135,36 @@ func TestNativeChannelRoutesRejectForeignOrArchivedAgent(t *testing.T) {
 			router.ServeHTTP(response, request)
 			if response.Code != tc.want {
 				t.Fatalf("status=%d want=%d", response.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestChannelSaveReportsAppAlreadyBound(t *testing.T) {
+	store := &fakeLocalStore{
+		createErr: db.ErrChannelAppAlreadyBound,
+		updateErr: db.ErrChannelAppAlreadyBound,
+		records:   []db.ChannelRecord{{ExternalID: "chnl_existing"}},
+	}
+	handler := newLocalHandler(testLocalService(store, nil, nil, nil), nil)
+	router := chi.NewRouter()
+	router.Mount("/agents/{agent_id}/channels", handler.agentRouter())
+	for _, path := range []string{"/agents/agent/channels", "/agents/agent/channels/chnl_existing"} {
+		t.Run(path, func(t *testing.T) {
+			request := httptest.NewRequestWithContext(auth.WithPrincipal(t.Context(), auth.Principal{
+				OrganizationUUID: "org",
+				WorkspaceUUID:    "ws",
+				CredentialType:   auth.CredentialTypePlatformSession,
+			}), http.MethodPost, path, strings.NewReader(`{"name":"渠道"}`))
+			request.AddCookie(&http.Cookie{Name: "sessionKey", Value: "test-session"})
+			request.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken("test-session"))
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			if response.Code != http.StatusConflict ||
+				!strings.Contains(response.Body.String(), `"type":"conflict_error"`) ||
+				!strings.Contains(response.Body.String(), `"code":"channel_app_already_bound"`) ||
+				!strings.Contains(response.Body.String(), "该应用已绑定到其他渠道，请换一个应用。") {
+				t.Fatalf("渠道保存应返回应用绑定冲突，status=%d body=%s", response.Code, response.Body.String())
 			}
 		})
 	}

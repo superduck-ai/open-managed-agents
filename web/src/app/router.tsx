@@ -2,7 +2,7 @@ import { OAuthProvidersPage } from '../features/platform-admin/oauth/OAuthProvid
 import { LLMModelsPage } from '../features/llm-providers/LLMModelsPage';
 import { FileDetailsPage } from '../features/dashboard/FileDetailsPage';
 import { SystemSkillsPage } from '../features/platform-admin/skills/SystemSkillsPage';
-import { createRootRoute, createRoute, createRouter, Navigate } from '@tanstack/react-router';
+import { createRootRoute, createRoute, createRouter, Navigate, redirect } from '@tanstack/react-router';
 import { PlatformAdminLayout } from '../features/platform-admin/PlatformAdminLayout';
 import { SuperAdministratorsPage } from '../features/platform-admin/SuperAdministratorsPage';
 import { OrganizationsPage } from '../features/platform-admin/OrganizationsPage';
@@ -411,9 +411,23 @@ const workspaceChannelCreateRoute = createRoute({
 
 const workspaceChannelDetailRoute = createRoute({
   getParentRoute: () => consoleRoute,
-  path: 'workspaces/$workspaceId/channels/$agentId/$channelId',
+  path: 'workspaces/$workspaceId/channels/$channelId',
   validateSearch: channelDetailSearch,
   component: ChannelDetailPage,
+});
+
+const legacyWorkspaceChannelDetailRoute = createRoute({
+  getParentRoute: () => consoleRoute,
+  path: 'workspaces/$workspaceId/channels/$agentId/$channelId',
+  validateSearch: channelDetailSearch,
+  beforeLoad: ({ params: { workspaceId, channelId }, search }) => {
+    throw redirect({
+      to: '/workspaces/$workspaceId/channels/$channelId',
+      params: { workspaceId, channelId },
+      search,
+      replace: true,
+    });
+  },
 });
 
 const workspaceChannelEditRoute = createRoute({
@@ -680,6 +694,12 @@ const settingsWorkspaceWebhooksRoute = createRoute({
   component: WorkspaceWebhooksPage,
 });
 
+const settingsCostRoute = createRoute({
+  getParentRoute: () => consoleRoute,
+  path: 'settings/cost',
+  component: OrganizationSettingsPage,
+});
+
 const settingsWorkspaceTelemetryRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'settings/workspaces/$workspaceId/telemetry',
@@ -788,6 +808,7 @@ const routeTree = rootRoute.addChildren([
       workspaceChannelsRoute,
       workspaceChannelCreateRoute,
       workspaceChannelDetailRoute,
+      legacyWorkspaceChannelDetailRoute,
       workspaceChannelEditRoute,
       identitiesRoute,
       workspaceIdentitiesRoute,
@@ -827,6 +848,7 @@ const routeTree = rootRoute.addChildren([
       settingsOrganizationLLMRoute,
       settingsWorkspaceWebhooksRoute,
       settingsWorkspaceTelemetryRoute,
+      settingsCostRoute,
       settingsFallbackRoute,
       settingsServiceAccountsRoute,
       settingsMembersRoute,

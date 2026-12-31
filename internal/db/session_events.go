@@ -4,6 +4,7 @@ import (
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"math/big"
 	"slices"
 
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
@@ -24,7 +25,7 @@ type sessionEventWriteResult struct {
 
 // The caller holds the Session lock. Lock the Worker second, decide acceptance,
 // then persist each action's events and state in their public order.
-func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) (sessionEventBatchResult, error) {
+func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
 	if err != nil {
 		return sessionEventBatchResult{}, err
@@ -63,7 +64,7 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 			return sessionEventBatchResult{}, err
 		}
 		for _, next := range batch {
-			write, err := insertSessionEventTx(ctx, executor, &session, primary, next)
+			write, err := insertSessionEventTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -83,14 +84,34 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		if err := NewCodeSessionMapper(executor).ResetIdleSinceForSession(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID, newTurn); err != nil {
 			return sessionEventBatchResult{}, err
 		}
+		if err := requestAtomicWorkerClaimTx(ctx, executor, session, worker, workerEvents); err != nil {
+			return sessionEventBatchResult{}, err
+		}
 	}
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
 	return result, nil
 }
 
+func requestAtomicWorkerClaimTx(ctx context.Context, executor yourbatis.Executor, session Session, worker codeSessionInputStateRow, workerEvents []SessionEvent) error {
+	if worker.ExternalID == "" || worker.Status != "active" || !slices.ContainsFunc(workerEvents, needsAtomicClaimRequest) {
+		return nil
+	}
+	_, err := NewCodeSessionClaimMapper(executor).RequestIfClaimTransport(ctx, session.OrganizationUUID, session.WorkspaceUUID, worker.ExternalID)
+	return err
+}
+
+func needsAtomicClaimRequest(event SessionEvent) bool {
+	switch event.EventType {
+	case "user.tool_confirmation", "user.custom_tool_result", "user.tool_result", "user.interrupt":
+		return true
+	default:
+		return false
+	}
+}
+
 // History includes events seeded with a new Session and idempotent Worker reports.
 // Neither admits a new client turn.
-func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) (sessionEventBatchResult, error) {
+func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
 	if err != nil {
 		return sessionEventBatchResult{}, err
@@ -152,7 +173,7 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 			return sessionEventBatchResult{}, err
 		}
 		for _, next := range batch {
-			write, err := insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next)
+			write, err := insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -269,22 +290,8 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 				return "", ErrSessionInputConflict
 			}
 		case "user.tool_confirmation", "user.custom_tool_result":
-			if event.ToolUseID == nil || worker.Status != "active" || primary.Status == "terminated" {
-				return "", ErrSessionInputConflict
-			}
-			threadID := ""
-			if event.ThreadExternalID != nil {
-				threadID = *event.ThreadExternalID
-			}
-			resolvedEventID, err := maevents.ResolvePendingToolEventID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
-			if err != nil {
+			if err := validateToolControlInput(primary, worker, event); err != nil {
 				return "", err
-			}
-			if resolvedEventID == "" {
-				if event.EventType == "user.tool_confirmation" && event.ThreadExternalID == nil {
-					return "", ErrSessionToolConfirmationInvalid
-				}
-				return "", ErrSessionToolUseNotPending
 			}
 		case "user.tool_result":
 			accepted, err := sessionToolResultInputAccepted(primary, worker, event)
@@ -302,8 +309,8 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 	return acceptedID, nil
 }
 
-func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event)
+func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -311,15 +318,15 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event)
+	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
 	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event)
+func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -327,16 +334,22 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	if err != nil || !inserted {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event)
+	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
 	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (SessionEvent, bool, error) {
+func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {
 	if event.EventType == "span.model_request_start" && session.BudgetReachedAt != nil {
 		return SessionEvent{}, false, ErrSessionBudgetReached
+	}
+	if session.BudgetReachedAt != nil {
+		allowed, err := budgetAllowsStatus(primary, event)
+		if err != nil || !allowed {
+			return SessionEvent{}, false, err
+		}
 	}
 	write, err := shouldWriteSessionStatus(ctx, executor, *session, primary, event)
 	if err != nil || !write {
@@ -353,6 +366,9 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	event.ThreadUUID = &thread.UUID
 	if event.EventType == "session.usage" {
+		if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
+			return SessionEvent{}, false, err
+		}
 		row, found, readErr := NewSessionMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID)
 		if readErr != nil {
 			return SessionEvent{}, false, readErr
@@ -361,34 +377,87 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 			return SessionEvent{}, false, ErrNotFound
 		}
 		session.Usage = row.session().Usage
+		usage, costErr := usageListCostWithRuntime(ctx, executor, session.WorkspaceUUID, session.ExternalID, session.Usage)
+		if costErr != nil {
+			return SessionEvent{}, false, costErr
+		}
+		replaced, costErr := NewSessionMapper(executor).ReplaceUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage)
+		if costErr != nil {
+			return SessionEvent{}, false, costErr
+		}
+		session.Usage = replaced.Usage
 		if event.Payload, err = sessionUsagePayload(event, session.Usage); err != nil {
 			return SessionEvent{}, false, err
 		}
 	}
+	event, err = stampWebSearchPrice(ctx, executor, event)
+	if err != nil {
+		return SessionEvent{}, false, err
+	}
 	return event, true, nil
 }
 
-func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (bool, error) {
+func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
 	if err := insertSessionUsageRecord(ctx, executor, event); err != nil {
 		return false, err
 	}
 	if err := attachEventPayloadBlob(ctx, executor, session.WorkspaceUUID, event.PayloadBlobUUID); err != nil {
 		return false, err
 	}
-	return applySessionEventState(ctx, executor, session, primary.ExternalID, event)
+	return applySessionEventState(ctx, executor, session, primary.ExternalID, event, usdPerHour)
 }
 
-func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {
-	if primary.Status == "running" || worker.WorkerStatus == "requires_action" {
-		return true, nil
-	}
-	if primary.Status == "terminated" || worker.Status != "active" || event.ToolUseID == nil {
-		return false, nil
+func validateToolControlInput(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) error {
+	if event.ToolUseID == nil || worker.Status != "active" || primary.Status == "terminated" {
+		return ErrSessionInputConflict
 	}
 	threadID := ""
 	if event.ThreadExternalID != nil {
 		threadID = *event.ThreadExternalID
 	}
-	pending, err := maevents.ResolvePendingToolEventID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
-	return pending != "", err
+	match, found, err := maevents.MatchPendingToolEvent(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, threadID, *event.ToolUseID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if event.EventType == "user.tool_confirmation" && event.ThreadExternalID == nil {
+			return ErrSessionToolConfirmationInvalid
+		}
+		return ErrSessionToolUseNotPending
+	}
+	if match.EventType != "" {
+		if event.EventType == "user.custom_tool_result" && match.EventType != "agent.custom_tool_use" {
+			return ErrSessionInputConflict
+		}
+		if event.EventType == "user.tool_confirmation" && match.EventType == "agent.custom_tool_use" {
+			return ErrSessionInputConflict
+		}
+	}
+	return nil
+}
+
+func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {
+	threadID := ""
+	if event.ThreadExternalID != nil {
+		threadID = *event.ThreadExternalID
+	}
+	if event.ToolUseID != nil && worker.Status == "active" {
+		match, found, err := maevents.MatchPendingToolEvent(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, "", *event.ToolUseID)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			if match.EventType != "" && match.EventType != "agent.tool_use" {
+				return false, nil
+			}
+			if threadID != "" && match.OwnerThreadID != threadID {
+				return false, nil
+			}
+			return primary.Status != "terminated", nil
+		}
+	}
+	if primary.Status == "running" || worker.WorkerStatus == "requires_action" {
+		return true, nil
+	}
+	return false, nil
 }

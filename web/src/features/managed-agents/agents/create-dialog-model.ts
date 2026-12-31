@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { multiagentSchema } from './subagents-model';
 export { selectedSubagentReferences, toggleSubagent } from './subagents-model';
 import { type AgentModelInput, type AgentSkillInput, type CreateAgentInput } from '../types';
+import { agentEffortSchema, type AgentModelEffort, normalizeAgentModel } from './model-effort';
 import { cloneJsonValue, toRecord } from '../utils';
 import {
   isHTTPMCPServerURL,
@@ -23,6 +24,7 @@ export type EditablePermission = Exclude<ToolPermissionState, 'custom'>;
 export type AgentModelOption = {
   id: string;
   displayName: string;
+  effort?: AgentModelEffort;
 };
 
 export type AgentSkillOption = {
@@ -51,6 +53,7 @@ const modelSchema = z.union([
     .object({
       id: z.string().trim().min(1, 'Model id is required.'),
       speed: z.enum(['standard', 'fast']).optional(),
+      effort: agentEffortSchema.nullish(),
     })
     .strict(),
 ]);
@@ -201,6 +204,8 @@ const metadataSchema = z.record(z.string().min(1), z.string()).superRefine((meta
   }
 });
 
+export const MAX_AGENT_SKILLS = 500;
+
 export const createAgentDraftSchema = z
   .object({
     name: z.string().trim().min(1, 'Name is required.'),
@@ -209,7 +214,7 @@ export const createAgentDraftSchema = z
     system: z.string().nullable().optional(),
     mcp_servers: z.array(mcpServerSchema).max(20),
     tools: z.array(toolSchema),
-    skills: z.array(skillSchema).max(20),
+    skills: z.array(skillSchema).max(MAX_AGENT_SKILLS),
     metadata: metadataSchema.optional(),
     multiagent: multiagentSchema.nullable().optional(),
   })
@@ -273,7 +278,7 @@ export function normalizeCreateAgentDraft(input: CreateAgentInput): CreateAgentI
     ...parsed,
     name: parsed.name.trim(),
     description: nullableString(parsed.description),
-    model: normalizeDraftModel(parsed.model),
+    model: normalizeAgentModel(parsed.model),
     system: nullableString(parsed.system),
     mcp_servers: cloneJsonValue(parsed.mcp_servers),
     tools: parsed.tools.map(withAskUserQuestionDisabledByDefault),
@@ -539,10 +544,6 @@ function validateMcpServerInput(draft: CreateAgentInput, name: string, url: stri
     errors.form = 'limit';
   }
   return errors;
-}
-
-function normalizeDraftModel(model: AgentModelInput): AgentModelInput {
-  return typeof model === 'string' ? model : { id: model.id, ...(model.speed ? { speed: model.speed } : {}) };
 }
 
 function nullableString(value: string | null | undefined) {

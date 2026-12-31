@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +24,7 @@ import (
 )
 
 type fakeRuntimeStore struct {
+	credentials       []db.VaultCredential
 	identityBinding   db.SessionIdentityRecord
 	identityLookupErr error
 	boundPairing      string
@@ -38,9 +40,14 @@ type fakeRuntimeStore struct {
 	inputKeys         map[string]string
 	receiveInputErr   error
 	inputOrder        []string
+	directChats       map[string]string
 	credential        string
 	credentialErr     error
 	env               string
+}
+
+func (f *fakeRuntimeStore) FindChannelDirectChat(_ context.Context, _ db.ChannelInputScope, _, actorID string) (string, error) {
+	return f.directChats[actorID], nil
 }
 
 func (f *fakeRuntimeStore) FindSessionIdentity(context.Context, string, string) (db.SessionIdentityRecord, error) {
@@ -108,7 +115,16 @@ func (f *fakeRuntimeStore) CountChannelPairingRecords(context.Context, string) (
 	return 0, nil
 }
 
-func (f *fakeRuntimeStore) InsertChannelPairingRecord(context.Context, string, db.ChannelPairingInput) error {
+func (f *fakeRuntimeStore) InsertChannelPairingRecord(_ context.Context, channel string, p db.ChannelPairingInput) error {
+	for i, row := range f.pairings {
+		if row.Kind == p.Kind && row.Target == p.Target {
+			if row.Status == "pending" {
+				f.pairings[i].Status = p.Status
+			}
+			return nil
+		}
+	}
+	f.pairings = append(f.pairings, db.ChannelPairingRecord{ExternalID: p.ExternalID, ChannelExternalID: channel, Kind: p.Kind, Target: p.Target, Status: p.Status})
 	return nil
 }
 
@@ -130,6 +146,7 @@ type fakeChannel struct {
 	appends        []string
 	downloads      map[string][]byte
 	startErr       error
+	sendErr        error
 	updateFailures int
 	updateAttempts int
 	streams        []*channeltypes.SendInput
@@ -138,6 +155,9 @@ type fakeChannel struct {
 func (f *fakeChannel) Send(_ context.Context, input *channeltypes.SendInput) (*channeltypes.SendResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.sendErr != nil {
+		return nil, f.sendErr
+	}
 	if input.Card == "" {
 		f.sends = append(f.sends, input.Text+input.Markdown)
 	}
@@ -255,20 +275,71 @@ func testWorker(t *testing.T, store *fakeRuntimeStore, baseURL string) (*channel
 			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"token","expire":7200}`))
 			return
 		}
-		if r.Method != http.MethodPatch {
-			t.Errorf("未预期的卡片请求 %s %s", r.Method, r.URL.Path)
-		}
-		var body struct {
-			Content string `json:"content"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
-			_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/open-apis/cardkit/v1/cards":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"card_id":"card_test"}}`))
 			return
+		case r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages":
+			var body struct {
+				ReceiveID string `json:"receive_id"`
+				Content   string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			res, err := fake.Send(r.Context(), &channeltypes.SendInput{ChatID: body.ReceiveID, Card: body.Content})
+			if err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"send failed"}`))
+				return
+			}
+			if !strings.Contains(body.Content, `"type":"card"`) {
+				_ = (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content)
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"` + res.MessageID + `"}}`))
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/open-apis/cardkit/v1/cards/") && strings.HasSuffix(r.URL.Path, "/content"):
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/open-apis/cardkit/v1/cards/"):
+			var body struct {
+				Card struct {
+					Data string `json:"data"`
+				} `json:"card"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Card.Data); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		case r.Method == http.MethodPatch:
+			var body struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			if err := (fakeStream{channel: fake}).UpdateCard(r.Context(), body.Content); err != nil {
+				_, _ = w.Write([]byte(`{"code":999,"msg":"update failed"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0}`))
+			return
+		default:
+			t.Errorf("未预期的卡片请求 %s %s", r.Method, r.URL.Path)
+			_, _ = w.Write([]byte(`{"code":0}`))
 		}
-		_, _ = w.Write([]byte(`{"code":0}`))
 	}))
 	t.Cleanup(cardServer.Close)
 	worker.adapter = &feishuChannel{Config: adapterConfig(worker, "secret"), Client: lark.NewClient("cli_test", "secret", lark.WithOpenBaseUrl(cardServer.URL)), Channel: fake, Incoming: newFeishuInputPipelines(channeltypes.DefaultBatchConfig())}
@@ -434,8 +505,7 @@ func omaTestServer(t *testing.T, sendDelay time.Duration) (*httptest.Server, *at
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			_, _ = w.Write([]byte(`{"data":[{"id":"evt_user_1","type":"user.message"},{"id":"evt_1","type":"session.status_idle","stop_reason":{"type":"end_turn"}}]}`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events"):
-			body := make([]byte, r.ContentLength)
-			_, _ = r.Body.Read(body)
+			body, _ := io.ReadAll(r.Body)
 			recorder.record(string(body))
 			if sent.Add(1) == 1 {
 				time.Sleep(sendDelay)

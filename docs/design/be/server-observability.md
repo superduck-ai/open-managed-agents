@@ -352,8 +352,8 @@ E2B 单次调用等更细的子 span 不要求带会话属性，在时间线里�
 | `oma.code_session.activation.duration` | Float64Histogram | latency | `oma.outcome` | `ActivateManagedAgentCodeSession` |
 
 Runner 阶段名固定为：`claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、`manager_install`（仅配置 Manager 制品时）、`packages`、
-`filestore`、`mark_running`、`code_session`、`manager_start`、`sandbox_mcp_ready`、`publish_runtime`、
-`sandbox_prewarm`、`brain_dispatch`。各触发方式实际经过的阶段见 P8.2。
+`filestore`、`package_provision`（仅需要安装 Environment 软件包时）、`mark_running`、`code_session`、`manager_start`、`sandbox_tool_calls_ready`、`publish_runtime`、
+`sandbox_prewarm`、`brain_dispatch`。`manager_install`、`packages` 以及不需要现场安装软件包时的 `filestore` 是并行阶段：这些 span 同为 `oma.runner.run` 的子 span，时间相互重叠，各自记录 `oma.runner.stage.duration`；任一失败时 `oma.runner.run` 的 `oma.stage` 记为最先失败的阶段。各触发方式实际经过的阶段见 P8.2。
 
 Manager 制品配置包含 `version` 时，`manager_install` 阶段也包含上传前的版本探测。复用已有版本会记录 Info 事件 `environment manager artifact reused`，字段为 `sandbox_id`、`manager_path`、`manager_version`、`required_manager_version`；不记录原始 stdout。未配置 `version` 时保留原制品安装行为。
 
@@ -1050,10 +1050,10 @@ sequenceDiagram
 
 | 触发 | 根/子 | 经过的阶段 |
 | --- | --- | --- |
-| `queue`，沙箱模式 | 根 span，link 到 `environment_work.trace_parent` | `claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、`manager_install`、`packages`、`filestore`、`mark_running`、`code_session`、`manager_start`、`publish_runtime` |
+| `queue`，沙箱模式 | 根 span，link 到 `environment_work.trace_parent` | `claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、免现场装包时并行的 `manager_install`/`packages`/`filestore`，需要现场装包时并行的 `manager_install`/`packages` 后接 `package_provision`、`filestore`、`mark_running`、`code_session`、`manager_start`、`publish_runtime` |
 | `queue`，brain 模式 | 同上 | `claim`、`prepare`、`code_session`、`mark_running`、[`sandbox_prewarm`]、`publish_runtime`、`brain_dispatch` |
 | `stale_recovery` | 根 span，link 到 Work 上保存的旧 `trace_parent` | 同 brain 模式；不记录 `oma.runner.queue_wait`，span 带 `oma.runner.trigger=stale_recovery`，同时输出恢复 Warn 日志 |
-| `lazy_mcp`、`prewarm` | 当前 span 的子 span（MCP 网关或 `sandbox_prewarm` 阶段） | `prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、`manager_install`、`packages`、`filestore`、`mark_running`、`manager_start`、`sandbox_mcp_ready` |
+| `lazy_mcp`、`prewarm` | 当前 span 的子 span（MCP 网关或 `sandbox_prewarm` 阶段） | `prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、免现场装包时并行的 `manager_install`/`packages`/`filestore`，需要现场装包时并行的 `manager_install`/`packages` 后接 `package_provision`、`filestore`、`mark_running`、`manager_start`、`sandbox_tool_calls_ready` |
 
 `queue_wait` 只对 `queue` 有意义：恢复领取的 Work 保留最初的 `queued_at`，直接计算会得到数小时的假值。
 预热在外层 run 的 `sandbox_prewarm` 阶段内产生一个 `prewarm` 子 run，两者按 `oma.runner.trigger`
@@ -1180,7 +1180,7 @@ OTEL_EXPORTER_OTLP_LOGS_HEADERS=Authorization=Basic%20<base64>,stream-name=oma_s
   blocked、inbound_ended、admission_failed、aborted、idle、shutdown）、`oma_session_task_failed`（含
   `failure_reason` 与 `error_stack` 代码位置）、`oma_brain_ready`、`oma_brain_shutdown_started/failed`、
   `oma_brain_startup_failed`；`ccrv2_lease_lost`、`ccrv2_heartbeat_failed/recovered` 同步导出。
-- 指标：`oma.brain.sessions.active`、`oma.brain.sessions.capacity`（就绪时加 `OMA_BRAIN_MAX_SESSIONS`、退出时减回），
+- 指标：`oma.brain.sessions.active`、`oma.brain.sessions.capacity`（就绪时加上有效上限 `min(OMA_BRAIN_MAX_SESSIONS, OMA_BRAIN_MAX_ACTIVE_SESSIONS)`，退出时减回同一数值，未设置活跃上限时使用 `OMA_BRAIN_MAX_SESSIONS`），
   不含会话标识。准入、领取/释放失败、会话任务停止、租约丢失与 worker 请求失败只记日志
   （`oma_task_admitted`/`oma_task_admission_failed`、`oma_task_claim_failed`/`oma_task_release_failed`、
   `oma_session_retired`/`oma_session_task_failed`、`ccrv2_lease_lost`、`cli_worker_request_failed`/`cli_worker_request_error`），

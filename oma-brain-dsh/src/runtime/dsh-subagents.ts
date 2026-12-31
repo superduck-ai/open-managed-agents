@@ -11,7 +11,9 @@ import * as Delegation from "@deepseek-ai/dsh-tool-subagent";
 import * as Control from "@deepseek-ai/dsh-tool-subagent-control";
 import SessionQuery from "@deepseek-ai/dsh-session-query-sqlite";
 import { appendPluginRecord, pluginRecordOf, SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import type {} from "@deepseek-ai/dsh-working-directory";
+import { isModelEffort } from "../model-configs.ts";
 import { MAX_LIVE_SUBAGENT_THREADS, type SubagentBridge, type SubagentDefinition, type SubagentThread } from "./contracts.ts";
 import type { SessionRuntime } from "./session.ts";
 
@@ -22,6 +24,7 @@ declare module "@deepseek-ai/cordis" {
 interface DshThreadConfig {
   version: 1;
   model?: string;
+  effort?: string;
   systemPrompt: string;
   name?: string;
   inline?: boolean;
@@ -43,10 +46,12 @@ export function dshThreadConfig(events: readonly SessionEvent[]): DshThreadConfi
     || ("model" in data && typeof data.model !== "string")
     || ("name" in data && typeof data.name !== "string")
     || ("inline" in data && typeof data.inline !== "boolean")
-    || ("tools" in data && (!Array.isArray(data.tools) || data.tools.some(tool => typeof tool !== "string"))))
+    || ("tools" in data && (!Array.isArray(data.tools) || data.tools.some(tool => typeof tool !== "string")))
+    || ("effort" in data && !isModelEffort(data.effort)))
     throw new Error("Invalid OMA native subagent configuration");
   return { version: 1, systemPrompt: data.systemPrompt,
     ...("model" in data ? { model: data.model as string } : {}),
+    ...("effort" in data ? { effort: data.effort as string } : {}),
     ...("name" in data ? { name: data.name as string } : {}), ...("inline" in data ? { inline: data.inline as boolean } : {}), ...("tools" in data ? { tools: data.tools as string[] } : {}) };
 }
 
@@ -72,7 +77,8 @@ export async function mountDshSubagents(ctx: Context): Promise<void> {
         },
         async set(agent: Agent, path: string, signal?: AbortSignal) {
           signal?.throwIfAborted();
-          if (path !== this.get(agent.session)) throw new Error("OMA subagents must share the configured sandbox working directory");
+          const expected = this.get(agent.session);
+          if (path !== expected) throw new Error(`OMA subagents must share the configured sandbox working directory (${expected})`);
           return path;
         },
       });
@@ -99,13 +105,11 @@ export class DshSubagents {
   ) {
     this.manager = parent.ctx.get("subagents")!;
     this.provider = `oma-spawn:${parent.config.id}`;
-    this.disposers.push(parent.ctx.on("session/created", session => {
-      if (session.header.parentSession === parent.config.id && session.header.origin === "subagent") bridge.bindPersistence(session.id);
-    }));
     this.disposers.push(parent.ctx.on("agent/created", async ({ agent, signal }) => {
       if (this.recovering || agent.session.header.parentSession !== parent.config.id) return;
       const descriptor = foldSubagentDescriptor(agent.session.snapshotEvents());
       if (!descriptor || descriptor.mode !== "continuable") return;
+      signal?.throwIfAborted();
       let thread = bridge.threads().find(thread => thread.id === agent.id);
       const created = !thread;
       if (!thread) {
@@ -115,19 +119,22 @@ export class DshSubagents {
         const definition = parent.ctx.get("agentPresets")!.serviceFor(agent, "omaSubagentDefinition");
         thread = { id: agent.id, name: definition?.name ?? descriptor.label, inline: !definition,
           systemPrompt: definition?.systemPrompt ?? this.inlineSystems.getStore() ?? "", model: definition?.model ?? descriptor.agentModel ?? parent.config.model,
+          ...(definition?.effort ? { effort: definition.effort } : {}),
           tools: definition ? [...(definition.tools ?? [])] : parent.config.tools, status: "idle" };
         bridge.threads().push(thread);
       }
       const current = thread;
       try {
+        if (!dshThreadConfig(agent.session.snapshotEvents())) appendPluginRecord(agent.session, "plugin:oma/subagent-config", {
+          version: 1, name: thread.name, inline: thread.inline, systemPrompt: thread.systemPrompt, model: thread.model,
+          ...(thread.effort ? { effort: thread.effort } : {}),
+          ...(thread.tools ? { tools: [...thread.tools] } : {}),
+        });
+        bridge.bindPersistence(thread.id);
         if (created) await bridge.emit({ kind: "created", thread });
         const unbind = parent.config.bindThread?.(thread.id);
         agent.ctx.effect(() => () => { this.runtimes.delete(current.id); unbind?.(); });
         signal?.throwIfAborted();
-        if (!dshThreadConfig(agent.session.snapshotEvents())) appendPluginRecord(agent.session, "plugin:oma/subagent-config", {
-          version: 1, name: thread.name, inline: thread.inline, systemPrompt: thread.systemPrompt, model: thread.model,
-          ...(thread.tools ? { tools: [...thread.tools] } : {}),
-        });
         const runtime = await createRuntime(thread);
         await runtime.attach(agent);
         this.runtimes.set(thread.id, runtime);
@@ -156,12 +163,24 @@ export class DshSubagents {
     this.disposers.push(parent.ctx.on("subagent/end", info => {
       const thread = bridge.threads().find(thread => thread.id === info.id);
       if (!thread) return;
+      const failureMessage = info.stopReason === "error" ? bridge.consumeThreadError?.(thread.id) : undefined;
+      if (failureMessage) {
+        this.parent.agent.inject(createUserMessage({
+          source: { kind: "system-prompt" },
+          content: [{ type: "text", text: `Background subagent ${thread.name} (${thread.id}) failed: ${failureMessage}` }],
+        }));
+      }
       this.pending = this.pending.then(async () => {
         const report = info.lastAssistantMessage?.filter(block => block.type === "text").map(block => block.text).join("\n") ?? "";
         if (info.stopReason === "completed") await bridge.emit({ kind: "report-received", thread, text: report });
         thread.status = "idle";
         this.lastIdle = Date.now();
-        await bridge.emit({ kind: "idle", thread, completed: info.stopReason === "completed" });
+        await bridge.emit({
+          kind: "idle",
+          thread,
+          completed: info.stopReason === "completed",
+          ...(failureMessage ? { errorText: failureMessage } : {}),
+        });
       }).catch(() => parent.hooks.stop());
     }));
   }
@@ -229,7 +248,7 @@ export class DshSubagents {
   interrupt(id?: string, shutdown = false): void {
     if (!this.parent.handle) return;
     const agent = this.parent.agent;
-    if (this.parent.ctx.agents.get(agent.id) !== agent) return;
+    if (!this.parent.ctx.agents || this.parent.ctx.agents.get(agent.id) !== agent) return;
     for (const thread of this.bridge.threads()) if (!id || thread.id === id)
       if (shutdown) this.parent.ctx.agents.get(SessionId(thread.id))?.cancel(SHUTDOWN_CANCEL);
       else this.manager.interrupt(SessionId(thread.id), { kind: "ancestor", agent });

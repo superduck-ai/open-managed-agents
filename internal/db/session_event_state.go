@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"math/big"
 	"slices"
 	"time"
 	"uuid"
@@ -60,7 +61,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 	}
 	if status == "idle" {
-		reason, apply, err := resolveIdleStopReasonTx(ctx, executor, session, thread, &source, payload.StopReason)
+		reason, apply, err := resolveIdleStopReasonTx(ctx, executor, session, thread, worker.ExternalID, &source, payload.StopReason)
 		if err != nil || !apply {
 			return nil, err
 		}
@@ -152,22 +153,43 @@ func clearStoppedToolRequestsTx(ctx context.Context, executor yourbatis.Executor
 	if err != nil {
 		return err
 	}
-	clearDetails := threadID == "" || threadID == primaryID
-	if clearDetails || !bytes.Equal(metadata, worker.WorkerExternalMetadata) {
+	if len(metadata) == 0 {
+		metadata = []byte("{}")
+	}
+	remaining, err := maevents.PendingToolEventIDs(metadata, primaryID, "")
+	if err != nil {
+		return err
+	}
+	resetRequiresAction := len(remaining) == 0
+	clearDetails := resetRequiresAction || threadID == "" || threadID == primaryID
+	if resetRequiresAction {
+		if _, err := NewCodeSessionMapper(executor).ResetStoppedWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata); err != nil {
+			return err
+		}
+	} else if clearDetails || !bytes.Equal(metadata, worker.WorkerExternalMetadata) {
 		if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, clearDetails); err != nil {
 			return err
 		}
 	}
 	worker.WorkerExternalMetadata = metadata
+	if resetRequiresAction && worker.WorkerStatus == "requires_action" {
+		worker.WorkerStatus = "idle"
+	}
 	return nil
 }
 
-func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, source *SessionEvent, reason *sessionStopReason) (*sessionStopReason, bool, error) {
+func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, codeSessionID string, source *SessionEvent, reason *sessionStopReason) (*sessionStopReason, bool, error) {
 	if reason != nil && reason.Type != "end_turn" && reason.Type != "retries_exhausted" {
 		return reason, true, nil
 	}
 	mapper := NewSessionEventMapper(executor)
 	if reason != nil && reason.Type == "retries_exhausted" {
+		if source.EventType == "session.status_idle" {
+			fresh, err := mapper.HasInputAfterClaimExhaustion(ctx, session.WorkspaceUUID, session.UUID, thread.UUID, codeSessionID)
+			if err != nil || fresh {
+				return nil, false, err
+			}
+		}
 		start, found, err := mapper.FindLatestTurnStart(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID)
 		if err != nil || (found && start.ProcessedAt != nil && source.ProcessedAt.Before(*start.ProcessedAt)) {
 			return nil, false, err
@@ -376,8 +398,41 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 	return oldReason.Type != newReason.Type || oldReason.Detail != newReason.Detail || !slices.Equal(slices.Compact(oldReason.EventIDs), slices.Compact(newReason.EventIDs)), nil
 }
 
+func closeSessionRunningInterval(ctx context.Context, executor yourbatis.Executor, session *Session, processedAt time.Time, usdPerHour *big.Rat) error {
+	if session.Status != "running" {
+		return nil
+	}
+	started, found, err := NewSessionEventMapper(executor).FindLatestSessionRunning(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil || !found || started.ProcessedAt == nil {
+		return err
+	}
+	durationMillis := processedAt.Sub(*started.ProcessedAt).Milliseconds()
+	if durationMillis <= 0 {
+		return nil
+	}
+	mapper := NewSessionMapper(executor)
+	row, err := mapper.AddActiveMilliseconds(ctx, session.WorkspaceUUID, session.ExternalID, durationMillis)
+	if err != nil {
+		return err
+	}
+	if usdPerHour == nil || usdPerHour.Sign() <= 0 {
+		session.Usage = row.Usage
+		return nil
+	}
+	usage, err := addRuntimeCostUSD(row.Usage, durationMillis, usdPerHour)
+	if err != nil {
+		return err
+	}
+	row, err = mapper.ReplaceUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage)
+	if err != nil {
+		return err
+	}
+	session.Usage = row.Usage
+	return nil
+}
+
 // applySessionEventState runs only for newly inserted facts under the session lock.
-func applySessionEventState(ctx context.Context, executor yourbatis.Executor, session *Session, primaryID string, event SessionEvent) (bool, error) {
+func applySessionEventState(ctx context.Context, executor yourbatis.Executor, session *Session, primaryID string, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
 	if event.threadStatusMirror {
 		return false, nil
 	}
@@ -398,6 +453,11 @@ func applySessionEventState(ctx context.Context, executor yourbatis.Executor, se
 		return false, err
 	}
 	if status, ok := maevents.SessionStatus(event.EventType); ok {
+		if (status == "rescheduling" || status == "terminated") && session.Status == "running" {
+			if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
+				return false, err
+			}
+		}
 		if _, err := mapper.SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, status); err != nil {
 			return false, err
 		}
@@ -435,4 +495,30 @@ func sessionStatusAfterSourceTx(ctx context.Context, executor yourbatis.Executor
 		return "", err
 	}
 	return sessionStatusAfterThread(threads, thread.ExternalID, status), nil
+}
+
+func budgetAllowsStatus(primary SessionThread, event SessionEvent) (bool, error) {
+	if event.threadStatusMirror {
+		return true, nil
+	}
+	status, isThread := maevents.ThreadStatus(event.EventType)
+	if isThread {
+		if event.StatusThreadID != "" && event.StatusThreadID != primary.ExternalID {
+			return true, nil
+		}
+	} else {
+		status, _ = maevents.SessionStatus(event.EventType)
+	}
+	switch status {
+	case "running", "rescheduling":
+		return false, nil
+	case "idle":
+		var payload sessionStatusPayload
+		if err := jsonv2.Unmarshal(event.Payload, &payload); err != nil {
+			return false, err
+		}
+		return payload.StopReason != nil && payload.StopReason.Type == "budget_reached", nil
+	default:
+		return true, nil
+	}
 }

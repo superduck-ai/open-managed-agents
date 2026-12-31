@@ -1,14 +1,16 @@
 import { postJsonSseStream } from '../../../../shared/api/streaming';
 import { postQuickstartProxyStream, quickstartStreamError } from '../../api';
 import { toRecord } from '../../utils';
+import type { APIBackend } from '../../../llm-providers/api';
 import { builderToolSchema, type BuilderMessage, type BuilderTool } from './model';
+import { streamResponsesTurn } from './responses';
 
 export type BuilderTurn = { message: BuilderMessage; tools: BuilderTool[] };
-type TurnInput = {
+export type TurnInput = {
   orgUuid: string;
   workspaceId: string;
   model: string;
-  backend: 'messages' | 'chat_completions';
+  backend: APIBackend;
   system: Array<{ type: string; text: string }>;
   tools: Array<Record<string, unknown>>;
   messages: BuilderMessage[];
@@ -17,7 +19,10 @@ type TurnInput = {
 };
 
 export async function streamBuilderTurn(input: TurnInput): Promise<BuilderTurn> {
-  return input.backend === 'chat_completions' ? streamChatTurn(input) : streamMessagesTurn(input);
+  const streams = { messages: streamMessagesTurn, chat_completions: streamChatTurn, responses: streamResponsesTurn };
+  const turn = await streams[input.backend](input);
+  validateToolIDs(turn.tools);
+  return turn;
 }
 async function streamMessagesTurn(input: TurnInput): Promise<BuilderTurn> {
   const blocks = new Map<number, { value: Record<string, unknown>; json: string }>();
@@ -29,7 +34,10 @@ async function streamMessagesTurn(input: TurnInput): Promise<BuilderTurn> {
       model: input.model,
       max_tokens: 8192,
       system: input.system,
-      messages: input.messages.map(({ role, content }) => ({ role, content })),
+      messages: input.messages.map(({ role, content }) => ({
+        role,
+        content: typeof content === 'string' ? content : content.filter((block) => block.type !== 'reasoning'),
+      })),
       ...(input.tools.length
         ? { tools: input.tools, tool_choice: { type: 'auto', disable_parallel_tool_use: true } }
         : {}),
@@ -57,7 +65,6 @@ async function streamMessagesTurn(input: TurnInput): Promise<BuilderTurn> {
     );
   const tools = content.filter((block) => block.type === 'tool_use').map((block) => builderToolSchema.parse(block));
   if (!content.length) throw new Error('The model returned no content.');
-  validateToolIDs(tools);
   return { message: { role: 'assistant', content }, tools };
 }
 export function chatMessages(messages: BuilderMessage[]) {
@@ -151,7 +158,6 @@ async function streamChatTurn(input: TurnInput): Promise<BuilderTurn> {
         input: call.arguments.trim() ? JSON.parse(call.arguments) : {},
       }),
     );
-  validateToolIDs(parsed);
   if (!text && !parsed.length) throw new Error('The model returned no content.');
   return {
     message: {

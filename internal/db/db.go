@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/url"
 	"os/user"
 	"slices"
@@ -18,6 +19,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/yourbatis"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -50,8 +52,9 @@ var (
 )
 
 type DB struct {
-	pool     *pgxpool.Pool
-	mapperDB *yourbatis.DB
+	pool              *pgxpool.Pool
+	mapperDB          *yourbatis.DB
+	runtimeUSDPerHour *big.Rat
 }
 
 type APIKey struct {
@@ -96,7 +99,7 @@ func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
 	pool, err := openPool(ctx, cfg.Database.URL)
 	if err == nil {
-		return newDB(pool, logger), nil
+		return openRuntimeDB(newDB(pool, logger), cfg), nil
 	}
 
 	if bootstrapErr := EnsureDatabase(ctx, cfg.Database.URL); bootstrapErr != nil {
@@ -107,7 +110,29 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, err
 	if err != nil {
 		return nil, fmt.Errorf("connect database after bootstrap: %w", err)
 	}
-	return newDB(pool, logger), nil
+	return openRuntimeDB(newDB(pool, logger), cfg), nil
+}
+
+func openRuntimeDB(database *DB, cfg config.Config) *DB {
+	rate, err := cfg.RuntimeCost.HourlyUSD()
+	if err == nil {
+		database.SetRuntimeUSDPerHour(rate)
+	}
+	return database
+}
+
+func (d *DB) SetRuntimeUSDPerHour(rate *big.Rat) {
+	if d == nil || rate == nil || rate.Sign() <= 0 {
+		return
+	}
+	d.runtimeUSDPerHour = new(big.Rat).Set(rate)
+}
+
+func (d *DB) RuntimeUSDPerHour() *big.Rat {
+	if d == nil || d.runtimeUSDPerHour == nil || d.runtimeUSDPerHour.Sign() <= 0 {
+		return nil
+	}
+	return new(big.Rat).Set(d.runtimeUSDPerHour)
 }
 
 func newDB(pool *pgxpool.Pool, logger *slog.Logger) *DB {
@@ -130,12 +155,24 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+const defaultDBPoolMaxConns int32 = 10
+
+func parsePoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	poolCfg.MaxConns = 10
+	if !hasPoolMaxConnsParam(databaseURL) {
+		poolCfg.MaxConns = defaultDBPoolMaxConns
+	}
+	return poolCfg, nil
+}
+
+func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	poolCfg, err := parsePoolConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -145,6 +182,15 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	return pool, nil
+}
+
+func hasPoolMaxConnsParam(databaseURL string) bool {
+	connCfg, err := pgx.ParseConfig(databaseURL)
+	if err != nil {
+		return false
+	}
+	_, ok := connCfg.Config.RuntimeParams["pool_max_conns"]
+	return ok
 }
 
 func (d *DB) Close() {

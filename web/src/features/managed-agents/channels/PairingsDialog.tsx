@@ -65,7 +65,7 @@ export function PairingsDialog({
           <DialogDescription>
             {msg(
               'managedAgents.channels.pairingsHint',
-              '批准后，该单聊或群聊可使用当前 Agent。撤销后将停止接受新的消息。',
+              '未设固定身份的飞书群首次 @ 机器人时自动配对。撤销后，该聊天的新消息将被拦截。',
             )}
           </DialogDescription>
         </DialogHeader>
@@ -130,10 +130,7 @@ export function PairingsDialog({
                 ))
               ) : (
                 <p className="py-8 text-center text-sm text-muted-foreground">
-                  {msg(
-                    'managedAgents.channels.pairingsEmpty',
-                    '暂无配对申请。用户给机器人发送私聊或在群中 @ 机器人后，申请会显示在这里。',
-                  )}
+                  {msg('managedAgents.channels.pairingsEmpty', '暂无配对记录。群聊自动通过后，记录会显示在这里。')}
                 </p>
               )}
             </div>

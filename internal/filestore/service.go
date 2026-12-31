@@ -66,7 +66,7 @@ func NewService(cfg config.Config, database filestoreDatabase, memories memoryFi
 	skills := &skillArchivePathBackend{
 		db:    database,
 		store: store,
-		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries),
+		cache: newSkillArchiveCache(defaultSkillArchiveCacheEntries, defaultSkillArchiveCacheBytes),
 	}
 	service := &Service{
 		cfg:   cfg,

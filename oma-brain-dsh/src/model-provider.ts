@@ -1,15 +1,18 @@
+import { createOpenAI } from "@ai-sdk/openai";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, type GenerateOptions } from "@deepseek-ai/dsh-llm";
 import type { OmaApi } from "./api.ts";
 import type { Assignment } from "./assignment.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
+import { automaticOutputTokens } from "./model-configs.ts";
 import { normalizeChatReasoning } from "./chat-reasoning.ts";
+import { responsesFetch } from "./responses-effort.ts";
 import type { AiSdkRoute } from "./llm-ai-sdk/index.ts";
 import { isBudgetRejection, waitForModelBudget } from "./model-budget.ts";
 import { traceHeaders } from "./observability/trace-context.ts";
 
-type ModelBackend = "messages" | "chat_completions";
+type ModelBackend = "messages" | "chat_completions" | "responses";
 
 const MODEL_IDLE_TIMEOUT_MS = 300_000;
 
@@ -21,9 +24,10 @@ export function modelSessionID(options: GenerateOptions): string {
 export function omaRoute(api: OmaApi, options: GenerateOptions): AiSdkRoute {
   const sessionId = modelSessionID(options);
   const assignment = api.assignment(api.modelSessions.get(sessionId) ?? sessionId);
-  const imageInput = assignment.launch.models?.[options.model]?.image_input;
-  const output = assignment.launch.models?.[options.model]?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  const maxOutputTokensLimit = options.purpose === "compaction" ? output : undefined;
+  const model = assignment.launch.models?.[options.model];
+  const imageInput = model?.image_input;
+  const maxOutputTokensLimit = options.purpose === "compaction" ? model?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS : undefined;
+  const output = maxOutputTokensLimit ?? automaticOutputTokens(model);
   const backend = modelBackend(assignment, options.model);
   const root = `${api.base.replace(/\/$/, "")}/v1`;
   const agentID = sessionId === assignment.session_id ? undefined : sessionId;
@@ -34,6 +38,13 @@ export function omaRoute(api: OmaApi, options: GenerateOptions): AiSdkRoute {
       imageInput, maxRequestBodyBytes: MAX_MESSAGES_REQUEST_BODY_BYTES, replayFormat: "oma-messages-v1", signedReasoning: true, maxOutputTokens: output, maxOutputTokensLimit,
       providerOptions: { anthropic: { toolStreaming: false } } };
   }
+  if (backend === "responses") {
+    const transport = proxyFetch(api, assignment, `${root}/responses`, extraHeaders, undefined, options);
+    const fetcher = responsesFetch(transport, options.reasoningEffort);
+    return { model: createOpenAI({ baseURL: root, apiKey: assignment.model_token, fetch: fetcher }).responses(options.model),
+      imageInput, maxRequestBodyBytes: MAX_MESSAGES_REQUEST_BODY_BYTES, maxOutputTokens: output, maxOutputTokensLimit,
+      toolImagesAsUser: true, replayFormat: "oma-responses-v1", providerOptions: { openai: { store: false } } };
+  }
   const fetcher = proxyFetch(api, assignment, `${root}/chat/completions`, extraHeaders, normalizeChatReasoning, options);
   return { model: createOpenAICompatible({ name: "oma", baseURL: root, apiKey: assignment.model_token, includeUsage: true,
     fetch: fetcher, transformRequestBody: chatRequestBody })(options.model), imageInput, maxRequestBodyBytes: MAX_MESSAGES_REQUEST_BODY_BYTES, maxOutputTokens: output, maxOutputTokensLimit, toolImagesAsUser: true, replayFormat: "oma-chat-completions-v1" };
@@ -41,7 +52,7 @@ export function omaRoute(api: OmaApi, options: GenerateOptions): AiSdkRoute {
 
 function modelBackend(assignment: Assignment, model: string): ModelBackend {
   const backend = assignment.launch.models ? assignment.launch.models[model]?.api_backend : "messages";
-  if (backend !== "messages" && backend !== "chat_completions")
+  if (backend !== "messages" && backend !== "chat_completions" && backend !== "responses")
     throw new LlmError("Model API backend is unavailable; reload the session configuration", "INVALID_ARGS");
   return backend;
 }

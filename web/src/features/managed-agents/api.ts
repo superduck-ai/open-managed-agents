@@ -303,6 +303,40 @@ export function createAgentDetailDeployment(
   );
 }
 
+export function listConsoleSessions(
+  orgUuid: string,
+  workspaceId: string,
+  page?: PageCursor,
+  filters?: ManagedEntityListFilters,
+) {
+  const context = getConsoleRequestContext();
+  const resolvedOrgUuid = orgUuid || context.organizationUuid || '';
+  const params = new URLSearchParams({
+    limit: String(managedEntityListLimit),
+    include_archived: String(filters?.includeArchived ?? false),
+    sort_by: filters?.sortBy ?? 'updated_at',
+  });
+  if (page) params.set('page', page);
+  if (filters?.created) {
+    const createdRange = agentDetailCreatedRange(filters.created);
+    if (createdRange.gte) params.set('created_at[gte]', createdRange.gte);
+    if (createdRange.lte) params.set('created_at[lte]', createdRange.lte);
+  }
+  if (filters?.agentId) params.set('agent_id', filters.agentId);
+  if (filters?.deploymentId) params.set('deployment_id', filters.deploymentId);
+  for (const status of filters?.statuses ?? []) {
+    params.append('statuses[]', status);
+  }
+  const path = `/api/console/organizations/${encodeURIComponent(resolvedOrgUuid)}/workspaces/${encodeURIComponent(workspaceId)}/sessions?${params.toString()}`;
+  return consoleApi<PageResponse<SessionApiResponse>>(path, {
+    context: {
+      ...context,
+      organizationUuid: resolvedOrgUuid || undefined,
+      workspaceId: workspaceId || undefined,
+    },
+  });
+}
+
 export function listManagedEntities(
   section: ManagedEntitySection,
   workspaceId: string,
@@ -343,6 +377,7 @@ export function listManagedEntities(
     if (filters?.status === 'all') {
       params.include_archived = true;
     } else if (filters?.status) {
+      delete params.include_archived;
       params.status = filters.status;
     }
   }
@@ -367,33 +402,6 @@ export function listManagedEntities(
       return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
-  }
-}
-
-export const memoryStorePickerPageLimit = 100;
-
-export async function listMemoryStoreOptions(workspaceId: string): Promise<PageResponse<MemoryStoreApiResponse>> {
-  const data: MemoryStoreApiResponse[] = [];
-  let cursor: PageCursor = null;
-
-  for (;;) {
-    const page = (await anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(
-      {
-        limit: memoryStorePickerPageLimit,
-        include_archived: false,
-        ...(cursor ? { page: cursor } : {}),
-      },
-      workspaceId,
-    )) as PageResponse<MemoryStoreApiResponse>;
-    data.push(...(page.data ?? []));
-    const nextPage = page.next_page ?? null;
-    if (!nextPage) {
-      return { data, next_page: null };
-    }
-    if (nextPage === cursor) {
-      throw new Error('Memory store pagination did not return a new cursor');
-    }
-    cursor = nextPage;
   }
 }
 
@@ -797,7 +805,7 @@ export function sessionThreadListSignature(threads: SessionThreadApiResponse[]) 
   return threads
     .map(
       (thread) =>
-        `${thread.id}:${thread.type}:${thread.archived_at ?? ''}:${thread.parent_thread_id ?? ''}:${thread.updated_at ?? ''}`,
+        `${thread.id}:${thread.type}:${thread.status ?? ''}:${thread.archived_at ?? ''}:${thread.parent_thread_id ?? ''}:${thread.updated_at ?? ''}`,
     )
     .join('|');
 }
@@ -1055,7 +1063,7 @@ export async function syncSessionEventHistory({
   workspaceId: string;
   threadId?: string;
   signal?: AbortSignal;
-  mode: 'resume' | 'reset' | 'refresh';
+  mode: 'resume' | 'reset' | 'refresh' | 'poll';
 }) {
   const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
   const requestKey = `events:${workspaceId}:${sessionId}:${threadId}`;
@@ -1067,7 +1075,7 @@ export async function syncSessionEventHistory({
     if (mode === 'resume' && current?.historyComplete) {
       return current;
     }
-    const initialPage = mode === 'resume' ? (current?.syncedThrough ?? null) : null;
+    const initialPage = mode === 'resume' || mode === 'poll' ? (current?.syncedThrough ?? null) : null;
     if (mode === 'reset') {
       queryClient.setQueryData(cacheKey, emptySessionDetailEventCache());
       queryClient.setQueryData(sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId), {});
@@ -1105,13 +1113,10 @@ export async function syncSessionEventHistory({
           }
         }
         queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) => {
-          const merged = mergeSessionEventCache(
-            cache,
-            response.data,
-            nextPage
-              ? { historyComplete: false, syncedThrough: nextPage }
-              : { historyComplete: true, syncedThrough: null },
-          );
+          const merged = mergeSessionEventCache(cache, response.data, {
+            historyComplete: !nextPage,
+            syncedThrough: nextPage ?? page,
+          });
           if (initialPage !== null) return merged;
           const byId = new Map(merged.events.map((event) => [sessionStableEventId(event), event]));
           return {

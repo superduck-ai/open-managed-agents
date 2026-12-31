@@ -9,21 +9,22 @@ OMA 是开源、自托管的智能体控制面。它为兼容 SDK 提供稳定�
 
 | 主题 | OMA 状态 | 说明 |
 | --- | --- | --- |
-| 智能体、版本与归档 | 支持 | `/v1/agents?beta=true` |
-| 环境 | 支持 | `cloud` 和 `self_hosted` 配置；实际沙箱由部署者提供 |
-| 会话、线程、事件 | 支持 | 列表、SSE、输入事件、工具确认与自定义工具结果 |
-| 文件、GitHub、记忆 | 支持 | 作为会话资源挂载 |
+| 智能体、版本与归档 | 支持 | `/v1/agents`；兼容 `ant apply` 与官方 Go/Python/TypeScript SDK |
+| 环境 | 支持 | `cloud` 和 `self_hosted` 配置 |
+| 会话、线程、事件与终端连接 | 支持 | 列表、SSE（`Last-Event-ID`、`event_deltas[]`）、`ant beta:sessions connect`（终端与 `--web`）、工具确认与自定义工具结果 |
+| 文件、GitHub、记忆 | 支持 | 上传文件默认 `downloadable=false`；会话作用域生成产物可通过 `files` 下载 |
 | Tools、MCP、技能 | 支持 | 远程 URL MCP、内置/自定义工具、版本化 Skill 包 |
 | 密钥库 | 支持 | MCP OAuth、静态 Bearer 和环境变量凭证 |
 | Multi-agent | 支持 | coordinator + 最多 20 个固定版本智能体引用 |
-| Scheduled deployments | 支持 | POSIX 5 字段 cron + IANA 时区 + 手动运行 |
+| Scheduled deployments | 支持 | POSIX 5 字段 cron + IANA 时区 + 手动运行；接受合法 `YYYY-MM-DD` 格式的 `anthropic-version` |
 | Webhooks | 支持 | 支持的会话/线程/密钥库事件子集 |
 | 会话 cost budgets | 支持 | 根据配置的模型价格和用量计量；进行中的请求可能超出上限 |
+| `ant auth login`（OAuth）、`user_profiles`、Outcomes 自动评分、Dreams、Environment Key 签发接口 | 暂不支持 | 使用 `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` 配合 `ant` 与官方 SDK |
 
 ## SDK 兼容原则
 
 - 公共资源位于 `/v1`；控制台的 `/api`、`/auth` 和 `/web-api` 不属于 SDK 合同。
-- OMA 接受 `Authorization: Bearer` 和 `X-Api-Key`。
+- OMA 接受 `Authorization: Bearer` 和 `X-Api-Key`。若 API 密钥或服务凭证客户端发送 `anthropic-workspace-id`，必须与凭证所属工作区一致；通过 API 密钥或服务凭证鉴权的 `/v1` 响应会返回 `anthropic-organization-id` 与 `anthropic-workspace-id`。
 - beta 激活方式按资源不同，不能把 `?beta=true` 当作通用替代品。
 - `POST /v1/messages` 按请求中的模型 ID 选择当前组织的 Provider。限定 ID 优先，裸 ID 必须在组织内唯一。客户端鉴权仍限定于工作区，客户端凭证不会透传给上游。
 - 模型 ID 原样发送；OMA 不提供 Claude 名称别名、模型映射或默认上游。

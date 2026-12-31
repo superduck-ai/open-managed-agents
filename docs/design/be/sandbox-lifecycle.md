@@ -18,7 +18,7 @@ sandbox_lifecycle:
   idle_timeout: 24h
 ```
 
-默认 dry-run 只输出候选。设为 `dry_run: false` 后执行真实删除。
+默认 dry-run 汇总新发现的空闲候选；已领取的回收任务继续入队并重试删除。设为 `dry_run: false` 后执行真实删除。
 `enabled: false` 停止领取新回收操作；已领取的删除仍会重试完成。
 修改 YAML 后重启生效，多实例应使用一致配置。新消息所需的重建沿用 Environment Runner。
 Worker 会把“是否允许新领取”作为显式条件传给事务；关闭或 dry-run 不再通过特殊时间值影响 SQL。
@@ -171,7 +171,7 @@ SQL 和事务仍经现有 `database/sql` 包装层，监听复用同一个 pgxpo
 它不再计入池的 MaxConns，因此每个运行实例通常比池上限额外占用一条连接。必须先停止 River，再关闭 DB；
 仅关闭连接池不会关闭被 hijack 的连接。部署若使用 PgBouncer，当前共享数据库地址必须支持 session pooling
 或直连 PostgreSQL，不能使用 transaction pooling 承载 LISTEN。
-正常回收输出结构化 Info 日志，dry-run 输出候选；候选在锁定后失效、目标已消失或完成状态已由其他任务推进时输出 Debug 日志。
+正常回收输出结构化 Info 日志。dry-run 每轮 sweep 翻完全部分页后只输出一条 Info 汇总 `idle sandbox reclaim candidates`，字段为 `candidate_count`、`workspace_count`、最多 10 个的 `sample_sandbox_ids` 与 `idle_timeout`；无候选时不输出，也不逐条记录候选，完整候选以数据库查询为准；候选在锁定后失效、目标已消失或完成状态已由其他任务推进时输出 Debug 日志。
 失败交给 River 重试记录，不输出消息或凭据。
 
 ## 验收
@@ -180,7 +180,7 @@ SQL 和事务仍经现有 `database/sql` 包装层，监听复用同一个 pgxpo
 - 领取后旧 worker 不能续租；Provider 删除失败保留 stopping；完成后重复执行不再删除。
 - 删除期间的新输入不会连接旧沙箱，完成后只启动一次 replacement，保留 Code Session 身份。
 - 没有输入时不会重排，stopping 或其他原因停止的沙箱不能被空 Provider ID 的恢复调用重排。
-- dry-run 不删除；heartbeat 和重复 idle 上报不延长 idle_since。
+- dry-run 不领取新的空闲候选，已领取目标继续重试删除；heartbeat 和重复 idle 上报不延长 idle_since。
 
 真实 PostgreSQL 用例位于 `tests/sandbox_lifecycle_test.go`；Mapper 测试检查 SQL 和参数绑定。
 `internal/runtime/e2bruntime/lifecycle_test.go` 验证 SDK 显式 API URL、鉴权透传、Debug 模式直接 DELETE、删除失败与 404 幂等。
@@ -212,7 +212,7 @@ sweep 对每页至多 100 个候选过滤策略后，通过 River `InsertMany` �
 
 Provider 的存活 TTL、Work 的 heartbeat 和 Code Session 的 Worker lease 是独立租约。准备包、文件系统与 Manager 时 Sandbox 仍为 `creating`，不能依赖仅选择 `running` Sandbox 的 Worker heartbeat 来保活；prewarm 也可能早于 Worker 启动。
 
-Runner 成功创建 Provider Sandbox 后，立即保存 Provider ID，并为本次 Sandbox UUID 启动准备期租约。首次续租同步成功后才执行准备 I/O，后续间隔为原 Provider TTL 的三分之一，每次仍续原 TTL，不延长包准备、MCP readiness 或公开按需准备的 timeout。每次续租重新检查同一 Work、未终止/归档/删除的 Session、当前 pending Sandbox UUID 和 Provider ID，以及 `creating`/`running` 状态。网络调用在数据库事务外执行，保留已有多租户与 UUID 查询边界。
+Runner 成功创建 Provider Sandbox 后，立即保存 Provider ID，并为本次 Sandbox UUID 启动准备期租约。租约开始时同步做一次状态检查，成功后才执行准备 I/O；Provider 创建时已设置完整 TTL，因此这次检查只在距 Sandbox 记录创建已超过 TTL 三分之一时才调用 `SetTimeout`。后续间隔为原 Provider TTL 的三分之一，每次仍续原 TTL，不延长包准备、MCP readiness 或公开按需准备的 timeout。每次续租重新检查同一 Work、未终止/归档/删除的 Session、当前 pending Sandbox UUID 和 Provider ID，以及 `creating`/`running` 状态。网络调用在数据库事务外执行，保留已有多租户与 UUID 查询边界。
 
 租约只归当前创建调用持有，不由扫描器或其他 Worker 为所有 `creating` 记录保活。完成准备后停止并等待 goroutine 退出，运行态续租仍由既有 Worker 策略负责；idle/requires_action 的保活策略不变。同步准备 I/O（包括包准备、文件写入和 readiness）使用有准备 deadline 的上下文。rclone 与 Manager 后台启动使用从调用方父上下文派生的独立运行上下文，在整个准备阶段通过取消回调关联准备上下文；准备失败、续租错误、owner 失效或 deadline 到期会终止尚在启动以及已提交的后台命令，并保留既有 Sandbox 失败清理。只有全部准备与 runtime metadata 发布成功后才解除该关联，随后停止准备续租不取消已启动命令，准备 deadline 也不再作用于它们。父上下文取消始终有效，不使用 `WithoutCancel` 脱离调用方生命周期。交接前已观察到准备取消时拒绝交接；失败退出取消运行上下文，成功退出保留到父上下文结束。 已发布的非恢复 Managed Code Session 在交接失败时先使用独立有界清理上下文终止，再执行一次 Sandbox/Work 失败清理；恢复启动保留原 Code Session 和 durable queue，仅清理本次 Sandbox 并沿用可恢复重排策略。请求取消、续租错误、owner 状态失效或 attempt 被替换会取消准备上下文。单次续租时限不超过一个续租周期，不重试至 Provider TTL 被静默耗尽。
 
@@ -221,7 +221,7 @@ Runner 成功创建 Provider Sandbox 后，立即保存 Provider ID，并为本�
 ```mermaid
 flowchart LR
     C[Provider 创建成功] --> I[立即登记 Provider ID]
-    I --> L[Runner 首次续租]
+    I --> L[Runner 首次状态检查（超过 1/3 TTL 时续租）]
     L --> P[包 / 文件系统 / Manager 准备]
     P --> R[就绪并停止准备租约]
     R --> W[既有 Worker 运行态续租]

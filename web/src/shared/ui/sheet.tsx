@@ -58,11 +58,13 @@ function SheetContent({
   children,
   side = 'right',
   showCloseButton = true,
+  closeButtonDisabled = false,
   showOverlay = true,
   ...props
 }: SheetPrimitive.Popup.Props &
   VariantProps<typeof sheetVariants> & {
     showCloseButton?: boolean;
+    closeButtonDisabled?: boolean;
     showOverlay?: boolean;
   }) {
   const { msg } = useI18n();
@@ -79,6 +81,7 @@ function SheetContent({
         {showCloseButton ? (
           <SheetPrimitive.Close
             data-slot="sheet-close"
+            disabled={closeButtonDisabled}
             render={<Button variant="ghost" className="absolute top-2 right-2" size="icon-sm" />}
           >
             <XIcon />

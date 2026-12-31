@@ -16,7 +16,7 @@ func (f *Adapter) OAuthProvider() vaults.EnvOAuthProviderSnapshot {
 		Version:             1, ClientID: f.Config.AppID, ClientSecret: f.Config.Secret,
 		AuthorizeEndpoint:       "https://accounts.feishu.cn/open-apis/authen/v1/authorize",
 		TokenEndpoint:           "https://open.feishu.cn/open-apis/authen/v2/oauth/token",
-		TokenEndpointAuthMethod: "client_secret_post", TokenEndpointEncoding: "json", Scope: "contact:user.employee_id:readonly",
+		TokenEndpointAuthMethod: "client_secret_post", TokenEndpointEncoding: "json",
 	}
 }
 

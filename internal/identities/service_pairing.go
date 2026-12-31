@@ -12,12 +12,13 @@ import (
 )
 
 type PairingWrite struct {
-	Code         string
-	PairingID    string
-	IdentityID   string
-	AgentID      string
-	AgentVersion *int
-	Revision     int64
+	Code              string
+	PairingID         string
+	IdentityID        string
+	AgentID           string
+	AgentVersion      *int
+	ClearAgentVersion bool
+	Revision          int64
 }
 
 func (s *Service) ListPairings(ctx context.Context, principal auth.Principal, channelID, status, cursor string, limit int) ([]map[string]any, string, error) {
@@ -114,13 +115,13 @@ func (s *Service) completeByID(ctx context.Context, principal auth.Principal, id
 	if err != nil {
 		return nil, mapStore(err, "配对不存在")
 	}
-	if err := s.activatePairing(ctx, principal, row, identity, input); err != nil {
+	if err := s.activatePairing(ctx, principal, row, identity, input, nil); err != nil {
 		return nil, err
 	}
 	return s.GetPairing(ctx, principal, row.ExternalID)
 }
 
-func (s *Service) activatePairing(ctx context.Context, principal auth.Principal, row db.ScopePairingRecord, identity db.IdentityRecord, input PairingWrite) error {
+func (s *Service) activatePairing(ctx context.Context, principal auth.Principal, row db.ScopePairingRecord, identity db.IdentityRecord, input PairingWrite, resume *db.ChannelOAuthResume) error {
 	_, changed, activateErr := ActivateWithID(pairingFromRecord(row), identity.UUID, input.AgentID, input.AgentVersion)
 	if activateErr != nil {
 		return conflict("过期或已解除的配对不能被重新激活", activateErr)
@@ -128,7 +129,7 @@ func (s *Service) activatePairing(ctx context.Context, principal auth.Principal,
 	if changed {
 		if err := s.store.ActivateScopePairingByID(ctx, db.ActivateScopePairingParams{
 			WorkspaceUUID: principal.WorkspaceUUID, ExternalID: row.ExternalID, IdentityUUID: identity.UUID,
-			AgentExternalID: input.AgentID, AgentVersion: input.AgentVersion,
+			AgentExternalID: input.AgentID, AgentVersion: input.AgentVersion, ResumeOAuth: resume,
 		}); err != nil {
 			if errors.Is(err, db.ErrInvalidState) {
 				current, findErr := s.store.FindScopePairing(ctx, principal.WorkspaceUUID, row.ExternalID)
@@ -146,7 +147,8 @@ func (s *Service) activatePairing(ctx context.Context, principal auth.Principal,
 }
 
 func (s *Service) UpdatePairing(ctx context.Context, principal auth.Principal, pairingID string, input PairingWrite) (map[string]any, error) {
-	if input.IdentityID == "" && input.AgentID == "" && input.AgentVersion == nil {
+	changeVersion := input.AgentVersion != nil || input.ClearAgentVersion
+	if input.IdentityID == "" && input.AgentID == "" && !changeVersion {
 		return nil, invalid("请至少修改执行身份、智能体或版本中的一项", nil)
 	}
 	row, err := s.store.FindScopePairing(ctx, principal.WorkspaceUUID, pairingID)
@@ -187,7 +189,7 @@ func (s *Service) UpdatePairing(ctx context.Context, principal auth.Principal, p
 		agentID = row.AgentExternalID
 	}
 	version := row.AgentVersion
-	if input.AgentVersion != nil {
+	if changeVersion {
 		version = input.AgentVersion
 	}
 	if err := s.validatePairingAgent(ctx, principal, agentID, version); err != nil {

@@ -6,6 +6,7 @@ import {
   isSessionDetailPath,
 } from '../../shared/navigation/navigation-paths';
 import { currentOrganizationName, isSettingsPath, settingScope } from '../../shared/navigation/settings-navigation';
+import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
 import { SettingsNavigation, SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigation';
 import { useSettingsHistory } from './use-settings-navigation';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
@@ -144,6 +145,9 @@ export function ConsoleLayout() {
 
 export function ConsoleShell({ account, currentPath = '/', children, onLogout, onNavigate }: ConsoleShellProps) {
   const expanded = useResponsiveSidebar();
+  useEffect(() => {
+    resetConsoleScroll();
+  }, [currentPath]);
   const settings = isSettingsPath(currentPath);
   const quickstart = /^(?:\/quickstart|\/workspaces\/[^/]+\/agent-quickstart)\/?$/.test(currentPath);
   const sessionDetail = isSessionDetailPath(currentPath);
@@ -201,6 +205,7 @@ function ConsoleSidebar({ account, currentPath = '/', onLogout, onNavigate }: Om
       selectWorkspace(routeWorkspaceId);
   }, [activeWorkspaceId, routeWorkspaceId, selectWorkspace, workspaces]);
   const navigate: NavigateHandler = (href) => {
+    resetConsoleScroll();
     setOpenMobile(false);
     if (onNavigate) return onNavigate(href);
     window.location.assign(href);

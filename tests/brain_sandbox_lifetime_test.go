@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBrainSandboxStartupFailureIsNotLeaseConflict(t *testing.T) {
@@ -58,7 +59,7 @@ type fixedSandboxProvisioner struct {
 	db *db.DB
 }
 
-func (p fixedSandboxProvisioner) EnsureSessionSandbox(ctx context.Context, code db.CodeSession) (db.EnvironmentSandbox, error) {
+func (p fixedSandboxProvisioner) EnsureSessionSandbox(ctx context.Context, code db.CodeSession) (db.EnvironmentSandbox, time.Time, error) {
 	sandbox, err := p.db.GetResumableEnvironmentSandboxForCodeSession(ctx, code.ExternalID)
-	return sandbox, err
+	return sandbox, time.Time{}, err
 }

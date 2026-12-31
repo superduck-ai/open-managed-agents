@@ -99,7 +99,16 @@ func TestChannelSubscriptionResumesFromLastDeliveredEvent(t *testing.T) {
 	card.mu.Lock()
 	defer card.mu.Unlock()
 	last := card.appends[len(card.appends)-1]
-	if calls != 2 || !task.normalEnd || strings.Count(last, "中文第一段") != 1 || !strings.Contains(last, "第二段🧑‍💻") || strings.Contains(last, "断线预览") {
+	var envelope struct {
+		Body any `json:"body"`
+	}
+	body := last
+	if json.Unmarshal([]byte(last), &envelope) == nil && envelope.Body != nil {
+		if raw, err := json.Marshal(envelope.Body); err == nil {
+			body = string(raw)
+		}
+	}
+	if calls != 2 || !task.normalEnd || strings.Count(body, "中文第一段") != 1 || !strings.Contains(body, "第二段🧑‍💻") || strings.Contains(body, "断线预览") {
 		t.Fatalf("补读重复或遗漏: calls=%d normal=%v card=%s", calls, task.normalEnd, last)
 	}
 }

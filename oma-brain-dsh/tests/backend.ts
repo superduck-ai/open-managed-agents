@@ -101,6 +101,9 @@ export class Backend {
   readonly mcpMethods: string[] = [];
   readonly delivered = new Map<string, Payload>();
   readonly statuses: string[] = [];
+  readonly subagentThreadGets: string[] = [];
+  readonly questionResults = new Map<string, Payload>();
+  questionResultStatus?: number;
   readonly workerMetadata: Record<string, unknown> = {};
   readonly processed: string[] = [];
   readonly server;
@@ -260,7 +263,9 @@ export class Backend {
     }
     if (path === `/v2/sessions/${this.a.session_id}`) return json({session_context: {
       runtime_tools: this.a.launch.tools, mcp_config: this.a.external_mcp_config ?? {},
-      cwd: this.a.launch.work_dir, model: this.a.launch.model, system_prompt: this.a.launch.system,
+      cwd: this.a.launch.work_dir, model: this.a.launch.model,
+      ...(typeof this.a.launch.model_effort === "string" ? { model_effort: this.a.launch.model_effort } : {}),
+      system_prompt: this.a.launch.system,
       append_system_prompt: this.a.launch.environment_prompt, memory_catalog_prompt: this.a.launch.memory_catalog_prompt, runtime_skills: this.a.launch.skills, subagents: this.a.launch.subagents,
       runtime_tool_permissions: this.a.launch.tool_permissions,
       models: this.a.launch.models,
@@ -369,8 +374,23 @@ export class Backend {
       if (request.method !== "GET") {
         if (body.worker_epoch !== this.a.worker_epoch) return json({}, 409);
       }
+      if (request.method === "GET" && path.endsWith("/worker/question-result")) {
+        const epoch = url.searchParams.get("worker_epoch");
+        const callId = url.searchParams.get("call_id");
+        if (!epoch || Number(epoch) !== this.a.worker_epoch) return json({}, 409);
+        if (!callId) return json({}, 400);
+        if (this.questionResultStatus) return json({}, this.questionResultStatus);
+        const explicit = this.questionResults.get(callId);
+        if (explicit) return json(explicit);
+        const pending = Object.entries(this.workerMetadata).some(([key, value]) =>
+          (key === "managed_agent_tool_permission_request" || key.startsWith("managed_agent_tool_permission_request:"))
+          && value && typeof value === "object" && (value as Payload).provider_tool_use_id === callId,
+        );
+        return json({ status: pending ? "pending" : "not_requested" });
+      }
       if (request.method === "GET" && path.includes("/worker/subagent-threads/")) {
         const id = decodeURIComponent(path.split("/worker/subagent-threads/")[1]!);
+        this.subagentThreadGets.push(id);
         const events = [...this.publicLog.values()].filter((event) => event.session_thread_id === id);
         if (!events.some((event) => event.type === "session.thread_created")) return json({}, 404);
         const archived = events.some((event) => event.type === "session.thread_status_terminated");

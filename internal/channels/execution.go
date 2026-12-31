@@ -7,15 +7,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, scopeKey string) error {
-	if msg == nil || msg.UserID == "" || msg.ChatID == "" || !w.active(ctx) {
+	if msg == nil || msg.UserID == "" || !w.active(ctx) {
 		return nil
 	}
+	if msg.ThreadID != "" && isDirectTopicScope(msg.ChatType, scopeKey) {
+		msg.ThreadReplyTo = messageThreadReplyTo(msg)
+	}
 	text := msg.Content
-	if text == "" && len(msg.Resources) == 0 && (msg.Input == nil || msg.Input.State != "accepted") {
+	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && (msg.Input == nil || msg.Input.State != "accepted") {
 		if err := w.replyText(ctx, msg, "请发送文本、图片或文件。"); err != nil {
 			return err
 		}
@@ -28,6 +32,13 @@ func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, 
 		}
 		w.releaseInput(ctx, msg)
 		return err
+	}
+	if msg.ChatID == "" {
+		defer w.releaseInput(ctx, msg)
+		if err := w.replyText(ctx, msg, "发送一条消息即可开始新会话。"); err != nil {
+			return err
+		}
+		return w.completeInput(ctx, msg)
 	}
 	ticket := w.enqueueScope(scopeKey)
 	parts := strings.Fields(text)
@@ -51,8 +62,7 @@ func (w *channelWorker) runScoped(ctx context.Context, ticket *scopeTicket, msg 
 	if err != nil || !allowed {
 		return
 	}
-	parts := strings.Fields(text)
-	if len(parts) > 0 && slices.Contains([]string{"/help", "/resume", "/status", "/new", "/reset", "/stop"}, parts[0]) {
+	if isChannelCommand(text) {
 		if err := w.advanceInput(ctx, msg, db.ChannelInputAdvance{State: "command_sending"}); err != nil {
 			return
 		}
@@ -87,6 +97,11 @@ func (w *channelWorker) runScoped(ctx context.Context, ticket *scopeTicket, msg 
 	w.stopListeners(ticket.scopeKey, sessionID)
 	task := w.startReplyTask(ctx, ticket.scopeKey, sessionID)
 	w.deliver(task, msg, apiKey)
+}
+
+func isChannelCommand(text string) bool {
+	parts := strings.Fields(text)
+	return len(parts) > 0 && slices.Contains([]string{"/help", "/resume", "/status", "/new", "/reset", "/stop"}, parts[0])
 }
 
 func (w *channelWorker) baseContext() context.Context {
@@ -199,7 +214,7 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	task.artifactBaseline = baseline
 	content, mounted, err := w.inputContent(task.ctx, apiKey, task.sessionID, msg)
 	if err != nil {
-		_ = w.replyText(task.ctx, msg, "附件准备失败，本轮尚未提交："+err.Error())
+		w.handleAttachmentFailure(task.ctx, msg, err)
 		return
 	}
 	task.inbound = mounted
@@ -214,9 +229,21 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	var metadata *channelInputMetadata
 	if msg.MessageID != "" {
 		metadata = new(channelInputMetadata{ChannelID: w.record.ExternalID, Type: w.record.ChannelType, AccountID: w.record.AppID, MessageID: msg.MessageID, MessageIDs: msg.MessageIDs, ChatID: msg.ChatID, ActorID: msg.UserID})
+		if msg.OAuthTurn != nil && msg.Input != nil {
+			metadata.oauthTurn = &db.ChannelOAuthTurnGuard{
+				ChannelExternalID: w.record.ExternalID, ChannelUUID: w.record.UUID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID,
+				ScopeKey: msg.Input.ScopeKey, Provider: msg.PairingProvider, OriginID: msg.OAuthTurn.OriginID, OriginMessageID: msg.OAuthTurn.ReplyTo, SessionID: msg.OAuthTurn.SessionID,
+			}
+		}
 	}
 	ids, err := w.supervisor.oma.sendContent(task.ctx, apiKey, task.sessionID, content, metadata)
 	if err != nil {
+		if errors.Is(err, errChannelOAuthTurnStale) {
+			if completeErr := w.completeInput(task.ctx, msg); completeErr != nil {
+				w.supervisor.logger.WarnContext(task.ctx, "complete stale OAuth turn", "channel_id", w.record.ExternalID, "error", completeErr)
+			}
+			return
+		}
 		w.supervisor.logger.WarnContext(task.ctx, "send channel message", "channel_id", w.record.ExternalID, "error", err)
 		if errors.Is(err, errChannelInputUnconfirmed) {
 			_ = w.replyText(task.ctx, msg, "消息提交结果尚未确认，已保留原会话，不会自动重发；请在 OMA 会话中核对。")
@@ -242,6 +269,20 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	}
 	if task.normalEnd && w.sessionBound(task.ctx, task) {
 		w.sendArtifacts(task.ctx, task, msg, apiKey)
+	}
+}
+
+func (w *channelWorker) handleAttachmentFailure(ctx context.Context, msg *channelMessage, err error) {
+	reason := err.Error()
+	if rejection, ok := errors.AsType[contracts.AttachmentRejection](err); ok {
+		if completeErr := w.completeInput(ctx, msg); completeErr != nil {
+			w.supervisor.logger.WarnContext(ctx, "complete rejected attachment input", "channel_id", w.record.ExternalID, "error", completeErr)
+			return
+		}
+		reason = rejection.Error()
+	}
+	if replyErr := w.replyText(ctx, msg, "附件准备失败，本轮尚未提交："+reason); replyErr != nil {
+		w.supervisor.logger.WarnContext(ctx, "notify channel attachment failure", "channel_id", w.record.ExternalID, "error", replyErr)
 	}
 }
 

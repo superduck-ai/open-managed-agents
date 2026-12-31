@@ -1,6 +1,8 @@
+import { isModelEffort, modelEffortLevels } from "./model-configs.ts";
 import { MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
 import type { CcrSubagentConfig } from "./ccrv2/contracts.ts";
 import type { ToolPermissions } from "./runtime/contracts.ts";
+import { sessionBilling, type SessionBilling } from "./billing.ts";
 import { sandboxToolDefinitions } from "./sandbox-tools/definitions.ts";
 import { webToolDefinitions } from "./web-tools/definitions.ts";
 import { portToolDefinition } from "./port-tools/definitions.ts";
@@ -10,10 +12,11 @@ import type { ImageInput } from "./llm-ai-sdk/images.ts";
 export type ModelConfig = {
   image_input?: ImageInput;
   id: string;
-  api_backend: "messages" | "chat_completions";
+  api_backend: "messages" | "chat_completions" | "responses";
   context_window?: number;
   max_output_tokens?: number;
   input_modalities?: ("text" | "image")[];
+  efforts?: string[];
 };
 
 export interface Assignment {
@@ -28,8 +31,10 @@ export interface Assignment {
   mcp_config: unknown;
   external_mcp_config?: unknown;
   launch: {
+    billing?: SessionBilling;
     version: number;
     model: string;
+    model_effort?: string;
     models?: Record<string, ModelConfig>;
     work_dir: string;
     system: string;
@@ -61,12 +66,14 @@ export function validateAssignment(a: Assignment): void {
     throw new Error("Unsupported launch version");
   if (!a.launch.model || !a.launch.work_dir.startsWith("/"))
     throw new Error("Invalid launch model or work directory");
+  assertOptionalModelEffort(a.launch.model_effort);
   validateModels(a.launch.models);
   const childTools = new Set([...sandboxToolDefinitions(), ...webToolDefinitions(), portToolDefinition()].map((tool) => tool.name));
   childTools.add("ask_user_question");
   if (!Array.isArray(a.launch.tools)
     || a.launch.tools.some((name) => !childTools.has(name)))
     throw new Error("Invalid launch tools");
+  sessionBilling(a.launch.billing);
   validateToolPermissions(a.launch.tool_permissions);
   const config = a.launch.subagents;
   if (config) {
@@ -79,6 +86,7 @@ export function validateAssignment(a: Assignment): void {
       if (!agent || typeof agent.name !== "string" || !agent.name || names.has(agent.name)
         || typeof agent.description !== "string" || typeof agent.systemPrompt !== "string"
         || (agent.model !== undefined && (typeof agent.model !== "string" || !agent.model))
+        || (agent.effort !== undefined && !isModelEffort(agent.effort))
         || (agent.tools !== undefined && (!Array.isArray(agent.tools)
           || agent.tools.some((name) => !childTools.has(name)))))
         throw new Error("Invalid subagent definition");
@@ -87,6 +95,10 @@ export function validateAssignment(a: Assignment): void {
     if (names.size > 20 || (config.inlineAgents === false && !names.size))
       throw new Error("Subagents require 1–20 predefined agents when inline agents are disabled");
   }
+}
+
+function assertOptionalModelEffort(value: unknown): void {
+  if (value !== undefined && !isModelEffort(value)) throw new Error("Invalid model effort");
 }
 
 export function validateToolPermissions(permissions: unknown): asserts permissions is ToolPermissions | undefined {
@@ -106,7 +118,7 @@ export function validateModels(value: unknown): asserts value is Record<string, 
       Array.isArray(model) ||
       typeof model.id !== "string" ||
       !model.id ||
-      !["messages", "chat_completions"].includes(model.api_backend)
+      !["messages", "chat_completions", "responses"].includes(model.api_backend)
     )
       throw new Error("Invalid model catalog");
     for (const capacity of [model.context_window, model.max_output_tokens]) {
@@ -126,5 +138,15 @@ export function validateModels(value: unknown): asserts value is Record<string, 
         inputs.some((input) => input !== "text" && input !== "image"))
     )
       throw new Error("Invalid model input modalities");
+    const efforts = model.efforts;
+    if (
+      efforts !== undefined &&
+      (!Array.isArray(efforts) ||
+        efforts.length === 0 ||
+        efforts.length > modelEffortLevels.length ||
+        new Set(efforts).size !== efforts.length ||
+        efforts.some((level) => !isModelEffort(level)))
+    )
+      throw new Error("Invalid model effort");
   }
 }

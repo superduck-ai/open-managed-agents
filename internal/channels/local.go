@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -37,6 +38,8 @@ type localStore interface {
 	ListWorkspaceChannelRecords(context.Context, string, string) ([]db.ChannelRecord, error)
 	UpdateChannelRecord(context.Context, db.ChannelRecordUpdate) (db.ChannelRecord, error)
 	SoftDeleteChannelRecord(context.Context, string, string) error
+	ListChannelActorUnionIDs(context.Context, db.ChannelInputScope, []string) ([]db.ChannelActorUnionID, error)
+	ListChannelSessionActors(context.Context, db.ChannelRecord, []string) ([]db.ChannelSessionActor, error)
 	ListChannelPairingRecords(context.Context, string) ([]db.ChannelPairingRecord, error)
 	UpdateChannelPairingStatus(context.Context, string, string, string) error
 	GetChannelAgentEnvironment(context.Context, string, string, string) (string, error)
@@ -52,42 +55,47 @@ type localStore interface {
 }
 
 type localService struct {
-	store            localStore
-	cipher           *secrets.Service
-	runtime          *runtimeSupervisor
-	logger           *slog.Logger
-	client           *http.Client
-	tokenURL         string
-	instanceID       string
-	registrar        appRegistrar
-	validAppID       func(string) bool
-	checkCredentials func(context.Context, *http.Client, string, string, string) (bool, error)
-	runMu            sync.Mutex
-	runs             map[string]*registrationRun
-	ingress          identityIngress
+	feishuNames       func(context.Context, []string) map[string]string
+	store             localStore
+	cipher            *secrets.Service
+	runtime           *runtimeSupervisor
+	logger            *slog.Logger
+	client            *http.Client
+	tokenURL          string
+	instanceID        string
+	registrar         appRegistrar
+	validAppID        func(string) bool
+	ensureDefaultMenu contracts.MenuSetup
+	checkCredentials  func(context.Context, *http.Client, string, string, string) (bool, error)
+	runMu             sync.Mutex
+	runs              map[string]*registrationRun
+	ingress           identityIngress
 }
 
 type channelMutation struct {
-	PairingProvider    *string         `json:"pairing_oauth_provider"`
-	AgentVersion       json.RawMessage `json:"agent_version"`
-	EnvironmentID      *string         `json:"environment_id"`
-	Name               *string         `json:"name"`
-	Mode               *string         `json:"mode"`
-	AppID              *string         `json:"app_id"`
-	AppSecret          *string         `json:"app_secret"`
-	Enabled            *bool           `json:"enabled"`
-	IncludeThinking    *bool           `json:"include_thinking"`
-	IncludeToolCalls   *bool           `json:"include_tool_calls"`
-	ReplyInThread      *bool           `json:"reply_in_thread"`
-	Status             *string         `json:"status"`
-	AuthorizationID    *string         `json:"authorization_id"`
-	MemoryStoreID      json.RawMessage `json:"memory_store_id"`
-	VaultID            json.RawMessage `json:"vault_id"`
-	VaultIDs           json.RawMessage `json:"vault_ids"`
-	GitRepository      json.RawMessage `json:"git_repository"`
-	Resources          json.RawMessage `json:"resources"`
-	IdentityID         *string         `json:"identity_id"`
-	IdentityResolution json.RawMessage `json:"identity_resolution"`
+	PersonalOAuthProviders []personalOAuthProvider `json:"personal_oauth_providers"`
+	EmptyMenuDraft         bool                    `json:"empty_menu_draft"`
+	PairingProvider        *string                 `json:"pairing_oauth_provider"`
+	AgentVersion           json.RawMessage         `json:"agent_version"`
+	EnvironmentID          *string                 `json:"environment_id"`
+	Name                   *string                 `json:"name"`
+	Mode                   *string                 `json:"mode"`
+	AppID                  *string                 `json:"app_id"`
+	AppSecret              *string                 `json:"app_secret"`
+	Enabled                *bool                   `json:"enabled"`
+	IncludeThinking        *bool                   `json:"include_thinking"`
+	IncludeToolCalls       *bool                   `json:"include_tool_calls"`
+	ReplyInThread          *bool                   `json:"reply_in_thread"`
+	DirectInThread         *bool                   `json:"direct_reply_in_thread"`
+	Status                 *string                 `json:"status"`
+	AuthorizationID        *string                 `json:"authorization_id"`
+	MemoryStoreID          json.RawMessage         `json:"memory_store_id"`
+	VaultID                json.RawMessage         `json:"vault_id"`
+	VaultIDs               json.RawMessage         `json:"vault_ids"`
+	GitRepository          json.RawMessage         `json:"git_repository"`
+	Resources              json.RawMessage         `json:"resources"`
+	IdentityID             *string                 `json:"identity_id"`
+	IdentityResolution     json.RawMessage         `json:"identity_resolution"`
 }
 
 type localHandler struct {
@@ -97,13 +105,14 @@ type localHandler struct {
 
 func newLocalService(store localStore, cipher *secrets.Service, runtime *runtimeSupervisor, logger *slog.Logger, deps Dependencies) *localService {
 	return &localService{
-		store:     store,
-		cipher:    cipher,
-		runtime:   runtime,
-		logger:    logging.LoggerOrDefault(logger),
-		client:    &http.Client{Timeout: 10 * time.Second},
-		tokenURL:  deps.TokenURL,
-		registrar: deps.Registrar, validAppID: deps.ValidAppID, checkCredentials: deps.CheckCredentials,
+		feishuNames: deps.FeishuNames,
+		store:       store,
+		cipher:      cipher,
+		runtime:     runtime,
+		logger:      logging.LoggerOrDefault(logger),
+		client:      &http.Client{Timeout: 10 * time.Second},
+		tokenURL:    deps.TokenURL,
+		registrar:   deps.Registrar, validAppID: deps.ValidAppID, checkCredentials: deps.CheckCredentials, ensureDefaultMenu: deps.EnsureDefaultMenu,
 		runs:       make(map[string]*registrationRun),
 		instanceID: uuid.NewString(),
 	}
@@ -152,20 +161,21 @@ func (s *localService) view(ctx context.Context, record db.ChannelRecord) (map[s
 		}
 	}
 	view := map[string]any{
-		"id":                 record.ExternalID,
-		"name":               record.Name,
-		"channel_type":       record.ChannelType,
-		"mode":               record.Mode,
-		"source":             "console",
-		"enabled":            record.Enabled,
-		"connected":          s.runtime != nil && s.runtime.online(record.ExternalID),
-		"binding_status":     record.BindingStatus,
-		"app_id":             record.AppID,
-		"include_thinking":   record.IncludeThinking,
-		"include_tool_calls": record.IncludeToolCalls,
-		"reply_in_thread":    record.ReplyInThread,
-		"pending_pairings":   pending,
-		"created_at":         record.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"id":                     record.ExternalID,
+		"name":                   record.Name,
+		"channel_type":           record.ChannelType,
+		"mode":                   record.Mode,
+		"source":                 "console",
+		"enabled":                record.Enabled,
+		"connected":              s.runtime != nil && s.runtime.online(record.ExternalID),
+		"binding_status":         record.BindingStatus,
+		"app_id":                 record.AppID,
+		"include_thinking":       record.IncludeThinking,
+		"include_tool_calls":     record.IncludeToolCalls,
+		"reply_in_thread":        record.ReplyInThread,
+		"direct_reply_in_thread": record.DirectInThread,
+		"pending_pairings":       pending,
+		"created_at":             record.CreatedAt.UTC().Format(time.RFC3339Nano),
 	}
 	for key, value := range channelMountView(record) {
 		view[key] = value
@@ -260,6 +270,7 @@ func (s *localService) create(ctx context.Context, principal auth.Principal, age
 		IncludeThinking:   record.IncludeThinking,
 		IncludeToolCalls:  record.IncludeToolCalls,
 		ReplyInThread:     record.ReplyInThread,
+		DirectInThread:    record.DirectInThread,
 		ExecutionMode:     record.ExecutionMode,
 		IdentityUUID:      record.IdentityUUID,
 		Mounts:            record.Mounts,
@@ -269,10 +280,9 @@ func (s *localService) create(ctx context.Context, principal auth.Principal, age
 		return nil, agentNotFound()
 	}
 	if err != nil {
-		return nil, unavailable(err)
+		return nil, channelRecordWriteError(err)
 	}
-	s.reconcile(ctx, created)
-	return s.view(ctx, created)
+	return s.boundChannelView(ctx, created, input)
 }
 
 func (s *localService) update(ctx context.Context, principal auth.Principal, agentID, channelID string, input channelMutation) (map[string]any, error) {
@@ -332,6 +342,7 @@ func (s *localService) update(ctx context.Context, principal auth.Principal, age
 		IncludeThinking:   record.IncludeThinking,
 		IncludeToolCalls:  record.IncludeToolCalls,
 		ReplyInThread:     record.ReplyInThread,
+		DirectInThread:    record.DirectInThread,
 		ExecutionMode:     record.ExecutionMode,
 		IdentityUUID:      record.IdentityUUID,
 		Mounts:            record.Mounts,
@@ -341,10 +352,9 @@ func (s *localService) update(ctx context.Context, principal auth.Principal, age
 		return nil, channelNotFound()
 	}
 	if err != nil {
-		return nil, unavailable(err)
+		return nil, channelRecordWriteError(err)
 	}
-	s.reconcile(ctx, updated)
-	return s.view(ctx, updated)
+	return s.boundChannelView(ctx, updated, input)
 }
 
 func (s *localService) prepareCredential(ctx context.Context, principal auth.Principal) error {
@@ -488,9 +498,9 @@ func (s *localService) workspaceChannels(ctx context.Context, principal auth.Pri
 		if err != nil {
 			return nil, err
 		}
+		view["agent_id"] = record.AgentExternalID
 		agent, err := s.store.GetAgent(ctx, principal.WorkspaceUUID, record.AgentExternalID)
 		if err == nil {
-			view["agent_id"] = agent.ExternalID
 			view["agent_name"] = agent.Name
 		}
 		environmentID, envErr := s.store.GetChannelAgentEnvironment(ctx, record.OrganizationUUID, record.WorkspaceUUID, record.AgentExternalID)
@@ -564,6 +574,40 @@ func (s *localService) bindCredentials(ctx context.Context, record *db.ChannelRe
 	return nil
 }
 
+func (s *localService) boundChannelView(ctx context.Context, record db.ChannelRecord, input channelMutation) (map[string]any, error) {
+	s.reconcile(ctx, record)
+	notice := ""
+	if input.AppSecret != nil || input.AuthorizationID != nil || input.AppID != nil {
+		notice = s.configureBoundMenu(ctx, record, contracts.MenuSetupOptions{CreatedByRegistration: input.AuthorizationID != nil && input.AppID == nil && input.AppSecret == nil, EmptyDraft: input.EmptyMenuDraft})
+	}
+	view, err := s.view(ctx, record)
+	if err == nil && notice != "" {
+		view["menu_setup_message"] = notice
+	}
+	return view, err
+}
+
+func (s *localService) configureBoundMenu(ctx context.Context, record db.ChannelRecord, options contracts.MenuSetupOptions) string {
+	if record.BindingStatus != registrationPhaseBound || s.ensureDefaultMenu == nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 25*time.Second)
+	defer cancel()
+	secret, err := openChannelSecret(ctx, s.cipher, record)
+	var notice string
+	if err == nil {
+		notice, err = s.ensureDefaultMenu(ctx, record.AppID, secret, options)
+	}
+	if err != nil {
+		s.logger.WarnContext(ctx, "飞书渠道默认菜单配置失败", "channel_id", record.ExternalID, "app_id", record.AppID, "error", err)
+		if notice == "" {
+			notice = "默认菜单配置未完成，请检查飞书应用权限后重新保存凭据。"
+		}
+		return "渠道已绑定。" + notice
+	}
+	return notice
+}
+
 func (s *localService) credentialsMatch(ctx context.Context, appID, appSecret string) (bool, error) {
 	return s.checkCredentials(ctx, s.client, s.tokenURL, appID, appSecret)
 }
@@ -580,6 +624,9 @@ func applyChannelFlags(record *db.ChannelRecord, input channelMutation) {
 	}
 	if input.ReplyInThread != nil {
 		record.ReplyInThread = *input.ReplyInThread
+	}
+	if input.DirectInThread != nil {
+		record.DirectInThread = *input.DirectInThread
 	}
 }
 

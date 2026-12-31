@@ -590,9 +590,9 @@ func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUU
 	return row.sandbox(), nil
 }
 
-func (d *DB) ListEnvironmentSandboxesForForceStop(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) ([]EnvironmentSandbox, error) {
+func (d *DB) ListEnvironmentSandboxesForForceStop(ctx context.Context, workspaceUUID string, workUUID string) ([]EnvironmentSandbox, error) {
 	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	rows, err := mapper.ListForForceStop(ctx, workspaceUUID, environmentExternalID, workExternalID)
+	rows, err := mapper.ListForForceStop(ctx, workspaceUUID, workUUID)
 	if err != nil {
 		return nil, err
 	}

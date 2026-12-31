@@ -332,7 +332,7 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 	exerciseForceStop(t, forceStopModeSuccess)
 }
 
-func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
+func TestEnvironmentWorkForceStopConvergesAfterPartialConnectResponse(t *testing.T) {
 	exerciseForceStop(t, forceStopModePartial)
 }
 
@@ -444,7 +444,7 @@ func exerciseForceStop(t *testing.T, mode forceStopTestMode) {
 
 			if mode == forceStopModePartial {
 				retryRec := sendForceStop()
-				if rec.Code == http.StatusOK || retryRec.Code == http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "stopping" {
+				if rec.Code != http.StatusOK || retryRec.Code != http.StatusOK || deletes.Load() != 1 || stubState.getSandboxState() != "stopped" {
 					t.Fatalf("partial connect force-stop/retry: first=%d retry=%d state=%q deletes=%d", rec.Code, retryRec.Code, stubState.getSandboxState(), deletes.Load())
 				}
 			} else {

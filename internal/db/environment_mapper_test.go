@@ -393,11 +393,13 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 		}},
 		{"list for force stop", mapperBuilderContract{
 			statement: environmentSandboxMapperListForForceStopStatement,
-			bound:     buildEnvironmentSandboxMapperListForForceStop(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, "work_test"),
+			bound:     buildEnvironmentSandboxMapperListForForceStop(yourbatis.DialectPostgres, params.WorkspaceUUID, *params.WorkUUID),
 			wantID:    "EnvironmentSandboxMapper.ListForForceStop", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
+			wantArgumentNames: []string{"workspaceUUID", "workUUID"},
 			wantSQLFragments: []string{
 				"FROM environment_sandboxes",
+				"workspace_uuid = $1",
+				"work_uuid = $2",
 				"provider_sandbox_id IS NOT NULL",
 				"btrim(provider_sandbox_id) <> ''",
 				"state IN ('creating', 'running', 'stopping', 'failed')",

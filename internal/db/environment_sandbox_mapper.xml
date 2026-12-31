@@ -140,8 +140,7 @@
         <include refid="columns"/>
         FROM environment_sandboxes
         WHERE workspace_uuid = #{workspaceUUID}
-        AND environment_external_id = #{environmentExternalID}
-        AND work_external_id = #{workExternalID}
+        AND work_uuid = #{workUUID}
         AND provider_sandbox_id IS NOT NULL
         AND btrim(provider_sandbox_id) &lt;&gt; ''
         AND state IN ('creating', 'running', 'stopping', 'failed')

@@ -627,7 +627,7 @@ const maxForceStopPasses = 4
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
 	processed := make(map[string]struct{})
 	for pass := 0; ; pass++ {
-		sandboxes, err := h.db.ListEnvironmentSandboxesForForceStop(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
+		sandboxes, err := h.db.ListEnvironmentSandboxesForForceStop(ctx, env.WorkspaceUUID, work.UUID)
 		if err != nil {
 			return err
 		}

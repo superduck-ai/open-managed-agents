@@ -29,6 +29,7 @@ type uncertainSlot struct {
 	activeDispatched int
 	err              error
 	recordedAtToken  uint64
+	expiresAt        time.Time
 }
 
 type connectFlight struct {
@@ -174,7 +175,15 @@ func (c *sandboxHandleCache) acquireConnectFlight(sandboxID string, expectedEpoc
 	return flight, true, connectCtx, nil
 }
 
-func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *connectFlight) error {
+func (c *sandboxHandleCache) pruneExpiredUncertainLocked(now time.Time) {
+	for id, slot := range c.uncertain {
+		if slot.activeDispatched == 0 && (slot.err == nil || !slot.expiresAt.After(now)) {
+			delete(c.uncertain, id)
+		}
+	}
+}
+
+func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *connectFlight, now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if flight == nil || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.epoch) || c.lifecycles[sandboxID] != nil {
@@ -186,17 +195,24 @@ func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *con
 	slot := c.uncertain[sandboxID]
 	if slot == nil {
 		if len(c.uncertain) >= c.limitLocked() {
+			c.pruneExpiredUncertainLocked(now)
+		}
+		if len(c.uncertain) >= c.limitLocked() {
 			return errUncertainConnectCapacity
 		}
 		slot = &uncertainSlot{}
 		c.uncertain[sandboxID] = slot
+	} else if slot.activeDispatched == 0 && slot.err != nil && !slot.expiresAt.After(now) {
+		slot.err = nil
+		slot.recordedAtToken = 0
+		slot.expiresAt = time.Time{}
 	}
 	slot.activeDispatched++
 	flight.dispatched = true
 	return nil
 }
 
-func (c *sandboxHandleCache) completeDispatchedConnect(sandboxID string, flight *connectFlight, drainErr error, reconciled bool) {
+func (c *sandboxHandleCache) completeDispatchedConnect(sandboxID string, flight *connectFlight, drainErr error, clearUncertain bool, uncertainTTL time.Duration, now time.Time) {
 	if flight == nil {
 		return
 	}
@@ -214,25 +230,60 @@ func (c *sandboxHandleCache) completeDispatchedConnect(sandboxID string, flight 
 	if drainErr != nil {
 		slot.err = drainErr
 		slot.recordedAtToken = c.nextToken
-	} else if reconciled && slot.err != nil && flight.token > slot.recordedAtToken {
+		slot.expiresAt = now.Add(uncertainTTL)
+	} else if clearUncertain && slot.err != nil && flight.token > slot.recordedAtToken {
 		slot.err = nil
 		slot.recordedAtToken = 0
+		slot.expiresAt = time.Time{}
+	} else if slot.err != nil && !slot.expiresAt.After(now) {
+		slot.err = nil
+		slot.recordedAtToken = 0
+		slot.expiresAt = time.Time{}
 	}
 	if slot.activeDispatched == 0 && slot.err == nil {
 		delete(c.uncertain, sandboxID)
 	}
 }
 
-func (c *sandboxHandleCache) uncertainConnectError(sandboxID string) error {
+func (c *sandboxHandleCache) clearUncertain(sandboxID string) {
+	if sandboxID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slot := c.uncertain[sandboxID]
+	if slot == nil {
+		return
+	}
+	slot.err = nil
+	slot.recordedAtToken = 0
+	slot.expiresAt = time.Time{}
+	if slot.activeDispatched == 0 {
+		delete(c.uncertain, sandboxID)
+	}
+}
+
+func (c *sandboxHandleCache) uncertainConnectError(sandboxID string, now time.Time) error {
 	if sandboxID == "" {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if slot := c.uncertain[sandboxID]; slot != nil {
-		return slot.err
+	c.pruneExpiredUncertainLocked(now)
+	slot := c.uncertain[sandboxID]
+	if slot == nil || slot.err == nil {
+		return nil
 	}
-	return nil
+	if !slot.expiresAt.After(now) {
+		slot.err = nil
+		slot.recordedAtToken = 0
+		slot.expiresAt = time.Time{}
+		if slot.activeDispatched == 0 {
+			delete(c.uncertain, sandboxID)
+		}
+		return nil
+	}
+	return slot.err
 }
 
 func (c *sandboxHandleCache) abortConnect(sandboxID string, flight *connectFlight) {

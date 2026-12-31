@@ -580,4 +580,70 @@ func TestForceStopMultiAttemptCleansLiveFirstAndAllRemaining(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("force_stop_converges_after_uncertain_connect_without_reconnect", func(t *testing.T) {
+		for _, deleteStatus := range []int{http.StatusNoContent, http.StatusNotFound} {
+			t.Run(fmt.Sprintf("delete_%d", deleteStatus), func(t *testing.T) {
+				var connects, deletes, pauses atomic.Int32
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_uncertain/connect":
+						connects.Add(1)
+						http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+					case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_uncertain/pause":
+						pauses.Add(1)
+						w.WriteHeader(http.StatusNoContent)
+					case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_uncertain":
+						deletes.Add(1)
+						w.WriteHeader(deleteStatus)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer api.Close()
+
+				e2bCfg := config.E2BConfig{
+					APIKey:         "e2b_0000000000000000000000000000000000000000",
+					APIURL:         api.URL,
+					SandboxURL:     api.URL,
+					RequestTimeout: 2 * time.Second,
+					SandboxTimeout: 20 * time.Second,
+				}
+				provider := e2bruntime.NewProvider(e2bCfg)
+				if err := provider.SetTimeout(t.Context(), "sbx_uncertain", 0); err == nil {
+					t.Fatal("SetTimeout(503) succeeded, want error")
+				}
+				if err := provider.Pause(t.Context(), "sbx_uncertain"); err == nil || pauses.Load() != 0 {
+					t.Fatalf("Pause() after 503 = (%v, pauses=%d), want blocked/0", err, pauses.Load())
+				}
+
+				state := &multiAttemptStubState{
+					rows: []multiAttemptSandboxRow{{
+						uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_unc", providerSandboxID: strPtr("sbx_uncertain"), state: "running", createdAt: now,
+					}},
+				}
+				sqlDB := sql.OpenDB(multiAttemptStubConnector{now: now, state: state})
+				database := db.NewWithSQLDB(sqlDB, nil)
+				defer database.Close()
+				handler := NewHandler(config.Config{E2B: e2bCfg}, database, nil).WithSandboxKiller(provider)
+				router := chi.NewRouter()
+				router.Post("/{environment_id}/{work_id}", func(w http.ResponseWriter, r *http.Request) {
+					if err := handler.stopWorkRoute(w, r); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				})
+				req := httptest.NewRequest(http.MethodPost, "/env_multi/work_multi", strings.NewReader(`{"force":true}`))
+				req.Header.Set("Content-Type", "application/json")
+				req = req.WithContext(auth.WithPrincipal(t.Context(), auth.Principal{WorkspaceUUID: wrkUUID}))
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || connects.Load() != 1 || deletes.Load() != 1 || state.rows[0].state != "stopped" {
+					t.Fatalf("code=%d connects=%d deletes=%d state=%q, want 200/1/1/stopped", rec.Code, connects.Load(), deletes.Load(), state.rows[0].state)
+				}
+				if err := provider.Pause(t.Context(), "sbx_uncertain"); err != nil || pauses.Load() != 1 {
+					t.Fatalf("Pause() after Kill cleared uncertain = (%v, pauses=%d), want nil/1", err, pauses.Load())
+				}
+			})
+		}
+	})
 }

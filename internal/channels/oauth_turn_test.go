@@ -124,6 +124,11 @@ func TestValidateTurnProviderRequest(t *testing.T) {
 	if err := svc.validateTurnProviderRequest(t.Context(), wrongSecret); err == nil {
 		t.Fatal("expected mismatched secret name to fail")
 	}
+	withPort := valid
+	withPort.TargetHost = "gitlab.example.com:8443"
+	if err := svc.validateTurnProviderRequest(t.Context(), withPort); err != nil {
+		t.Fatalf("expected non-default port 8443 on bare allowed host to pass, got %v", err)
+	}
 	portSvc := &Service{
 		oauthProviders: stubEnvOAuthResolver{
 			"custom:gitlab": {
@@ -137,13 +142,11 @@ func TestValidateTurnProviderRequest(t *testing.T) {
 			},
 		},
 	}
-	withPort := valid
-	withPort.TargetHost = "gitlab.example.com:8443"
-	if err := portSvc.validateTurnProviderRequest(t.Context(), withPort); err != nil {
-		t.Fatalf("expected non-default port 8443 to pass, got %v", err)
+	if err := portSvc.validateTurnProviderRequest(t.Context(), withPort); err == nil {
+		t.Fatal("expected port-qualified default_allowed_hosts to fail closed")
 	}
 	if err := portSvc.validateTurnProviderRequest(t.Context(), valid); err == nil {
-		t.Fatal("expected default 443 to be rejected when only 8443 is allowed")
+		t.Fatal("expected port-qualified default_allowed_hosts to reject default port")
 	}
 }
 

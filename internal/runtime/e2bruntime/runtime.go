@@ -204,8 +204,11 @@ func (p *E2BProvider) connectTimeout() time.Duration {
 	return 15 * time.Second
 }
 
-func (p *E2BProvider) beginLifecycle(ctx context.Context, sandboxID string, checkUncertain bool) (func(), error) {
-	flights, cancelFns := p.handles.startLifecycle(sandboxID)
+func sandboxPath(sandboxID string) string {
+	return "/sandboxes/" + url.PathEscape(sandboxID)
+}
+
+func drainConnectFlights(ctx context.Context, flights []*connectFlight, cancelFns []context.CancelFunc) (error, error) {
 	for _, cancel := range cancelFns {
 		cancel()
 	}
@@ -213,24 +216,42 @@ func (p *E2BProvider) beginLifecycle(ctx context.Context, sandboxID string, chec
 	for _, flight := range flights {
 		select {
 		case <-flight.done:
-			if checkUncertain && drainErr == nil && flight.drainErr != nil {
+			if drainErr == nil && flight.drainErr != nil {
 				drainErr = flight.drainErr
 			}
 		case <-ctx.Done():
-			p.handles.finishLifecycle(sandboxID)
 			return nil, ctx.Err()
 		}
 	}
-	if checkUncertain && drainErr == nil {
-		drainErr = p.handles.uncertainConnectError(sandboxID, p.nowTime())
+	return drainErr, nil
+}
+
+func (p *E2BProvider) withControlLifecycle(ctx context.Context, sandboxID string, checkUncertain bool, fn func(*e2bapi.ApiClient, string) error) error {
+	if sandboxID == "" {
+		return nil
 	}
-	if drainErr != nil {
-		p.handles.finishLifecycle(sandboxID)
-		return nil, drainErr
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return func() {
-		p.handles.finishLifecycle(sandboxID)
-	}, nil
+	flights, cancelFns := p.handles.startLifecycle(sandboxID)
+	defer p.handles.finishLifecycle(sandboxID)
+	drainErr, ctxErr := drainConnectFlights(ctx, flights, cancelFns)
+	if ctxErr != nil {
+		return ctxErr
+	}
+	if checkUncertain {
+		if drainErr == nil {
+			drainErr = p.handles.uncertainConnectError(sandboxID, p.nowTime())
+		}
+		if drainErr != nil {
+			return drainErr
+		}
+	}
+	client, err := p.controlClient()
+	if err != nil {
+		return err
+	}
+	return fn(client, sandboxPath(sandboxID))
 }
 
 func (p *E2BProvider) invalidateAndDrain(ctx context.Context, sandboxID string) (uint64, error) {
@@ -244,15 +265,8 @@ func (p *E2BProvider) invalidateAndDrain(ctx context.Context, sandboxID string) 
 				return 0, ctx.Err()
 			}
 		}
-		for _, cancel := range cancelFns {
-			cancel()
-		}
-		for _, flight := range flights {
-			select {
-			case <-flight.done:
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			}
+		if _, ctxErr := drainConnectFlights(ctx, flights, cancelFns); ctxErr != nil {
+			return 0, ctxErr
 		}
 		return epoch, nil
 	}
@@ -286,89 +300,66 @@ func responseStatusCode(resp *http.Response) int {
 	return resp.StatusCode
 }
 
+func isDirectNotFound(resp *http.Response, err error) bool {
+	var notFound *e2bapi.NotFoundError
+	return responseStatusCode(resp) == http.StatusNotFound && errors.As(err, &notFound)
+}
+
+func wrapDirectControlError(resp *http.Response, err error) error {
+	if isDirectNotFound(resp, err) {
+		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
+	}
+	return classifySandboxError(err)
+}
+
 func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 	ctx, finish := observeProviderCall(ctx, "pause", sandboxID)
 	defer func() { finish(err) }()
-	if sandboxID == "" {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	endLifecycle, err := p.beginLifecycle(ctx, sandboxID, true)
-	if err != nil {
-		return err
-	}
-	defer endLifecycle()
-	client, err := p.controlClient()
-	if err != nil {
-		return err
-	}
-	escapedID := url.PathEscape(sandboxID)
-	resp, err := client.Post(ctx, "/sandboxes/"+escapedID+"/pause", struct{}{}, nil)
-	if err == nil {
-		if resp == nil || resp.StatusCode != http.StatusNoContent {
-			return fmt.Errorf("pause sandbox %q: unexpected HTTP status %d", sandboxID, responseStatusCode(resp))
+	return p.withControlLifecycle(ctx, sandboxID, true, func(client *e2bapi.ApiClient, basePath string) error {
+		resp, err := client.Post(ctx, basePath+"/pause", struct{}{}, nil)
+		if err == nil {
+			if code := responseStatusCode(resp); code != http.StatusNoContent {
+				return fmt.Errorf("pause sandbox %q: unexpected HTTP status %d", sandboxID, code)
+			}
+			return nil
+		}
+		var apiErr *e2bapi.ApiError
+		if responseStatusCode(resp) != http.StatusConflict || !errors.As(err, &apiErr) {
+			return wrapDirectControlError(resp, err)
+		}
+		var info e2bapi.SandboxResponse
+		infoResp, err := client.Get(ctx, basePath, &info)
+		if err != nil {
+			return wrapDirectControlError(infoResp, err)
+		}
+		if code := responseStatusCode(infoResp); code != http.StatusOK {
+			return fmt.Errorf("pause sandbox conflict: unexpected sandbox info HTTP status %d", code)
+		}
+		if info.SandboxID != sandboxID || !strings.EqualFold(info.State, "paused") {
+			return fmt.Errorf("pause sandbox conflict: sandbox %q state is %q", info.SandboxID, info.State)
 		}
 		return nil
-	}
-	var notFound *e2bapi.NotFoundError
-	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
-		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
-	}
-	var apiErr *e2bapi.ApiError
-	if resp == nil || resp.StatusCode != http.StatusConflict || !errors.As(err, &apiErr) {
-		return classifySandboxError(err)
-	}
-	var info e2bapi.SandboxResponse
-	infoResp, err := client.Get(ctx, "/sandboxes/"+escapedID, &info)
-	if err != nil {
-		if infoResp != nil && infoResp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
-			return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
-		}
-		return classifySandboxError(err)
-	}
-	if infoResp == nil || infoResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("pause sandbox conflict: unexpected sandbox info HTTP status %d", responseStatusCode(infoResp))
-	}
-	if info.SandboxID != sandboxID || !strings.EqualFold(info.State, "paused") {
-		return fmt.Errorf("pause sandbox conflict: sandbox %q state is %q", info.SandboxID, info.State)
-	}
-	return nil
+	})
 }
 
 func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	ctx, finish := observeProviderCall(ctx, "kill", sandboxID)
 	defer func() { finish(err) }()
-	if sandboxID == "" {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	endLifecycle, err := p.beginLifecycle(ctx, sandboxID, false)
-	if err != nil {
-		return err
-	}
-	defer endLifecycle()
-	client, err := p.controlClient()
-	if err != nil {
-		return err
-	}
-	resp, err := client.Delete(ctx, "/sandboxes/"+url.PathEscape(sandboxID), nil)
-	if err == nil {
-		if resp == nil || resp.StatusCode != http.StatusNoContent {
-			return fmt.Errorf("kill sandbox %q: unexpected HTTP status %d", sandboxID, responseStatusCode(resp))
+	return p.withControlLifecycle(ctx, sandboxID, false, func(client *e2bapi.ApiClient, basePath string) error {
+		resp, err := client.Delete(ctx, basePath, nil)
+		if err == nil {
+			if code := responseStatusCode(resp); code != http.StatusNoContent {
+				return fmt.Errorf("kill sandbox %q: unexpected HTTP status %d", sandboxID, code)
+			}
+			p.handles.clearUncertain(sandboxID)
+			return nil
 		}
-		p.handles.clearUncertain(sandboxID)
-		return nil
-	}
-	var notFound *e2bapi.NotFoundError
-	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
-		p.handles.clearUncertain(sandboxID)
-		return nil
-	}
-	return err
+		if isDirectNotFound(resp, err) {
+			p.handles.clearUncertain(sandboxID)
+			return nil
+		}
+		return err
+	})
 }
 
 type strictJSONObject struct {
@@ -393,29 +384,18 @@ func (p *E2BProvider) postSandboxTimeout(ctx context.Context, sandboxID string, 
 		return err
 	}
 	timeoutSec := int(math.Ceil(float64(durationToPositiveMs(timeout)) / 1000.0))
-	body := e2bapi.SetTimeoutRequest{Timeout: timeoutSec}
 	var payload strictJSONObject
-	resp, err := client.Post(ctx, "/sandboxes/"+url.PathEscape(sandboxID)+"/timeout", body, &payload)
+	resp, err := client.Post(ctx, sandboxPath(sandboxID)+"/timeout", e2bapi.SetTimeoutRequest{Timeout: timeoutSec}, &payload)
 	if err == nil {
-		if resp == nil {
-			return fmt.Errorf("%w: missing HTTP response", errUnconfirmedTimeout)
-		}
-		if resp.StatusCode == http.StatusNoContent {
+		if code := responseStatusCode(resp); code == http.StatusNoContent || (code == http.StatusOK && payload.present) {
 			return nil
 		}
-		if resp.StatusCode == http.StatusOK && payload.present {
-			return nil
-		}
-		return fmt.Errorf("%w: unexpected HTTP status %d", errUnconfirmedTimeout, resp.StatusCode)
-	}
-	var notFound *e2bapi.NotFoundError
-	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
-		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
+		return fmt.Errorf("%w: unexpected HTTP status %d", errUnconfirmedTimeout, responseStatusCode(resp))
 	}
 	if resp != nil && resp.StatusCode < http.StatusBadRequest {
 		return fmt.Errorf("%w: %w", errUnconfirmedTimeout, err)
 	}
-	return classifySandboxError(err)
+	return wrapDirectControlError(resp, err)
 }
 
 func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
@@ -476,43 +456,30 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
 	}
-	connected, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
-	if err != nil {
-		return classifySandboxError(err)
-	}
-	needsRefresh := p.needsLeaseRefresh(connected.startedAt, reqStartedAt, timeout, time.Now())
-	if timeout != p.sandboxTimeout() || needsRefresh {
+	for attempt := range 2 {
+		connected, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
+		if err != nil {
+			return classifySandboxError(err)
+		}
+		needsRefresh := p.needsLeaseRefresh(connected.startedAt, reqStartedAt, timeout, time.Now())
+		if timeout == p.sandboxTimeout() && !needsRefresh {
+			return nil
+		}
 		renewStartedAt := time.Now()
 		if err := p.postSandboxTimeout(ctx, sandboxID, timeout); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			p.handles.evictHandle(sandboxID, connected.sandbox)
-			if !needsRefresh || errors.Is(err, errUnconfirmedTimeout) {
-				return classifySandboxError(err)
+			if attempt == 0 && needsRefresh && !errors.Is(err, errUnconfirmedTimeout) {
+				reqStartedAt = renewStartedAt
+				expectedEpoch = connected.epoch
+				continue
 			}
-			return p.reconnectAfterStaleLease(ctx, sandboxID, timeout, renewStartedAt, connected.epoch)
-		}
-		p.handles.refresh(sandboxID, connected.sandbox, p.handleTTL(timeout), renewStartedAt)
-	}
-	return nil
-}
-
-func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID string, timeout time.Duration, reqStartedAt time.Time, expectedEpoch uint64) error {
-	fresh, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
-	if err != nil {
-		return classifySandboxError(err)
-	}
-	if timeout != p.sandboxTimeout() || p.needsLeaseRefresh(fresh.startedAt, reqStartedAt, timeout, time.Now()) {
-		renewStartedAt := time.Now()
-		if err := p.postSandboxTimeout(ctx, sandboxID, timeout); err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			p.handles.evictHandle(sandboxID, fresh.sandbox)
 			return classifySandboxError(err)
 		}
-		p.handles.refresh(sandboxID, fresh.sandbox, p.handleTTL(timeout), renewStartedAt)
+		p.handles.refresh(sandboxID, connected.sandbox, p.handleTTL(timeout), renewStartedAt)
+		return nil
 	}
 	return nil
 }
@@ -549,24 +516,17 @@ type startAttemptTrace struct {
 
 func withStartAttemptTrace(ctx context.Context) (context.Context, *startAttemptTrace) {
 	tracker := &startAttemptTrace{}
+	touch := func() { tracker.touchedServer.Store(true) }
 	trace := &httptrace.ClientTrace{
-		GetConn: func(string) {
-			tracker.getConnCount.Add(1)
-		},
+		GetConn: func(string) { tracker.getConnCount.Add(1) },
 		ConnectDone: func(_, _ string, err error) {
 			if err == nil {
-				tracker.touchedServer.Store(true)
+				touch()
 			}
 		},
-		GotConn: func(httptrace.GotConnInfo) {
-			tracker.touchedServer.Store(true)
-		},
-		WroteHeaders: func() {
-			tracker.touchedServer.Store(true)
-		},
-		WroteRequest: func(httptrace.WroteRequestInfo) {
-			tracker.touchedServer.Store(true)
-		},
+		GotConn:      func(httptrace.GotConnInfo) { touch() },
+		WroteHeaders: touch,
+		WroteRequest: func(httptrace.WroteRequestInfo) { touch() },
 	}
 	return httptrace.WithClientTrace(ctx, trace), tracker
 }
@@ -576,11 +536,8 @@ func (t *startAttemptTrace) unaccepted() bool {
 }
 
 func isSandboxNotFoundRejection(err error) bool {
-	if isSandboxNotFoundError(err) {
-		return true
-	}
 	var notFound *e2bapi.NotFoundError
-	return errors.As(err, &notFound)
+	return isSandboxNotFoundError(err) || errors.As(err, &notFound)
 }
 
 func isDefinitiveClientRejection(err error) bool {
@@ -596,6 +553,14 @@ func isDefinitiveClientRejection(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError && apiErr.StatusCode != http.StatusRequestTimeout
 }
 
+func isDialError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
 func definitiveConnectFailure(err error, tracker *startAttemptTrace) bool {
 	if tracker == nil {
 		return false
@@ -603,18 +568,11 @@ func definitiveConnectFailure(err error, tracker *startAttemptTrace) bool {
 	if tracker.getConnCount.Load() == 0 && !tracker.touchedServer.Load() {
 		return true
 	}
-	if isUnacceptedCommandStartError(wrapUnacceptedStartError(err, tracker.unaccepted())) {
-		return true
-	}
-	return isDefinitiveClientRejection(err)
+	return (tracker.unaccepted() && isDialError(err)) || isDefinitiveClientRejection(err)
 }
 
 func wrapUnacceptedStartError(err error, unaccepted bool) error {
-	if !unaccepted || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
-	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
+	if unaccepted && isDialError(err) {
 		return &unacceptedStartError{err: err}
 	}
 	return err
@@ -690,17 +648,10 @@ func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, fileP
 	if strings.TrimSpace(filePath) == "" {
 		return errors.New("sandbox file path is required")
 	}
-	sandbox, _, _, err := p.connect(ctx, sandboxID)
-	if err != nil {
-		return err
-	}
-	if err := p.writeToSandbox(ctx, sandbox, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true}); err != nil {
-		if ctx.Err() == nil {
-			p.handles.evictHandle(sandboxID, sandbox)
-		}
-		return err
-	}
-	return nil
+	_, err = withSandboxHandle(p, ctx, sandboxID, 0, func(error) bool { return false }, func(sandbox *e2b.Sandbox) (struct{}, error) {
+		return struct{}{}, p.writeToSandbox(ctx, sandbox, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true})
+	})
+	return err
 }
 
 func (p *E2BProvider) writeToSandbox(ctx context.Context, sandbox *e2b.Sandbox, filePath string, reader io.Reader, opts *e2b.FilesystemWriteOpts) error {

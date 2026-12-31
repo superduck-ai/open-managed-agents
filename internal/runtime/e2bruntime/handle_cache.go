@@ -68,6 +68,12 @@ type sandboxHandleCache struct {
 	uncertain    map[string]*uncertainSlot
 }
 
+func (s *uncertainSlot) clear() {
+	s.err = nil
+	s.recordedAtToken = 0
+	s.expiresAt = time.Time{}
+}
+
 func (c *sandboxHandleCache) limitLocked() int {
 	if c.maxEntries > 0 {
 		return c.maxEntries
@@ -75,15 +81,15 @@ func (c *sandboxHandleCache) limitLocked() int {
 	return defaultMaxCachedHandles
 }
 
-func (c *sandboxHandleCache) lastInvalidatedLocked(sandboxID string) uint64 {
+func (c *sandboxHandleCache) invalidatedSinceLocked(sandboxID string, observedVersion uint64) bool {
 	if elem, ok := c.epochs[sandboxID]; ok {
-		return elem.Value.(lifecycleEpochEntry).epoch
+		return elem.Value.(lifecycleEpochEntry).epoch > observedVersion
 	}
-	return c.evictedFloor
+	return c.evictedFloor > observedVersion
 }
 
-func (c *sandboxHandleCache) invalidatedSinceLocked(sandboxID string, observedVersion uint64) bool {
-	return c.lastInvalidatedLocked(sandboxID) > observedVersion
+func (c *sandboxHandleCache) blockedLocked(sandboxID string, observedVersion uint64) bool {
+	return c.lifecycles[sandboxID] != nil || c.invalidatedSinceLocked(sandboxID, observedVersion)
 }
 
 func (c *sandboxHandleCache) bumpEpochLocked(sandboxID string) uint64 {
@@ -142,7 +148,7 @@ func (c *sandboxHandleCache) invalidateLocked(sandboxID string) (uint64, []*conn
 func (c *sandboxHandleCache) acquireConnectFlight(sandboxID string, expectedEpoch uint64, connectTimeout time.Duration) (*connectFlight, bool, context.Context, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.invalidatedSinceLocked(sandboxID, expectedEpoch) || c.lifecycles[sandboxID] != nil {
+	if c.blockedLocked(sandboxID, expectedEpoch) {
 		return nil, false, nil, errStaleSandboxConnect
 	}
 	if existing := c.flights[sandboxID]; existing != nil {
@@ -186,7 +192,7 @@ func (c *sandboxHandleCache) pruneExpiredUncertainLocked(now time.Time) {
 func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *connectFlight, now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if flight == nil || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.epoch) || c.lifecycles[sandboxID] != nil {
+	if flight == nil || flight.stale || c.blockedLocked(sandboxID, flight.epoch) {
 		return errStaleSandboxConnect
 	}
 	if c.uncertain == nil {
@@ -196,16 +202,14 @@ func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *con
 	if slot == nil {
 		if len(c.uncertain) >= c.limitLocked() {
 			c.pruneExpiredUncertainLocked(now)
-		}
-		if len(c.uncertain) >= c.limitLocked() {
-			return errUncertainConnectCapacity
+			if len(c.uncertain) >= c.limitLocked() {
+				return errUncertainConnectCapacity
+			}
 		}
 		slot = &uncertainSlot{}
 		c.uncertain[sandboxID] = slot
 	} else if slot.activeDispatched == 0 && slot.err != nil && !slot.expiresAt.After(now) {
-		slot.err = nil
-		slot.recordedAtToken = 0
-		slot.expiresAt = time.Time{}
+		slot.clear()
 	}
 	slot.activeDispatched++
 	flight.dispatched = true
@@ -227,18 +231,13 @@ func (c *sandboxHandleCache) completeDispatchedConnect(sandboxID string, flight 
 		return
 	}
 	slot.activeDispatched--
-	if drainErr != nil {
+	switch {
+	case drainErr != nil:
 		slot.err = drainErr
 		slot.recordedAtToken = c.nextToken
 		slot.expiresAt = now.Add(uncertainTTL)
-	} else if clearUncertain && slot.err != nil && flight.token > slot.recordedAtToken {
-		slot.err = nil
-		slot.recordedAtToken = 0
-		slot.expiresAt = time.Time{}
-	} else if slot.err != nil && !slot.expiresAt.After(now) {
-		slot.err = nil
-		slot.recordedAtToken = 0
-		slot.expiresAt = time.Time{}
+	case slot.err != nil && ((clearUncertain && flight.token > slot.recordedAtToken) || !slot.expiresAt.After(now)):
+		slot.clear()
 	}
 	if slot.activeDispatched == 0 && slot.err == nil {
 		delete(c.uncertain, sandboxID)
@@ -251,15 +250,11 @@ func (c *sandboxHandleCache) clearUncertain(sandboxID string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	slot := c.uncertain[sandboxID]
-	if slot == nil {
-		return
-	}
-	slot.err = nil
-	slot.recordedAtToken = 0
-	slot.expiresAt = time.Time{}
-	if slot.activeDispatched == 0 {
-		delete(c.uncertain, sandboxID)
+	if slot := c.uncertain[sandboxID]; slot != nil {
+		slot.clear()
+		if slot.activeDispatched == 0 {
+			delete(c.uncertain, sandboxID)
+		}
 	}
 }
 
@@ -293,7 +288,7 @@ func (c *sandboxHandleCache) finishConnect(sandboxID string, flight *connectFlig
 	}
 	_, active := c.inflight[sandboxID][flight.token]
 	c.removeFlightLocked(sandboxID, flight)
-	if !active || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.epoch) || c.lifecycles[sandboxID] != nil || sandboxID == "" || sandbox == nil || ttl <= 0 {
+	if !active || flight.stale || c.blockedLocked(sandboxID, flight.epoch) || sandboxID == "" || sandbox == nil || ttl <= 0 {
 		return 0, false
 	}
 	if elem, ok := c.entries[sandboxID]; ok && elem.Value.(cachedSandboxHandle).generation >= flight.token {
@@ -306,7 +301,7 @@ func (c *sandboxHandleCache) finishConnect(sandboxID string, flight *connectFlig
 func (c *sandboxHandleCache) resolveConnectedHandle(sandboxID string, expectedEpoch uint64, flight *connectFlight, now time.Time, requireFresh bool) (connectedSandbox, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if flight == nil || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.result.epoch) || c.invalidatedSinceLocked(sandboxID, expectedEpoch) || c.lifecycles[sandboxID] != nil {
+	if flight == nil || flight.stale || c.blockedLocked(sandboxID, min(flight.result.epoch, expectedEpoch)) {
 		return connectedSandbox{}, false, errStaleSandboxConnect
 	}
 	if elem, ok := c.entries[sandboxID]; ok {
@@ -437,21 +432,19 @@ func (c *sandboxHandleCache) refresh(sandboxID string, expected *e2b.Sandbox, tt
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	defer c.pruneExpiredTailLocked(now)
 	elem, ok := c.entries[sandboxID]
 	if !ok {
-		c.pruneExpiredTailLocked(now)
 		return false
 	}
 	entry := elem.Value.(cachedSandboxHandle)
 	if entry.sandbox != expected {
-		c.pruneExpiredTailLocked(now)
 		return false
 	}
 	entry.startedAt = now
 	entry.expiresAt = now.Add(ttl)
 	elem.Value = entry
 	c.order.MoveToFront(elem)
-	c.pruneExpiredTailLocked(now)
 	return true
 }
 

@@ -379,26 +379,20 @@ func TestNeedsParentMkdirSkipsStandardSystemDirectories(t *testing.T) {
 }
 
 func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
-	cases := []struct {
-		name       string
-		prefix     string
-		suffix     string
-		useEnv     bool
-		envValue   string
-		sandboxURL string
+	for _, tc := range []struct {
+		name, prefix, suffix, envValue, sandboxURL string
+		useEnv                                     bool
 	}{
-		{name: "explicit_single_slash", prefix: "/api", suffix: "/", sandboxURL: "https://envd.example.test/raw/"},
-		{name: "explicit_multi_slash", prefix: "/api", suffix: "///", sandboxURL: "https://envd.example.test/raw/"},
-		{name: "explicit_root_slash", prefix: "", suffix: "/", sandboxURL: "https://envd.example.test/"},
-		{name: "explicit_overrides_env", prefix: "/api", suffix: "/", envValue: "https://unused.example.test/bad/", sandboxURL: "https://envd.example.test/raw/"},
-		{name: "env_fallback_trailing_slash", prefix: "/api", suffix: "/", useEnv: true, sandboxURL: "https://envd.example.test/raw/"},
-	}
-
-	for _, tc := range cases {
+		{"explicit_single_slash", "/api", "/", "", "https://envd.example.test/raw/", false},
+		{"explicit_multi_slash", "/api", "///", "", "https://envd.example.test/raw/", false},
+		{"explicit_root_slash", "", "/", "", "https://envd.example.test/", false},
+		{"explicit_overrides_env", "/api", "/", "https://unused.example.test/bad/", "https://envd.example.test/raw/", false},
+		{"env_fallback_trailing_slash", "/api", "/", "", "https://envd.example.test/raw/", true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var doubled, connects, pauses, deletes, redirected atomic.Int32
 			var forceRedirect atomic.Bool
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 				if strings.Contains(r.URL.Path, "//") {
 					doubled.Add(1)
 					w.Header().Set("Location", strings.ReplaceAll(r.URL.Path, "//", "/"))
@@ -413,9 +407,7 @@ func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
 				switch r.URL.Path {
 				case tc.prefix + "/sandboxes/id/connect":
 					connects.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusCreated)
-					_, _ = fmt.Fprint(w, `{"sandboxID":"id","envdURL":"http://127.0.0.1:1"}`)
+					writeConnectOK(w, http.StatusCreated, "id", "http://127.0.0.1:1")
 				case tc.prefix + "/sandboxes/id/pause":
 					pauses.Add(1)
 					w.WriteHeader(http.StatusNoContent)
@@ -429,14 +421,9 @@ func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
 					t.Errorf("unexpected path %q", r.URL.Path)
 					w.WriteHeader(http.StatusInternalServerError)
 				}
-			}))
-			defer srv.Close()
+			})
 
-			cfg := config.E2BConfig{
-				APIKey:         "e2b_0000000000000000000000000000000000000000",
-				SandboxURL:     tc.sandboxURL,
-				RequestTimeout: time.Second,
-			}
+			cfg := config.E2BConfig{APIKey: testAPIKey, SandboxURL: tc.sandboxURL, RequestTimeout: time.Second}
 			endpoint := srv.URL + tc.prefix + tc.suffix
 			if tc.useEnv {
 				t.Setenv("E2B_API_URL", endpoint)
@@ -448,69 +435,45 @@ func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
 			}
 
 			opts := ConnectionOptsFromConfig(cfg)
-			if opts.SandboxUrl != tc.sandboxURL {
-				t.Fatalf("SandboxUrl = %q, want untouched %q", opts.SandboxUrl, tc.sandboxURL)
+			if opts.SandboxUrl != tc.sandboxURL || opts.ApiUrl != srv.URL+tc.prefix {
+				t.Fatalf("opts=(%q, %q), want (%q, %q)", opts.ApiUrl, opts.SandboxUrl, srv.URL+tc.prefix, tc.sandboxURL)
 			}
-			if got := opts.ApiUrl; got != srv.URL+tc.prefix {
-				t.Fatalf("ApiUrl = %q, want %q", got, srv.URL+tc.prefix)
-			}
-
 			if err := NewProvider(cfg).SetTimeout(t.Context(), "id", 0); err != nil {
-				t.Fatalf("Connect/SetTimeout error = %v", err)
+				t.Fatalf("SetTimeout() = %v", err)
 			}
 			if err := NewProvider(cfg).Pause(t.Context(), "id"); err != nil {
-				t.Fatalf("Pause error = %v", err)
+				t.Fatalf("Pause() = %v", err)
 			}
 			if err := NewProvider(cfg).Kill(t.Context(), "id"); err != nil {
-				t.Fatalf("Kill error = %v", err)
+				t.Fatalf("Kill() = %v", err)
 			}
 			if doubled.Load() != 0 || connects.Load() != 1 || pauses.Load() != 1 || deletes.Load() != 1 {
-				t.Fatalf("doubled=%d connects=%d pauses=%d deletes=%d, want 0/1/1/1", doubled.Load(), connects.Load(), pauses.Load(), deletes.Load())
+				t.Fatalf("doubled=%d connects=%d pauses=%d deletes=%d", doubled.Load(), connects.Load(), pauses.Load(), deletes.Load())
 			}
 
 			forceRedirect.Store(true)
-			if err := NewProvider(cfg).Pause(t.Context(), "id"); err == nil {
-				t.Fatal("Pause() followed explicit redirect, want error")
-			}
-			if err := NewProvider(cfg).Kill(t.Context(), "id"); err == nil {
-				t.Fatal("Kill() followed explicit redirect, want error")
-			}
-			if redirected.Load() != 0 {
-				t.Fatalf("redirected = %d, want 0", redirected.Load())
+			if NewProvider(cfg).Pause(t.Context(), "id") == nil || NewProvider(cfg).Kill(t.Context(), "id") == nil || redirected.Load() != 0 {
+				t.Fatalf("expected redirect rejection, redirected=%d", redirected.Load())
 			}
 		})
 	}
 
-	slashCases := []struct {
-		name     string
-		cfgURL   string
-		envURL   string
-		wantBase string
-	}{
-		{name: "explicit_slash_with_env", cfgURL: "/", envURL: "https://fallback.example.test/api", wantBase: "/"},
-		{name: "explicit_multi_slash_no_env", cfgURL: "///", envURL: "", wantBase: "///"},
-		{name: "explicit_padded_slash", cfgURL: " / ", envURL: "https://fallback.example.test/api", wantBase: " / "},
-		{name: "env_slash_only", cfgURL: "", envURL: "/", wantBase: "/"},
-		{name: "env_multi_slash_only", cfgURL: "", envURL: "///", wantBase: "///"},
-		{name: "env_padded_slash_only", cfgURL: "", envURL: " / ", wantBase: "/"},
-	}
-	for _, tc := range slashCases {
+	for _, tc := range []struct{ name, cfgURL, envURL, wantBase string }{
+		{"explicit_slash_with_env", "/", "https://fallback.example.test/api", "/"},
+		{"explicit_multi_slash_no_env", "///", "", "///"},
+		{"explicit_padded_slash", " / ", "https://fallback.example.test/api", " / "},
+		{"env_slash_only", "", "/", "/"},
+		{"env_multi_slash_only", "", "///", "///"},
+		{"env_padded_slash_only", "", " / ", "/"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("E2B_API_URL", tc.envURL)
-			cfg := config.E2BConfig{
-				APIKey: "e2b_0000000000000000000000000000000000000000",
-				APIURL: tc.cfgURL,
-				Domain: "custom.example.test",
-				Debug:  true,
-			}
+			cfg := config.E2BConfig{APIKey: testAPIKey, APIURL: tc.cfgURL, Domain: "custom.example.test", Debug: true}
 			connOpts := ConnectionOptsFromConfig(cfg)
 			resolved := e2b.NewConnectionConfig(&connOpts)
 			client, err := NewProvider(cfg).controlClient()
-			if err != nil {
-				t.Fatalf("controlClient() error = %v", err)
-			}
-			if resolved.ApiUrl != tc.wantBase || client.BaseUrl != tc.wantBase {
-				t.Fatalf("resolved=%q control=%q, want %q", resolved.ApiUrl, client.BaseUrl, tc.wantBase)
+			if err != nil || resolved.ApiUrl != tc.wantBase || client.BaseUrl != tc.wantBase {
+				t.Fatalf("err=%v resolved=%q control=%q, want %q", err, resolved.ApiUrl, client.BaseUrl, tc.wantBase)
 			}
 		})
 	}

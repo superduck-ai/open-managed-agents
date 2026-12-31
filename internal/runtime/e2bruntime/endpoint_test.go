@@ -2,9 +2,7 @@ package e2bruntime
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,12 +12,10 @@ import (
 )
 
 func TestLocalServiceEndpointConnectsBeforeLookup(t *testing.T) {
-	for _, scenario := range []struct {
-		name          string
-		connectStatus int
-		lookupStatus  int
-		missing       bool
-		wantError     bool
+	for _, sc := range []struct {
+		name                        string
+		connectStatus, lookupStatus int
+		missing, wantErr            bool
 	}{
 		{"missing sandbox", 404, 200, true, true},
 		{"provider failure", 503, 200, false, true},
@@ -27,264 +23,78 @@ func TestLocalServiceEndpointConnectsBeforeLookup(t *testing.T) {
 		{"lookup failure", 200, 503, false, true},
 		{"connected sandbox", 200, 200, false, false},
 	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			connected := false
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch r.URL.Path {
-				case "/sandboxes/local/connect":
-					connected = true
-					w.WriteHeader(scenario.connectStatus)
-					_, _ = fmt.Fprint(w, `{"sandboxID":"local","envdURL":"http://127.0.0.1:1"}`)
-				case "/sandboxes/local/ports/3001":
-					if !connected {
+		t.Run(sc.name, func(t *testing.T) {
+			f := newFakeE2B(t, func(f *fakeE2B) {
+				f.onConnect = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+					writeConnectOK(w, sc.connectStatus, "local", "http://127.0.0.1:1")
+				}
+				f.onOther = func(w http.ResponseWriter, _ *http.Request) {
+					if f.connects.Load() == 0 {
 						t.Error("port lookup preceded sandbox connect")
 					}
-					w.WriteHeader(scenario.lookupStatus)
-					_, _ = fmt.Fprint(w, `{"containerPort":3001,"hostPort":40000,"url":"http://127.0.0.1:40000"}`)
-				default:
-					http.NotFound(w, r)
+					writeJSON(w, sc.lookupStatus, `{"containerPort":3001,"hostPort":40000,"url":"http://127.0.0.1:40000"}`)
 				}
-			}))
-			defer server.Close()
-			provider := NewProvider(config.E2BConfig{LocalPortLookup: true, APIURL: server.URL, SandboxURL: server.URL, APIKey: "e2b_0000000000000000000000000000000000000000", RequestTimeout: time.Second})
-			endpoint, err := provider.ServiceEndpoint(t.Context(), "local", 3001, "/mcp")
-			if (err != nil) != scenario.wantError || errors.Is(err, sandboxruntime.ErrSandboxNotFound) != scenario.missing {
-				t.Fatalf("endpoint error = %v, wantError=%t, missing=%t", err, scenario.wantError, scenario.missing)
-			}
-			if !scenario.wantError && endpoint != "http://127.0.0.1:40000/mcp" {
-				t.Fatalf("endpoint = %q", endpoint)
+			})
+			p := f.provider(t, func(c *config.E2BConfig) { c.LocalPortLookup = true })
+			ep, err := p.ServiceEndpoint(t.Context(), "local", 3001, "/mcp")
+			if (err != nil) != sc.wantErr || errors.Is(err, sandboxruntime.ErrSandboxNotFound) != sc.missing || (!sc.wantErr && ep != "http://127.0.0.1:40000/mcp") {
+				t.Fatalf("ep=%q err=%v wantErr=%t missing=%t", ep, err, sc.wantErr, sc.missing)
 			}
 		})
 	}
 }
 
 func TestLocalServiceEndpointReconnectsOnStaleCachedHandle(t *testing.T) {
-	t.Run("paused sandbox reconnects and succeeds", func(t *testing.T) {
-		var connects atomic.Int32
-		var lookups atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/sandboxes/local_stale/connect":
-				connects.Add(1)
-				_, _ = fmt.Fprint(w, `{"sandboxID":"local_stale","envdURL":"http://127.0.0.1:1"}`)
-			case "/sandboxes/local_stale/ports/3001":
-				if lookups.Add(1) == 1 {
-					http.NotFound(w, r)
-					return
-				}
-				_, _ = fmt.Fprint(w, `{"containerPort":3001,"hostPort":40001,"url":"http://127.0.0.1:40001"}`)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		provider := NewProvider(config.E2BConfig{
-			LocalPortLookup: true,
-			APIURL:          server.URL,
-			SandboxURL:      server.URL,
-			APIKey:          "e2b_0000000000000000000000000000000000000000",
-			RequestTimeout:  time.Second,
-			SandboxTimeout:  20 * time.Second,
-		})
-		if err := provider.SetTimeout(t.Context(), "local_stale", 20*time.Second); err != nil {
-			t.Fatalf("warm SetTimeout() error = %v", err)
-		}
-		endpoint, err := provider.ServiceEndpoint(t.Context(), "local_stale", 3001, "/mcp")
-		if err != nil {
-			t.Fatalf("ServiceEndpoint() error = %v", err)
-		}
-		if endpoint != "http://127.0.0.1:40001/mcp" {
-			t.Fatalf("endpoint = %q, want http://127.0.0.1:40001/mcp", endpoint)
-		}
-		if connects.Load() != 2 || lookups.Load() != 2 {
-			t.Fatalf("connects=%d lookups=%d, want 2/2", connects.Load(), lookups.Load())
-		}
-	})
-
-	t.Run("deleted sandbox returns ErrSandboxNotFound after reconnect 404", func(t *testing.T) {
-		var connects atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/sandboxes/local_gone/connect":
-				if connects.Add(1) == 1 {
-					_, _ = fmt.Fprint(w, `{"sandboxID":"local_gone","envdURL":"http://127.0.0.1:1"}`)
-					return
-				}
-				http.Error(w, `{"message":"sandbox not found"}`, http.StatusNotFound)
-			case "/sandboxes/local_gone/ports/3001":
-				http.NotFound(w, r)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		provider := NewProvider(config.E2BConfig{
-			LocalPortLookup: true,
-			APIURL:          server.URL,
-			SandboxURL:      server.URL,
-			APIKey:          "e2b_0000000000000000000000000000000000000000",
-			RequestTimeout:  time.Second,
-			SandboxTimeout:  20 * time.Second,
-		})
-		if err := provider.SetTimeout(t.Context(), "local_gone", 20*time.Second); err != nil {
-			t.Fatalf("warm SetTimeout() error = %v", err)
-		}
-		_, err := provider.ServiceEndpoint(t.Context(), "local_gone", 3001, "/mcp")
-		if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			t.Fatalf("ServiceEndpoint() error = %v, want ErrSandboxNotFound", err)
-		}
-		if connects.Load() != 2 {
-			t.Fatalf("connects = %d, want 2", connects.Load())
-		}
-	})
-
-	t.Run("transient reconnect failure does not falsely classify as ErrSandboxNotFound", func(t *testing.T) {
-		var connects atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/sandboxes/local_503/connect":
-				if connects.Add(1) == 1 {
-					_, _ = fmt.Fprint(w, `{"sandboxID":"local_503","envdURL":"http://127.0.0.1:1"}`)
-					return
-				}
-				http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
-			case "/sandboxes/local_503/ports/3001":
-				http.NotFound(w, r)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer server.Close()
-
-		provider := NewProvider(config.E2BConfig{
-			LocalPortLookup: true,
-			APIURL:          server.URL,
-			SandboxURL:      server.URL,
-			APIKey:          "e2b_0000000000000000000000000000000000000000",
-			RequestTimeout:  time.Second,
-			SandboxTimeout:  20 * time.Second,
-		})
-		if err := provider.SetTimeout(t.Context(), "local_503", 20*time.Second); err != nil {
-			t.Fatalf("warm SetTimeout() error = %v", err)
-		}
-		_, err := provider.ServiceEndpoint(t.Context(), "local_503", 3001, "/mcp")
-		if err == nil || errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			t.Fatalf("ServiceEndpoint() error = %v, want non-not-found error", err)
-		}
-	})
-
-	t.Run("non-stale lookup errors do not evict cached handle or reconnect", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			status int
-			body   string
-		}{
-			{name: "503 unavailable", status: http.StatusServiceUnavailable, body: `{"message":"unavailable"}`},
-			{name: "401 unauthorized", status: http.StatusUnauthorized, body: `{"message":"unauthorized"}`},
-			{name: "malformed payload", status: http.StatusOK, body: `{"containerPort":9999,"hostPort":40001,"url":"http://127.0.0.1:40001"}`},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var connects atomic.Int32
-				var lookups atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					switch r.URL.Path {
-					case "/sandboxes/local_keep/connect":
-						connects.Add(1)
-						_, _ = fmt.Fprint(w, `{"sandboxID":"local_keep","envdURL":"http://127.0.0.1:1"}`)
-					case "/sandboxes/local_keep/ports/3001":
-						lookups.Add(1)
-						w.WriteHeader(tc.status)
-						_, _ = fmt.Fprint(w, tc.body)
-					default:
-						http.NotFound(w, r)
+	for _, tc := range []struct {
+		name, firstBody                         string
+		firstStatus, secondConnect              int
+		firstDrop, wantErr, wantMissing, cached bool
+		wantConnects, wantLookups               int32
+	}{
+		{"paused_404_reconnects", "", 404, 200, false, false, false, true, 2, 2},
+		{"conflict_409_reconnects", `{"message":"paused"}`, 409, 200, false, false, false, true, 2, 2},
+		{"transport_drop_reconnects", "", 0, 200, true, false, false, true, 2, 2},
+		{"deleted_404_after_reconnect", "", 404, 404, false, true, true, false, 2, 1},
+		{"transient_503_reconnect", "", 404, 503, false, true, false, false, 2, 1},
+		{"non_stale_503_keeps_cache", `{"message":"unavailable"}`, 503, 0, false, true, false, true, 1, 1},
+		{"non_stale_401_keeps_cache", `{"message":"unauthorized"}`, 401, 0, false, true, false, true, 1, 1},
+		{"non_stale_malformed_keeps_cache", `{"containerPort":9999,"hostPort":40001,"url":"http://127.0.0.1:40001"}`, 200, 0, false, true, false, true, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookups atomic.Int32
+			f := newFakeE2B(t, func(f *fakeE2B) {
+				f.onConnect = func(w http.ResponseWriter, _ *http.Request, n int32) {
+					if n == 1 || tc.secondConnect == 200 {
+						writeConnectOK(w, 200, "local_ep", "http://127.0.0.1:1")
+						return
 					}
-				}))
-				defer server.Close()
-
-				provider := NewProvider(config.E2BConfig{
-					LocalPortLookup: true,
-					APIURL:          server.URL,
-					SandboxURL:      server.URL,
-					APIKey:          "e2b_0000000000000000000000000000000000000000",
-					RequestTimeout:  time.Second,
-					SandboxTimeout:  20 * time.Second,
-				})
-				if err := provider.SetTimeout(t.Context(), "local_keep", 20*time.Second); err != nil {
-					t.Fatalf("warm SetTimeout() error = %v", err)
+					http.Error(w, `{"message":"err"}`, tc.secondConnect)
 				}
-				if _, err := provider.ServiceEndpoint(t.Context(), "local_keep", 3001, "/mcp"); err == nil {
-					t.Fatal("ServiceEndpoint() error = nil, want error")
-				}
-				if connects.Load() != 1 || lookups.Load() != 1 {
-					t.Fatalf("connects=%d lookups=%d, want 1/1", connects.Load(), lookups.Load())
-				}
-				if _, cached := provider.handles.get("local_keep", time.Now()); !cached {
-					t.Fatal("non-stale port lookup error evicted healthy cached handle")
-				}
-			})
-		}
-	})
-
-	t.Run("conflict and transport failures reconnect once on stale cached handle", func(t *testing.T) {
-		for _, mode := range []string{"conflict", "transport"} {
-			t.Run(mode, func(t *testing.T) {
-				var connects atomic.Int32
-				var lookups atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					switch r.URL.Path {
-					case "/sandboxes/local_retry/connect":
-						connects.Add(1)
-						_, _ = fmt.Fprint(w, `{"sandboxID":"local_retry","envdURL":"http://127.0.0.1:1"}`)
-					case "/sandboxes/local_retry/ports/3001":
-						if lookups.Add(1) == 1 {
-							if mode == "conflict" {
-								http.Error(w, `{"message":"paused"}`, http.StatusConflict)
-								return
-							}
-							if hijacker, ok := w.(http.Hijacker); ok {
-								if conn, _, err := hijacker.Hijack(); err == nil {
-									_ = conn.Close()
-									return
-								}
-							}
+				f.onOther = func(w http.ResponseWriter, _ *http.Request) {
+					if lookups.Add(1) == 1 {
+						if tc.firstDrop {
+							hijackRaw(t, w, "", false)
+							return
 						}
-						_, _ = fmt.Fprint(w, `{"containerPort":3001,"hostPort":40002,"url":"http://127.0.0.1:40002"}`)
-					default:
-						http.NotFound(w, r)
+						if tc.firstBody != "" {
+							writeJSON(w, tc.firstStatus, tc.firstBody)
+						} else {
+							w.WriteHeader(tc.firstStatus)
+						}
+						return
 					}
-				}))
-				defer server.Close()
-
-				provider := NewProvider(config.E2BConfig{
-					LocalPortLookup: true,
-					APIURL:          server.URL,
-					SandboxURL:      server.URL,
-					APIKey:          "e2b_0000000000000000000000000000000000000000",
-					RequestTimeout:  time.Second,
-					SandboxTimeout:  20 * time.Second,
-				})
-				if err := provider.SetTimeout(t.Context(), "local_retry", 20*time.Second); err != nil {
-					t.Fatalf("warm SetTimeout() error = %v", err)
-				}
-				endpoint, err := provider.ServiceEndpoint(t.Context(), "local_retry", 3001, "/mcp")
-				if err != nil {
-					t.Fatalf("ServiceEndpoint() error = %v", err)
-				}
-				if endpoint != "http://127.0.0.1:40002/mcp" {
-					t.Fatalf("endpoint = %q, want http://127.0.0.1:40002/mcp", endpoint)
-				}
-				if connects.Load() != 2 || lookups.Load() != 2 {
-					t.Fatalf("connects=%d lookups=%d, want 2/2", connects.Load(), lookups.Load())
+					writeJSON(w, 200, `{"containerPort":3001,"hostPort":40001,"url":"http://127.0.0.1:40001"}`)
 				}
 			})
-		}
-	})
+			p := f.provider(t, func(c *config.E2BConfig) { c.LocalPortLookup = true })
+			if err := p.SetTimeout(t.Context(), "local_ep", 20*time.Second); err != nil {
+				t.Fatalf("warm SetTimeout() = %v", err)
+			}
+			ep, err := p.ServiceEndpoint(t.Context(), "local_ep", 3001, "/mcp")
+			_, gotCached := p.handles.get("local_ep", time.Now())
+			if (err != nil) != tc.wantErr || errors.Is(err, sandboxruntime.ErrSandboxNotFound) != tc.wantMissing || (!tc.wantErr && ep != "http://127.0.0.1:40001/mcp") || f.connects.Load() != tc.wantConnects || lookups.Load() != tc.wantLookups || gotCached != tc.cached {
+				t.Fatalf("ep=%q err=%v c=%d l=%d cached=%t", ep, err, f.connects.Load(), lookups.Load(), gotCached)
+			}
+		})
+	}
 }

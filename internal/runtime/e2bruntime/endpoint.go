@@ -32,32 +32,27 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 		if err != nil {
 			return "", classifySandboxError(err)
 		}
-		endpoint, shouldReconnect, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
-		if err == nil {
-			return endpoint, nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return "", ctxErr
-		}
-		if !shouldReconnect {
-			return "", err
-		}
-		p.handles.evictHandle(sandboxID, sandbox)
-		if !fromCache {
-			return "", err
-		}
-		fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch, true)
-		if reconnectErr != nil {
-			return "", classifySandboxError(reconnectErr)
-		}
-		endpoint, shouldEvict, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
-		if err != nil {
-			if ctx.Err() == nil && shouldEvict {
-				p.handles.evictHandle(sandboxID, fresh.sandbox)
+		for attempt := range 2 {
+			endpoint, stale, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+			if err == nil {
+				return endpoint, nil
 			}
-			return "", err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			if !stale {
+				return "", err
+			}
+			p.handles.evictHandle(sandboxID, sandbox)
+			if attempt == 1 || !fromCache {
+				return "", err
+			}
+			fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch, true)
+			if reconnectErr != nil {
+				return "", classifySandboxError(reconnectErr)
+			}
+			sandbox = fresh.sandbox
 		}
-		return endpoint, nil
 	}
 	key := sandboxID + ":" + strconv.Itoa(port)
 	host, ok := p.serviceHosts.get(key, time.Now())
@@ -113,7 +108,7 @@ func (c *serviceHostCache) put(key, host string, now time.Time) {
 }
 
 func (p *E2BProvider) publishedServiceEndpoint(ctx context.Context, sandboxID string, port int, path string) (string, bool, error) {
-	endpoint := strings.TrimRight(p.cfg.APIURL, "/") + "/sandboxes/" + url.PathEscape(sandboxID) + "/ports/" + strconv.Itoa(port)
+	endpoint := strings.TrimRight(p.cfg.APIURL, "/") + sandboxPath(sandboxID) + "/ports/" + strconv.Itoa(port)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", false, errInvalidServiceEndpoint

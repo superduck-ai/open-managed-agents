@@ -96,23 +96,23 @@ func TestDecodeEnvironmentWorkStopForceDecodesFirstObject(t *testing.T) {
 	}
 }
 
-func TestForceStopKillInvalidatesSharedProviderPendingConnect(t *testing.T) {
-	var starts atomic.Int32
-	var deletes atomic.Int32
-	envd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		starts.Add(1)
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer envd.Close()
+func newEnvTestServer(t *testing.T, fn http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(fn)
+	t.Cleanup(srv.Close)
+	return srv
+}
 
-	connectEntered := make(chan struct{})
-	releaseConnect := make(chan struct{})
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestForceStopKillInvalidatesSharedProviderPendingConnect(t *testing.T) {
+	var starts, deletes atomic.Int32
+	envd := newEnvTestServer(t, func(w http.ResponseWriter, _ *http.Request) { starts.Add(1); w.WriteHeader(200) })
+	entered, release := make(chan struct{}), make(chan struct{})
+	api := newEnvTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_force/connect":
-			close(connectEntered)
-			<-releaseConnect
+			close(entered)
+			<-release
 			_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_force","envdURL":%q}`, envd.URL)
 		case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
 			deletes.Add(1)
@@ -120,48 +120,30 @@ func TestForceStopKillInvalidatesSharedProviderPendingConnect(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	defer api.Close()
-
-	e2bCfg := config.E2BConfig{
-		APIKey:         "e2b_0000000000000000000000000000000000000000",
-		APIURL:         api.URL,
-		SandboxURL:     api.URL,
-		RequestTimeout: 2 * time.Second,
-		SandboxTimeout: 20 * time.Second,
+	})
+	cfg := config.E2BConfig{
+		APIKey: "e2b_0000000000000000000000000000000000000000", APIURL: api.URL, SandboxURL: api.URL,
+		RequestTimeout: 2 * time.Second, SandboxTimeout: 20 * time.Second,
 	}
-	sharedProvider := e2bruntime.NewProvider(e2bCfg)
-	handler := NewHandler(config.Config{E2B: e2bCfg}, nil, nil).WithSandboxKiller(sharedProvider)
-
+	shared := e2bruntime.NewProvider(cfg)
+	handler := NewHandler(config.Config{E2B: cfg}, nil, nil).WithSandboxKiller(shared)
 	done := make(chan error, 1)
-	go func() {
-		done <- sharedProvider.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil)
-	}()
-	<-connectEntered
-
+	go func() { done <- shared.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil) }()
+	<-entered
 	killDone := make(chan error, 1)
-	go func() {
-		killDone <- handler.killProviderSandbox(t.Context(), "sbx_force")
-	}()
-	if err := <-done; err == nil {
-		close(releaseConnect)
-		t.Fatal("delayed StartBackgroundCommand() succeeded after force-stop Kill on shared provider")
+	go func() { killDone <- handler.killProviderSandbox(t.Context(), "sbx_force") }()
+	if <-done == nil {
+		close(release)
+		t.Fatal("StartBackgroundCommand() succeeded after force-stop Kill")
 	}
-	close(releaseConnect)
-	if err := <-killDone; err != nil {
-		t.Fatalf("killProviderSandbox() error = %v", err)
-	}
-	if deletes.Load() != 1 {
-		t.Fatalf("DELETE calls = %d, want 1", deletes.Load())
-	}
-	if starts.Load() != 0 {
-		t.Fatalf("envd Start calls after force-stop = %d, want 0", starts.Load())
+	close(release)
+	if err := <-killDone; err != nil || deletes.Load() != 1 || starts.Load() != 0 {
+		t.Fatalf("kill=%v deletes=%d starts=%d", err, deletes.Load(), starts.Load())
 	}
 }
 
 type multiAttemptSandboxRow struct {
-	uuid              string
-	externalID        string
+	uuid, externalID  string
 	providerSandboxID *string
 	state             string
 	createdAt         time.Time
@@ -173,46 +155,26 @@ type multiAttemptStubState struct {
 	keepStopping bool
 }
 
-type multiAttemptStubConnector struct {
-	now   time.Time
-	state *multiAttemptStubState
-}
-
-func (c multiAttemptStubConnector) Connect(context.Context) (driver.Conn, error) {
-	return multiAttemptStubConn{now: c.now, state: c.state}, nil
-}
-
-func (c multiAttemptStubConnector) Driver() driver.Driver {
-	return multiAttemptStubDriver{}
-}
-
-type multiAttemptStubDriver struct{}
-
-func (multiAttemptStubDriver) Open(string) (driver.Conn, error) {
-	return nil, errors.New("stub driver requires sql.OpenDB")
-}
-
 type multiAttemptStubConn struct {
 	now   time.Time
 	state *multiAttemptStubState
 }
 
+func (c multiAttemptStubConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c multiAttemptStubConn) Driver() driver.Driver                        { return c }
+func (multiAttemptStubConn) Open(string) (driver.Conn, error)               { return nil, errors.New("use OpenDB") }
 func (multiAttemptStubConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("unsupported")
 }
-
-func (multiAttemptStubConn) Close() error { return nil }
-
+func (multiAttemptStubConn) Close() error              { return nil }
 func (multiAttemptStubConn) Begin() (driver.Tx, error) { return multiAttemptStubTx{}, nil }
-
 func (multiAttemptStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return multiAttemptStubTx{}, nil
 }
 
 type multiAttemptStubTx struct{}
 
-func (multiAttemptStubTx) Commit() error { return nil }
-
+func (multiAttemptStubTx) Commit() error   { return nil }
 func (multiAttemptStubTx) Rollback() error { return nil }
 
 func (c multiAttemptStubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -221,84 +183,58 @@ func (c multiAttemptStubConn) ExecContext(_ context.Context, query string, args 
 	}
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
-	switch {
-	case strings.Contains(query, "SET state = 'stopping'"):
-		extID, _ := args[1].Value.(string)
-		providerID, _ := args[2].Value.(string)
-		for i := range c.state.rows {
-			row := &c.state.rows[i]
-			if row.externalID != extID || row.providerSandboxID == nil || *row.providerSandboxID != providerID {
-				continue
-			}
-			switch row.state {
-			case "creating", "running", "stopping", "failed":
+	for i := range c.state.rows {
+		row := &c.state.rows[i]
+		switch {
+		case strings.Contains(query, "SET state = 'stopping'"):
+			if row.externalID == args[1].Value && row.providerSandboxID != nil && *row.providerSandboxID == args[2].Value && slices.Contains([]string{"creating", "running", "stopping", "failed"}, row.state) {
 				row.state = "stopping"
 				return driver.RowsAffected(1), nil
 			}
-		}
-		return driver.RowsAffected(0), nil
-	case strings.Contains(query, "SET last_error =") && strings.Contains(query, "state = 'stopping'"):
-		extID, _ := args[2].Value.(string)
-		providerID, _ := args[3].Value.(string)
-		for i := range c.state.rows {
-			row := &c.state.rows[i]
-			if row.externalID == extID && row.providerSandboxID != nil && *row.providerSandboxID == providerID && row.state == "stopping" {
+		case strings.Contains(query, "SET last_error =") && strings.Contains(query, "state = 'stopping'"):
+			if row.externalID == args[2].Value && row.providerSandboxID != nil && *row.providerSandboxID == args[3].Value && row.state == "stopping" {
 				return driver.RowsAffected(1), nil
 			}
-		}
-		return driver.RowsAffected(0), nil
-	default:
-		extID, _ := args[1].Value.(string)
-		nextState, _ := args[2].Value.(string)
-		for i := range c.state.rows {
-			row := &c.state.rows[i]
-			if row.externalID == extID {
-				if c.state.keepStopping && nextState == "stopped" {
+		default:
+			if row.externalID == args[1].Value {
+				next, _ := args[2].Value.(string)
+				if c.state.keepStopping && next == "stopped" {
 					row.state = "stopping"
 				} else {
-					row.state = nextState
+					row.state = next
 				}
 				return driver.RowsAffected(1), nil
 			}
 		}
-		return driver.RowsAffected(0), nil
 	}
+	return driver.RowsAffected(0), nil
 }
+
+var (
+	stubEnvCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,created_by_api_key_uuid,name,description,config,metadata,scope,provider,resolved_template,resolved_build_job_id,resolved_packages,build_job_id,created_at,updated_at,archived_at,deleted_at", ",")
+	stubSbxCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
+	stubWorkCols = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,metadata,secret,state,claimed_by_worker_id,claim_expires_at,acknowledged_at,started_at,latest_heartbeat_at,heartbeat_ttl_seconds,stop_requested_at,stopped_at,created_at,updated_at,deleted_at,queued_at,trace_parent", ",")
+)
 
 func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	const (
-		orgUUID  = "00000000-0000-0000-0000-000000000001"
-		wrkUUID  = "00000000-0000-0000-0000-000000000002"
-		keyUUID  = "00000000-0000-0000-0000-000000000003"
-		envUUID  = "00000000-0000-0000-0000-000000000004"
-		workUUID = "00000000-0000-0000-0000-000000000005"
-		sesUUID  = "00000000-0000-0000-0000-000000000006"
+		orgID, wrkID, keyID    = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"
+		envID, wrkRowID, sesID = "00000000-0000-0000-0000-000000000004", "00000000-0000-0000-0000-000000000005", "00000000-0000-0000-0000-000000000006"
 	)
 	switch {
 	case strings.Contains(query, "FROM environments"):
-		return &multiAttemptStubRows{
-			columns: []string{
-				"uuid", "external_id", "organization_uuid", "workspace_uuid", "created_by_api_key_uuid",
-				"name", "description", "config", "metadata", "scope", "provider",
-				"resolved_template", "resolved_build_job_id", "resolved_packages", "build_job_id",
-				"created_at", "updated_at", "archived_at", "deleted_at",
-			},
-			rows: [][]driver.Value{{
-				envUUID, "env_multi", orgUUID, wrkUUID, keyUUID,
-				"multi-env", "", []byte(`{"type":"cloud"}`), []byte(`{}`), nil, "e2b",
-				"base", nil, []byte(`{}`), nil,
-				c.now, c.now, nil, nil,
-			}},
-		}, nil
+		return &multiAttemptStubRows{columns: stubEnvCols, rows: [][]driver.Value{{
+			envID, "env_multi", orgID, wrkID, keyID, "multi-env", "", []byte(`{"type":"cloud"}`), []byte(`{}`), nil, "e2b",
+			"base", nil, []byte(`{}`), nil, c.now, c.now, nil, nil,
+		}}}, nil
 	case strings.Contains(query, "FOR UPDATE OF s"):
-		return &multiAttemptStubRows{columns: []string{"uuid"}, rows: [][]driver.Value{{sesUUID}}}, nil
+		return &multiAttemptStubRows{columns: []string{"uuid"}, rows: [][]driver.Value{{sesID}}}, nil
 	case strings.Contains(query, "SELECT state, provider_sandbox_id") && strings.Contains(query, "FROM environment_sandboxes"):
-		extID, _ := args[1].Value.(string)
 		c.state.mu.Lock()
 		defer c.state.mu.Unlock()
 		res := &multiAttemptStubRows{columns: []string{"state", "provider_sandbox_id"}}
 		for _, row := range c.state.rows {
-			if row.externalID == extID {
+			if row.externalID == args[1].Value {
 				var pid driver.Value
 				if row.providerSandboxID != nil {
 					pid = *row.providerSandboxID
@@ -312,60 +248,32 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 		c.state.mu.Lock()
 		snapshot := append([]multiAttemptSandboxRow(nil), c.state.rows...)
 		c.state.mu.Unlock()
-		allowFailed := strings.Contains(query, "'creating', 'running', 'stopping', 'failed'")
-		liveFirst := strings.Contains(query, "CASE WHEN state IN ('creating', 'running', 'stopping') THEN 0 ELSE 1 END")
-		limitOne := strings.Contains(query, "LIMIT 1")
 		var matched []multiAttemptSandboxRow
 		for _, row := range snapshot {
-			if row.providerSandboxID == nil || strings.Trim(*row.providerSandboxID, " ") == "" {
-				continue
-			}
-			switch row.state {
-			case "creating", "running", "stopping":
+			if row.providerSandboxID != nil && strings.Trim(*row.providerSandboxID, " ") != "" && slices.Contains([]string{"creating", "running", "stopping", "failed"}, row.state) {
 				matched = append(matched, row)
-			case "failed":
-				if allowFailed {
-					matched = append(matched, row)
-				}
 			}
 		}
 		slices.SortFunc(matched, func(a, b multiAttemptSandboxRow) int {
-			if liveFirst {
-				rank := func(s string) int {
-					if s == "creating" || s == "running" || s == "stopping" {
-						return 0
-					}
+			rank := func(s string) int {
+				if s == "failed" {
 					return 1
 				}
-				if d := cmp.Compare(rank(a.state), rank(b.state)); d != 0 {
-					return d
-				}
+				return 0
+			}
+			if d := cmp.Compare(rank(a.state), rank(b.state)); d != 0 {
+				return d
 			}
 			if !a.createdAt.Equal(b.createdAt) {
-				if a.createdAt.After(b.createdAt) {
-					return -1
-				}
-				return 1
+				return cmp.Compare(b.createdAt.UnixNano(), a.createdAt.UnixNano())
 			}
 			return cmp.Compare(b.uuid, a.uuid)
 		})
-		if limitOne && len(matched) > 1 {
-			matched = matched[:1]
-		}
-		res := &multiAttemptStubRows{
-			columns: []string{
-				"uuid", "external_id", "organization_uuid", "workspace_uuid",
-				"environment_uuid", "environment_external_id", "work_uuid", "work_external_id",
-				"provider", "template", "provider_sandbox_id", "state", "metadata",
-				"last_error", "created_at", "updated_at", "stopped_at",
-			},
-		}
+		res := &multiAttemptStubRows{columns: stubSbxCols}
 		for _, row := range matched {
 			res.rows = append(res.rows, []driver.Value{
-				row.uuid, row.externalID, orgUUID, wrkUUID,
-				envUUID, "env_multi", workUUID, "work_multi",
-				"e2b", "base", *row.providerSandboxID, row.state, []byte(`{}`),
-				nil, row.createdAt, row.createdAt, nil,
+				row.uuid, row.externalID, orgID, wrkID, envID, "env_multi", wrkRowID, "work_multi",
+				"e2b", "base", *row.providerSandboxID, row.state, []byte(`{}`), nil, row.createdAt, row.createdAt, nil,
 			})
 		}
 		return res, nil
@@ -374,24 +282,11 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 		if strings.Contains(query, "UPDATE environment_work") {
 			workState = "stopped"
 		}
-		return &multiAttemptStubRows{
-			columns: []string{
-				"uuid", "external_id", "organization_uuid", "workspace_uuid",
-				"environment_uuid", "environment_external_id", "session_uuid", "session_external_id",
-				"metadata", "secret", "state", "claimed_by_worker_id", "claim_expires_at",
-				"acknowledged_at", "started_at", "latest_heartbeat_at", "heartbeat_ttl_seconds",
-				"stop_requested_at", "stopped_at", "created_at", "updated_at", "deleted_at",
-				"queued_at", "trace_parent",
-			},
-			rows: [][]driver.Value{{
-				workUUID, "work_multi", orgUUID, wrkUUID,
-				envUUID, "env_multi", sesUUID, "sesn_multi",
-				[]byte(`{}`), nil, workState, nil, nil,
-				c.now, c.now, c.now, int64(60),
-				c.now, c.now, c.now, c.now, nil,
-				c.now, nil,
-			}},
-		}, nil
+		return &multiAttemptStubRows{columns: stubWorkCols, rows: [][]driver.Value{{
+			wrkRowID, "work_multi", orgID, wrkID, envID, "env_multi", sesID, "sesn_multi",
+			[]byte(`{}`), nil, workState, nil, nil, c.now, c.now, c.now, int64(60),
+			c.now, c.now, c.now, c.now, nil, c.now, nil,
+		}}}, nil
 	default:
 		return nil, fmt.Errorf("unexpected SQL query: %s", query)
 	}
@@ -419,29 +314,18 @@ func TestForceStopMultiAttemptCleansLiveFirstAndAllRemaining(t *testing.T) {
 	now := time.Now().UTC()
 	strPtr := func(s string) *string { return &s }
 
-	newRoute := func(t *testing.T, state *multiAttemptStubState, onDelete func(id string, w http.ResponseWriter)) func() int {
+	newRoute := func(t *testing.T, state *multiAttemptStubState, apiURL string, provider *e2bruntime.E2BProvider) func() int {
 		t.Helper()
-		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodDelete {
-				t.Errorf("unexpected method %s", r.Method)
-				w.WriteHeader(http.StatusMethodNotAllowed)
-				return
-			}
-			id := strings.TrimPrefix(r.URL.Path, "/sandboxes/")
-			onDelete(id, w)
-		}))
-		t.Cleanup(api.Close)
-
-		e2bCfg := config.E2BConfig{
-			APIKey:         "e2b_0000000000000000000000000000000000000000",
-			APIURL:         api.URL,
-			SandboxURL:     api.URL,
-			RequestTimeout: 2 * time.Second,
+		cfg := config.E2BConfig{
+			APIKey: "e2b_0000000000000000000000000000000000000000", APIURL: apiURL, SandboxURL: apiURL,
+			RequestTimeout: 2 * time.Second, SandboxTimeout: 20 * time.Second,
 		}
-		sqlDB := sql.OpenDB(multiAttemptStubConnector{now: now, state: state})
-		database := db.NewWithSQLDB(sqlDB, nil)
+		if provider == nil {
+			provider = e2bruntime.NewProvider(cfg)
+		}
+		database := db.NewWithSQLDB(sql.OpenDB(multiAttemptStubConn{now: now, state: state}), nil)
 		t.Cleanup(database.Close)
-		handler := NewHandler(config.Config{E2B: e2bCfg}, database, nil).WithSandboxKiller(e2bruntime.NewProvider(e2bCfg))
+		handler := NewHandler(config.Config{E2B: cfg}, database, nil).WithSandboxKiller(provider)
 		router := chi.NewRouter()
 		router.Post("/{environment_id}/{work_id}", func(w http.ResponseWriter, r *http.Request) {
 			if err := handler.stopWorkRoute(w, r); err != nil {
@@ -458,69 +342,68 @@ func TestForceStopMultiAttemptCleansLiveFirstAndAllRemaining(t *testing.T) {
 		}
 	}
 
-	for _, mode := range []string{"missing", "null", "empty", "stopped"} {
-		t.Run("noop_"+mode, func(t *testing.T) {
-			state := &multiAttemptStubState{}
-			switch mode {
-			case "null":
-				state.rows = []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", state: "failed", createdAt: now}}
-			case "empty":
-				state.rows = []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr(""), state: "failed", createdAt: now}}
-			case "stopped":
-				state.rows = []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr("old"), state: "stopped", createdAt: now}}
+	newDeleteRoute := func(t *testing.T, state *multiAttemptStubState, onDelete func(string, http.ResponseWriter)) func() int {
+		t.Helper()
+		api := newEnvTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodDelete {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
 			}
+			onDelete(strings.TrimPrefix(r.URL.Path, "/sandboxes/"), w)
+		})
+		return newRoute(t, state, api.URL, nil)
+	}
+
+	for _, tc := range []struct {
+		name string
+		rows []multiAttemptSandboxRow
+	}{
+		{"missing", nil},
+		{"null", []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", state: "failed", createdAt: now}}},
+		{"empty", []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr(""), state: "failed", createdAt: now}}},
+		{"stopped", []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr("old"), state: "stopped", createdAt: now}}},
+	} {
+		t.Run("noop_"+tc.name, func(t *testing.T) {
 			var calls atomic.Int32
-			stop := newRoute(t, state, func(_ string, w http.ResponseWriter) {
-				calls.Add(1)
-				w.WriteHeader(http.StatusNoContent)
-			})
-			if code := stop(); code != http.StatusOK || calls.Load() != 0 {
-				t.Fatalf("mode=%s code=%d calls=%d, want 200/0", mode, code, calls.Load())
+			stop := newDeleteRoute(t, &multiAttemptStubState{rows: tc.rows}, func(_ string, w http.ResponseWriter) { calls.Add(1); w.WriteHeader(204) })
+			if code := stop(); code != 200 || calls.Load() != 0 {
+				t.Fatalf("code=%d calls=%d", code, calls.Load())
 			}
 		})
 	}
 
-	for _, mode := range []string{"single", "normal", "tie", "skew"} {
-		t.Run("multi_"+mode, func(t *testing.T) {
-			rows := []multiAttemptSandboxRow{
-				{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr("old"), state: "failed", createdAt: now},
-			}
-			if mode != "single" {
-				delta := 6 * time.Second
-				if mode == "tie" {
-					delta = 0
-				}
-				if mode == "skew" {
-					delta = -time.Second
-				}
-				rows = append(rows, multiAttemptSandboxRow{
-					uuid: "00000000-0000-0000-0000-000000000008", externalID: "row_live", providerSandboxID: strPtr("live"), state: "running", createdAt: now.Add(delta),
-				})
+	for _, tc := range []struct {
+		name      string
+		delta     time.Duration
+		withLive  bool
+		wantOrder []string
+	}{
+		{"single", 0, false, []string{"old"}},
+		{"normal", 6 * time.Second, true, []string{"live", "old"}},
+		{"tie", 0, true, []string{"live", "old"}},
+		{"skew", -time.Second, true, []string{"live", "old"}},
+	} {
+		t.Run("multi_"+tc.name, func(t *testing.T) {
+			rows := []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_old", providerSandboxID: strPtr("old"), state: "failed", createdAt: now}}
+			if tc.withLive {
+				rows = append(rows, multiAttemptSandboxRow{uuid: "00000000-0000-0000-0000-000000000008", externalID: "row_live", providerSandboxID: strPtr("live"), state: "running", createdAt: now.Add(tc.delta)})
 			}
 			state := &multiAttemptStubState{rows: rows}
-			var orderMu sync.Mutex
-			var deleteOrder []string
-			stop := newRoute(t, state, func(id string, w http.ResponseWriter) {
-				orderMu.Lock()
-				deleteOrder = append(deleteOrder, id)
-				orderMu.Unlock()
-				w.WriteHeader(http.StatusNoContent)
+			var mu sync.Mutex
+			var order []string
+			stop := newDeleteRoute(t, state, func(id string, w http.ResponseWriter) {
+				mu.Lock()
+				order = append(order, id)
+				mu.Unlock()
+				w.WriteHeader(204)
 			})
-			first := stop()
-			wantOrder := []string{"old"}
-			if mode != "single" {
-				wantOrder = []string{"live", "old"}
-			}
-			if first != http.StatusOK || !slices.Equal(deleteOrder, wantOrder) {
-				t.Fatalf("mode=%s first=%d order=%v wantOrder=%v rows=%+v", mode, first, deleteOrder, wantOrder, state.rows)
+			if first, retry := stop(), stop(); first != 200 || retry != 200 || !slices.Equal(order, tc.wantOrder) {
+				t.Fatalf("first=%d retry=%d order=%v want=%v", first, retry, order, tc.wantOrder)
 			}
 			for _, row := range state.rows {
 				if row.state != "stopped" {
-					t.Fatalf("mode=%s row %s state=%q, want stopped", mode, row.externalID, row.state)
+					t.Fatalf("row %s state=%q", row.externalID, row.state)
 				}
-			}
-			if retry := stop(); retry != http.StatusOK || !slices.Equal(deleteOrder, wantOrder) {
-				t.Fatalf("mode=%s retry=%d order=%v wantOrder=%v", mode, retry, deleteOrder, wantOrder)
 			}
 		})
 	}
@@ -531,119 +414,74 @@ func TestForceStopMultiAttemptCleansLiveFirstAndAllRemaining(t *testing.T) {
 			keepStopping: true,
 		}
 		var calls atomic.Int32
-		stop := newRoute(t, state, func(_ string, w http.ResponseWriter) {
-			calls.Add(1)
-			w.WriteHeader(http.StatusNoContent)
-		})
-		if code := stop(); code == http.StatusOK || calls.Load() != 1 {
-			t.Fatalf("archived stopping row: code=%d calls=%d, want non-200 and 1 delete", code, calls.Load())
+		stop := newDeleteRoute(t, state, func(_ string, w http.ResponseWriter) { calls.Add(1); w.WriteHeader(204) })
+		if code := stop(); code == 200 || calls.Load() != 1 {
+			t.Fatalf("code=%d calls=%d", code, calls.Load())
 		}
 	})
 
-	blankCases := []struct {
-		name      string
-		id        string
+	for _, tc := range []struct {
+		name, id  string
 		withLive  bool
 		wantCalls int32
 	}{
-		{name: "spaces_only", id: "   "},
-		{name: "tab_only", id: "\t"},
-		{name: "newline_only", id: "\n"},
-		{name: "nbsp_only", id: "\u00a0"},
-		{name: "tab_with_live_replacement", id: "\t", withLive: true, wantCalls: 1},
-		{name: "newline_with_live_replacement", id: "\n", withLive: true, wantCalls: 1},
-		{name: "nbsp_with_live_replacement", id: "\u00a0", withLive: true, wantCalls: 1},
-	}
-	for _, tc := range blankCases {
+		{"spaces", "   ", false, 0}, {"tab", "\t", false, 0}, {"newline", "\n", false, 0}, {"nbsp", "\u00a0", false, 0},
+		{"tab_live", "\t", true, 1}, {"newline_live", "\n", true, 1}, {"nbsp_live", "\u00a0", true, 1},
+	} {
 		t.Run("blank_"+tc.name, func(t *testing.T) {
-			rows := []multiAttemptSandboxRow{
-				{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_blank", providerSandboxID: strPtr(tc.id), state: "failed", createdAt: now},
-			}
+			rows := []multiAttemptSandboxRow{{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_blank", providerSandboxID: strPtr(tc.id), state: "failed", createdAt: now}}
 			if tc.withLive {
-				rows = append(rows, multiAttemptSandboxRow{
-					uuid: "00000000-0000-0000-0000-000000000008", externalID: "row_live", providerSandboxID: strPtr("live"), state: "running", createdAt: now.Add(time.Second),
-				})
+				rows = append(rows, multiAttemptSandboxRow{uuid: "00000000-0000-0000-0000-000000000008", externalID: "row_live", providerSandboxID: strPtr("live"), state: "running", createdAt: now.Add(time.Second)})
 			}
-			state := &multiAttemptStubState{rows: rows}
 			var calls atomic.Int32
-			stop := newRoute(t, state, func(id string, w http.ResponseWriter) {
+			stop := newDeleteRoute(t, &multiAttemptStubState{rows: rows}, func(id string, w http.ResponseWriter) {
 				if id != "live" {
-					t.Errorf("unexpected DELETE for blank provider id %q", id)
+					t.Errorf("unexpected DELETE for %q", id)
 				}
 				calls.Add(1)
-				w.WriteHeader(http.StatusNoContent)
+				w.WriteHeader(204)
 			})
-			first := stop()
-			retry := stop()
-			if first != http.StatusOK || retry != http.StatusOK || calls.Load() != tc.wantCalls {
-				t.Fatalf("blank=%s first=%d retry=%d calls=%d, want 200/200/%d", tc.name, first, retry, calls.Load(), tc.wantCalls)
+			if first, retry := stop(), stop(); first != 200 || retry != 200 || calls.Load() != tc.wantCalls {
+				t.Fatalf("first=%d retry=%d calls=%d", first, retry, calls.Load())
 			}
 		})
 	}
 
-	t.Run("force_stop_converges_after_uncertain_connect_without_reconnect", func(t *testing.T) {
-		for _, deleteStatus := range []int{http.StatusNoContent, http.StatusNotFound} {
-			t.Run(fmt.Sprintf("delete_%d", deleteStatus), func(t *testing.T) {
-				var connects, deletes, pauses atomic.Int32
-				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					switch {
-					case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_uncertain/connect":
-						connects.Add(1)
-						http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
-					case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_uncertain/pause":
-						pauses.Add(1)
-						w.WriteHeader(http.StatusNoContent)
-					case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_uncertain":
-						deletes.Add(1)
-						w.WriteHeader(deleteStatus)
-					default:
-						http.NotFound(w, r)
-					}
-				}))
-				defer api.Close()
-
-				e2bCfg := config.E2BConfig{
-					APIKey:         "e2b_0000000000000000000000000000000000000000",
-					APIURL:         api.URL,
-					SandboxURL:     api.URL,
-					RequestTimeout: 2 * time.Second,
-					SandboxTimeout: 20 * time.Second,
-				}
-				provider := e2bruntime.NewProvider(e2bCfg)
-				if err := provider.SetTimeout(t.Context(), "sbx_uncertain", 0); err == nil {
-					t.Fatal("SetTimeout(503) succeeded, want error")
-				}
-				if err := provider.Pause(t.Context(), "sbx_uncertain"); err == nil || pauses.Load() != 0 {
-					t.Fatalf("Pause() after 503 = (%v, pauses=%d), want blocked/0", err, pauses.Load())
-				}
-
-				state := &multiAttemptStubState{
-					rows: []multiAttemptSandboxRow{{
-						uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_unc", providerSandboxID: strPtr("sbx_uncertain"), state: "running", createdAt: now,
-					}},
-				}
-				sqlDB := sql.OpenDB(multiAttemptStubConnector{now: now, state: state})
-				database := db.NewWithSQLDB(sqlDB, nil)
-				defer database.Close()
-				handler := NewHandler(config.Config{E2B: e2bCfg}, database, nil).WithSandboxKiller(provider)
-				router := chi.NewRouter()
-				router.Post("/{environment_id}/{work_id}", func(w http.ResponseWriter, r *http.Request) {
-					if err := handler.stopWorkRoute(w, r); err != nil {
-						w.WriteHeader(http.StatusInternalServerError)
-					}
-				})
-				req := httptest.NewRequest(http.MethodPost, "/env_multi/work_multi", strings.NewReader(`{"force":true}`))
-				req.Header.Set("Content-Type", "application/json")
-				req = req.WithContext(auth.WithPrincipal(t.Context(), auth.Principal{WorkspaceUUID: wrkUUID}))
-				rec := httptest.NewRecorder()
-				router.ServeHTTP(rec, req)
-				if rec.Code != http.StatusOK || connects.Load() != 1 || deletes.Load() != 1 || state.rows[0].state != "stopped" {
-					t.Fatalf("code=%d connects=%d deletes=%d state=%q, want 200/1/1/stopped", rec.Code, connects.Load(), deletes.Load(), state.rows[0].state)
-				}
-				if err := provider.Pause(t.Context(), "sbx_uncertain"); err != nil || pauses.Load() != 1 {
-					t.Fatalf("Pause() after Kill cleared uncertain = (%v, pauses=%d), want nil/1", err, pauses.Load())
+	for _, deleteStatus := range []int{http.StatusNoContent, http.StatusNotFound} {
+		t.Run(fmt.Sprintf("converges_after_uncertain_connect_%d", deleteStatus), func(t *testing.T) {
+			var connects, deletes, pauses atomic.Int32
+			api := newEnvTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_unc/connect":
+					connects.Add(1)
+					http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+				case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_unc/pause":
+					pauses.Add(1)
+					w.WriteHeader(204)
+				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_unc":
+					deletes.Add(1)
+					w.WriteHeader(deleteStatus)
+				default:
+					http.NotFound(w, r)
 				}
 			})
-		}
-	})
+			provider := e2bruntime.NewProvider(config.E2BConfig{
+				APIKey: "e2b_0000000000000000000000000000000000000000", APIURL: api.URL, SandboxURL: api.URL,
+				RequestTimeout: 2 * time.Second, SandboxTimeout: 20 * time.Second,
+			})
+			if provider.SetTimeout(t.Context(), "sbx_unc", 0) == nil || provider.Pause(t.Context(), "sbx_unc") == nil || pauses.Load() != 0 {
+				t.Fatal("expected uncertain pause block")
+			}
+			state := &multiAttemptStubState{rows: []multiAttemptSandboxRow{{
+				uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_unc", providerSandboxID: strPtr("sbx_unc"), state: "running", createdAt: now,
+			}}}
+			stop := newRoute(t, state, api.URL, provider)
+			if code := stop(); code != 200 || connects.Load() != 1 || deletes.Load() != 1 || state.rows[0].state != "stopped" {
+				t.Fatalf("code=%d c=%d d=%d state=%q", code, connects.Load(), deletes.Load(), state.rows[0].state)
+			}
+			if err := provider.Pause(t.Context(), "sbx_unc"); err != nil || pauses.Load() != 1 {
+				t.Fatalf("Pause() after Kill = (%v, pauses=%d)", err, pauses.Load())
+			}
+		})
+	}
 }

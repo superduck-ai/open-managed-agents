@@ -138,16 +138,11 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 		return
 	}
 
-	var workspace db.AdminWorkspace
-	if req.WorkspaceID == "default" && principal.WorkspaceUUID != "" {
-		workspace, err = s.db.GetAdminWorkspaceByUUID(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID)
-	} else {
-		workspaceID := req.WorkspaceID
-		if workspaceID == "default" {
-			workspaceID = principal.WorkspaceExternalID
-		}
-		workspace, err = s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, workspaceID)
+	workspaceID := req.WorkspaceID
+	if workspaceID == "default" {
+		workspaceID = principal.WorkspaceExternalID
 	}
+	workspace, err := s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, workspaceID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			writePlatformMCPVaultAuthError(w, http.StatusNotFound, platformMCPVaultAuthVerificationRequestFailed, "")

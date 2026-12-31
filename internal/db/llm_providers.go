@@ -100,22 +100,6 @@ func (d *DB) ListLLMProviders(ctx context.Context, organizationUUID string) ([]L
 	return llmProviderRows(rows)
 }
 
-func (d *DB) ListLLMProviderCatalog(ctx context.Context, organizationUUID string) ([]LLMProvider, error) {
-	rows, err := NewLLMProviderMapper(d.mapperDB).ListCatalogByOrganization(ctx, organizationUUID)
-	if err != nil {
-		return nil, err
-	}
-	providers := make([]LLMProvider, 0, len(rows))
-	for _, row := range rows {
-		provider, err := row.provider()
-		if err != nil {
-			return nil, err
-		}
-		providers = append(providers, provider)
-	}
-	return providers, nil
-}
-
 func llmProviderRows(rows []llmProviderRow) ([]LLMProvider, error) {
 	providers := make([]LLMProvider, 0, len(rows))
 	for _, row := range rows {
@@ -233,25 +217,6 @@ func (r llmProviderRow) provider() (LLMProvider, error) {
 		},
 		CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt,
-	}, nil
-}
-
-func (r llmProviderCatalogRow) provider() (LLMProvider, error) {
-	models := LLMModels{}
-	if err := jsonv2.Unmarshal(r.Models, &models); err != nil {
-		return LLMProvider{}, fmt.Errorf("decode provider models: %w", err)
-	}
-	return LLMProvider{
-		Models:           models,
-		UUID:             r.UUID,
-		ExternalID:       r.ExternalID,
-		OrganizationUUID: r.OrganizationUUID,
-		Name:             r.Name,
-		Slug:             r.Slug,
-		APIBackend:       r.APIBackend,
-		BaseURL:          r.BaseURL,
-		CreatedAt:        r.CreatedAt,
-		UpdatedAt:        r.UpdatedAt,
 	}, nil
 }
 

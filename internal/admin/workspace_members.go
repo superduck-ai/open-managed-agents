@@ -73,7 +73,7 @@ func (s *Service) GetWorkspaceMember(ctx context.Context, principal auth.Princip
 	if err != nil {
 		return workspaceMemberResponse{}, err
 	}
-	access, err := workspaceaccess.New(s.db).ResolveWorkspace(ctx, principal.OrganizationUUID, userID, workspace)
+	_, access, err := workspaceaccess.New(s.db).Resolve(ctx, principal.OrganizationUUID, userID, workspace.ExternalID)
 	if errors.Is(err, workspaceaccess.ErrDenied) {
 		return workspaceMemberResponse{}, notFound("Workspace member not found")
 	}

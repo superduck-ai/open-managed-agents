@@ -125,15 +125,6 @@ func TestLLMProviderOrganizationListAndNullableScopeBinding(t *testing.T) {
 		wantID:    "LLMProviderMapper.ListByOrganization", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"organizationUUID"}, wantSQLFragments: []string{"organization_uuid = $1", "ORDER BY created_at, uuid"},
 	})
-	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement:         lLMProviderMapperListCatalogByOrganizationStatement,
-		bound:             buildLLMProviderMapperListCatalogByOrganization(yourbatis.DialectPostgres, organization),
-		wantID:            "LLMProviderMapper.ListCatalogByOrganization",
-		wantKind:          yourbatis.StatementSelect,
-		wantArgumentNames: []string{"organizationUUID"},
-		wantSQLFragments:  []string{"organization_uuid = $1", "ORDER BY created_at, uuid"},
-		wantSQLAbsent:     []string{"ciphertext", "nonce", "wrapped_dek", "created_by_name"},
-	})
 	bound := buildLLMProviderMapperFindByExternalID(yourbatis.DialectPostgres, organization, "provider")
 	if len(bound.Args) != 2 {
 		t.Fatal("missing organization and identity bindings")

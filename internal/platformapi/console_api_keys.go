@@ -578,7 +578,7 @@ func resolveSingleConsoleWorkspaceScope(
 		workspaceAccessDenied(w)
 		return resolvedConsoleWorkspace{}, false
 	}
-	access, accessErr := resolvePrincipalWorkspaceAccess(r.Context(), accessStore, principal, orgUUID, workspace)
+	access, accessErr := workspaceaccess.New(accessStore).ResolvePrincipalWorkspace(r.Context(), principal, workspace)
 	if accessErr != nil || !access.UseResources() {
 		workspaceAccessDenied(w)
 		return resolvedConsoleWorkspace{}, false
@@ -595,37 +595,6 @@ func resolveSingleConsoleWorkspaceScope(
 		isDefault:  workspace.IsDefault,
 		access:     access,
 	}, true
-}
-
-func resolvePrincipalWorkspaceAccess(
-	ctx context.Context,
-	accessStore workspaceaccess.Store,
-	principal auth.Principal,
-	orgUUID string,
-	workspace db.AdminWorkspace,
-) (auth.WorkspaceAccess, error) {
-	if principal.OrganizationUUID == orgUUID && principal.WorkspaceAccess.OrganizationRole != "" {
-		if principal.PlatformOrganizationAdmin(orgUUID) {
-			access, err := workspaceaccess.Effective("admin", workspace.IsDefault, "")
-			access.Source = string(auth.OrganizationAccessPlatformAdmin)
-			return access, err
-		}
-		if workspace.IsDefault || principal.WorkspaceAccess.OrganizationRole == "admin" {
-			return workspaceaccess.Effective(principal.WorkspaceAccess.OrganizationRole, workspace.IsDefault, "")
-		}
-		if principal.UserUUID != "" {
-			explicitRole := ""
-			member, memberErr := accessStore.GetAdminWorkspaceMember(ctx, orgUUID, workspace.UUID, principal.UserUUID)
-			if memberErr != nil && !errors.Is(memberErr, db.ErrNotFound) {
-				return auth.WorkspaceAccess{}, memberErr
-			}
-			if memberErr == nil && member.UserUUID == principal.UserUUID && member.WorkspaceUUID == workspace.UUID {
-				explicitRole = member.WorkspaceRole
-			}
-			return workspaceaccess.Effective(principal.WorkspaceAccess.OrganizationRole, workspace.IsDefault, explicitRole)
-		}
-	}
-	return workspaceaccess.New(accessStore).ResolvePrincipalWorkspace(ctx, principal, workspace)
 }
 
 func matchedPrincipalWorkspaceScope(principal auth.Principal, workspaceReference string) (WorkspaceScope, bool) {

@@ -11,36 +11,16 @@ import (
 )
 
 func ChangeMember(ctx context.Context, database *db.DB, principal auth.Principal, workspaceID, userID, role, operation string) (db.AdminWorkspaceMember, error) {
-	return changeMember(ctx, database, principal, workspaceID, false, userID, role, operation)
-}
-
-func ChangeMemberByWorkspaceUUID(ctx context.Context, database *db.DB, principal auth.Principal, workspaceUUID, userID, role, operation string) (db.AdminWorkspaceMember, error) {
-	return changeMember(ctx, database, principal, workspaceUUID, true, userID, role, operation)
-}
-
-func changeMember(ctx context.Context, database *db.DB, principal auth.Principal, workspaceRef string, byUUID bool, userID, role, operation string) (db.AdminWorkspaceMember, error) {
 	var result db.AdminWorkspaceMember
-	runTx := database.WithWorkspaceMemberTx
-	if byUUID {
-		runTx = database.WithWorkspaceMemberTxByUUID
-	}
-	err := runTx(ctx, principal.OrganizationUUID, principal.UserExternalID, userID, workspaceRef, func(tx *db.WorkspaceMemberTx) error {
-		var (
-			workspace db.AdminWorkspace
-			err       error
-		)
-		if byUUID {
-			workspace, err = tx.GetAdminWorkspaceByUUID(ctx, principal.OrganizationUUID, workspaceRef)
-		} else {
-			workspace, err = tx.GetAdminWorkspace(ctx, principal.OrganizationUUID, workspaceRef)
-		}
+	err := database.WithWorkspaceMemberTx(ctx, principal.OrganizationUUID, principal.UserExternalID, userID, workspaceID, func(tx *db.WorkspaceMemberTx) error {
+		workspace, err := tx.GetAdminWorkspace(ctx, principal.OrganizationUUID, workspaceID)
 		if err != nil {
 			return err
 		}
 		if workspace.ArchivedAt != nil {
 			return ErrDenied
 		}
-		if err := authorizeMemberChange(ctx, tx, principal, workspace); err != nil {
+		if err := authorizeMemberChange(ctx, tx, principal, workspace.ExternalID); err != nil {
 			return err
 		}
 		if workspace.IsDefault {
@@ -59,11 +39,11 @@ func changeMember(ctx context.Context, database *db.DB, principal auth.Principal
 	return result, err
 }
 
-func authorizeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, principal auth.Principal, workspace db.AdminWorkspace) error {
+func authorizeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, principal auth.Principal, workspaceID string) error {
 	if principal.UserExternalID == "" && !principal.PlatformOrganizationAdmin(principal.OrganizationUUID) {
 		return ErrDenied
 	}
-	access, err := New(tx).ResolvePrincipalWorkspace(ctx, principal, workspace)
+	_, access, err := New(tx).ResolvePrincipal(ctx, principal, workspaceID)
 	if err != nil {
 		return err
 	}
@@ -87,7 +67,7 @@ func validateMemberChange(orgRole, role, operation string) error {
 }
 
 func writeMemberChange(ctx context.Context, tx *db.WorkspaceMemberTx, workspace db.AdminWorkspace, user db.AdminUser, role, operation string) (db.AdminWorkspaceMember, error) {
-	member, err := tx.GetAdminWorkspaceMember(ctx, workspace.OrganizationUUID, workspace.UUID, user.UUID)
+	member, err := tx.GetAdminWorkspaceMember(ctx, workspace.OrganizationUUID, workspace.ExternalID, user.ExternalID)
 	found := err == nil
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		return member, err

@@ -39,13 +39,13 @@
         <include refid="adminWorkspaceMemberColumns"/>
     </insert>
 
-    <select id="FindByWorkspaceAndUserUUID" resultType="AdminWorkspaceMember">
+    <select id="FindByUserExternalID" resultType="AdminWorkspaceMember">
         SELECT
         <include refid="adminWorkspaceMemberColumns"/>
         FROM workspace_members
         WHERE organization_uuid = #{organizationUUID}
-        AND workspace_uuid = #{workspaceUUID}
-        AND user_uuid = #{userUUID}
+        AND workspace_external_id = #{workspaceExternalID}
+        AND user_external_id = #{userExternalID}
         AND deleted_at IS NULL
     </select>
 

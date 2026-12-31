@@ -7,7 +7,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
-	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
 
@@ -26,24 +25,15 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 		if workspaceID == "" {
 			workspaceID = "default"
 		}
-		resolver := workspaceaccess.New(h.workspaceAccess)
-		var (
-			targetWorkspace db.AdminWorkspace
-			targetAccess    auth.WorkspaceAccess
-			hasTarget       bool
-		)
+		resolver := workspaceaccess.New(h.database)
 		if promptID == "" && r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/prompts") {
-			var err error
-			targetWorkspace, targetAccess, err = resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
-			if err != nil {
+			if _, _, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID); err != nil {
 				writeWorkbenchWorkspaceError(w, r, err)
 				return
 			}
-			hasTarget = true
 			promptID = workbenchDefaultPromptID
 		}
-		resolvedByRecordUUID := false
-		if promptID != "" && h.store != nil {
+		if promptID != "" {
 			record, err := h.store.GetWorkbenchPrompt(r.Context(), workbenchOrgUUID(r), promptID)
 			if err != nil && !errors.Is(err, ErrNotFound) {
 				writeWorkbenchWorkspaceError(w, r, err)
@@ -51,33 +41,15 @@ func (h *workbenchHandler) authorizeWorkspace(next http.Handler) http.Handler {
 			}
 			if record != nil {
 				workspaceID = record.WorkspaceUUID
-				resolvedByRecordUUID = true
 			}
 		}
-		workspace, access := targetWorkspace, targetAccess
-		if !hasTarget || workspaceID != targetWorkspace.UUID {
-			var (
-				resolvedWorkspace db.AdminWorkspace
-				resolvedAccess    auth.WorkspaceAccess
-				err               error
-			)
-			if resolvedByRecordUUID {
-				resolvedWorkspace, resolvedAccess, err = resolver.ResolvePrincipalByUUID(r.Context(), principal, workspaceID)
-			} else {
-				resolvedWorkspace, resolvedAccess, err = resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
-			}
-			if err != nil {
-				writeWorkbenchWorkspaceError(w, r, err)
-				return
-			}
-			if !hasTarget {
-				workspace = resolvedWorkspace
-				access = resolvedAccess
-			}
+		workspace, access, err := resolver.ResolvePrincipal(r.Context(), principal, workspaceID)
+		if err != nil {
+			writeWorkbenchWorkspaceError(w, r, err)
+			return
 		}
 		principal.WorkspaceUUID = workspace.UUID
 		principal.WorkspaceExternalID = workspace.ExternalID
-		principal.WorkspaceIsDefault = workspace.IsDefault
 		principal.WorkspaceAccess = access
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})

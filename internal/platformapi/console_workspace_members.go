@@ -164,7 +164,7 @@ func applyConsoleWorkspaceMemberChange(w http.ResponseWriter, r *http.Request, s
 		writeConsoleWorkspaceMemberError(w, err)
 		return
 	}
-	if _, err := workspaceaccess.ChangeMemberByWorkspaceUUID(r.Context(), memberStore, principal, workspace.UUID, target.ExternalID, role, operation); err != nil {
+	if _, err := workspaceaccess.ChangeMember(r.Context(), memberStore, principal, workspace.ExternalID, target.ExternalID, role, operation); err != nil {
 		writeConsoleWorkspaceMemberError(w, err)
 		return
 	}
@@ -172,7 +172,7 @@ func applyConsoleWorkspaceMemberChange(w http.ResponseWriter, r *http.Request, s
 		writeJSON(w, http.StatusOK, map[string]any{"id": taggedUserID(target.UUID), "type": "workspace_member_deleted"})
 		return
 	}
-	member, err := memberStore.GetAdminWorkspaceMember(r.Context(), orgUUID, workspace.UUID, target.UUID)
+	member, err := memberStore.GetAdminWorkspaceMember(r.Context(), orgUUID, workspace.ExternalID, target.ExternalID)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		writeConsoleWorkspaceMemberError(w, err)
 		return

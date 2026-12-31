@@ -6,9 +6,9 @@ import (
 	"errors"
 )
 
-func (d *DB) GetWorkspaceOrganization(ctx context.Context, externalID string) (PlatformAdminWorkspaceScope, error) {
-	scope, err := NewPlatformAdminOrganizationMapper(d.mapperDB).FindWorkspaceOrganization(ctx, externalID)
-	return scope, mapNoRows(err)
+func (d *DB) GetWorkspaceOrganization(ctx context.Context, externalID string) (string, error) {
+	org, err := NewPlatformAdminOrganizationMapper(d.mapperDB).FindWorkspaceOrganization(ctx, externalID)
+	return org, mapNoRows(err)
 }
 
 func (d *DB) ListPlatformAdminOrganizations(ctx context.Context, query PlatformAdminPageQuery) ([]PlatformAdminOrganization, error) {

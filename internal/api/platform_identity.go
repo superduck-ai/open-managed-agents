@@ -87,46 +87,33 @@ func (s *Server) principalFromPlatformRequestAuth(r *http.Request, session platf
 	principal := session.Principal()
 	principal.AccountUUID = session.UserUUID
 	principal.AccountExternalID = session.UserExternalID
-	principal.WorkspaceUUID = ""
-	principal.WorkspaceExternalID = ""
+	principal.WorkspaceUUID, principal.WorkspaceExternalID = "", ""
+	orgRole, explicitRole, sourceOverride := resolved.UserRole, resolved.ExplicitWorkspaceRole, ""
 	if resolved.IsPlatformAdmin {
 		if resolved.OrganizationUUID == "" {
 			return auth.Principal{}, platformOrganizationNotFound()
 		}
-		principal.UserUUID = ""
-		principal.UserExternalID = ""
+		principal.UserUUID, principal.UserExternalID = "", ""
 		principal.OrganizationUUID = resolved.OrganizationUUID
 		principal.OrganizationAccessSource = auth.OrganizationAccessPlatformAdmin
-		return s.applyResolvedRequestWorkspace(r, principal, resolved, "admin", "", string(auth.OrganizationAccessPlatformAdmin))
+		orgRole, explicitRole, sourceOverride = "admin", "", string(auth.OrganizationAccessPlatformAdmin)
+	} else {
+		if resolved.UserUUID == "" {
+			return auth.Principal{}, platformOrganizationDenied()
+		}
+		principal.OrganizationAccessSource = auth.OrganizationAccessMember
+		principal.OrganizationUUID = resolved.OrganizationUUID
+		principal.UserUUID = resolved.UserUUID
+		principal.UserExternalID = resolved.UserExternalID
 	}
-	if resolved.UserUUID == "" {
-		return auth.Principal{}, platformOrganizationDenied()
-	}
-	principal.OrganizationAccessSource = auth.OrganizationAccessMember
-	principal.OrganizationUUID = resolved.OrganizationUUID
-	principal.UserUUID = resolved.UserUUID
-	principal.UserExternalID = resolved.UserExternalID
-	return s.applyResolvedRequestWorkspace(r, principal, resolved, resolved.UserRole, resolved.ExplicitWorkspaceRole, "")
-}
-
-func (s *Server) applyResolvedRequestWorkspace(
-	r *http.Request,
-	principal auth.Principal,
-	resolved db.PlatformRequestAuth,
-	organizationRole string,
-	explicitRole string,
-	sourceOverride string,
-) (auth.Principal, *httpapi.Error) {
 	if resolved.WorkspaceMatchCount > 1 {
 		s.logger.ErrorContext(r.Context(), "resolve workspace access", "error", "ambiguous workspace identifier")
 		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 	}
-	if resolved.WorkspaceMatchCount == 0 ||
-		resolved.WorkspaceOrganizationUUID != principal.OrganizationUUID ||
-		resolved.WorkspaceArchivedAt != nil {
+	if resolved.WorkspaceMatchCount == 0 || resolved.WorkspaceOrganizationUUID != principal.OrganizationUUID || resolved.WorkspaceArchivedAt != nil {
 		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
 	}
-	access, err := workspaceaccess.Effective(organizationRole, resolved.WorkspaceIsDefault, explicitRole)
+	access, err := workspaceaccess.Effective(orgRole, resolved.WorkspaceIsDefault, explicitRole)
 	if err != nil {
 		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
 	}
@@ -174,13 +161,11 @@ func (s *Server) resolvePlatformAdministrator(r *http.Request, session platforms
 		s.logger.ErrorContext(r.Context(), "authorize platform organization request", "actor_account_uuid", session.UserUUID, "error_code", "authorization_unavailable")
 		return auth.Principal{}, false, platformAuthorizationUnavailable()
 	}
-	var workspaceScope db.PlatformAdminWorkspaceScope
 	if targetWorkspace != "" {
-		workspaceScope, err = s.db.GetWorkspaceOrganization(r.Context(), targetWorkspace)
+		organizationUUID, err = s.db.GetWorkspaceOrganization(r.Context(), targetWorkspace)
 		if errors.Is(err, db.ErrNotFound) {
 			return auth.Principal{}, false, platformWorkspaceNotFound()
 		}
-		organizationUUID = workspaceScope.OrganizationUUID
 	} else {
 		organization, lookupErr := s.db.GetPlatformOrganization(r.Context(), organizationUUID)
 		err = lookupErr
@@ -201,9 +186,6 @@ func (s *Server) resolvePlatformAdministrator(r *http.Request, session platforms
 	principal.UserUUID = ""
 	principal.UserExternalID = ""
 	principal.OrganizationUUID = organizationUUID
-	principal.WorkspaceUUID = workspaceScope.WorkspaceUUID
-	principal.WorkspaceExternalID = workspaceScope.ExternalID
-	principal.WorkspaceIsDefault = workspaceScope.IsDefault
 	principal.OrganizationAccessSource = auth.OrganizationAccessPlatformAdmin
 	principal.WorkspaceAccess = auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: string(auth.OrganizationAccessPlatformAdmin)}
 	return principal, true, nil
@@ -223,7 +205,7 @@ func (s *Server) workspaceBootstrapPrincipal(r *http.Request, session platformse
 	if !granted {
 		return auth.Principal{}, platformOrganizationDenied()
 	}
-	return principal, nil
+	return s.resolvePlatformWorkspace(r, principal, workspaceID)
 }
 
 func (s *Server) servePlatformPrincipal(w http.ResponseWriter, r *http.Request, next http.Handler, principal auth.Principal) {

@@ -36,19 +36,11 @@ func TestWorkspaceMemberRoleChanges(t *testing.T) {
 	if _, err := workspaceaccess.ChangeMember(ctx, app.db, principal, workspace.ID, userID, "workspace_user", "create"); err != nil {
 		t.Fatal(err)
 	}
-	targetWorkspace, err := app.db.GetAdminWorkspace(ctx, refs.OrganizationUUID, workspace.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	targetUser, err := app.db.GetAdminUser(ctx, refs.OrganizationUUID, userID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, role := range []string{"workspace_user", "workspace_admin"} {
 		if _, err := workspaceaccess.ChangeMember(ctx, app.db, principal, workspace.ID, userID, role, "update"); err != nil {
 			t.Fatal(err)
 		}
-		member, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, targetWorkspace.UUID, targetUser.UUID)
+		member, err := app.db.GetAdminWorkspaceMember(ctx, refs.OrganizationUUID, workspace.ID, userID)
 		if err != nil || member.WorkspaceRole != role {
 			t.Fatalf("显式记录: %+v %v", member, err)
 		}

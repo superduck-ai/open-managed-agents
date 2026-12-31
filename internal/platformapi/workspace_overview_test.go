@@ -131,57 +131,45 @@ func TestWorkspaceOverview(t *testing.T) {
 		at := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
 		for i := range 111 {
 			store.rows = append(store.rows, db.WorkspaceOverviewBucket{
-				Date:         fmt.Sprintf("2026-10-%02d", (i%28)+1),
-				AgentID:      fmt.Sprintf("agent_01KTEST%04d", i),
-				AgentName:    fmt.Sprintf("Overview Test Agent %03d", i),
-				SessionCount: int64(20 + (i % 30)),
-				LastRunAt:    at,
+				Date: fmt.Sprintf("2026-10-%02d", (i%28)+1), AgentID: fmt.Sprintf("agent_01KTEST%04d", i),
+				AgentName: fmt.Sprintf("Overview Test Agent %03d", i), SessionCount: int64(20 + (i % 30)), LastRunAt: at,
 			})
 		}
 		router := chi.NewRouter()
-		router.Route("/api/organizations/{orgUuid}", func(r chi.Router) {
-			RegisterWorkspaceOverviewRoute(r, store)
-		})
-		makeReq := func(acceptEncoding string) *http.Request {
+		router.Route("/api/organizations/{orgUuid}", func(r chi.Router) { RegisterWorkspaceOverviewRoute(r, store) })
+		call := func(accept string) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(http.MethodGet, "/api/organizations/00000000-0000-4000-8000-000000000002/workspaces/workspace_test/overview?days=30&timezone=Asia%2FShanghai", nil)
-			if acceptEncoding != "" {
-				req.Header.Set("Accept-Encoding", acceptEncoding)
+			if accept != "" {
+				req.Header.Set("Accept-Encoding", accept)
 			}
-			return req.WithContext(auth.WithPrincipal(req.Context(), auth.Principal{
-				OrganizationUUID: "00000000-0000-4000-8000-000000000002",
-				UserExternalID:   "actor",
-				WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
+			req = req.WithContext(auth.WithPrincipal(req.Context(), auth.Principal{
+				OrganizationUUID: "00000000-0000-4000-8000-000000000002", UserExternalID: "actor",
+				WorkspaceAccess: auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
 			}))
-		}
-
-		plainRec := httptest.NewRecorder()
-		router.ServeHTTP(plainRec, makeReq(""))
-		if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" || !strings.Contains(plainRec.Header().Get("Vary"), "Accept-Encoding") {
-			t.Fatalf("plain status=%d encoding=%q vary=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"), plainRec.Header().Get("Vary"))
-		}
-
-		for _, header := range []string{"gzip;q=0, identity;q=1", "notgzip", "deflate"} {
 			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, makeReq(header))
+			router.ServeHTTP(rec, req)
+			return rec
+		}
+
+		var plainReport workspaceOverview
+		var plainLen int
+		for _, accept := range []string{"", "gzip;q=0, identity;q=1", "notgzip", "deflate"} {
+			rec := call(accept)
 			if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "" || !strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding") {
-				t.Fatalf("accept-encoding=%q status=%d encoding=%q vary=%q", header, rec.Code, rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
+				t.Fatalf("accept=%q status=%d encoding=%q vary=%q", accept, rec.Code, rec.Header().Get("Content-Encoding"), rec.Header().Get("Vary"))
 			}
 			var report workspaceOverview
-			if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
-				t.Fatalf("accept-encoding=%q plain JSON unmarshal failed: %v", header, err)
+			if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil || report.ActiveAgentCount != 111 {
+				t.Fatalf("accept=%q report=(%+v, %v)", accept, report, err)
 			}
-			if report.ActiveAgentCount != 111 {
-				t.Fatalf("accept-encoding=%q active_agent_count=%d, want 111", header, report.ActiveAgentCount)
+			if accept == "" {
+				plainReport, plainLen = report, rec.Body.Len()
 			}
 		}
 
-		gzipRec := httptest.NewRecorder()
-		router.ServeHTTP(gzipRec, makeReq("gzip, deflate, br"))
-		if gzipRec.Code != http.StatusOK || gzipRec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(gzipRec.Header().Get("Vary"), "Accept-Encoding") {
-			t.Fatalf("gzip status=%d encoding=%q vary=%q", gzipRec.Code, gzipRec.Header().Get("Content-Encoding"), gzipRec.Header().Get("Vary"))
-		}
-		if gzipRec.Body.Len() >= plainRec.Body.Len()/4 {
-			t.Fatalf("expected strong gzip compression: plain=%d gzip=%d", plainRec.Body.Len(), gzipRec.Body.Len())
+		gzipRec := call("gzip, deflate, br")
+		if gzipRec.Code != http.StatusOK || gzipRec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(gzipRec.Header().Get("Vary"), "Accept-Encoding") || gzipRec.Body.Len() >= plainLen/4 {
+			t.Fatalf("gzip status=%d encoding=%q vary=%q plain=%d gzip=%d", gzipRec.Code, gzipRec.Header().Get("Content-Encoding"), gzipRec.Header().Get("Vary"), plainLen, gzipRec.Body.Len())
 		}
 		reader, err := gzip.NewReader(gzipRec.Body)
 		if err != nil {
@@ -192,21 +180,12 @@ func TestWorkspaceOverview(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var plainReport, gzipReport workspaceOverview
-		if err := json.Unmarshal(plainRec.Body.Bytes(), &plainReport); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(decoded, &gzipReport); err != nil {
-			t.Fatal(err)
-		}
-		if gzipReport.AgentCount != plainReport.AgentCount ||
-			gzipReport.SessionCount != plainReport.SessionCount ||
-			gzipReport.FailedSessionCount != plainReport.FailedSessionCount ||
-			gzipReport.ActiveAgentCount != plainReport.ActiveAgentCount ||
-			len(gzipReport.Daily) != len(plainReport.Daily) ||
-			len(gzipReport.Agents) != len(plainReport.Agents) ||
-			gzipReport.Agents[0] != plainReport.Agents[0] {
-			t.Fatalf("gunzipped overview diverged: got=%+v want=%+v", gzipReport, plainReport)
+		var gzipReport workspaceOverview
+		if err := json.Unmarshal(decoded, &gzipReport); err != nil || gzipReport.AgentCount != plainReport.AgentCount ||
+			gzipReport.SessionCount != plainReport.SessionCount || gzipReport.FailedSessionCount != plainReport.FailedSessionCount ||
+			gzipReport.ActiveAgentCount != plainReport.ActiveAgentCount || len(gzipReport.Daily) != len(plainReport.Daily) ||
+			len(gzipReport.Agents) != len(plainReport.Agents) || gzipReport.Agents[0] != plainReport.Agents[0] {
+			t.Fatalf("gunzipped overview diverged: got=%+v want=%+v err=%v", gzipReport, plainReport, err)
 		}
 	})
 }

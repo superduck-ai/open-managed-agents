@@ -175,9 +175,8 @@ type poolDefaults struct {
 }
 
 var (
-	serverDBPoolDefaults      = poolDefaults{maxConns: 25, minConns: 4}
-	cliDBPoolDefaults         = poolDefaults{maxConns: 4, minConns: 0}
-	maintenanceDBPoolDefaults = poolDefaults{maxConns: 1, minConns: 0}
+	serverDBPoolDefaults = poolDefaults{maxConns: 25, minConns: 4}
+	cliDBPoolDefaults    = poolDefaults{maxConns: 4, minConns: 0}
 )
 
 func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config, error) {
@@ -191,17 +190,16 @@ func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config
 	if !hasPoolParam(databaseURL, "pool_min_conns") {
 		poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
 	}
-	if poolCfg.MinConns < 0 {
-		return nil, fmt.Errorf("invalid database pool config: pool_min_conns (%d) must be >= 0", poolCfg.MinConns)
-	}
-	if poolCfg.MinIdleConns < 0 {
-		return nil, fmt.Errorf("invalid database pool config: pool_min_idle_conns (%d) must be >= 0", poolCfg.MinIdleConns)
-	}
-	if poolCfg.MinConns > poolCfg.MaxConns {
-		return nil, fmt.Errorf("invalid database pool config: pool_min_conns (%d) exceeds pool_max_conns (%d)", poolCfg.MinConns, poolCfg.MaxConns)
-	}
-	if poolCfg.MinIdleConns > poolCfg.MaxConns {
-		return nil, fmt.Errorf("invalid database pool config: pool_min_idle_conns (%d) exceeds pool_max_conns (%d)", poolCfg.MinIdleConns, poolCfg.MaxConns)
+	for _, bound := range []struct {
+		name string
+		val  int32
+	}{{"pool_min_conns", poolCfg.MinConns}, {"pool_min_idle_conns", poolCfg.MinIdleConns}} {
+		if bound.val < 0 {
+			return nil, fmt.Errorf("invalid database pool config: %s (%d) must be >= 0", bound.name, bound.val)
+		}
+		if bound.val > poolCfg.MaxConns {
+			return nil, fmt.Errorf("invalid database pool config: %s (%d) exceeds pool_max_conns (%d)", bound.name, bound.val, poolCfg.MaxConns)
+		}
 	}
 	return poolCfg, nil
 }
@@ -211,9 +209,7 @@ func parseMaintenancePoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	poolCfg.MaxConns = maintenanceDBPoolDefaults.maxConns
-	poolCfg.MinConns = maintenanceDBPoolDefaults.minConns
-	poolCfg.MinIdleConns = 0
+	poolCfg.MaxConns, poolCfg.MinConns, poolCfg.MinIdleConns = 1, 0, 0
 	return poolCfg, nil
 }
 

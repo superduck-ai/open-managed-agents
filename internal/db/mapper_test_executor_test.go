@@ -119,50 +119,6 @@ func newMapperTestExecutor(t *testing.T, response mapperTestResponse) *mapperTes
 	return &mapperTestExecutor{database: database, response: response}
 }
 
-type mapperSequenceExecutor struct {
-	steps      []*mapperTestExecutor
-	statements []string
-}
-
-func newMapperSequenceExecutor(t *testing.T, responses ...mapperTestResponse) *mapperSequenceExecutor {
-	t.Helper()
-	steps := make([]*mapperTestExecutor, len(responses))
-	for i, response := range responses {
-		steps[i] = newMapperTestExecutor(t, response)
-	}
-	return &mapperSequenceExecutor{steps: steps}
-}
-
-func (executor *mapperSequenceExecutor) Dialect() yourbatis.Dialect {
-	return yourbatis.DialectPostgres
-}
-
-func (executor *mapperSequenceExecutor) Query(
-	ctx context.Context,
-	statement yourbatis.Statement,
-	bound yourbatis.BoundSQL,
-) (*sql.Rows, error) {
-	index := len(executor.statements)
-	executor.statements = append(executor.statements, statement.ID)
-	if index >= len(executor.steps) {
-		return nil, errors.New("unexpected extra mapper query")
-	}
-	return executor.steps[index].Query(ctx, statement, bound)
-}
-
-func (executor *mapperSequenceExecutor) Exec(
-	ctx context.Context,
-	statement yourbatis.Statement,
-	bound yourbatis.BoundSQL,
-) (sql.Result, error) {
-	index := len(executor.statements)
-	executor.statements = append(executor.statements, statement.ID)
-	if index >= len(executor.steps) {
-		return nil, errors.New("unexpected extra mapper exec")
-	}
-	return executor.steps[index].Exec(ctx, statement, bound)
-}
-
 func (executor *mapperTestExecutor) Dialect() yourbatis.Dialect {
 	return yourbatis.DialectPostgres
 }

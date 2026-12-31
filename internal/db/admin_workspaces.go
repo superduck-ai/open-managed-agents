@@ -2,12 +2,8 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"time"
-
-	"github.com/superduck-ai/yourbatis"
 )
 
 type AdminWorkspace struct {
@@ -60,69 +56,14 @@ func workspaceInsertParams(workspace AdminWorkspace) insertAdminWorkspaceParams 
 }
 
 func (d *DB) GetAdminWorkspace(ctx context.Context, organizationUUID, externalID string) (AdminWorkspace, error) {
-	workspace, err := findAdminWorkspaceByIdentifier(ctx, d.mapperDB, organizationUUID, externalID)
+	mapper := NewAdminWorkspaceMapper(d.mapperDB)
+	workspace, err := mapper.FindByIdentifier(
+		ctx,
+		organizationUUID,
+		externalID,
+		tryParseDBUUIDIdentifierString(externalID),
+	)
 	return workspace, mapNoRows(err)
-}
-
-func (d *DB) GetAdminWorkspaceByUUID(ctx context.Context, organizationUUID, workspaceUUID string) (AdminWorkspace, error) {
-	workspace, err := NewAdminWorkspaceMapper(d.mapperDB).FindByUUID(ctx, organizationUUID, workspaceUUID)
-	return workspace, mapNoRows(err)
-}
-
-func findAdminWorkspaceByIdentifier(ctx context.Context, executor yourbatis.Executor, organizationUUID, identifier string) (AdminWorkspace, error) {
-	mapper := NewAdminWorkspaceMapper(executor)
-	if identifier == "default" {
-		primary, primaryErr := mapper.FindDefault(ctx, organizationUUID)
-		return mergeUniqueLookup(
-			primary,
-			primaryErr,
-			func() (AdminWorkspace, error) {
-				return mapper.FindByExternalID(ctx, organizationUUID, identifier)
-			},
-			func(a, b AdminWorkspace) bool { return a.UUID == b.UUID },
-		)
-	}
-	if workspaceUUID := tryParseDBUUIDIdentifierString(identifier); workspaceUUID != "" {
-		primary, primaryErr := mapper.FindByUUID(ctx, organizationUUID, workspaceUUID)
-		return mergeUniqueLookup(
-			primary,
-			primaryErr,
-			func() (AdminWorkspace, error) {
-				return mapper.FindByExternalID(ctx, organizationUUID, identifier)
-			},
-			func(a, b AdminWorkspace) bool { return a.UUID == b.UUID },
-		)
-	}
-	return mapper.FindByExternalID(ctx, organizationUUID, identifier)
-}
-
-func mergeUniqueLookup[T any](
-	primary T,
-	primaryErr error,
-	lookupSecondary func() (T, error),
-	same func(T, T) bool,
-) (T, error) {
-	var zero T
-	if primaryErr != nil && !errors.Is(primaryErr, sql.ErrNoRows) {
-		return zero, primaryErr
-	}
-	secondary, secondaryErr := lookupSecondary()
-	if secondaryErr != nil && !errors.Is(secondaryErr, sql.ErrNoRows) {
-		return zero, secondaryErr
-	}
-	switch {
-	case primaryErr == nil && secondaryErr == nil:
-		if same(primary, secondary) {
-			return primary, nil
-		}
-		return zero, yourbatis.ErrTooManyRows
-	case primaryErr == nil:
-		return primary, nil
-	case secondaryErr == nil:
-		return secondary, nil
-	default:
-		return zero, sql.ErrNoRows
-	}
 }
 
 func (d *DB) ListAdminWorkspacesPage(ctx context.Context, params ListAdminWorkspacesParams) ([]AdminWorkspace, bool, error) {

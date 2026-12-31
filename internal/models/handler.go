@@ -66,11 +66,11 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	data := modelResponses(catalog, h.modelCapabilities)
-	response := listResponse{Data: data}
-	if len(data) > 0 {
-		response.FirstID = &data[0].ID
-		response.LastID = &data[len(data)-1].ID
+	modelIDs := catalog.ModelIDs()
+	response := listResponse{Data: modelResponses(catalog, h.modelCapabilities)}
+	if len(modelIDs) > 0 {
+		response.FirstID = &modelIDs[0]
+		response.LastID = &modelIDs[len(modelIDs)-1]
 	}
 	httpapi.WriteJSON(w, http.StatusOK, response)
 	return nil

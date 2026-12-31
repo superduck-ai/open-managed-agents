@@ -27,8 +27,8 @@ type updateAdminWorkspaceMemberRoleParams struct {
 
 type AdminWorkspaceMemberMapper interface {
 	Insert(ctx context.Context, params insertAdminWorkspaceMemberParams) (AdminWorkspaceMember, error)
-	FindByWorkspaceAndUserUUID(ctx context.Context, organizationUUID,
-		workspaceUUID, userUUID string) (AdminWorkspaceMember, error)
+	FindByUserExternalID(ctx context.Context, organizationUUID,
+		workspaceExternalID, userExternalID string) (AdminWorkspaceMember, error)
 	FindPageAnchorByUserExternalID(ctx context.Context,
 		workspaceUUID, userExternalID string) (pagePosition, bool, error)
 	ListPage(ctx context.Context, organizationUUID, workspaceUUID string,

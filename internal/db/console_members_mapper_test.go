@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"database/sql/driver"
-	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -60,31 +59,12 @@ func TestConsoleMemberMapperBuilders(t *testing.T) {
 			wantSQLFragments:  []string{"u.organization_uuid = $1", "LIMIT 1"},
 		},
 		{
-			statement:         consoleUserMapperFindBootstrapUserByUUIDStatement,
-			bound:             buildConsoleUserMapperFindBootstrapUserByUUID(yourbatis.DialectPostgres, userUUID),
-			wantID:            "ConsoleUserMapper.FindBootstrapUserByUUID",
+			statement:         consoleUserMapperFindBootstrapUserStatement,
+			bound:             buildConsoleUserMapperFindBootstrapUser(yourbatis.DialectPostgres, identifier.UserID, userUUID),
+			wantID:            "ConsoleUserMapper.FindBootstrapUser",
 			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"userUUID"},
-			wantSQLFragments:  []string{"WHERE u.uuid = $1"},
-			wantSQLAbsent:     []string{"u.external_id =", "OR 'user_'"},
-		},
-		{
-			statement:         consoleUserMapperFindBootstrapUserByExternalIDStatement,
-			bound:             buildConsoleUserMapperFindBootstrapUserByExternalID(yourbatis.DialectPostgres, identifier.UserID),
-			wantID:            "ConsoleUserMapper.FindBootstrapUserByExternalID",
-			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"userExternalID"},
-			wantSQLFragments:  []string{"WHERE u.external_id = $1"},
-			wantSQLAbsent:     []string{"u.uuid =", "OR 'user_'"},
-		},
-		{
-			statement:         consoleUserMapperFindBootstrapUserByDerivedIDStatement,
-			bound:             buildConsoleUserMapperFindBootstrapUserByDerivedID(yourbatis.DialectPostgres, identifier.UserID),
-			wantID:            "ConsoleUserMapper.FindBootstrapUserByDerivedID",
-			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"derivedID"},
-			wantSQLFragments:  []string{"'user_' || LEFT(REPLACE(CAST(u.uuid AS text), '-', ''), 24) = $1", "LIMIT 1"},
-			wantSQLAbsent:     []string{"u.external_id ="},
+			wantArgumentNames: []string{"userExternalID", "userExternalID", "userUUID"},
+			wantSQLFragments:  []string{"u.external_id = $1", "OR u.uuid = $3"},
 		},
 		{
 			statement:         consoleUserMapperListBootstrapOrganizationsStatement,
@@ -119,6 +99,7 @@ func TestConsoleMemberMapperOptionalUUIDBindings(t *testing.T) {
 		"update":        buildConsoleUserMapperUpdateOrganizationRole(yourbatis.DialectPostgres, updateConsoleUserRoleParams{OrgUUID: orgUUID, UserID: identifier.UserID}),
 		"delete user":   buildConsoleUserMapperSoftDeleteOrganizationMember(yourbatis.DialectPostgres, identifier),
 		"delete member": buildConsoleWorkspaceMemberMapperSoftDeleteByOrganizationUser(yourbatis.DialectPostgres, identifier),
+		"find user":     buildConsoleUserMapperFindBootstrapUser(yourbatis.DialectPostgres, identifier.UserID, ""),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if strings.Contains(bound.SQL, "OR u.uuid =") || strings.Contains(bound.SQL, "OR uuid =") {
@@ -131,203 +112,6 @@ func TestConsoleMemberMapperOptionalUUIDBindings(t *testing.T) {
 	if strings.Contains(bound.SQL, "CASE WHEN o.uuid") || !reflect.DeepEqual(bound.Values(), []any{identifier.UserID, identifier.UserID}) {
 		t.Fatalf("optional bootstrap bindings = (%q, %#v)", bound.SQL, bound.Values())
 	}
-}
-
-func TestFindBootstrapUserByIdentifierFallback(t *testing.T) {
-	createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
-	columns := []string{"uuid", "external_id", "email", "full_name", "display_name", "is_verified", "age_is_verified", "created_at"}
-	makeRow := func(userUUID, externalID string) []driver.Value {
-		return []driver.Value{userUUID, externalID, "console@example.com", "Console User", "Console User", true, true, createdAt}
-	}
-
-	t.Run("uuid-shaped external_id falls back from ByUUID to ByExternalID", func(t *testing.T) {
-		actualUUID := "22222222-2222-4222-8222-222222222222"
-		uuidExternalID := "33333333-3333-4333-8333-333333333333"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, uuidExternalID)}},
-		)
-		row, err := findBootstrapUserByIdentifier(context.Background(), executor, uuidExternalID)
-		if err != nil || row.UUID != actualUUID || row.ExternalID != uuidExternalID {
-			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
-		}
-		wantStatements := []string{
-			"ConsoleUserMapper.FindBootstrapUserByUUID",
-			"ConsoleUserMapper.FindBootstrapUserByExternalID",
-		}
-		if !reflect.DeepEqual(executor.statements, wantStatements) {
-			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
-		}
-	})
-
-	t.Run("uuid-shaped collision between ByUUID and ByExternalID fails closed", func(t *testing.T) {
-		collidingID := "33333333-3333-4333-8333-333333333333"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(collidingID, "user_a")}},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("44444444-4444-4444-8444-444444444444", collidingID)}},
-		)
-		_, err := findBootstrapUserByIdentifier(context.Background(), executor, collidingID)
-		if !errors.Is(err, yourbatis.ErrTooManyRows) {
-			t.Fatalf("findBootstrapUserByIdentifier() error = %v, want yourbatis.ErrTooManyRows", err)
-		}
-	})
-
-	t.Run("uuid-shaped same row match succeeds", func(t *testing.T) {
-		sameID := "33333333-3333-4333-8333-333333333333"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(sameID, sameID)}},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(sameID, sameID)}},
-		)
-		row, err := findBootstrapUserByIdentifier(context.Background(), executor, sameID)
-		if err != nil || row.UUID != sameID {
-			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
-		}
-	})
-
-	t.Run("derived user_ id falls back from ByExternalID to ByDerivedID", func(t *testing.T) {
-		actualUUID := "22222222-2222-4222-8222-222222222222"
-		derivedID := "user_222222222222422282222222"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, "user_custom")}},
-		)
-		row, err := findBootstrapUserByIdentifier(context.Background(), executor, derivedID)
-		if err != nil || row.UUID != actualUUID {
-			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
-		}
-		wantStatements := []string{
-			"ConsoleUserMapper.FindBootstrapUserByExternalID",
-			"ConsoleUserMapper.FindBootstrapUserByDerivedID",
-		}
-		if !reflect.DeepEqual(executor.statements, wantStatements) {
-			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
-		}
-	})
-
-	t.Run("derived user_ id collision between ByExternalID and ByDerivedID fails closed", func(t *testing.T) {
-		derivedID := "user_222222222222422282222222"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("11111111-1111-4111-8111-111111111111", derivedID)}},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow("22222222-2222-4222-8222-222222222222", "user_other")}},
-		)
-		_, err := findBootstrapUserByIdentifier(context.Background(), executor, derivedID)
-		if !errors.Is(err, yourbatis.ErrTooManyRows) {
-			t.Fatalf("findBootstrapUserByIdentifier() error = %v, want yourbatis.ErrTooManyRows", err)
-		}
-	})
-
-	t.Run("derived user_ id same row match succeeds", func(t *testing.T) {
-		actualUUID := "22222222-2222-4222-8222-222222222222"
-		derivedID := "user_222222222222422282222222"
-		executor := newMapperSequenceExecutor(
-			t,
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, derivedID)}},
-			mapperTestResponse{columns: columns, rows: [][]driver.Value{makeRow(actualUUID, derivedID)}},
-		)
-		row, err := findBootstrapUserByIdentifier(context.Background(), executor, derivedID)
-		if err != nil || row.UUID != actualUUID {
-			t.Fatalf("findBootstrapUserByIdentifier() = (%+v, %v)", row, err)
-		}
-	})
-
-	t.Run("non-derived user_ prefix uses single ByExternalID lookup", func(t *testing.T) {
-		executor := newMapperSequenceExecutor(t, mapperTestResponse{columns: columns})
-		_, err := findBootstrapUserByIdentifier(context.Background(), executor, "user_default")
-		if err == nil {
-			t.Fatal("expected error for missing user")
-		}
-		wantStatements := []string{"ConsoleUserMapper.FindBootstrapUserByExternalID"}
-		if !reflect.DeepEqual(executor.statements, wantStatements) {
-			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
-		}
-	})
-
-	t.Run("non-user prefix external_id does not trigger ByDerivedID fallback", func(t *testing.T) {
-		executor := newMapperSequenceExecutor(t, mapperTestResponse{columns: columns})
-		_, err := findBootstrapUserByIdentifier(context.Background(), executor, "ext_missing")
-		if err == nil {
-			t.Fatal("expected error for missing user")
-		}
-		wantStatements := []string{"ConsoleUserMapper.FindBootstrapUserByExternalID"}
-		if !reflect.DeepEqual(executor.statements, wantStatements) {
-			t.Fatalf("statements = %#v, want %#v", executor.statements, wantStatements)
-		}
-	})
-}
-
-func newRecordingBootstrapStore(t *testing.T, response mapperTestResponse) (*DB, *[]yourbatis.Event) {
-	t.Helper()
-	var events []yourbatis.Event
-	executor := newMapperTestExecutor(t, response)
-	mapperDB := yourbatis.NewDB(
-		executor.database,
-		yourbatis.DialectPostgres,
-		yourbatis.WithLogger(yourbatis.LoggerFunc(func(_ context.Context, event yourbatis.Event) {
-			events = append(events, event)
-		})),
-	)
-	return &DB{mapperDB: mapperDB}, &events
-}
-
-func TestGetBootstrapUserByUUID(t *testing.T) {
-	createdAt := time.Date(2026, time.August, 5, 1, 2, 3, 0, time.UTC)
-	columns := []string{"uuid", "external_id", "email", "full_name", "display_name", "is_verified", "age_is_verified", "created_at"}
-	userUUID := "22222222-2222-4222-8222-222222222222"
-
-	t.Run("single FindBootstrapUserByUUID query with trimming and zero ByExternalID call", func(t *testing.T) {
-		store, events := newRecordingBootstrapStore(t, mapperTestResponse{
-			columns: columns,
-			rows: [][]driver.Value{{
-				userUUID, "user_one", "one@example.com", "User One", "User One", true, true, createdAt,
-			}},
-		})
-		got, err := store.GetBootstrapUserByUUID(context.Background(), "  "+userUUID+"  ")
-		if err != nil {
-			t.Fatalf("GetBootstrapUserByUUID() error = %v", err)
-		}
-		if got == nil || got.UUID != userUUID || got.ExternalID != "user_one" || got.Email != "one@example.com" || !got.IsVerified || !got.AgeIsVerified {
-			t.Fatalf("GetBootstrapUserByUUID() = %+v", got)
-		}
-		if len(*events) != 1 {
-			t.Fatalf("query count = %d, want 1: %+v", len(*events), *events)
-		}
-		ev := (*events)[0]
-		if ev.Statement.ID != "ConsoleUserMapper.FindBootstrapUserByUUID" || !containsMapperSQL(ev.SQL, "WHERE u.uuid = $1") || containsMapperSQL(ev.SQL, "u.external_id =") {
-			t.Fatalf("unexpected statement/SQL: (%q, %q)", ev.Statement.ID, ev.SQL)
-		}
-		if len(ev.Args) != 1 || ev.Args[0].Value != userUUID {
-			t.Fatalf("args = %#v, want [%q]", ev.Args, userUUID)
-		}
-	})
-
-	t.Run("no rows maps to ErrNotFound", func(t *testing.T) {
-		store, events := newRecordingBootstrapStore(t, mapperTestResponse{columns: columns})
-		if _, err := store.GetBootstrapUserByUUID(context.Background(), userUUID); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("GetBootstrapUserByUUID(missing) error = %v, want ErrNotFound", err)
-		}
-		if len(*events) != 1 {
-			t.Fatalf("query count = %d, want 1", len(*events))
-		}
-	})
-
-	t.Run("empty input or nil db returns ErrNotFound without querying", func(t *testing.T) {
-		store, events := newRecordingBootstrapStore(t, mapperTestResponse{columns: columns})
-		if _, err := store.GetBootstrapUserByUUID(context.Background(), "   "); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("GetBootstrapUserByUUID(blank) error = %v, want ErrNotFound", err)
-		}
-		if len(*events) != 0 {
-			t.Fatalf("query count = %d, want 0", len(*events))
-		}
-		var nilStore *DB
-		if _, err := nilStore.GetBootstrapUserByUUID(context.Background(), userUUID); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("nil DB GetBootstrapUserByUUID() error = %v, want ErrNotFound", err)
-		}
-	})
 }
 
 func TestConsoleMemberMapperExecution(t *testing.T) {

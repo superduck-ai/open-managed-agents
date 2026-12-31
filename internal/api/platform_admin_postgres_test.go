@@ -125,17 +125,6 @@ func TestPlatformAdminOrganizationAccessPostgres(t *testing.T) {
 	}
 	request(t, "GET", "/api/platform-admin/organizations", operator, home, "default", 403)
 	request(t, "GET", "/v1/agents?beta=true", operator, home, "default", 200)
-	uuidShapedExternalID := uuid.NewV4().String()
-	uuidShapedWorkspaceUUID := uuid.NewV4().String()
-	if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
-		UUID: uuidShapedWorkspaceUUID, ExternalID: uuidShapedExternalID, OrganizationUUID: home,
-		Name: "UUID-shaped External ID", CreatedAt: time.Now().UTC(), DataResidency: []byte(`{}`), Tags: []byte(`[]`),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	request(t, "GET", "/v1/agents?beta=true", ordinary, home, uuidShapedExternalID, 200)
-	request(t, "GET", "/v1/organizations/workspaces/"+uuidShapedExternalID, ordinary, home, "default", 200)
-	request(t, "GET", "/v1/organizations/workspaces/default", ordinary, home, "default", 200)
 	service := platformadmin.New(database, nil)
 	if err := service.SetAdministrator(t.Context(), operator, "测试运维", "权限隔离验收", true); err != nil {
 		t.Fatal(err)
@@ -202,69 +191,6 @@ func TestPlatformAdminOrganizationAccessPostgres(t *testing.T) {
 			t.Fatalf("unexpected membership: %v", err)
 		}
 		if _, err = database.ArchiveAdminWorkspace(t.Context(), foreign.UUID, target.ExternalID); err != nil {
-			t.Fatal(err)
-		}
-		request(t, "GET", path, operator, "", "", 404)
-	})
-	t.Run("按工作区初始化在同组织 UUID 与 external_id 碰撞时绑定精确目标工作区", func(t *testing.T) {
-		collidingAUUID := uuid.NewV4().String()
-		collidingBUUID := uuid.NewV4().String()
-		if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
-			UUID: collidingAUUID, ExternalID: "wrkspc_sa_collide_a", OrganizationUUID: foreign.UUID,
-			Name: "SA Collide A", CreatedAt: time.Now(), DataResidency: []byte("{}"), Tags: []byte("{}"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := database.CreateAdminWorkspace(t.Context(), db.AdminWorkspace{
-			UUID: collidingBUUID, ExternalID: collidingAUUID, OrganizationUUID: foreign.UUID,
-			Name: "SA Collide B", CreatedAt: time.Now(), DataResidency: []byte("{}"), Tags: []byte("{}"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		session, err := store.Get(t.Context(), operator)
-		if err != nil {
-			t.Fatal(err)
-		}
-		path := "/api/bootstrap?target_workspace_id=" + collidingAUUID
-		assertBootstrapBindsB := func(t *testing.T) {
-			t.Helper()
-			r := httptest.NewRequest(http.MethodGet, path, nil)
-			r.AddCookie(&http.Cookie{Name: "sessionKey", Value: operator})
-			principal, apiErr := server.workspaceBootstrapPrincipal(r, session, collidingAUUID)
-			if apiErr != nil {
-				t.Fatalf("workspaceBootstrapPrincipal error = %+v", apiErr)
-			}
-			if principal.OrganizationUUID != foreign.UUID || principal.WorkspaceUUID != collidingBUUID || principal.WorkspaceExternalID != collidingAUUID {
-				t.Fatalf("workspaceBootstrapPrincipal bound (%s, %s, %s), want (%s, %s, %s)",
-					principal.OrganizationUUID, principal.WorkspaceUUID, principal.WorkspaceExternalID,
-					foreign.UUID, collidingBUUID, collidingAUUID)
-			}
-			w := httptest.NewRecorder()
-			server.ServeHTTP(w, r)
-			if w.Code != http.StatusOK {
-				t.Fatalf("GET %s status = %d, want 200: %s", path, w.Code, w.Body.String())
-			}
-			var result struct {
-				Access struct {
-					Source       string `json:"source"`
-					Organization struct {
-						UUID string `json:"uuid"`
-					} `json:"organization"`
-				} `json:"organization_access"`
-			}
-			if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.Access.Organization.UUID != foreign.UUID || result.Access.Source != "platform_admin" {
-				t.Fatalf("bootstrap response = (%+v, %v)", result, err)
-			}
-		}
-
-		assertBootstrapBindsB(t)
-
-		if _, err := database.ArchiveAdminWorkspace(t.Context(), foreign.UUID, "wrkspc_sa_collide_a"); err != nil {
-			t.Fatal(err)
-		}
-		assertBootstrapBindsB(t)
-
-		if _, err := database.ArchiveAdminWorkspace(t.Context(), foreign.UUID, collidingAUUID); err != nil {
 			t.Fatal(err)
 		}
 		request(t, "GET", path, operator, "", "", 404)

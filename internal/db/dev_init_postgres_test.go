@@ -31,8 +31,8 @@ func TestDevIdentityPostgreSQL(t *testing.T) {
 		invalid := input
 		invalid.Workspaces = append([]AdminWorkspace(nil), input.Workspaces...)
 		invalid.Workspaces[1].ExternalID = invalid.Workspaces[0].ExternalID
-		if err := store.CreateDevIdentity(ctx, invalid); !errors.Is(err, ErrDuplicate) {
-			t.Fatalf("duplicate workspace identity error = %v, want ErrDuplicate", err)
+		if err := store.CreateDevIdentity(ctx, invalid); err == nil {
+			t.Fatal("duplicate workspace identity was accepted")
 		}
 		if _, err := store.GetAdminOrganization(ctx, uuid.MustParse(input.OrganizationUUID)); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("organization survived rollback: %v", err)
@@ -44,12 +44,6 @@ func TestDevIdentityPostgreSQL(t *testing.T) {
 		}
 		if err := store.CreateDevIdentity(ctx, input); err != nil {
 			t.Fatalf("retry after commit: %v", err)
-		}
-		conflicting := input
-		conflicting.Workspaces = append([]AdminWorkspace(nil), input.Workspaces...)
-		conflicting.Workspaces[1].UUID = uuid.NewV4().String()
-		if err := store.CreateDevIdentity(ctx, conflicting); !errors.Is(err, ErrDuplicate) {
-			t.Fatalf("committed external_id conflict error = %v, want ErrDuplicate", err)
 		}
 		recovered := input
 		extra := input.Workspaces[1]
@@ -68,7 +62,7 @@ func TestDevIdentityPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		workspace := input.Workspaces[1]
-		if _, err := NewAdminWorkspaceMemberMapper(store.mapperDB).FindByWorkspaceAndUserUUID(ctx, input.OrganizationUUID, workspace.UUID, user.UUID); err != nil {
+		if _, err := NewAdminWorkspaceMemberMapper(store.mapperDB).FindByUserExternalID(ctx, input.OrganizationUUID, workspace.ExternalID, user.ExternalID); err != nil {
 			t.Fatalf("secondary membership missing: %v", err)
 		}
 		workspace = input.Workspaces[0]

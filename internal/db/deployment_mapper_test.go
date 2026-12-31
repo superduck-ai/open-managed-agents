@@ -124,14 +124,7 @@ func TestDeploymentMapperBuilderContracts(t *testing.T) {
 				"params.WorkspaceUUID", "params.AgentExternalID", "params.Status", "params.CreatedAtGTE",
 				"params.CreatedAtLTE", "params.Cursor.CreatedAt", "params.Cursor.UUID", "params.FetchLimit",
 			},
-			wantSQLFragments: []string{
-				"CAST(NULL AS jsonb) AS agent_snapshot",
-				"CAST(NULL AS jsonb) AS resource_secrets",
-				"archived_at IS NULL",
-				"agent_external_id = $2",
-				"ORDER BY created_at DESC",
-				"LIMIT $8",
-			},
+			wantSQLFragments: []string{"archived_at IS NULL", "agent_external_id = $2", "ORDER BY created_at DESC", "LIMIT $8"},
 		}},
 		{"pause after scheduled run", mapperBuilderContract{
 			statement: deploymentMapperPauseAfterScheduledRunStatement,

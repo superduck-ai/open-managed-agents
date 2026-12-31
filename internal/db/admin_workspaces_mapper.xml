@@ -48,28 +48,17 @@
         <include refid="adminWorkspaceColumns"/>
     </insert>
 
-    <select id="FindByUUID" resultType="AdminWorkspace">
+    <select id="FindByIdentifier" resultType="AdminWorkspace">
         SELECT
         <include refid="adminWorkspaceColumns"/>
         FROM workspaces
         WHERE organization_uuid = #{organizationUUID}
-        AND uuid = #{workspaceUUID}
-    </select>
-
-    <select id="FindByExternalID" resultType="AdminWorkspace">
-        SELECT
-        <include refid="adminWorkspaceColumns"/>
-        FROM workspaces
-        WHERE organization_uuid = #{organizationUUID}
-        AND external_id = #{externalID}
-    </select>
-
-    <select id="FindDefault" resultType="AdminWorkspace">
-        SELECT
-        <include refid="adminWorkspaceColumns"/>
-        FROM workspaces
-        WHERE organization_uuid = #{organizationUUID}
-        AND is_default
+        AND (
+            (#{externalID} = 'default' AND is_default) OR external_id = #{externalID}
+            <if test="workspaceUUID != ''">
+                OR uuid = #{workspaceUUID}
+            </if>
+        )
     </select>
 
     <select id="FindPageAnchorByExternalID" resultType="pagePosition">

@@ -31,37 +31,6 @@
         deleted_at
     </sql>
 
-    <sql id="listColumns">
-        uuid,
-        external_id,
-        organization_uuid,
-        workspace_uuid,
-        created_by_api_key_uuid,
-        environment_uuid,
-        environment_external_id,
-        agent_uuid,
-        agent_external_id,
-        agent_version,
-        CAST(NULL AS jsonb) AS agent_snapshot,
-        name,
-        description,
-        metadata - '_oma_runtime_user_uuid' AS metadata,
-        metadata->>'_oma_runtime_user_uuid' AS runtime_user_uuid,
-        initial_events,
-        resources,
-        CAST(NULL AS jsonb) AS resource_secrets,
-        vault_ids,
-        budget,
-        schedule,
-        last_run_at,
-        status,
-        paused_reason,
-        created_at,
-        updated_at,
-        archived_at,
-        deleted_at
-    </sql>
-
     <insert id="Insert" result="returning" resultType="deploymentMapperRow">
         INSERT INTO deployments (
             uuid,
@@ -237,7 +206,7 @@
 
     <select id="ListPage" resultType="deploymentMapperRow">
         SELECT
-        <include refid="listColumns"/>
+        <include refid="columns"/>
         FROM deployments
         <where>
             workspace_uuid = #{params.WorkspaceUUID}

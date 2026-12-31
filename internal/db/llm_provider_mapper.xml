@@ -23,19 +23,6 @@
         updated_at
     </sql>
 
-    <sql id="catalogColumns">
-        uuid,
-        external_id,
-        organization_uuid,
-        name,
-        slug,
-        api_backend,
-        base_url,
-        models,
-        created_at,
-        updated_at
-    </sql>
-
     <insert id="Insert" result="returning" resultType="llmProviderRow">
         INSERT INTO llm_providers (
             uuid, external_id, organization_uuid, secret_workspace_uuid, created_by_account_uuid, name, slug, api_backend, base_url,
@@ -61,13 +48,6 @@
 
     <select id="ListByOrganization" resultType="llmProviderRow">
         SELECT <include refid="columns"/>
-        FROM llm_providers
-        WHERE organization_uuid = #{organizationUUID}
-        ORDER BY created_at, uuid
-    </select>
-
-    <select id="ListCatalogByOrganization" resultType="llmProviderCatalogRow">
-        SELECT <include refid="catalogColumns"/>
         FROM llm_providers
         WHERE organization_uuid = #{organizationUUID}
         ORDER BY created_at, uuid

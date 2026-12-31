@@ -10,29 +10,13 @@ import (
 type WorkspaceMemberTx struct{ executor yourbatis.Executor }
 
 func (d *DB) WithWorkspaceMemberTx(ctx context.Context, organizationUUID, actorID, targetID, workspaceID string, fn func(*WorkspaceMemberTx) error) error {
-	return d.withWorkspaceMemberTx(ctx, organizationUUID, actorID, targetID, workspaceID, false, fn)
-}
-
-func (d *DB) WithWorkspaceMemberTxByUUID(ctx context.Context, organizationUUID, actorID, targetID, workspaceUUID string, fn func(*WorkspaceMemberTx) error) error {
-	return d.withWorkspaceMemberTx(ctx, organizationUUID, actorID, targetID, workspaceUUID, true, fn)
-}
-
-func (d *DB) withWorkspaceMemberTx(ctx context.Context, organizationUUID, actorID, targetID, workspaceRef string, byUUID bool, fn func(*WorkspaceMemberTx) error) error {
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		tx := &WorkspaceMemberTx{executor: executor}
 		locks := NewWorkspaceAccessMapper(executor)
 		if _, err := locks.LockUsers(ctx, organizationUUID, actorID, targetID); err != nil {
 			return err
 		}
-		var (
-			workspace AdminWorkspace
-			err       error
-		)
-		if byUUID {
-			workspace, err = tx.GetAdminWorkspaceByUUID(ctx, organizationUUID, workspaceRef)
-		} else {
-			workspace, err = tx.GetAdminWorkspace(ctx, organizationUUID, workspaceRef)
-		}
+		workspace, err := tx.GetAdminWorkspace(ctx, organizationUUID, workspaceID)
 		if err != nil {
 			return err
 		}
@@ -48,15 +32,11 @@ func (tx *WorkspaceMemberTx) GetAdminUser(ctx context.Context, orgUUID, userID s
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) GetAdminWorkspace(ctx context.Context, orgUUID, workspaceID string) (AdminWorkspace, error) {
-	value, err := findAdminWorkspaceByIdentifier(ctx, tx.executor, orgUUID, workspaceID)
+	value, err := NewAdminWorkspaceMapper(tx.executor).FindByIdentifier(ctx, orgUUID, workspaceID, tryParseDBUUIDIdentifierString(workspaceID))
 	return value, mapNoRows(err)
 }
-func (tx *WorkspaceMemberTx) GetAdminWorkspaceByUUID(ctx context.Context, orgUUID, workspaceUUID string) (AdminWorkspace, error) {
-	value, err := NewAdminWorkspaceMapper(tx.executor).FindByUUID(ctx, orgUUID, workspaceUUID)
-	return value, mapNoRows(err)
-}
-func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceUUID, userUUID string) (AdminWorkspaceMember, error) {
-	value, err := NewAdminWorkspaceMemberMapper(tx.executor).FindByWorkspaceAndUserUUID(ctx, orgUUID, workspaceUUID, userUUID)
+func (tx *WorkspaceMemberTx) GetAdminWorkspaceMember(ctx context.Context, orgUUID, workspaceID, userID string) (AdminWorkspaceMember, error) {
+	value, err := NewAdminWorkspaceMemberMapper(tx.executor).FindByUserExternalID(ctx, orgUUID, workspaceID, userID)
 	return value, mapNoRows(err)
 }
 func (tx *WorkspaceMemberTx) InsertMember(ctx context.Context, member AdminWorkspaceMember) (AdminWorkspaceMember, error) {

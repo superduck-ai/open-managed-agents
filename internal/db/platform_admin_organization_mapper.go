@@ -34,13 +34,6 @@ type PlatformAdminWorkspace struct {
 	Archived   bool   `db:"archived"`
 }
 
-type PlatformAdminWorkspaceScope struct {
-	OrganizationUUID string `db:"organization_uuid"`
-	WorkspaceUUID    string `db:"workspace_uuid"`
-	ExternalID       string `db:"external_id"`
-	IsDefault        bool   `db:"is_default"`
-}
-
 type PlatformAdminOrganizationPatch struct {
 	OrganizationUUID string
 	Name             *string
@@ -75,7 +68,7 @@ type PlatformAdminOrganizationMapper interface {
 	Update(ctx context.Context, params PlatformAdminOrganizationPatch) error
 	ListMembers(ctx context.Context, params PlatformAdminPageQuery) ([]PlatformAdminMember, error)
 	ListWorkspaces(ctx context.Context, params PlatformAdminPageQuery) ([]PlatformAdminWorkspace, error)
-	FindWorkspaceOrganization(ctx context.Context, externalID string) (PlatformAdminWorkspaceScope, error)
+	FindWorkspaceOrganization(ctx context.Context, externalID string) (string, error)
 	FindMember(ctx context.Context, organizationUUID, memberUUID string) (PlatformAdminMember, error)
 	FindMemberByEmail(ctx context.Context, organizationUUID, email string) (PlatformAdminMember, bool, error)
 	InsertMember(ctx context.Context, params PlatformAdminMemberInput) error

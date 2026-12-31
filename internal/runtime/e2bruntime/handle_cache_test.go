@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -1619,8 +1620,8 @@ func TestCachedFallbackDoesNotWakeSandboxAfterPause(t *testing.T) {
 		if len(cache.epochs) != 2 {
 			t.Fatalf("len(epochs) = %d, want 2", len(cache.epochs))
 		}
-		if !cache.invalidatedSince("sbx_a", epochA) {
-			t.Fatal("evictedFloor should fail closed for pre-eviction epoch")
+		if _, _, _, err := cache.acquireConnectFlight("sbx_a", epochA, time.Second); !errors.Is(err, errStaleSandboxConnect) {
+			t.Fatalf("acquireConnectFlight(sbx_a) error = %v, want %v", err, errStaleSandboxConnect)
 		}
 	})
 }
@@ -2705,5 +2706,283 @@ func TestConcurrentLifecycleDrainDeadlinesAndStressLeaveMapsEmpty(t *testing.T) 
 	provider.handles.mu.Unlock()
 	if retained != 0 {
 		t.Fatalf("retained active maps = %d, want 0", retained)
+	}
+}
+
+func TestPauseAndKillUncertainConnectOutcomesAndRetryPersistence(t *testing.T) {
+	for _, op := range []string{"pause", "kill"} {
+		for _, mode := range []string{"reset", "partial", "504", "eof", "retry", "timeout", "404", "409"} {
+			t.Run(op+"/"+mode, func(t *testing.T) {
+				entered, reply, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+				var controls atomic.Int32
+				var active, overlap, running atomic.Bool
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if r.URL.Path != "/sandboxes/sbx_r2_drain/connect" {
+						controls.Add(1)
+						overlap.Store(active.Load())
+						running.Store(false)
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					active.Store(true)
+					close(entered)
+					<-reply
+					defer close(done)
+					if mode == "404" || mode == "409" {
+						active.Store(false)
+						status := http.StatusNotFound
+						if mode == "409" {
+							status = http.StatusConflict
+						}
+						http.Error(w, `{"message":"rejected"}`, status)
+						return
+					}
+					if mode == "504" {
+						w.Header().Set("Connection", "close")
+						w.Header().Set("Content-Length", "29")
+						w.WriteHeader(http.StatusGatewayTimeout)
+						_, _ = fmt.Fprint(w, `{"message":"gateway timeout"}`)
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+					} else if mode != "timeout" {
+						conn, buf, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						if mode == "reset" {
+							_, _ = fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nContent-Length: 120\r\n\r\n{")
+							_ = buf.Flush()
+							time.Sleep(10 * time.Millisecond)
+							if tcpConn, ok := conn.(*net.TCPConn); ok {
+								_ = tcpConn.SetLinger(0)
+							}
+						}
+						if mode == "partial" {
+							_, _ = fmt.Fprint(buf, "HTTP/1.1 20")
+							_ = buf.Flush()
+						}
+						_ = conn.Close()
+					}
+					<-finish
+					running.Store(true)
+					active.Store(false)
+				}))
+				defer api.Close()
+
+				reqTimeout := 3 * time.Second
+				if mode == "timeout" {
+					reqTimeout = 120 * time.Millisecond
+				}
+				provider := NewProvider(config.E2BConfig{
+					APIKey:         "e2b_0000000000000000000000000000000000000000",
+					APIURL:         api.URL,
+					SandboxURL:     api.URL,
+					RequestTimeout: reqTimeout,
+					SandboxTimeout: 30 * time.Second,
+				})
+				connectDone := make(chan error, 1)
+				go func() {
+					connectDone <- provider.SetTimeout(t.Context(), "sbx_r2_drain", 0)
+				}()
+				<-entered
+				provider.handles.mu.Lock()
+				flight := provider.handles.flights["sbx_r2_drain"]
+				provider.handles.mu.Unlock()
+
+				stop := provider.Pause
+				if op == "kill" {
+					stop = provider.Kill
+				}
+				stopped := make(chan error, 1)
+				go func() {
+					stopped <- stop(t.Context(), "sbx_r2_drain")
+				}()
+				staleErr := <-connectDone
+				close(reply)
+				err := <-stopped
+				if mode == "retry" {
+					if err == nil {
+						t.Error("first stop succeeded despite EOF")
+					}
+					err = stop(t.Context(), "sbx_r2_drain")
+				}
+				close(finish)
+				<-done
+				<-flight.done
+				if !errors.Is(staleErr, errStaleSandboxConnect) {
+					t.Fatalf("waiter error = %v, want %v", staleErr, errStaleSandboxConnect)
+				}
+				if mode == "404" || mode == "409" {
+					if err != nil || controls.Load() != 1 {
+						t.Fatalf("definitive %s rejection: err=%v controls=%d, want nil/1", mode, err, controls.Load())
+					}
+				} else if err == nil || controls.Load() != 0 {
+					t.Fatalf("uncertain %s outcome: err=%v controls=%d overlap=%t running=%t, want non-nil/0", mode, err, controls.Load(), overlap.Load(), running.Load())
+				}
+			})
+		}
+	}
+
+	for _, reconcileStatus := range []int{http.StatusOK, http.StatusNotFound, http.StatusConflict} {
+		t.Run(fmt.Sprintf("reconcile_%d_clears_uncertain_state", reconcileStatus), func(t *testing.T) {
+			var connects, pauses atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Path == "/sandboxes/sbx_reconcile/connect" {
+					if connects.Add(1) == 1 {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+						return
+					}
+					if reconcileStatus == http.StatusOK {
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_reconcile","envdURL":"http://127.0.0.1:1"}`)
+						return
+					}
+					http.Error(w, `{"message":"rejected"}`, reconcileStatus)
+					return
+				}
+				pauses.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer api.Close()
+
+			provider := NewProvider(config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				APIURL:         api.URL,
+				SandboxURL:     api.URL,
+				RequestTimeout: 2 * time.Second,
+				SandboxTimeout: 30 * time.Second,
+			})
+			if err := provider.SetTimeout(t.Context(), "sbx_reconcile", 0); err == nil {
+				t.Fatal("initial EOF SetTimeout() error = nil, want error")
+			}
+			if err := provider.Pause(t.Context(), "sbx_reconcile"); err == nil || pauses.Load() != 0 {
+				t.Fatalf("Pause() after EOF = (%v, pauses=%d), want error and 0 pauses", err, pauses.Load())
+			}
+			_ = provider.SetTimeout(t.Context(), "sbx_reconcile", 0)
+			if err := provider.Pause(t.Context(), "sbx_reconcile"); err != nil || pauses.Load() != 1 {
+				t.Fatalf("Pause() after %d reconciliation = (%v, pauses=%d), want nil and 1 pause", reconcileStatus, err, pauses.Load())
+			}
+		})
+	}
+}
+
+func TestWaitingCommandReacquiresWhenReplacementHandleExpired(t *testing.T) {
+	var connects, expiredStarts, liveStarts atomic.Int32
+	expiredEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		expiredStarts.Add(1)
+		http.Error(w, "expired endpoint", http.StatusServiceUnavailable)
+	}))
+	defer expiredEnvd.Close()
+
+	liveEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		liveStarts.Add(1)
+		w.Header().Set("Content-Type", "application/connect+json")
+		_, _ = w.Write(connectStartFrame(42))
+	}))
+	defer liveEnvd.Close()
+
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/sandboxes/sbx_exp_repl/timeout" {
+			http.Error(w, `{"message":"paused"}`, http.StatusConflict)
+			return
+		}
+		dst := expiredEnvd.URL
+		if connects.Add(1) > 2 {
+			dst = liveEnvd.URL
+		}
+		_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_exp_repl","envdURL":%q}`, dst)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 3 * time.Second,
+		SandboxTimeout: time.Second,
+	})
+	ctx := &parkedDoneContext{
+		Context: t.Context(),
+		parked:  make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- provider.StartBackgroundCommand(ctx, "sbx_exp_repl", "echo hi", nil)
+	}()
+	<-ctx.parked
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, ok := provider.handles.get("sbx_exp_repl", time.Now()); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(ctx.release)
+			t.Fatal("timed out waiting for H1")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := provider.SetTimeout(t.Context(), "sbx_exp_repl", 0); err != nil {
+		close(ctx.release)
+		t.Fatalf("replacement SetTimeout() error = %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	close(ctx.release)
+	if err := <-result; err != nil {
+		t.Fatalf("StartBackgroundCommand() error = %v, want nil", err)
+	}
+	if expiredStarts.Load() != 0 || liveStarts.Load() != 1 || connects.Load() != 3 {
+		t.Fatalf("expiredStarts=%d liveStarts=%d connects=%d, want 0/1/3", expiredStarts.Load(), liveStarts.Load(), connects.Load())
+	}
+}
+
+func TestQueuedConnectSupersededByEvictedFloorDoesNotDial(t *testing.T) {
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_floor_dispatch","envdURL":"http://127.0.0.1:1"}`)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 3 * time.Second,
+		SandboxTimeout: 30 * time.Second,
+	})
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	provider.beforeRemoteConnect = func(string) {
+		if first.CompareAndSwap(false, true) {
+			close(entered)
+			<-release
+		}
+	}
+	oldDone := make(chan error, 1)
+	go func() {
+		oldDone <- provider.SetTimeout(t.Context(), "sbx_floor_dispatch", 0)
+	}()
+	<-entered
+	for i := range 4097 {
+		id := fmt.Sprintf("floor_pre_%d", i)
+		provider.handles.startLifecycle(id)
+		provider.handles.finishLifecycle(id)
+	}
+	freshErr := provider.SetTimeout(t.Context(), "sbx_floor_dispatch", 0)
+	close(release)
+	staleErr := <-oldDone
+	if calls.Load() != 1 || freshErr != nil || !errors.Is(staleErr, errStaleSandboxConnect) {
+		t.Fatalf("calls=%d fresh=%v stale=%v, want 1/nil/%v", calls.Load(), freshErr, staleErr, errStaleSandboxConnect)
 	}
 }

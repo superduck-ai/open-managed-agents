@@ -25,6 +25,12 @@ type lifecycleEpochEntry struct {
 	epoch     uint64
 }
 
+type uncertainConnectEntry struct {
+	sandboxID       string
+	err             error
+	recordedAtToken uint64
+}
+
 type connectFlight struct {
 	token       uint64
 	epoch       uint64
@@ -45,18 +51,20 @@ type lifecycleGate struct {
 }
 
 type sandboxHandleCache struct {
-	mu           sync.Mutex
-	maxEntries   int
-	nextToken    uint64
-	globalEpoch  uint64
-	evictedFloor uint64
-	entries      map[string]*list.Element
-	order        list.List
-	flights      map[string]*connectFlight
-	inflight     map[string]map[uint64]*connectFlight
-	lifecycles   map[string]*lifecycleGate
-	epochs       map[string]*list.Element
-	epochOrder   list.List
+	mu             sync.Mutex
+	maxEntries     int
+	nextToken      uint64
+	globalEpoch    uint64
+	evictedFloor   uint64
+	entries        map[string]*list.Element
+	order          list.List
+	flights        map[string]*connectFlight
+	inflight       map[string]map[uint64]*connectFlight
+	lifecycles     map[string]*lifecycleGate
+	epochs         map[string]*list.Element
+	epochOrder     list.List
+	uncertain      map[string]*list.Element
+	uncertainOrder list.List
 }
 
 func (c *sandboxHandleCache) limitLocked() int {
@@ -130,13 +138,6 @@ func (c *sandboxHandleCache) invalidateLocked(sandboxID string) (uint64, []*conn
 	return epoch, flights, cancelFns
 }
 
-func (c *sandboxHandleCache) invalidatedSince(sandboxID string, observedVersion uint64) bool {
-	c.mu.Lock()
-	invalidated := c.invalidatedSinceLocked(sandboxID, observedVersion)
-	c.mu.Unlock()
-	return invalidated
-}
-
 func (c *sandboxHandleCache) acquireConnectFlight(sandboxID string, expectedEpoch uint64, connectTimeout time.Duration) (*connectFlight, bool, context.Context, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -176,21 +177,73 @@ func (c *sandboxHandleCache) acquireConnectFlight(sandboxID string, expectedEpoc
 func (c *sandboxHandleCache) markConnectDispatched(sandboxID string, flight *connectFlight) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if flight == nil || flight.stale || c.lifecycles[sandboxID] != nil {
+	if flight == nil || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.epoch) || c.lifecycles[sandboxID] != nil {
 		return false
 	}
 	flight.dispatched = true
 	return true
 }
 
-func (c *sandboxHandleCache) isFlightStale(flight *connectFlight) bool {
-	if flight == nil {
-		return true
+func (c *sandboxHandleCache) recordUncertainConnect(sandboxID string, err error) {
+	if sandboxID == "" || err == nil {
+		return
 	}
 	c.mu.Lock()
-	stale := flight.stale
-	c.mu.Unlock()
-	return stale
+	defer c.mu.Unlock()
+	if c.uncertain == nil {
+		c.uncertain = make(map[string]*list.Element)
+	}
+	entry := uncertainConnectEntry{
+		sandboxID:       sandboxID,
+		err:             err,
+		recordedAtToken: c.nextToken,
+	}
+	if elem, ok := c.uncertain[sandboxID]; ok {
+		elem.Value = entry
+		c.uncertainOrder.MoveToFront(elem)
+		return
+	}
+	limit := c.limitLocked()
+	for len(c.uncertain) >= limit {
+		tail := c.uncertainOrder.Back()
+		if tail == nil {
+			break
+		}
+		evicted := tail.Value.(uncertainConnectEntry)
+		delete(c.uncertain, evicted.sandboxID)
+		c.uncertainOrder.Remove(tail)
+	}
+	c.uncertain[sandboxID] = c.uncertainOrder.PushFront(entry)
+}
+
+func (c *sandboxHandleCache) clearUncertainConnect(sandboxID string, flightToken uint64) {
+	if sandboxID == "" || flightToken == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.uncertain[sandboxID]
+	if !ok {
+		return
+	}
+	entry := elem.Value.(uncertainConnectEntry)
+	if flightToken > entry.recordedAtToken {
+		delete(c.uncertain, sandboxID)
+		c.uncertainOrder.Remove(elem)
+	}
+}
+
+func (c *sandboxHandleCache) uncertainConnectError(sandboxID string) error {
+	if sandboxID == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.uncertain[sandboxID]
+	if !ok {
+		return nil
+	}
+	return elem.Value.(uncertainConnectEntry).err
 }
 
 func (c *sandboxHandleCache) abortConnect(sandboxID string, flight *connectFlight) {
@@ -220,7 +273,7 @@ func (c *sandboxHandleCache) finishConnect(sandboxID string, flight *connectFlig
 	return c.globalEpoch, true
 }
 
-func (c *sandboxHandleCache) resolveConnectedHandle(sandboxID string, expectedEpoch uint64, flight *connectFlight) (connectedSandbox, bool, error) {
+func (c *sandboxHandleCache) resolveConnectedHandle(sandboxID string, expectedEpoch uint64, flight *connectFlight, now time.Time) (connectedSandbox, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if flight == nil || flight.stale || c.invalidatedSinceLocked(sandboxID, flight.result.epoch) || c.invalidatedSinceLocked(sandboxID, expectedEpoch) || c.lifecycles[sandboxID] != nil {
@@ -230,6 +283,10 @@ func (c *sandboxHandleCache) resolveConnectedHandle(sandboxID string, expectedEp
 		entry := elem.Value.(cachedSandboxHandle)
 		if entry.sandbox == flight.result.sandbox {
 			return flight.result, true, nil
+		}
+		if !entry.expiresAt.After(now) {
+			c.removeElemLocked(elem)
+			return connectedSandbox{}, false, nil
 		}
 		c.order.MoveToFront(elem)
 		return connectedSandbox{

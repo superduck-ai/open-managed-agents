@@ -292,3 +292,109 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
+	for _, wiring := range []string{"explicit_killer", "timeout_extender_fallback"} {
+		t.Run(wiring, func(t *testing.T) {
+			var envdStarts atomic.Int32
+			var deletes atomic.Int32
+			envd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				envdStarts.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer envd.Close()
+
+			connectEntered := make(chan struct{})
+			releaseConnect := make(chan struct{})
+			e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_force/connect":
+					_, _ = io.Copy(io.Discard, r.Body)
+					close(connectEntered)
+					select {
+					case <-r.Context().Done():
+						return
+					case <-releaseConnect:
+					}
+					conn, buf, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_, _ = fmt.Fprint(buf, "HTTP/1.1 20")
+					_ = buf.Flush()
+					_ = conn.Close()
+				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer e2bAPI.Close()
+
+			e2bCfg := config.E2BConfig{
+				APIKey:         "e2b_0000000000000000000000000000000000000000",
+				APIURL:         e2bAPI.URL,
+				SandboxURL:     e2bAPI.URL,
+				RequestTimeout: 2 * time.Second,
+				SandboxTimeout: 20 * time.Second,
+			}
+			sharedProvider := e2bruntime.NewProvider(e2bCfg)
+
+			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC()})
+			database := db.NewWithSQLDB(sqlDB, nil)
+			t.Cleanup(database.Close)
+
+			credentials, err := codesessions.NewSessionCredentials(config.Config{})
+			if err != nil {
+				t.Fatalf("create code session credentials: %v", err)
+			}
+			filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
+			if err != nil {
+				t.Fatalf("create filestore credentials: %v", err)
+			}
+
+			deps := ServerDeps{
+				Config:                 config.Config{E2B: e2bCfg},
+				DB:                     database,
+				CodeSessionCredentials: credentials,
+				FilestoreCredentials:   filestoreCredentials,
+				SandboxTimeoutExtender: sharedProvider,
+			}
+			if wiring == "explicit_killer" {
+				deps.SandboxKiller = sharedProvider
+			}
+			server := NewServer(deps)
+
+			connectDone := make(chan error, 1)
+			go func() {
+				connectDone <- sharedProvider.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil)
+			}()
+			<-connectEntered
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
+			rec := httptest.NewRecorder()
+			stopDone := make(chan struct{})
+			go func() {
+				defer close(stopDone)
+				server.ServeHTTP(rec, req)
+			}()
+			if cmdErr := <-connectDone; cmdErr == nil {
+				close(releaseConnect)
+				t.Fatal("in-flight StartBackgroundCommand() succeeded after HTTP force-stop")
+			}
+			close(releaseConnect)
+			<-stopDone
+
+			if rec.Code == http.StatusOK || deletes.Load() != 0 {
+				t.Fatalf("partial connect response allowed force-stop: status=%d deletes=%d body=%s", rec.Code, deletes.Load(), rec.Body.String())
+			}
+			if envdStarts.Load() != 0 {
+				t.Fatalf("envd Start calls after force-stop = %d, want 0", envdStarts.Load())
+			}
+		})
+	}
+}

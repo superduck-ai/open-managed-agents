@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptrace"
 	pathpkg "path"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 
 	e2b "github.com/superduck-ai/e2b-go-sdk"
+	e2bapi "github.com/superduck-ai/e2b-go-sdk/api"
 )
 
 type Resolution struct {
@@ -198,6 +200,9 @@ func (p *E2BProvider) beginLifecycle(ctx context.Context, sandboxID string) (fun
 			p.handles.finishLifecycle(sandboxID)
 			return nil, ctx.Err()
 		}
+	}
+	if drainErr == nil {
+		drainErr = p.handles.uncertainConnectError(sandboxID)
 	}
 	if drainErr != nil {
 		p.handles.finishLifecycle(sandboxID)
@@ -407,9 +412,8 @@ func (e *unacceptedStartError) Unwrap() error {
 }
 
 type startAttemptTrace struct {
-	getConnCount         atomic.Int32
-	touchedServer        atomic.Bool
-	gotFirstResponseByte atomic.Bool
+	getConnCount  atomic.Int32
+	touchedServer atomic.Bool
 }
 
 func withStartAttemptTrace(ctx context.Context) (context.Context, *startAttemptTrace) {
@@ -432,15 +436,26 @@ func withStartAttemptTrace(ctx context.Context) (context.Context, *startAttemptT
 		WroteRequest: func(httptrace.WroteRequestInfo) {
 			tracker.touchedServer.Store(true)
 		},
-		GotFirstResponseByte: func() {
-			tracker.gotFirstResponseByte.Store(true)
-		},
 	}
 	return httptrace.WithClientTrace(ctx, trace), tracker
 }
 
 func (t *startAttemptTrace) unaccepted() bool {
 	return t != nil && t.getConnCount.Load() == 1 && !t.touchedServer.Load()
+}
+
+func isDefinitiveClientRejection(err error) bool {
+	if isSandboxNotFoundError(err) {
+		return true
+	}
+	var notFound *e2bapi.NotFoundError
+	var authErr *e2bapi.AuthenticationError
+	var rateErr *e2bapi.RateLimitError
+	if errors.As(err, &notFound) || errors.As(err, &authErr) || errors.As(err, &rateErr) {
+		return true
+	}
+	var apiErr *e2bapi.ApiError
+	return errors.As(err, &apiErr) && apiErr.StatusCode >= http.StatusBadRequest && apiErr.StatusCode < http.StatusInternalServerError && apiErr.StatusCode != http.StatusRequestTimeout
 }
 
 func definitiveConnectFailure(err error, tracker *startAttemptTrace) bool {
@@ -453,11 +468,7 @@ func definitiveConnectFailure(err error, tracker *startAttemptTrace) bool {
 	if isUnacceptedCommandStartError(wrapUnacceptedStartError(err, tracker.unaccepted())) {
 		return true
 	}
-	return tracker.gotFirstResponseByte.Load() &&
-		!errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) &&
-		!errors.Is(err, io.EOF) &&
-		!errors.Is(err, io.ErrUnexpectedEOF)
+	return isDefinitiveClientRejection(err)
 }
 
 func wrapUnacceptedStartError(err error, unaccepted bool) error {
@@ -840,7 +851,7 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expect
 			if flight.err != nil {
 				return connectedSandbox{}, flight.err
 			}
-			resolved, ok, err := p.handles.resolveConnectedHandle(sandboxID, expectedEpoch, flight)
+			resolved, ok, err := p.handles.resolveConnectedHandle(sandboxID, expectedEpoch, flight, time.Now())
 			if err != nil {
 				return connectedSandbox{}, err
 			}
@@ -873,15 +884,21 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 	})
 	if err != nil {
 		if !definitiveConnectFailure(err, tracker) {
-			flight.drainErr = fmt.Errorf("in-flight sandbox connect ended without definitive provider response: %w", err)
+			drainErr := fmt.Errorf("in-flight sandbox connect ended without definitive provider response: %w", err)
+			flight.drainErr = drainErr
+			p.handles.recordUncertainConnect(sandboxID, drainErr)
+		} else if isDefinitiveClientRejection(err) {
+			p.handles.clearUncertainConnect(sandboxID, flight.token)
 		}
-		if p.handles.isFlightStale(flight) {
+		select {
+		case <-flight.invalidated:
 			flight.err = errStaleSandboxConnect
-			return
+		default:
+			flight.err = err
 		}
-		flight.err = err
 		return
 	}
+	p.handles.clearUncertainConnect(sandboxID, flight.token)
 	epoch, ok := p.handles.finishConnect(sandboxID, flight, sandbox, p.handleTTL(timeout), startedAt)
 	if !ok {
 		flight.err = errStaleSandboxConnect

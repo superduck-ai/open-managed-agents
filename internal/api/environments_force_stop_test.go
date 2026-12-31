@@ -254,7 +254,7 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 				nil, c.now, c.now, nil,
 			}}
 		}
-		if hook != nil {
+		if hook != nil && len(res.rows) > 0 {
 			hook()
 		}
 		return res, nil
@@ -404,55 +404,14 @@ func exerciseForceStop(t *testing.T, mode forceStopTestMode) {
 			}))
 			defer e2bAPI.Close()
 
-			e2bCfg := config.E2BConfig{
-				APIKey:         "e2b_0000000000000000000000000000000000000000",
-				APIURL:         e2bAPI.URL,
-				SandboxURL:     e2bAPI.URL,
-				RequestTimeout: 2 * time.Second,
-				SandboxTimeout: 20 * time.Second,
-			}
-			sharedProvider := e2bruntime.NewProvider(e2bCfg)
 			stubState := &forceStopStubState{sandboxState: "running"}
-
-			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
-			database := db.NewWithSQLDB(sqlDB, nil)
-			t.Cleanup(database.Close)
-
-			credentials, err := codesessions.NewSessionCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create code session credentials: %v", err)
-			}
-			filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create filestore credentials: %v", err)
-			}
-
-			deps := ServerDeps{
-				Config:                 config.Config{E2B: e2bCfg},
-				DB:                     database,
-				CodeSessionCredentials: credentials,
-				FilestoreCredentials:   filestoreCredentials,
-				SandboxTimeoutExtender: sharedProvider,
-			}
-			if wiring == "explicit_killer" {
-				deps.SandboxKiller = sharedProvider
-			}
-			server := NewServer(deps)
+			_, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState, wiring == "explicit_killer")
 
 			connectDone := make(chan error, 1)
 			go func() {
 				connectDone <- sharedProvider.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil)
 			}()
 			<-connectEntered
-
-			sendForceStop := func() *httptest.ResponseRecorder {
-				req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
-				rec := httptest.NewRecorder()
-				server.ServeHTTP(rec, req)
-				return rec
-			}
 
 			var rec *httptest.ResponseRecorder
 			stopDone := make(chan struct{})
@@ -503,7 +462,7 @@ func exerciseForceStop(t *testing.T, mode forceStopTestMode) {
 	}
 }
 
-func newForceStopTestServer(t *testing.T, e2bURL string, stubState *forceStopStubState) (*Server, *db.DB, *e2bruntime.E2BProvider, func() *httptest.ResponseRecorder) {
+func newForceStopTestServer(t *testing.T, e2bURL string, stubState *forceStopStubState, explicitKiller bool) (*db.DB, *e2bruntime.E2BProvider, func() *httptest.ResponseRecorder) {
 	t.Helper()
 	e2bCfg := config.E2BConfig{
 		APIKey:         "e2b_0000000000000000000000000000000000000000",
@@ -525,14 +484,17 @@ func newForceStopTestServer(t *testing.T, e2bURL string, stubState *forceStopStu
 	if err != nil {
 		t.Fatalf("create filestore credentials: %v", err)
 	}
-	server := NewServer(ServerDeps{
+	deps := ServerDeps{
 		Config:                 config.Config{E2B: e2bCfg},
 		DB:                     database,
 		CodeSessionCredentials: credentials,
 		FilestoreCredentials:   filestoreCredentials,
-		SandboxKiller:          sharedProvider,
 		SandboxTimeoutExtender: sharedProvider,
-	})
+	}
+	if explicitKiller {
+		deps.SandboxKiller = sharedProvider
+	}
+	server := NewServer(deps)
 	sendForceStop := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
 		req.Header.Set("Content-Type", "application/json")
@@ -541,7 +503,7 @@ func newForceStopTestServer(t *testing.T, e2bURL string, stubState *forceStopStu
 		server.ServeHTTP(rec, req)
 		return rec
 	}
-	return server, database, sharedProvider, sendForceStop
+	return database, sharedProvider, sendForceStop
 }
 
 func TestEnvironmentWorkForceStopLostClaim(t *testing.T) {
@@ -611,7 +573,7 @@ func TestEnvironmentWorkForceStopLostClaim(t *testing.T) {
 			defer e2bAPI.Close()
 
 			stubState := &forceStopStubState{sandboxState: "creating"}
-			_, _, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+			_, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState, true)
 			stubState.onFindActive = func() {
 				tc.mutate(t, stubState)
 			}
@@ -637,7 +599,7 @@ func TestEnvironmentWorkForceStopRetriesUnconfirmedFailedSandbox(t *testing.T) {
 
 		stubState := &forceStopStubState{sandboxState: "creating"}
 		var cleanupFailed atomic.Bool
-		_, database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState, true)
 		stubState.onFindActive = func() {
 			now := time.Now().UTC()
 			id := "sbx_force"
@@ -675,7 +637,7 @@ func TestEnvironmentWorkForceStopRetriesUnconfirmedFailedSandbox(t *testing.T) {
 
 		stubState := &forceStopStubState{sandboxState: "creating"}
 		var cleanupFailed atomic.Bool
-		_, database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState, true)
 		stubState.onFindActive = func() {
 			now := time.Now().UTC()
 			id := "sbx_force"
@@ -710,7 +672,7 @@ func TestEnvironmentWorkForceStopRetriesUnconfirmedFailedSandbox(t *testing.T) {
 		defer e2bAPI.Close()
 
 		stubState := &forceStopStubState{sandboxState: "failed", emptyProviderID: true}
-		_, _, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		_, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState, true)
 		rec := sendForceStop()
 		if rec.Code != http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "failed" {
 			t.Fatalf("no provider id: status=%d deletes=%d state=%q, want 200/0/failed", rec.Code, deletes.Load(), stubState.getSandboxState())

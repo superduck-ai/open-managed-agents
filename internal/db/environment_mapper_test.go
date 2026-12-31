@@ -391,12 +391,18 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
 			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "LIMIT 1"},
 		}},
-		{"find for force stop", mapperBuilderContract{
-			statement: environmentSandboxMapperFindForForceStopStatement,
-			bound:     buildEnvironmentSandboxMapperFindForForceStop(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, "work_test"),
-			wantID:    "EnvironmentSandboxMapper.FindForForceStop", wantKind: yourbatis.StatementSelect,
+		{"list for force stop", mapperBuilderContract{
+			statement: environmentSandboxMapperListForForceStopStatement,
+			bound:     buildEnvironmentSandboxMapperListForForceStop(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, "work_test"),
+			wantID:    "EnvironmentSandboxMapper.ListForForceStop", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
-			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "provider_sandbox_id <> ''", "state IN ('creating', 'running', 'stopping', 'failed')", "LIMIT 1"},
+			wantSQLFragments: []string{
+				"FROM environment_sandboxes",
+				"provider_sandbox_id IS NOT NULL",
+				"btrim(provider_sandbox_id) <> ''",
+				"state IN ('creating', 'running', 'stopping', 'failed')",
+				"ORDER BY CASE WHEN state IN ('creating', 'running', 'stopping') THEN 0 ELSE 1 END",
+			},
 		}},
 		{"find active for code session worker statuses", mapperBuilderContract{
 			statement: environmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatusesStatement,

@@ -135,7 +135,7 @@
         LIMIT 1
     </select>
 
-    <select id="FindForForceStop" resultType="environmentSandboxMapperRow">
+    <select id="ListForForceStop" resultType="environmentSandboxMapperRow">
         SELECT
         <include refid="columns"/>
         FROM environment_sandboxes
@@ -143,10 +143,11 @@
         AND environment_external_id = #{environmentExternalID}
         AND work_external_id = #{workExternalID}
         AND provider_sandbox_id IS NOT NULL
-        AND provider_sandbox_id &lt;&gt; ''
+        AND btrim(provider_sandbox_id) &lt;&gt; ''
         AND state IN ('creating', 'running', 'stopping', 'failed')
-        ORDER BY created_at DESC, uuid DESC
-        LIMIT 1
+        ORDER BY CASE WHEN state IN ('creating', 'running', 'stopping') THEN 0 ELSE 1 END,
+            created_at DESC,
+            uuid DESC
     </select>
 
     <select id="FindActiveByCodeSessionExternalIDAndWorkerStatuses" resultType="environmentSandboxMapperRow">

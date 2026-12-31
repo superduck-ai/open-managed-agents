@@ -590,13 +590,17 @@ func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUU
 	return row.sandbox(), nil
 }
 
-func (d *DB) GetEnvironmentSandboxForForceStop(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) (EnvironmentSandbox, error) {
+func (d *DB) ListEnvironmentSandboxesForForceStop(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) ([]EnvironmentSandbox, error) {
 	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	row, err := mapper.FindForForceStop(ctx, workspaceUUID, environmentExternalID, workExternalID)
+	rows, err := mapper.ListForForceStop(ctx, workspaceUUID, environmentExternalID, workExternalID)
 	if err != nil {
-		return EnvironmentSandbox{}, mapNoRows(err)
+		return nil, err
 	}
-	return row.sandbox(), nil
+	sandboxes := make([]EnvironmentSandbox, 0, len(rows))
+	for _, row := range rows {
+		sandboxes = append(sandboxes, row.sandbox())
+	}
+	return sandboxes, nil
 }
 
 // GetRenewableEnvironmentSandboxForCodeSession resolves the provider sandbox

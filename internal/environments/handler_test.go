@@ -317,7 +317,7 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 		limitOne := strings.Contains(query, "LIMIT 1")
 		var matched []multiAttemptSandboxRow
 		for _, row := range snapshot {
-			if row.providerSandboxID == nil || strings.TrimSpace(*row.providerSandboxID) == "" {
+			if row.providerSandboxID == nil || strings.Trim(*row.providerSandboxID, " ") == "" {
 				continue
 			}
 			switch row.state {
@@ -539,4 +539,45 @@ func TestForceStopMultiAttemptCleansLiveFirstAndAllRemaining(t *testing.T) {
 			t.Fatalf("archived stopping row: code=%d calls=%d, want non-200 and 1 delete", code, calls.Load())
 		}
 	})
+
+	blankCases := []struct {
+		name      string
+		id        string
+		withLive  bool
+		wantCalls int32
+	}{
+		{name: "spaces_only", id: "   "},
+		{name: "tab_only", id: "\t"},
+		{name: "newline_only", id: "\n"},
+		{name: "nbsp_only", id: "\u00a0"},
+		{name: "tab_with_live_replacement", id: "\t", withLive: true, wantCalls: 1},
+		{name: "newline_with_live_replacement", id: "\n", withLive: true, wantCalls: 1},
+		{name: "nbsp_with_live_replacement", id: "\u00a0", withLive: true, wantCalls: 1},
+	}
+	for _, tc := range blankCases {
+		t.Run("blank_"+tc.name, func(t *testing.T) {
+			rows := []multiAttemptSandboxRow{
+				{uuid: "00000000-0000-0000-0000-000000000009", externalID: "row_blank", providerSandboxID: strPtr(tc.id), state: "failed", createdAt: now},
+			}
+			if tc.withLive {
+				rows = append(rows, multiAttemptSandboxRow{
+					uuid: "00000000-0000-0000-0000-000000000008", externalID: "row_live", providerSandboxID: strPtr("live"), state: "running", createdAt: now.Add(time.Second),
+				})
+			}
+			state := &multiAttemptStubState{rows: rows}
+			var calls atomic.Int32
+			stop := newRoute(t, state, func(id string, w http.ResponseWriter) {
+				if id != "live" {
+					t.Errorf("unexpected DELETE for blank provider id %q", id)
+				}
+				calls.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			})
+			first := stop()
+			retry := stop()
+			if first != http.StatusOK || retry != http.StatusOK || calls.Load() != tc.wantCalls {
+				t.Fatalf("blank=%s first=%d retry=%d calls=%d, want 200/200/%d", tc.name, first, retry, calls.Load(), tc.wantCalls)
+			}
+		})
+	}
 }

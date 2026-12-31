@@ -626,17 +626,18 @@ const maxForceStopPasses = 4
 
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
 	processed := make(map[string]struct{})
-	for range maxForceStopPasses {
+	for pass := 0; ; pass++ {
 		sandboxes, err := h.db.ListEnvironmentSandboxesForForceStop(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
 		if err != nil {
 			return err
 		}
-		if len(sandboxes) == 0 {
-			return nil
-		}
+		before := len(processed)
 		for _, sandbox := range sandboxes {
 			if sandbox.ProviderSandboxID == nil || strings.TrimSpace(*sandbox.ProviderSandboxID) == "" {
 				continue
+			}
+			if pass == maxForceStopPasses {
+				return fmt.Errorf("work %q still has unconfirmed sandboxes after force-stop", work.ExternalID)
 			}
 			if _, seen := processed[sandbox.ExternalID]; seen {
 				return fmt.Errorf("sandbox %q remained unconfirmed after force-stop cleanup", sandbox.ExternalID)
@@ -646,15 +647,10 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 			}
 			processed[sandbox.ExternalID] = struct{}{}
 		}
+		if len(processed) == before {
+			return nil
+		}
 	}
-	remaining, err := h.db.ListEnvironmentSandboxesForForceStop(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
-	if err != nil {
-		return err
-	}
-	if len(remaining) == 0 {
-		return nil
-	}
-	return fmt.Errorf("work %q still has %d unconfirmed sandboxes after force-stop", work.ExternalID, len(remaining))
 }
 
 func (h *Handler) killSingleSandboxForForceStop(ctx context.Context, workspaceUUID string, sandbox db.EnvironmentSandbox) error {

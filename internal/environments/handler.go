@@ -623,7 +623,7 @@ func decodeEnvironmentWorkStopForce(w http.ResponseWriter, r *http.Request) (boo
 }
 
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
-	sandbox, err := h.db.GetActiveEnvironmentSandboxForWork(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
+	sandbox, err := h.db.GetEnvironmentSandboxForForceStop(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return nil

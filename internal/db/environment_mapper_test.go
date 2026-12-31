@@ -363,7 +363,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.ClaimStopping",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID"},
-			wantSQLFragments:  []string{"UPDATE environment_sandboxes", "SET state = 'stopping'", "provider_sandbox_id = $3", "state IN ('creating', 'running', 'stopping')"},
+			wantSQLFragments:  []string{"UPDATE environment_sandboxes", "SET state = 'stopping'", "provider_sandbox_id = $3", "state IN ('creating', 'running', 'stopping', 'failed')"},
 		}},
 		{"find stop status", mapperBuilderContract{
 			statement:         environmentSandboxMapperFindStopStatusStatement,
@@ -390,6 +390,13 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantID:    "EnvironmentSandboxMapper.FindActiveForWork", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
 			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "LIMIT 1"},
+		}},
+		{"find for force stop", mapperBuilderContract{
+			statement: environmentSandboxMapperFindForForceStopStatement,
+			bound:     buildEnvironmentSandboxMapperFindForForceStop(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, "work_test"),
+			wantID:    "EnvironmentSandboxMapper.FindForForceStop", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
+			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "provider_sandbox_id <> ''", "state IN ('creating', 'running', 'stopping', 'failed')", "LIMIT 1"},
 		}},
 		{"find active for code session worker statuses", mapperBuilderContract{
 			statement: environmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatusesStatement,

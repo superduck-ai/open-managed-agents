@@ -82,6 +82,7 @@ type EnvironmentSandboxMapper interface {
 	FindStopStatus(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxStopStatusRow, bool, error)
 	RecordStoppingError(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
+	FindForForceStop(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
 	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) (int64, error)
 }

@@ -590,6 +590,15 @@ func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUU
 	return row.sandbox(), nil
 }
 
+func (d *DB) GetEnvironmentSandboxForForceStop(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) (EnvironmentSandbox, error) {
+	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
+	row, err := mapper.FindForForceStop(ctx, workspaceUUID, environmentExternalID, workExternalID)
+	if err != nil {
+		return EnvironmentSandbox{}, mapNoRows(err)
+	}
+	return row.sandbox(), nil
+}
+
 // GetRenewableEnvironmentSandboxForCodeSession resolves the provider sandbox
 // owned by a running managed-agent Code Session. Idle and requires-action
 // workers intentionally return ErrNotFound so their heartbeats cannot keep the

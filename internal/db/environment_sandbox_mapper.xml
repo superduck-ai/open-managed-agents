@@ -102,7 +102,7 @@
         WHERE workspace_uuid = #{params.WorkspaceUUID}
           AND external_id = #{params.ExternalID}
           AND provider_sandbox_id = #{params.ProviderSandboxID}
-          AND state IN ('creating', 'running', 'stopping')
+          AND state IN ('creating', 'running', 'stopping', 'failed')
     </update>
 
     <select id="FindStopStatus" result="optional" resultType="environmentSandboxStopStatusRow">
@@ -131,6 +131,20 @@
         AND work_external_id = #{workExternalID}
         AND provider_sandbox_id IS NOT NULL
         AND state IN ('creating', 'running', 'stopping')
+        ORDER BY created_at DESC, uuid DESC
+        LIMIT 1
+    </select>
+
+    <select id="FindForForceStop" resultType="environmentSandboxMapperRow">
+        SELECT
+        <include refid="columns"/>
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND environment_external_id = #{environmentExternalID}
+        AND work_external_id = #{workExternalID}
+        AND provider_sandbox_id IS NOT NULL
+        AND provider_sandbox_id &lt;&gt; ''
+        AND state IN ('creating', 'running', 'stopping', 'failed')
         ORDER BY created_at DESC, uuid DESC
         LIMIT 1
     </select>

@@ -23,9 +23,11 @@ import (
 )
 
 type forceStopStubState struct {
+	runnerStopped     atomic.Bool
 	mu                sync.Mutex
 	sandboxState      string
 	providerSandboxID string
+	emptyProviderID   bool
 	missingRow        bool
 	lastError         string
 	onFindActive      func()
@@ -43,13 +45,40 @@ func (s *forceStopStubState) getSandboxState() string {
 	return s.sandboxState
 }
 
+func (s *forceStopStubState) currentProviderIDLocked() string {
+	if s.emptyProviderID {
+		return ""
+	}
+	if s.providerSandboxID != "" {
+		return s.providerSandboxID
+	}
+	return "sbx_force"
+}
+
 func (s *forceStopStubState) execUpdate(query string, args []driver.NamedValue) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
-	case strings.Contains(query, "SET state = 'stopping'") && strings.Contains(query, "state IN ('creating', 'running', 'stopping')"):
+	case strings.Contains(query, "SET state = 'stopping'"):
+		if s.missingRow {
+			return 0
+		}
+		providerID := s.currentProviderIDLocked()
+		if len(args) >= 3 {
+			if wantID, ok := args[2].Value.(string); ok && wantID != providerID {
+				return 0
+			}
+		}
+		allowFailed := strings.Contains(query, "'creating', 'running', 'stopping', 'failed'")
 		switch s.sandboxState {
 		case "creating", "running", "stopping":
+			s.sandboxState = "stopping"
+			s.lastError = ""
+			return 1
+		case "failed":
+			if !allowFailed {
+				return 0
+			}
 			s.sandboxState = "stopping"
 			s.lastError = ""
 			return 1
@@ -57,8 +86,13 @@ func (s *forceStopStubState) execUpdate(query string, args []driver.NamedValue) 
 			return 0
 		}
 	case strings.Contains(query, "SET last_error =") && strings.Contains(query, "state = 'stopping'"):
-		if s.sandboxState != "stopping" {
+		if s.missingRow || s.sandboxState != "stopping" {
 			return 0
+		}
+		if len(args) >= 4 {
+			if wantID, ok := args[3].Value.(string); ok && wantID != s.currentProviderIDLocked() {
+				return 0
+			}
 		}
 		if len(args) > 0 {
 			if value, ok := args[0].Value.(string); ok {
@@ -177,9 +211,9 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 		if c.state != nil {
 			c.state.mu.Lock()
 			if !c.state.missingRow {
-				providerID := c.state.providerSandboxID
-				if providerID == "" {
-					providerID = "sbx_force"
+				var providerID driver.Value
+				if id := c.state.currentProviderIDLocked(); id != "" {
+					providerID = id
 				}
 				res.rows = [][]driver.Value{{c.state.sandboxState, providerID}}
 			}
@@ -190,10 +224,14 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 		return res, nil
 	case strings.Contains(query, "FROM environment_sandboxes"):
 		state := "running"
+		providerID := "sbx_force"
+		missing := false
 		var hook func()
 		if c.state != nil {
 			c.state.mu.Lock()
 			state = c.state.sandboxState
+			providerID = c.state.currentProviderIDLocked()
+			missing = c.state.missingRow
 			hook = c.state.onFindActive
 			c.state.mu.Unlock()
 		}
@@ -205,11 +243,14 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 				"last_error", "created_at", "updated_at", "stopped_at",
 			},
 		}
-		if !strings.Contains(query, "'creating', 'running', 'stopping'") || state == "creating" || state == "running" || state == "stopping" {
+		allowFailed := strings.Contains(query, "'creating', 'running', 'stopping', 'failed'")
+		stateMatch := !strings.Contains(query, "'creating', 'running', 'stopping'") ||
+			state == "creating" || state == "running" || state == "stopping" || (allowFailed && state == "failed")
+		if !missing && providerID != "" && stateMatch {
 			res.rows = [][]driver.Value{{
 				sbxUUID, "esbx_force", orgUUID, wrkUUID,
 				envUUID, "env_force", workUUID, "work_force",
-				"e2b", "base", "sbx_force", state, []byte(`{}`),
+				"e2b", "base", providerID, state, []byte(`{}`),
 				nil, c.now, c.now, nil,
 			}}
 		}
@@ -237,6 +278,10 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 			}},
 		}, nil
 	case strings.Contains(query, "FROM environment_work"):
+		workState := "active"
+		if c.state != nil && c.state.runnerStopped.Load() {
+			workState = "stopped"
+		}
 		return &forceStopStubRows{
 			columns: []string{
 				"uuid", "external_id", "organization_uuid", "workspace_uuid",
@@ -249,7 +294,7 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 			rows: [][]driver.Value{{
 				workUUID, "work_force", orgUUID, wrkUUID,
 				envUUID, "env_force", sesUUID, "sesn_force",
-				[]byte(`{}`), nil, "active", nil, nil,
+				[]byte(`{}`), nil, workState, nil, nil,
 				c.now, c.now, c.now, int64(60),
 				nil, nil, c.now, c.now, nil,
 				c.now, nil,
@@ -293,59 +338,6 @@ func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
 
 func TestEnvironmentWorkForceStopConcurrentOverlapDoesNotReopenStopped(t *testing.T) {
 	exerciseForceStop(t, forceStopModeConcurrentOverlap)
-}
-
-func TestEnvironmentWorkForceStopSkipsDeleteWhenClaimLosesToStopped(t *testing.T) {
-	var deletes atomic.Int32
-	e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			deletes.Add(1)
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer e2bAPI.Close()
-
-	e2bCfg := config.E2BConfig{
-		APIKey:         "e2b_0000000000000000000000000000000000000000",
-		APIURL:         e2bAPI.URL,
-		SandboxURL:     e2bAPI.URL,
-		RequestTimeout: 2 * time.Second,
-		SandboxTimeout: 20 * time.Second,
-	}
-	sharedProvider := e2bruntime.NewProvider(e2bCfg)
-	stubState := &forceStopStubState{sandboxState: "running"}
-	stubState.onFindActive = func() {
-		stubState.setSandboxState("stopped")
-	}
-
-	sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
-	database := db.NewWithSQLDB(sqlDB, nil)
-	t.Cleanup(database.Close)
-
-	credentials, err := codesessions.NewSessionCredentials(config.Config{})
-	if err != nil {
-		t.Fatalf("create code session credentials: %v", err)
-	}
-	filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
-	if err != nil {
-		t.Fatalf("create filestore credentials: %v", err)
-	}
-	server := NewServer(ServerDeps{
-		Config:                 config.Config{E2B: e2bCfg},
-		DB:                     database,
-		CodeSessionCredentials: credentials,
-		FilestoreCredentials:   filestoreCredentials,
-		SandboxKiller:          sharedProvider,
-		SandboxTimeoutExtender: sharedProvider,
-	})
-	req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
-	rec := httptest.NewRecorder()
-	server.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "stopped" {
-		t.Fatalf("lost claim force-stop: status=%d deletes=%d state=%q, want 200/0/stopped", rec.Code, deletes.Load(), stubState.getSandboxState())
-	}
 }
 
 type forceStopTestMode int
@@ -511,28 +503,66 @@ func exerciseForceStop(t *testing.T, mode forceStopTestMode) {
 	}
 }
 
-func TestEnvironmentWorkForceStopRejectsLostClaimWhenNotConfirmedStopped(t *testing.T) {
+func newForceStopTestServer(t *testing.T, e2bURL string, stubState *forceStopStubState) (*Server, *db.DB, *e2bruntime.E2BProvider, func() *httptest.ResponseRecorder) {
+	t.Helper()
+	e2bCfg := config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         e2bURL,
+		SandboxURL:     e2bURL,
+		RequestTimeout: 2 * time.Second,
+		SandboxTimeout: 20 * time.Second,
+	}
+	sharedProvider := e2bruntime.NewProvider(e2bCfg)
+	sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
+	database := db.NewWithSQLDB(sqlDB, nil)
+	t.Cleanup(database.Close)
+
+	credentials, err := codesessions.NewSessionCredentials(config.Config{})
+	if err != nil {
+		t.Fatalf("create code session credentials: %v", err)
+	}
+	filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
+	if err != nil {
+		t.Fatalf("create filestore credentials: %v", err)
+	}
+	server := NewServer(ServerDeps{
+		Config:                 config.Config{E2B: e2bCfg},
+		DB:                     database,
+		CodeSessionCredentials: credentials,
+		FilestoreCredentials:   filestoreCredentials,
+		SandboxKiller:          sharedProvider,
+		SandboxTimeoutExtender: sharedProvider,
+	})
+	sendForceStop := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, req)
+		return rec
+	}
+	return server, database, sharedProvider, sendForceStop
+}
+
+func TestEnvironmentWorkForceStopLostClaim(t *testing.T) {
 	cases := []struct {
-		name      string
-		mutate    func(t *testing.T, database *db.DB, sharedProvider *e2bruntime.E2BProvider, state *forceStopStubState, cleanupFailed *atomic.Bool)
-		wantState string
+		name        string
+		mutate      func(t *testing.T, state *forceStopStubState)
+		wantState   string
+		wantOK      bool
+		wantDeletes int32
 	}{
 		{
-			name: "failed_with_unconfirmed_cleanup",
-			mutate: func(t *testing.T, database *db.DB, sharedProvider *e2bruntime.E2BProvider, _ *forceStopStubState, cleanupFailed *atomic.Bool) {
-				now := time.Now().UTC()
-				id := "sbx_force"
-				msg := "preparation failed"
-				if err := database.UpdateEnvironmentSandboxState(t.Context(), "00000000-0000-0000-0000-000000000002", "esbx_force", "failed", &id, &msg, &now); err != nil {
-					t.Error(err)
-				}
-				cleanupFailed.Store(sharedProvider.Kill(t.Context(), id) != nil)
+			name: "confirmed_stopped",
+			mutate: func(_ *testing.T, state *forceStopStubState) {
+				state.setSandboxState("stopped")
 			},
-			wantState: "failed",
+			wantState: "stopped",
+			wantOK:    true,
 		},
 		{
 			name: "stopped_with_different_provider_id",
-			mutate: func(_ *testing.T, _ *db.DB, _ *e2bruntime.E2BProvider, state *forceStopStubState, _ *atomic.Bool) {
+			mutate: func(_ *testing.T, state *forceStopStubState) {
 				state.mu.Lock()
 				state.sandboxState = "stopped"
 				state.providerSandboxID = "sbx_other"
@@ -541,14 +571,31 @@ func TestEnvironmentWorkForceStopRejectsLostClaimWhenNotConfirmedStopped(t *test
 			wantState: "stopped",
 		},
 		{
+			name: "running_with_different_provider_id",
+			mutate: func(_ *testing.T, state *forceStopStubState) {
+				state.mu.Lock()
+				state.sandboxState = "running"
+				state.providerSandboxID = "sbx_other"
+				state.mu.Unlock()
+			},
+			wantState: "running",
+		},
+		{
 			name: "missing_sandbox_row",
-			mutate: func(_ *testing.T, _ *db.DB, _ *e2bruntime.E2BProvider, state *forceStopStubState, _ *atomic.Bool) {
+			mutate: func(_ *testing.T, state *forceStopStubState) {
 				state.mu.Lock()
 				state.sandboxState = "failed"
 				state.missingRow = true
 				state.mu.Unlock()
 			},
 			wantState: "failed",
+		},
+		{
+			name: "unexpected_state",
+			mutate: func(_ *testing.T, state *forceStopStubState) {
+				state.setSandboxState("archived")
+			},
+			wantState: "archived",
 		},
 	}
 
@@ -563,48 +610,110 @@ func TestEnvironmentWorkForceStopRejectsLostClaimWhenNotConfirmedStopped(t *test
 			}))
 			defer e2bAPI.Close()
 
-			e2bCfg := config.E2BConfig{
-				APIKey:         "e2b_0000000000000000000000000000000000000000",
-				APIURL:         e2bAPI.URL,
-				SandboxURL:     e2bAPI.URL,
-				RequestTimeout: 2 * time.Second,
-				SandboxTimeout: 20 * time.Second,
-			}
-			sharedProvider := e2bruntime.NewProvider(e2bCfg)
 			stubState := &forceStopStubState{sandboxState: "creating"}
-			var cleanupFailed atomic.Bool
-
-			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
-			database := db.NewWithSQLDB(sqlDB, nil)
-			t.Cleanup(database.Close)
+			_, _, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
 			stubState.onFindActive = func() {
-				tc.mutate(t, database, sharedProvider, stubState, &cleanupFailed)
+				tc.mutate(t, stubState)
 			}
-
-			credentials, err := codesessions.NewSessionCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create code session credentials: %v", err)
-			}
-			filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create filestore credentials: %v", err)
-			}
-			server := NewServer(ServerDeps{
-				Config:                 config.Config{E2B: e2bCfg},
-				DB:                     database,
-				CodeSessionCredentials: credentials,
-				FilestoreCredentials:   filestoreCredentials,
-				SandboxKiller:          sharedProvider,
-				SandboxTimeoutExtender: sharedProvider,
-			})
-			req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
-			rec := httptest.NewRecorder()
-			server.ServeHTTP(rec, req)
-			if rec.Code == http.StatusOK || stubState.getSandboxState() != tc.wantState {
-				t.Fatalf("case=%s status=%d state=%q deletes=%d cleanupFailed=%t, want non-200 and state=%q", tc.name, rec.Code, stubState.getSandboxState(), deletes.Load(), cleanupFailed.Load(), tc.wantState)
+			rec := sendForceStop()
+			if (rec.Code == http.StatusOK) != tc.wantOK || stubState.getSandboxState() != tc.wantState || deletes.Load() != tc.wantDeletes {
+				t.Fatalf("case=%s status=%d state=%q deletes=%d, want ok=%t state=%q deletes=%d", tc.name, rec.Code, stubState.getSandboxState(), deletes.Load(), tc.wantOK, tc.wantState, tc.wantDeletes)
 			}
 		})
 	}
+}
+
+func TestEnvironmentWorkForceStopRetriesUnconfirmedFailedSandbox(t *testing.T) {
+	t.Run("recovers_after_runner_failed_cleanup", func(t *testing.T) {
+		var deletes atomic.Int32
+		e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && deletes.Add(1) > 1 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer e2bAPI.Close()
+
+		stubState := &forceStopStubState{sandboxState: "creating"}
+		var cleanupFailed atomic.Bool
+		_, database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		stubState.onFindActive = func() {
+			now := time.Now().UTC()
+			id := "sbx_force"
+			msg := "preparation failed"
+			if err := database.UpdateEnvironmentSandboxState(t.Context(), "00000000-0000-0000-0000-000000000002", "esbx_force", "failed", &id, &msg, &now); err != nil {
+				t.Error(err)
+			}
+			if _, err := database.StopEnvironmentWork(t.Context(), "00000000-0000-0000-0000-000000000002", "env_force", "work_force", true); err != nil {
+				t.Error(err)
+			}
+			stubState.runnerStopped.Store(true)
+			cleanupFailed.Store(sharedProvider.Kill(t.Context(), id) != nil)
+		}
+
+		first := sendForceStop()
+		stubState.mu.Lock()
+		stubState.onFindActive = nil
+		stubState.mu.Unlock()
+		retry := sendForceStop()
+		if !cleanupFailed.Load() || first.Code != http.StatusOK || retry.Code != http.StatusOK || deletes.Load() != 2 || stubState.getSandboxState() != "stopped" {
+			t.Fatalf("cleanupFailed=%t first=%d retry=%d deletes=%d state=%q, want true/200/200/2/stopped", cleanupFailed.Load(), first.Code, retry.Code, deletes.Load(), stubState.getSandboxState())
+		}
+	})
+
+	t.Run("retries_503_until_provider_confirms_then_skips_further_deletes", func(t *testing.T) {
+		var deletes atomic.Int32
+		e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && deletes.Add(1) >= 4 {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer e2bAPI.Close()
+
+		stubState := &forceStopStubState{sandboxState: "creating"}
+		var cleanupFailed atomic.Bool
+		_, database, sharedProvider, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		stubState.onFindActive = func() {
+			now := time.Now().UTC()
+			id := "sbx_force"
+			msg := "preparation failed"
+			if err := database.UpdateEnvironmentSandboxState(t.Context(), "00000000-0000-0000-0000-000000000002", "esbx_force", "failed", &id, &msg, &now); err != nil {
+				t.Error(err)
+			}
+			stubState.runnerStopped.Store(true)
+			cleanupFailed.Store(sharedProvider.Kill(t.Context(), id) != nil)
+		}
+
+		first := sendForceStop()
+		stubState.mu.Lock()
+		stubState.onFindActive = nil
+		stubState.mu.Unlock()
+		second := sendForceStop()
+		third := sendForceStop()
+		fourth := sendForceStop()
+		if !cleanupFailed.Load() || first.Code == http.StatusOK || second.Code == http.StatusOK || third.Code != http.StatusOK || fourth.Code != http.StatusOK || deletes.Load() != 4 || stubState.getSandboxState() != "stopped" {
+			t.Fatalf("cleanupFailed=%t codes=[%d,%d,%d,%d] deletes=%d state=%q, want true/[500,500,200,200]/4/stopped", cleanupFailed.Load(), first.Code, second.Code, third.Code, fourth.Code, deletes.Load(), stubState.getSandboxState())
+		}
+	})
+
+	t.Run("failed_without_provider_id_returns_200_with_zero_deletes", func(t *testing.T) {
+		var deletes atomic.Int32
+		e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				deletes.Add(1)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer e2bAPI.Close()
+
+		stubState := &forceStopStubState{sandboxState: "failed", emptyProviderID: true}
+		_, _, _, sendForceStop := newForceStopTestServer(t, e2bAPI.URL, stubState)
+		rec := sendForceStop()
+		if rec.Code != http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "failed" {
+			t.Fatalf("no provider id: status=%d deletes=%d state=%q, want 200/0/failed", rec.Code, deletes.Load(), stubState.getSandboxState())
+		}
+	})
 }

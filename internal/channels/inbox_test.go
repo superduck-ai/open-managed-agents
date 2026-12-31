@@ -576,3 +576,98 @@ func TestDeliveryAndCredentialFailuresCompleteInputWithoutSpam(t *testing.T) {
 		})
 	}
 }
+
+type failingBindingStore struct {
+	*fakeRuntimeStore
+	bindingErr error
+}
+
+func (s *failingBindingStore) GetChannelSessionBinding(ctx context.Context, channelID, scopeKey string) (string, error) {
+	if s.bindingErr != nil {
+		return "", s.bindingErr
+	}
+	return s.fakeRuntimeStore.GetChannelSessionBinding(ctx, channelID, scopeKey)
+}
+
+func TestAcceptedInputFailurePreservesReplyRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*fakeRuntimeStore, *channelWorker) func()
+	}{
+		{
+			name: "凭据读取失败",
+			setup: func(store *fakeRuntimeStore, _ *channelWorker) func() {
+				store.credentialErr = errors.New("凭据临时读取失败")
+				return func() { store.credentialErr = nil }
+			},
+		},
+		{
+			name: "绑定读取失败",
+			setup: func(store *fakeRuntimeStore, worker *channelWorker) func() {
+				failing := &failingBindingStore{fakeRuntimeStore: store, bindingErr: errors.New("绑定临时读取失败")}
+				worker.supervisor.store = failing
+				return func() { failing.bindingErr = nil }
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, requests := omaTestServer(t, 0)
+			store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_1"}}
+			worker, channel := testWorker(t, store, server.URL)
+			msg := &channelMessage{MessageID: "accepted_reply", MessageIDs: []string{"accepted_reply"}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", Content: "已经提交的消息"}
+			payload, err := json.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			row, _, err := store.ReceiveChannelInput(t.Context(), worker.inputScope(), db.ChannelInput{MessageID: msg.MessageID, ScopeKey: "chat:oc_1", Payload: string(payload)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := store.ClaimChannelInput(t.Context(), worker.inputScope(), row.UUID, worker.deliveryOwner); err != nil || !ok {
+				t.Fatalf("认领失败: %v %v", ok, err)
+			}
+			if _, err := store.PrepareChannelInputBatch(t.Context(), worker.inputScope(), worker.deliveryOwner, db.ChannelInputBatch{MessageIDs: msg.MessageIDs, ScopeKey: "chat:oc_1", Payload: string(payload)}); err != nil {
+				t.Fatal(err)
+			}
+			row, err = store.AdvanceChannelInput(t.Context(), worker.inputScope(), row.UUID, worker.deliveryOwner, db.ChannelInputAdvance{State: "accepted", SessionExternalID: "sesn_1", InputEventID: "evt_user_1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.PrepareChannelReplyDelivery(t.Context(), worker.deliveryScope(), db.ChannelReplyDelivery{
+				ChannelExternalID: worker.record.ExternalID, ChannelType: worker.record.ChannelType, AccountID: worker.record.AppID,
+				InputEventID: "evt_user_1", SessionExternalID: "sesn_1", ScopeKey: "chat:oc_1", MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, ActorID: msg.UserID,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			recoverFailure := tc.setup(store, worker)
+			store.mu.Lock()
+			row.LeaseUntil = time.Now().Add(-time.Second)
+			store.inputs[row.UUID] = row
+			store.mu.Unlock()
+			worker.restoreInputs(t.Context())
+			worker.adapter.(*feishuChannel).Incoming.FlushAll(t.Context())
+			waitForScope(t, worker, "chat:oc_1")
+			store.mu.Lock()
+			failed := store.inputs[row.UUID]
+			store.mu.Unlock()
+			if failed.State != "accepted" || len(channel.text()) != 0 || len(requests.snapshot()) != 0 {
+				t.Fatalf("临时失败不应结束已接受输入或发送提示: state=%s replies=%v requests=%v", failed.State, channel.text(), requests.snapshot())
+			}
+			recoverFailure()
+			store.mu.Lock()
+			row = store.inputs[row.UUID]
+			row.LeaseUntil = time.Now().Add(-time.Second)
+			store.inputs[row.UUID] = row
+			store.mu.Unlock()
+			worker.restoreInputs(t.Context())
+			worker.adapter.(*feishuChannel).Incoming.FlushAll(t.Context())
+			waitForScope(t, worker, "chat:oc_1")
+			store.mu.Lock()
+			recovered := store.inputs[row.UUID]
+			store.mu.Unlock()
+			if recovered.State != "handed_off" || len(requests.snapshot()) != 0 {
+				t.Fatalf("恢复后应继续交付原回复且不重复提交: state=%s requests=%v", recovered.State, requests.snapshot())
+			}
+		})
+	}
+}

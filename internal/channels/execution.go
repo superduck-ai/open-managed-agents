@@ -102,6 +102,9 @@ func (w *channelWorker) runScoped(ctx context.Context, ticket *scopeTicket, msg 
 }
 
 func (w *channelWorker) failInput(ctx context.Context, msg *channelMessage, text string) {
+	if msg.Input != nil && msg.Input.State == "accepted" {
+		return
+	}
 	if err := w.replyText(ctx, msg, text); err != nil {
 		w.supervisor.logger.WarnContext(ctx, "reply channel input failure", "channel_id", w.record.ExternalID, "error", err)
 		return

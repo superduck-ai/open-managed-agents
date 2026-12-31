@@ -8,14 +8,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
 	"uuid"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -27,53 +24,8 @@ import (
 	localkeys "github.com/superduck-ai/open-managed-agents/internal/secrets/local"
 )
 
-func bootstrapCollisionTestDatabase(t *testing.T) (*db.DB, *pgx.Conn) {
-	t.Helper()
-	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
-	if address == "" {
-		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
-	}
-	adminConn, err := pgx.Connect(t.Context(), address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	schema := "bootstrap_collision_" + strings.ReplaceAll(uuid.NewV4().String(), "-", "")
-	if _, err := adminConn.Exec(t.Context(), "CREATE SCHEMA "+schema); err != nil {
-		_ = adminConn.Close(t.Context())
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = adminConn.Exec(context.Background(), "DROP SCHEMA "+schema+" CASCADE")
-		_ = adminConn.Close(context.Background())
-	})
-
-	parsed, err := url.Parse(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	query := parsed.Query()
-	query.Set("search_path", schema)
-	parsed.RawQuery = query.Encode()
-
-	schemaConn, err := pgx.Connect(t.Context(), parsed.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = schemaConn.Close(context.Background()) })
-
-	database, err := db.Open(t.Context(), config.Config{Database: config.DatabaseConfig{URL: parsed.String()}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
-	if err := database.Migrate(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	return database, schemaConn
-}
-
 func TestBootstrapAndMagicLinkUserIdentifierCollisionPostgres(t *testing.T) {
-	database, schemaConn := bootstrapCollisionTestDatabase(t)
+	database := platformAdminAPIDatabase(t)
 	ctx := t.Context()
 
 	credentials, err := codesessions.NewSessionCredentials(config.Config{})
@@ -184,7 +136,7 @@ func TestBootstrapAndMagicLinkUserIdentifierCollisionPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() {
-				_, _ = schemaConn.Exec(context.Background(), `DELETE FROM users WHERE uuid IN ($1, $2)`, user1UUID, user2UUID)
+				_, _ = database.SQLDB().ExecContext(context.Background(), `DELETE FROM users WHERE uuid IN ($1, $2)`, user1UUID, user2UUID)
 			})
 
 			baseTime := time.Date(2026, time.January, 10, 12, 0, 0, 0, time.UTC)
@@ -192,10 +144,10 @@ func TestBootstrapAndMagicLinkUserIdentifierCollisionPostgres(t *testing.T) {
 			if !tc.t1BeforeT2 {
 				t1, t2 = baseTime.Add(time.Hour), baseTime
 			}
-			if _, err := schemaConn.Exec(ctx, `UPDATE users SET added_at = $1 WHERE uuid = $2`, t1, user1UUID); err != nil {
+			if _, err := database.SQLDB().ExecContext(ctx, `UPDATE users SET added_at = $1 WHERE uuid = $2`, t1, user1UUID); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := schemaConn.Exec(ctx, `UPDATE users SET added_at = $1 WHERE uuid = $2`, t2, user2UUID); err != nil {
+			if _, err := database.SQLDB().ExecContext(ctx, `UPDATE users SET added_at = $1 WHERE uuid = $2`, t2, user2UUID); err != nil {
 				t.Fatal(err)
 			}
 
@@ -204,12 +156,15 @@ func TestBootstrapAndMagicLinkUserIdentifierCollisionPostgres(t *testing.T) {
 			sessionKey := "sk-ant-sid-session-key-" + uuid.NewV4().String()
 			resolvedSession, err := database.ResolvePlatformSessionIdentity(ctx, platformsession.CreateInput{
 				SessionKey: sessionKey,
-				UserUUID:   user1UUID,
+				UserUUID:   "user_one",
 				OrgUUID:    org1UUID,
 				ExpiresAt:  &expiresAt,
 			})
 			if err != nil {
-				t.Fatalf("ResolvePlatformSessionIdentity(user1): %v", err)
+				t.Fatalf("ResolvePlatformSessionIdentity(user_one): %v", err)
+			}
+			if resolvedSession.UserUUID != user1UUID {
+				t.Fatalf("resolvedSession.UserUUID = %q, want %q", resolvedSession.UserUUID, user1UUID)
 			}
 			if err := sessions.Save(ctx, sessionKey, resolvedSession); err != nil {
 				t.Fatal(err)

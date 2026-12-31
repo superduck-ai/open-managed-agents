@@ -3622,3 +3622,138 @@ func TestRedirectedConnectResponsesNeverConfirmOrClassifyMissing(t *testing.T) {
 		}
 	}
 }
+
+func TestSetTimeoutUsesDirectNonRedirectingControlClient(t *testing.T) {
+	cases := []struct {
+		name        string
+		status      int
+		location    string
+		body        string
+		rawTruncate string
+		wantErr     bool
+		wantMissing bool
+		wantCached  bool
+	}{
+		{name: "302_login_redirect", status: http.StatusFound, location: "/login", wantErr: true},
+		{name: "307_login_redirect", status: http.StatusTemporaryRedirect, location: "/login", wantErr: true},
+		{name: "200_html", status: http.StatusOK, body: "<html><body>login</body></html>", wantErr: true},
+		{name: "200_empty", status: http.StatusOK, body: "", wantErr: true},
+		{name: "200_null", status: http.StatusOK, body: "null", wantErr: true},
+		{name: "200_array", status: http.StatusOK, body: "[]", wantErr: true},
+		{name: "200_trailing_garbage", status: http.StatusOK, body: "{} extra", wantErr: true},
+		{name: "202_accepted", status: http.StatusAccepted, body: `{}`, wantErr: true},
+		{name: "201_created", status: http.StatusCreated, body: `{}`, wantErr: true},
+		{name: "204_no_content", status: http.StatusNoContent, wantCached: true},
+		{name: "200_json_object", status: http.StatusOK, body: `{}`, wantCached: true},
+		{name: "404_not_found", status: http.StatusNotFound, body: `{"message":"not found"}`, wantErr: true, wantMissing: true},
+		{name: "truncated_204_headers", rawTruncate: "HTTP/1.1 204 No Content\r\n", wantErr: true},
+		{name: "truncated_200_body", rawTruncate: "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{", wantErr: true},
+		{name: "truncated_404_body", rawTruncate: "HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\n{\"message\":", wantErr: true},
+	}
+
+	for _, pathMode := range []string{"hot_cache", "post_connect"} {
+		for _, tc := range cases {
+			t.Run(pathMode+"/"+tc.name, func(t *testing.T) {
+				var connects, timeouts, loginHits atomic.Int32
+				var failConnect atomic.Bool
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/sandboxes/sbx_to/connect":
+						connects.Add(1)
+						if failConnect.Load() {
+							if tc.wantMissing {
+								http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
+								return
+							}
+							http.Error(w, `{"message":"unavailable"}`, http.StatusServiceUnavailable)
+							return
+						}
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_to","envdURL":"http://127.0.0.1:1"}`)
+					case "/sandboxes/sbx_to/timeout":
+						timeouts.Add(1)
+						if tc.rawTruncate != "" {
+							conn, buf, herr := w.(http.Hijacker).Hijack()
+							if herr == nil {
+								_, _ = fmt.Fprint(buf, tc.rawTruncate)
+								_ = buf.Flush()
+								_ = conn.Close()
+							}
+							return
+						}
+						if tc.location != "" {
+							w.Header().Set("Location", tc.location)
+						}
+						w.WriteHeader(tc.status)
+						if tc.body != "" {
+							_, _ = fmt.Fprint(w, tc.body)
+						}
+					case "/login":
+						loginHits.Add(1)
+						w.Header().Set("Content-Type", "text/html")
+						w.WriteHeader(http.StatusOK)
+						_, _ = fmt.Fprint(w, "<html><body>Sign in</body></html>")
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer api.Close()
+
+				provider := NewProvider(config.E2BConfig{
+					APIKey:         "e2b_0000000000000000000000000000000000000000",
+					APIURL:         api.URL,
+					SandboxURL:     api.URL,
+					RequestTimeout: 2 * time.Second,
+					SandboxTimeout: 20 * time.Second,
+				})
+
+				var initialExpiry time.Time
+				reqTimeout := 45 * time.Second
+				if pathMode == "hot_cache" {
+					if err := provider.SetTimeout(t.Context(), "sbx_to", 20*time.Second); err != nil {
+						t.Fatalf("warm cache SetTimeout() error = %v", err)
+					}
+					provider.handles.mu.Lock()
+					initialExpiry = provider.handles.entries["sbx_to"].Value.(cachedSandboxHandle).expiresAt
+					provider.handles.mu.Unlock()
+					if tc.wantMissing || tc.rawTruncate != "" {
+						failConnect.Store(true)
+					}
+					reqTimeout = 20 * time.Second
+					time.Sleep(5 * time.Millisecond)
+				}
+
+				err := provider.SetTimeout(t.Context(), "sbx_to", reqTimeout)
+				provider.handles.mu.Lock()
+				elem, cached := provider.handles.entries["sbx_to"]
+				var afterExpiry time.Time
+				if cached {
+					afterExpiry = elem.Value.(cachedSandboxHandle).expiresAt
+				}
+				provider.handles.mu.Unlock()
+
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("err=%v wantErr=%t", err, tc.wantErr)
+				}
+				if errors.Is(err, sandboxruntime.ErrSandboxNotFound) != tc.wantMissing {
+					t.Fatalf("err=%v wantMissing=%t", err, tc.wantMissing)
+				}
+				if loginHits.Load() != 0 {
+					t.Fatalf("loginHits=%d, want 0 (must not follow redirects)", loginHits.Load())
+				}
+				if cached != tc.wantCached {
+					t.Fatalf("cached=%t wantCached=%t", cached, tc.wantCached)
+				}
+				if tc.wantCached && pathMode == "hot_cache" && !afterExpiry.After(initialExpiry) {
+					t.Fatalf("expiry did not advance on success: before=%s after=%s", initialExpiry, afterExpiry)
+				}
+				if !tc.wantCached && !afterExpiry.IsZero() {
+					t.Fatalf("unexpected retained expiry=%s", afterExpiry)
+				}
+				if pathMode == "hot_cache" && tc.wantErr && !tc.wantMissing && tc.rawTruncate == "" && connects.Load() != 1 {
+					t.Fatalf("connects=%d, want 1 (unconfirmed timeout must not trigger spurious connect)", connects.Load())
+				}
+			})
+		}
+	}
+}

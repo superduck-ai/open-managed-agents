@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -79,6 +80,7 @@ const defaultSandboxTimeout = 30 * time.Second
 var (
 	errStaleSandboxConnect      = errors.New("sandbox connection invalidated by concurrent lifecycle change")
 	errUncertainConnectCapacity = errors.New("uncertain sandbox connect tracking capacity exhausted")
+	errUnconfirmedTimeout       = errors.New("sandbox timeout update did not receive a confirmed provider response")
 )
 
 func durationToPositiveMs(d time.Duration) int {
@@ -186,18 +188,6 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 	}
 	p.handles.put(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), startedAt)
 	return Sandbox{ID: sandbox.SandboxID}, nil
-}
-
-func (p *E2BProvider) apiOpts() *e2b.SandboxApiOpts {
-	requestTimeoutMs := int(p.cfg.RequestTimeout / time.Millisecond)
-	debug := p.cfg.Debug
-	opts := &e2b.SandboxApiOpts{
-		ApiKey: p.cfg.APIKey, Domain: p.cfg.Domain, ApiUrl: normalizeAPIURL(p.cfg.APIURL), Debug: &debug, RequestTimeoutMs: &requestTimeoutMs,
-	}
-	if p.cfg.AccessToken != "" {
-		opts.Headers = map[string]string{"Authorization": "Bearer " + p.cfg.AccessToken}
-	}
-	return opts
 }
 
 func (p *E2BProvider) nowTime() time.Time {
@@ -381,6 +371,53 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	return err
 }
 
+type strictJSONObject struct {
+	present bool
+}
+
+func (o *strictJSONObject) UnmarshalJSON(data []byte) error {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
+		return errors.New("expected JSON object")
+	}
+	o.present = true
+	return nil
+}
+
+func (p *E2BProvider) postSandboxTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error {
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
+	}
+	client, err := p.controlClient()
+	if err != nil {
+		return err
+	}
+	timeoutSec := int(math.Ceil(float64(durationToPositiveMs(timeout)) / 1000.0))
+	body := e2bapi.SetTimeoutRequest{Timeout: timeoutSec}
+	var payload strictJSONObject
+	resp, err := client.Post(ctx, "/sandboxes/"+url.PathEscape(sandboxID)+"/timeout", body, &payload)
+	if err == nil {
+		if resp == nil {
+			return fmt.Errorf("%w: missing HTTP response", errUnconfirmedTimeout)
+		}
+		if resp.StatusCode == http.StatusNoContent {
+			return nil
+		}
+		if resp.StatusCode == http.StatusOK && payload.present {
+			return nil
+		}
+		return fmt.Errorf("%w: unexpected HTTP status %d", errUnconfirmedTimeout, resp.StatusCode)
+	}
+	var notFound *e2bapi.NotFoundError
+	if resp != nil && resp.StatusCode == http.StatusNotFound && errors.As(err, &notFound) {
+		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
+	}
+	if resp != nil && resp.StatusCode < http.StatusBadRequest {
+		return fmt.Errorf("%w: %w", errUnconfirmedTimeout, err)
+	}
+	return classifySandboxError(err)
+}
+
 func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
 	ctx, finish := observeProviderCall(ctx, "set_timeout", sandboxID)
 	defer func() { finish(err) }()
@@ -396,7 +433,8 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 	reqStartedAt := time.Now()
 	handle, epoch, cached := p.handles.getWithEpoch(sandboxID, reqStartedAt)
 	if cached {
-		if err := e2b.SetTimeout(ctx, sandboxID, durationToPositiveMs(timeout), p.apiOpts()); err == nil {
+		err := p.postSandboxTimeout(ctx, sandboxID, timeout)
+		if err == nil {
 			p.handles.refresh(sandboxID, handle, p.handleTTL(timeout), reqStartedAt)
 			return nil
 		}
@@ -404,6 +442,9 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 			return ctxErr
 		}
 		p.handles.evictHandle(sandboxID, handle)
+		if errors.Is(err, errUnconfirmedTimeout) {
+			return err
+		}
 	}
 	return p.resumeSandbox(ctx, sandboxID, timeout, reqStartedAt, epoch)
 }
@@ -442,12 +483,12 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 	needsRefresh := p.needsLeaseRefresh(connected.startedAt, reqStartedAt, timeout, time.Now())
 	if timeout != p.sandboxTimeout() || needsRefresh {
 		renewStartedAt := time.Now()
-		if err := connected.sandbox.SetTimeout(ctx, durationToPositiveMs(timeout), nil); err != nil {
+		if err := p.postSandboxTimeout(ctx, sandboxID, timeout); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			p.handles.evictHandle(sandboxID, connected.sandbox)
-			if !needsRefresh {
+			if !needsRefresh || errors.Is(err, errUnconfirmedTimeout) {
 				return classifySandboxError(err)
 			}
 			return p.reconnectAfterStaleLease(ctx, sandboxID, timeout, renewStartedAt, connected.epoch)
@@ -464,7 +505,7 @@ func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID st
 	}
 	if timeout != p.sandboxTimeout() || p.needsLeaseRefresh(fresh.startedAt, reqStartedAt, timeout, time.Now()) {
 		renewStartedAt := time.Now()
-		if err := fresh.sandbox.SetTimeout(ctx, durationToPositiveMs(timeout), nil); err != nil {
+		if err := p.postSandboxTimeout(ctx, sandboxID, timeout); err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}

@@ -3502,3 +3502,76 @@ func TestRunConnectFlightReleasesSlotOnCancelPanicAndRefusal(t *testing.T) {
 		})
 	}
 }
+
+func TestRedirectedConnectResponsesNeverConfirmOrClassifyMissing(t *testing.T) {
+	for _, redirect := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		for _, status := range []int{
+			http.StatusOK,
+			http.StatusNotFound,
+			http.StatusConflict,
+			http.StatusTooManyRequests,
+			http.StatusGatewayTimeout,
+		} {
+			for _, op := range []string{"pause", "kill"} {
+				t.Run(fmt.Sprintf("%d_%d_%s", redirect, status, op), func(t *testing.T) {
+					var connects, controls, followed atomic.Int32
+					release := make(chan struct{})
+					done := make(chan struct{})
+					api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.Copy(io.Discard, r.Body)
+						switch r.URL.Path {
+						case "/sandboxes/sbx_redir/connect":
+							if connects.Add(1) == 1 {
+								conn, _, err := w.(http.Hijacker).Hijack()
+								if err != nil {
+									t.Error(err)
+									return
+								}
+								_ = conn.Close()
+								<-release
+								close(done)
+								return
+							}
+							w.Header().Set("Location", "/unrelated")
+							w.WriteHeader(redirect)
+						case "/unrelated":
+							followed.Add(1)
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(status)
+							_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_redir","envdURL":"http://127.0.0.1:1"}`)
+						default:
+							controls.Add(1)
+							w.WriteHeader(http.StatusNoContent)
+						}
+					}))
+					defer api.Close()
+
+					provider := NewProvider(config.E2BConfig{
+						APIKey:         "e2b_0000000000000000000000000000000000000000",
+						APIURL:         api.URL,
+						SandboxURL:     api.URL,
+						RequestTimeout: 2 * time.Second,
+						SandboxTimeout: 20 * time.Second,
+					})
+					firstErr := provider.SetTimeout(t.Context(), "sbx_redir", 0)
+					blockedErr := provider.Kill(t.Context(), "sbx_redir")
+					secondErr := provider.SetTimeout(t.Context(), "sbx_redir", 0)
+					_, cached := provider.handles.get("sbx_redir", time.Now())
+					stop := provider.Pause
+					if op == "kill" {
+						stop = provider.Kill
+					}
+					stopErr := stop(t.Context(), "sbx_redir")
+					close(release)
+					<-done
+					if firstErr == nil || blockedErr == nil || secondErr == nil || errors.Is(secondErr, sandboxruntime.ErrSandboxNotFound) || cached || stopErr == nil || controls.Load() != 0 || followed.Load() != 1 {
+						t.Fatalf(
+							"redirect=%d status=%d op=%s first=%v blocked=%v second=%v missing=%t cached=%t stop=%v controls=%d followed=%d",
+							redirect, status, op, firstErr, blockedErr, secondErr, errors.Is(secondErr, sandboxruntime.ErrSandboxNotFound), cached, stopErr, controls.Load(), followed.Load(),
+						)
+					}
+				})
+			}
+		}
+	}
+}

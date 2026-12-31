@@ -61,6 +61,11 @@ type environmentSandboxForceStopParams struct {
 	LastError         *string
 }
 
+type environmentSandboxStopStatusRow struct {
+	State             string  `db:"state"`
+	ProviderSandboxID *string `db:"provider_sandbox_id"`
+}
+
 type environmentSandboxRecoveryParams struct {
 	TraceParent           *string
 	CodeSessionExternalID string
@@ -74,6 +79,7 @@ type EnvironmentSandboxMapper interface {
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
 	ClaimStopping(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)
+	FindStopStatus(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxStopStatusRow, bool, error)
 	RecordStoppingError(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)

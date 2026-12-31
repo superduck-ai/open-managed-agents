@@ -634,9 +634,16 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 		return nil
 	}
 	providerSandboxID := *sandbox.ProviderSandboxID
-	claimed, err := h.db.ClaimEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, providerSandboxID)
-	if err != nil || !claimed {
+	claim, err := h.db.ClaimEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, providerSandboxID)
+	if err != nil {
 		return err
+	}
+	switch claim {
+	case db.EnvironmentSandboxForceStopAlreadyStopped:
+		return nil
+	case db.EnvironmentSandboxForceStopClaimed:
+	default:
+		return fmt.Errorf("sandbox %q state changed before force-stop confirmation", sandbox.ExternalID)
 	}
 	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
 		_, _ = h.db.RecordEnvironmentSandboxStoppingError(ctx, env.WorkspaceUUID, sandbox.ExternalID, providerSandboxID, err.Error())

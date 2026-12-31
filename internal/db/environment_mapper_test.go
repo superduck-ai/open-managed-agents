@@ -365,6 +365,14 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID"},
 			wantSQLFragments:  []string{"UPDATE environment_sandboxes", "SET state = 'stopping'", "provider_sandbox_id = $3", "state IN ('creating', 'running', 'stopping')"},
 		}},
+		{"find stop status", mapperBuilderContract{
+			statement:         environmentSandboxMapperFindStopStatusStatement,
+			bound:             buildEnvironmentSandboxMapperFindStopStatus(yourbatis.DialectPostgres, params.WorkspaceUUID, params.ExternalID),
+			wantID:            "EnvironmentSandboxMapper.FindStopStatus",
+			wantKind:          yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "externalID"},
+			wantSQLFragments:  []string{"SELECT state, provider_sandbox_id", "FROM environment_sandboxes", "workspace_uuid = $1", "external_id = $2"},
+		}},
 		{"record stopping error", mapperBuilderContract{
 			statement: environmentSandboxMapperRecordStoppingErrorStatement,
 			bound: buildEnvironmentSandboxMapperRecordStoppingError(yourbatis.DialectPostgres, environmentSandboxForceStopParams{

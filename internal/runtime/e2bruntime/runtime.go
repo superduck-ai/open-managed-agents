@@ -833,17 +833,13 @@ type connectStatusObserver struct {
 
 func (o *connectStatusObserver) Debug(...any) {}
 
-func (o *connectStatusObserver) Info(args ...any) {
-	o.record(args...)
-}
-
 func (o *connectStatusObserver) Warn(...any) {}
 
 func (o *connectStatusObserver) Error(args ...any) {
-	o.record(args...)
+	o.Info(args...)
 }
 
-func (o *connectStatusObserver) record(args ...any) {
+func (o *connectStatusObserver) Info(args ...any) {
 	if o.closed.Load() || len(args) < 2 {
 		return
 	}
@@ -855,14 +851,7 @@ func (o *connectStatusObserver) record(args ...any) {
 	}
 }
 
-func (o *connectStatusObserver) close() {
-	o.closed.Store(true)
-}
-
 func validateConnectResponse(sandboxID string, sandbox *e2b.Sandbox, observer *connectStatusObserver) error {
-	if observer == nil {
-		return errors.New("sandbox connect missing HTTP status observer")
-	}
 	if count := observer.responses.Load(); count != 1 {
 		return fmt.Errorf("sandbox connect observed %d HTTP responses", count)
 	}
@@ -958,8 +947,11 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 		ConnectionOpts: connOpts,
 		TimeoutMs:      &timeoutMs,
 	})
-	statusObserver.close()
-	if err == nil {
+	statusObserver.closed.Store(true)
+	if err != nil && statusObserver.responses.Load() > 1 {
+		err = errors.New("multiple HTTP responses during sandbox connect")
+		tracker = nil
+	} else if err == nil {
 		if invalidErr := validateConnectResponse(sandboxID, sandbox, statusObserver); invalidErr != nil {
 			err = invalidErr
 			tracker = nil

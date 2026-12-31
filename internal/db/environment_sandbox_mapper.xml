@@ -105,6 +105,13 @@
           AND state IN ('creating', 'running', 'stopping')
     </update>
 
+    <select id="FindStopStatus" result="optional" resultType="environmentSandboxStopStatusRow">
+        SELECT state, provider_sandbox_id
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND external_id = #{externalID}
+    </select>
+
     <update id="RecordStoppingError" result="rows">
         UPDATE environment_sandboxes
         SET last_error = #{params.LastError,sensitive=true},

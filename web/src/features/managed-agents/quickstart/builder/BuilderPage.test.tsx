@@ -2290,9 +2290,11 @@ test.each([
         await screen.findByRole('textbox', { name: 'Builder message' });
         send();
       }
+      const apiPosts = () =>
+        api.requests.filter((request) => request.method === 'POST' && request.url.startsWith('/v1/'));
       expect(await screen.findByText(errorText)).toBeTruthy();
       expect(api.calls).toHaveLength(1);
-      expect(writes(api.requests)).toHaveLength(0);
+      expect(apiPosts()).toHaveLength(0);
       const savedAfterFailure = readBuilderState<{
         queue: Array<{ name: string }>;
         gate: unknown;
@@ -2304,7 +2306,7 @@ test.each([
       fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
       expect(await screen.findByRole('button', { name: confirmButton })).toBeTruthy();
       expect(api.calls).toHaveLength(1);
-      expect(writes(api.requests)).toHaveLength(0);
+      expect(apiPosts()).toHaveLength(0);
     } finally {
       restoreLoader();
     }

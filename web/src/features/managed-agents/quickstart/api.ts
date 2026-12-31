@@ -123,16 +123,17 @@ export async function findQuickstartEnvironment(
   initialPage: { environments: EnvironmentApiResponse[]; nextPage: string | null },
   signal?: AbortSignal,
 ) {
-  const matches = initialPage.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID);
+  const matchesOperation = (item: EnvironmentApiResponse) => item.metadata?.quickstart_operation_id === operationID;
+  const matches = initialPage.environments.filter(matchesOperation);
   if (!initialPage.nextPage) return matches;
   const extra = await scanPages<EnvironmentApiResponse>(
     async (cursor) => {
       const page = await loadQuickstartEnvironmentsPage(workspaceID, cursor, signal);
-      return { data: page.environments, next_page: page.nextPage };
+      return { data: page.environments.filter(matchesOperation), next_page: page.nextPage };
     },
     { startCursor: initialPage.nextPage, signal },
   );
-  return [...matches, ...extra.items.filter((item) => item.metadata?.quickstart_operation_id === operationID)];
+  return [...matches, ...extra.items];
 }
 
 export function quickstartEnvironmentBody(name: string) {

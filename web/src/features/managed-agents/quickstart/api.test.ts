@@ -117,18 +117,32 @@ test.each([
   },
 );
 
-test('findQuickstartEnvironment continues from initialPage without refetching page one', async () => {
+test('findQuickstartEnvironment filters per page without refetching page one and detects cross-page duplicates', async () => {
   const cursors: Array<string | null> = [];
   withFetch((url) => {
-    cursors.push(url.searchParams.get('page'));
-    return jsonResponse({
-      data: [envRow('env_match', 'Recovered', { metadata: { quickstart_operation_id: 'op_1' } })],
-      next_page: null,
-    });
+    const page = url.searchParams.get('page');
+    cursors.push(page);
+    return jsonResponse(
+      page === 'p2'
+        ? {
+            data: [
+              envRow('env_other_2', 'Unrelated 2'),
+              envRow('env_match_2', 'Recovered 2', { metadata: { quickstart_operation_id: 'op_1' } }),
+            ],
+            next_page: 'p3',
+          }
+        : { data: [envRow('env_other_3', 'Unrelated 3')], next_page: null },
+    );
   });
-  const matches = await findQuickstartEnvironment('op_1', 'default', { environments: [], nextPage: 'p2' });
-  expect(cursors).toEqual(['p2']);
-  expect(matches.map((item) => item.id)).toEqual(['env_match']);
+  const matches = await findQuickstartEnvironment('op_1', 'default', {
+    environments: [
+      envRow('env_other_1', 'Unrelated 1'),
+      envRow('env_match_1', 'Recovered 1', { metadata: { quickstart_operation_id: 'op_1' } }),
+    ] as never,
+    nextPage: 'p2',
+  });
+  expect(cursors).toEqual(['p2', 'p3']);
+  expect(matches.map((item) => item.id)).toEqual(['env_match_1', 'env_match_2']);
 });
 
 test('Session recovery filters by Agent across every page and matches the exact operation', async () => {

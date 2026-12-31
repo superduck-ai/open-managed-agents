@@ -69,6 +69,20 @@ func TestBindingReadFailureDoesNotCreateSession(t *testing.T) {
 	}
 }
 
+func TestIdentitySessionLookupFailureReportsUnconfirmed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer server.Close()
+	store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_original"}}
+	worker, _ := testWorker(t, store, server.URL)
+	decision := identities.Decision{Mode: "execute", AgentExternalID: "agent_1", IdentityUUID: "id_1", IdentityExternalID: "iden_1"}
+	id, err := worker.sessionForDecision(t.Context(), &channelMessage{ChatID: "oc_1", UserID: "ou_1"}, "chat:oc_1", decision)
+	if id != "" || !errors.Is(err, errChannelSessionUnconfirmed) {
+		t.Fatalf("身份执行模式下旧会话读取失败应标记为未确认: id=%q err=%v", id, err)
+	}
+}
+
 func TestEventPaginationRejectsCursorCycles(t *testing.T) {
 	for _, cursors := range [][]string{{"page_a", "page_a"}, {"page_a", "page_b", "page_a"}} {
 		t.Run(fmt.Sprint(len(cursors)), func(t *testing.T) {

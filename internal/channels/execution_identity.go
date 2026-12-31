@@ -117,12 +117,12 @@ func (w *channelWorker) sessionForDecision(ctx context.Context, msg *channelMess
 	}
 	sessionID, err := w.supervisor.store.GetChannelSessionBinding(ctx, w.record.ExternalID, scopeKey)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
-		return "", err
+		return "", errors.Join(errChannelSessionUnconfirmed, err)
 	}
 	if sessionID != "" {
 		session, sessionErr := w.supervisor.oma.getSession(ctx, apiKey, sessionID)
 		if sessionErr != nil {
-			return "", sessionErr
+			return "", errors.Join(errChannelSessionUnconfirmed, sessionErr)
 		}
 		if session.ArchivedAt == nil && w.decisionCompatible(session, decision, environmentID, scopeKey) {
 			bound, err := w.sessionIdentityBound(ctx, session.ID, decision, scopeKey)

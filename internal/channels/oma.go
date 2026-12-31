@@ -120,16 +120,32 @@ func (c *omaClient) interruptAndWait(ctx context.Context, apiKey, sessionID stri
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if err := c.interrupt(ctx, apiKey, sessionID); err != nil {
-		return err
+		if errors.Is(err, errOMANotFound) {
+			return nil
+		}
+		if !errors.Is(err, errOMARequestRejected) {
+			return err
+		}
+		session, lookupErr := c.getSession(ctx, apiKey, sessionID)
+		if errors.Is(lookupErr, errOMANotFound) {
+			return nil
+		}
+		if lookupErr != nil || (session.ArchivedAt == nil && session.Status != "terminated") {
+			return err
+		}
+		return nil
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		session, err := c.getSession(ctx, apiKey, sessionID)
+		if errors.Is(err, errOMANotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		if session.Status == "idle" || session.Status == "terminated" {
+		if session.Status == "idle" || session.Status == "terminated" || session.ArchivedAt != nil {
 			return nil
 		}
 		select {

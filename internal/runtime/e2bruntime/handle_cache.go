@@ -2,7 +2,9 @@ package e2bruntime
 
 import (
 	"container/list"
+	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	e2b "github.com/superduck-ai/e2b-go-sdk"
@@ -11,14 +13,30 @@ import (
 const defaultMaxCachedHandles = 4096
 
 type cachedSandboxHandle struct {
-	sandboxID string
-	sandbox   *e2b.Sandbox
-	expiresAt time.Time
+	sandboxID  string
+	sandbox    *e2b.Sandbox
+	expiresAt  time.Time
+	generation uint64
 }
 
 type lifecycleEpochEntry struct {
 	sandboxID string
 	epoch     uint64
+}
+
+type connectFlight struct {
+	token  uint64
+	epoch  uint64
+	cancel context.CancelFunc
+	done   chan struct{}
+	stale  atomic.Bool
+	result connectedSandbox
+	err    error
+}
+
+type lifecycleGate struct {
+	active int
+	done   chan struct{}
 }
 
 type sandboxHandleCache struct {
@@ -29,7 +47,9 @@ type sandboxHandleCache struct {
 	evictedFloor uint64
 	entries      map[string]*list.Element
 	order        list.List
-	inflight     map[string]map[uint64]struct{}
+	flights      map[string]*connectFlight
+	inflight     map[string]map[uint64]*connectFlight
+	lifecycles   map[string]*lifecycleGate
 	epochs       map[string]*list.Element
 	epochOrder   list.List
 }
@@ -84,6 +104,26 @@ func (c *sandboxHandleCache) bumpEpochLocked(sandboxID string) uint64 {
 	return nextEpoch
 }
 
+func (c *sandboxHandleCache) invalidateLocked(sandboxID string) (uint64, []<-chan struct{}, []context.CancelFunc) {
+	epoch := c.bumpEpochLocked(sandboxID)
+	if elem, ok := c.entries[sandboxID]; ok {
+		c.removeElemLocked(elem)
+	}
+	delete(c.flights, sandboxID)
+	var doneChs []<-chan struct{}
+	var cancelFns []context.CancelFunc
+	for _, flight := range c.inflight[sandboxID] {
+		flight.stale.Store(true)
+		if flight.cancel != nil {
+			cancelFns = append(cancelFns, flight.cancel)
+		}
+		if flight.done != nil {
+			doneChs = append(doneChs, flight.done)
+		}
+	}
+	return epoch, doneChs, cancelFns
+}
+
 func (c *sandboxHandleCache) invalidatedSince(sandboxID string, observedVersion uint64) bool {
 	c.mu.Lock()
 	invalidated := c.invalidatedSinceLocked(sandboxID, observedVersion)
@@ -91,65 +131,119 @@ func (c *sandboxHandleCache) invalidatedSince(sandboxID string, observedVersion 
 	return invalidated
 }
 
-func (c *sandboxHandleCache) registerInflightLocked(sandboxID string) uint64 {
+func (c *sandboxHandleCache) acquireConnectFlight(sandboxID string, expectedEpoch uint64, connectTimeout time.Duration) (*connectFlight, bool, context.Context, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.invalidatedSinceLocked(sandboxID, expectedEpoch) || c.lifecycles[sandboxID] != nil {
+		return nil, false, nil, errStaleSandboxConnect
+	}
+	if existing := c.flights[sandboxID]; existing != nil {
+		return existing, false, nil, nil
+	}
 	c.nextToken++
 	token := c.nextToken
+	connectCtx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	flight := &connectFlight{
+		token:  token,
+		epoch:  c.globalEpoch,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	if c.flights == nil {
+		c.flights = make(map[string]*connectFlight)
+	}
 	if c.inflight == nil {
-		c.inflight = make(map[string]map[uint64]struct{})
+		c.inflight = make(map[string]map[uint64]*connectFlight)
 	}
 	if c.inflight[sandboxID] == nil {
-		c.inflight[sandboxID] = make(map[uint64]struct{})
+		c.inflight[sandboxID] = make(map[uint64]*connectFlight)
 	}
-	c.inflight[sandboxID][token] = struct{}{}
-	return token
+	c.flights[sandboxID] = flight
+	c.inflight[sandboxID][token] = flight
+	return flight, true, connectCtx, nil
 }
 
-func (c *sandboxHandleCache) beginConnect(sandboxID string) uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.registerInflightLocked(sandboxID)
-}
-
-func (c *sandboxHandleCache) beginConnectIfNotInvalidated(sandboxID string, observedVersion uint64) (uint64, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.invalidatedSinceLocked(sandboxID, observedVersion) {
-		return 0, false
-	}
-	return c.registerInflightLocked(sandboxID), true
-}
-
-func (c *sandboxHandleCache) cancelConnect(sandboxID string, token uint64) {
-	if token == 0 {
+func (c *sandboxHandleCache) abortConnect(sandboxID string, flight *connectFlight) {
+	if flight == nil {
 		return
 	}
 	c.mu.Lock()
-	c.removeInflightLocked(sandboxID, token)
+	c.removeFlightLocked(sandboxID, flight)
 	c.mu.Unlock()
 }
 
-func (c *sandboxHandleCache) finishConnect(sandboxID string, token uint64, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) (uint64, bool) {
+func (c *sandboxHandleCache) finishConnect(sandboxID string, flight *connectFlight, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) (uint64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	tokens := c.inflight[sandboxID]
-	_, active := tokens[token]
-	c.removeInflightLocked(sandboxID, token)
-	if !active || sandboxID == "" || sandbox == nil || ttl <= 0 {
+	if flight == nil {
 		return 0, false
 	}
-	c.putLocked(sandboxID, sandbox, ttl, now)
+	_, active := c.inflight[sandboxID][flight.token]
+	c.removeFlightLocked(sandboxID, flight)
+	if !active || flight.stale.Load() || c.invalidatedSinceLocked(sandboxID, flight.epoch) || c.lifecycles[sandboxID] != nil || sandboxID == "" || sandbox == nil || ttl <= 0 {
+		return 0, false
+	}
+	if elem, ok := c.entries[sandboxID]; ok && elem.Value.(cachedSandboxHandle).generation >= flight.token {
+		return 0, false
+	}
+	c.putLocked(sandboxID, sandbox, ttl, now, flight.token)
 	return c.globalEpoch, true
 }
 
-func (c *sandboxHandleCache) removeInflightLocked(sandboxID string, token uint64) {
+func (c *sandboxHandleCache) removeFlightLocked(sandboxID string, flight *connectFlight) {
+	if c.flights[sandboxID] == flight {
+		delete(c.flights, sandboxID)
+	}
 	tokens := c.inflight[sandboxID]
 	if tokens == nil {
 		return
 	}
-	delete(tokens, token)
+	delete(tokens, flight.token)
 	if len(tokens) == 0 {
 		delete(c.inflight, sandboxID)
 	}
+}
+
+func (c *sandboxHandleCache) startLifecycle(sandboxID string) ([]<-chan struct{}, []context.CancelFunc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, doneChs, cancelFns := c.invalidateLocked(sandboxID)
+	if c.lifecycles == nil {
+		c.lifecycles = make(map[string]*lifecycleGate)
+	}
+	gate := c.lifecycles[sandboxID]
+	if gate == nil {
+		gate = &lifecycleGate{done: make(chan struct{})}
+		c.lifecycles[sandboxID] = gate
+	}
+	gate.active++
+	return doneChs, cancelFns
+}
+
+func (c *sandboxHandleCache) finishLifecycle(sandboxID string) {
+	c.mu.Lock()
+	_, _, cancelFns := c.invalidateLocked(sandboxID)
+	if gate := c.lifecycles[sandboxID]; gate != nil {
+		gate.active--
+		if gate.active == 0 {
+			delete(c.lifecycles, sandboxID)
+			close(gate.done)
+		}
+	}
+	c.mu.Unlock()
+	for _, cancel := range cancelFns {
+		cancel()
+	}
+}
+
+func (c *sandboxHandleCache) evictOrWaitLifecycle(sandboxID string) (uint64, []<-chan struct{}, []context.CancelFunc, <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gate := c.lifecycles[sandboxID]; gate != nil {
+		return 0, nil, nil, gate.done
+	}
+	epoch, doneChs, cancelFns := c.invalidateLocked(sandboxID)
+	return epoch, doneChs, cancelFns, nil
 }
 
 func (c *sandboxHandleCache) removeElemLocked(elem *list.Element) {
@@ -197,7 +291,8 @@ func (c *sandboxHandleCache) put(sandboxID string, sandbox *e2b.Sandbox, ttl tim
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.putLocked(sandboxID, sandbox, ttl, now)
+	c.nextToken++
+	c.putLocked(sandboxID, sandbox, ttl, now, c.nextToken)
 }
 
 func (c *sandboxHandleCache) refresh(sandboxID string, expected *e2b.Sandbox, ttl time.Duration, now time.Time) bool {
@@ -223,15 +318,16 @@ func (c *sandboxHandleCache) refresh(sandboxID string, expected *e2b.Sandbox, tt
 	return true
 }
 
-func (c *sandboxHandleCache) putLocked(sandboxID string, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) {
+func (c *sandboxHandleCache) putLocked(sandboxID string, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time, generation uint64) {
 	if c.entries == nil {
 		c.entries = make(map[string]*list.Element)
 	}
 	c.pruneExpiredTailLocked(now)
 	entry := cachedSandboxHandle{
-		sandboxID: sandboxID,
-		sandbox:   sandbox,
-		expiresAt: now.Add(ttl),
+		sandboxID:  sandboxID,
+		sandbox:    sandbox,
+		expiresAt:  now.Add(ttl),
+		generation: generation,
 	}
 	if elem, ok := c.entries[sandboxID]; ok {
 		elem.Value = entry
@@ -267,12 +363,12 @@ func (c *sandboxHandleCache) evictHandle(sandboxID string, expected *e2b.Sandbox
 	return true
 }
 
-func (c *sandboxHandleCache) evict(sandboxID string) {
+func (c *sandboxHandleCache) evict(sandboxID string) uint64 {
 	c.mu.Lock()
-	c.bumpEpochLocked(sandboxID)
-	if elem, ok := c.entries[sandboxID]; ok {
-		c.removeElemLocked(elem)
-	}
-	delete(c.inflight, sandboxID)
+	epoch, _, cancelFns := c.invalidateLocked(sandboxID)
 	c.mu.Unlock()
+	for _, cancel := range cancelFns {
+		cancel()
+	}
+	return epoch
 }

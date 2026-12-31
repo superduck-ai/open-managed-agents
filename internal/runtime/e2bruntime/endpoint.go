@@ -32,24 +32,27 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 		if err != nil {
 			return "", classifySandboxError(err)
 		}
-		endpoint, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		endpoint, shouldReconnect, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
 		if err == nil {
 			return endpoint, nil
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
+		if !shouldReconnect {
+			return "", err
+		}
 		p.handles.evictHandle(sandboxID, sandbox)
 		if !fromCache {
 			return "", err
 		}
-		fresh, reconnectErr := p.connectFreshWithOptions(ctx, sandboxID, epoch, true)
+		fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch)
 		if reconnectErr != nil {
 			return "", classifySandboxError(reconnectErr)
 		}
-		endpoint, err = p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		endpoint, shouldEvict, err := p.publishedServiceEndpoint(ctx, sandboxID, port, path)
 		if err != nil {
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && shouldEvict {
 				p.handles.evictHandle(sandboxID, fresh.sandbox)
 			}
 			return "", err
@@ -109,11 +112,11 @@ func (c *serviceHostCache) put(key, host string, now time.Time) {
 	c.hosts[key] = cachedServiceHost{host: host, cachedAt: now}
 }
 
-func (p *E2BProvider) publishedServiceEndpoint(ctx context.Context, sandboxID string, port int, path string) (string, error) {
+func (p *E2BProvider) publishedServiceEndpoint(ctx context.Context, sandboxID string, port int, path string) (string, bool, error) {
 	endpoint := strings.TrimRight(p.cfg.APIURL, "/") + "/sandboxes/" + url.PathEscape(sandboxID) + "/ports/" + strconv.Itoa(port)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return "", errInvalidServiceEndpoint
+		return "", false, errInvalidServiceEndpoint
 	}
 	request.Header.Set("X-API-Key", p.cfg.APIKey)
 	if p.cfg.AccessToken != "" {
@@ -126,26 +129,29 @@ func (p *E2BProvider) publishedServiceEndpoint(ctx context.Context, sandboxID st
 	client := &http.Client{Timeout: timeout, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
-		return "", errInvalidServiceEndpoint
+		return "", true, errInvalidServiceEndpoint
 	}
 	defer response.Body.Close()
 	if response.StatusCode == http.StatusNotFound {
-		return "", sandboxruntime.ErrSandboxNotFound
+		return "", true, sandboxruntime.ErrSandboxNotFound
+	}
+	if response.StatusCode == http.StatusConflict {
+		return "", true, errInvalidServiceEndpoint
 	}
 	if response.StatusCode != http.StatusOK {
-		return "", errInvalidServiceEndpoint
+		return "", false, errInvalidServiceEndpoint
 	}
 	var mapping publishedPort
 	if err := json.NewDecoder(io.LimitReader(response.Body, 32<<10)).Decode(&mapping); err != nil || mapping.ContainerPort != port || mapping.HostPort < 1 || mapping.HostPort > 65535 {
-		return "", errInvalidServiceEndpoint
+		return "", false, errInvalidServiceEndpoint
 	}
 	location, err := url.Parse(mapping.URL)
 	if err != nil || location.Hostname() == "" || location.User != nil || location.RawQuery != "" || location.Fragment != "" || location.Path != "" && location.Path != "/" || location.Scheme != "http" && location.Scheme != "https" || location.Port() != strconv.Itoa(mapping.HostPort) {
-		return "", errInvalidServiceEndpoint
+		return "", false, errInvalidServiceEndpoint
 	}
 	if p.cfg.LocalServiceHost != "" {
 		location.Host = net.JoinHostPort(p.cfg.LocalServiceHost, strconv.Itoa(mapping.HostPort))
 	}
 	location.Path = path
-	return location.String(), nil
+	return location.String(), false, nil
 }

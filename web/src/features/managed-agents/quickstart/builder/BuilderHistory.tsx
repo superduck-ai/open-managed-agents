@@ -1,4 +1,4 @@
-import * as z from 'zod';
+import { z } from 'zod';
 import { BuilderAvatar } from './BuilderAvatar';
 import { Bot, Check, Layers } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';

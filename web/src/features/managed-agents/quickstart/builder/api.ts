@@ -3,7 +3,7 @@ import {
   requiredEnvironmentPackages,
   type EnvironmentPackages,
 } from './environmentRequirements';
-import * as z from 'zod';
+import { z } from 'zod';
 import { errorMessage } from '../../utils';
 import { anthropicBetaApi } from '../../../../shared/api/anthropic';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';

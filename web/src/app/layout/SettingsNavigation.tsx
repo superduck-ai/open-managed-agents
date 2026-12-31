@@ -31,7 +31,7 @@ import {
   visibleSettingsGroups,
 } from '../../shared/navigation/settings-navigation';
 import type { IconComponent, NavGroupItem } from '../../shared/navigation/navigation';
-import { prefetchConsoleRoute } from './navigationPrefetch';
+import { consoleRoutePrefetchProps } from './navigationPrefetch';
 
 type NavigationProps = { currentPath: string; onNavigate?: (href: string) => void | Promise<void> };
 
@@ -65,13 +65,7 @@ export function CompactNavigationGroup({
             return (
               <DropdownMenuItem
                 key={item.href}
-                render={
-                  <a
-                    href={href}
-                    onPointerEnter={() => void prefetchConsoleRoute(href)}
-                    onFocus={() => void prefetchConsoleRoute(href)}
-                  />
-                }
+                render={<a href={href} {...consoleRoutePrefetchProps(href)} />}
                 onClick={(event) => {
                   if (onNavigate && isPlainNavigationClick(event)) {
                     event.preventDefault();
@@ -170,13 +164,7 @@ export function SettingsNavigation({
                       return (
                         <SidebarMenuSubItem key={item.href}>
                           <SidebarMenuSubButton
-                            render={
-                              <a
-                                href={href}
-                                onPointerEnter={() => void prefetchConsoleRoute(href)}
-                                onFocus={() => void prefetchConsoleRoute(href)}
-                              />
-                            }
+                            render={<a href={href} {...consoleRoutePrefetchProps(href)} />}
                             onClick={(event) => {
                               if (!isPlainNavigationClick(event)) return;
                               event.preventDefault();

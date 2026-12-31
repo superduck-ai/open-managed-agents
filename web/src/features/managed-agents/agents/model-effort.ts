@@ -1,4 +1,4 @@
-import * as z from 'zod';
+import { z } from 'zod';
 
 export const agentEffortLevels = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 

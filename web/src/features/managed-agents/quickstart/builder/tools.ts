@@ -1,7 +1,7 @@
 import { builderActionSystem } from './capabilities';
 import { environmentPackagesSchema, environmentPackagesMetadataKey } from './environmentRequirements';
 import { builderFileDeliverySystem } from './fileDelivery';
-import * as z from 'zod';
+import { z } from 'zod';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { quickstartBuildAgentConfigInput } from '../../agentConfig';
 import { loadBuilderModule, type BuilderState, type BuilderTool } from './model';

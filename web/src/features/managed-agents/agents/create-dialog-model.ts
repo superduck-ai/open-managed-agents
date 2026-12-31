@@ -1,4 +1,4 @@
-import * as z from 'zod';
+import { z } from 'zod';
 import { multiagentSchema } from './subagents-model';
 export { selectedSubagentReferences, toggleSubagent } from './subagents-model';
 import { type AgentModelInput, type AgentSkillInput, type CreateAgentInput } from '../types';

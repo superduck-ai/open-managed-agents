@@ -1,4 +1,4 @@
-import * as z from 'zod';
+import { z } from 'zod';
 import { platformQuickstartTools } from '../platformQuickstartRequest';
 import { builderToolInputs } from './tools';
 import { builderAgentSummaries, type BuilderCapability } from './capabilities';

@@ -1,4 +1,4 @@
-import * as z from 'zod';
+import { z } from 'zod';
 import type { AgentApiResponse, AgentDelegationInput, CreateAgentInput, SubagentReference } from '../types';
 
 const referenceSchema = z.union([

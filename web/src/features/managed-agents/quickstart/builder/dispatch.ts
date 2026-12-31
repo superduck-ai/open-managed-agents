@@ -2,7 +2,7 @@ import { assertBuilderCapabilities, builderAgentSummaries } from './capabilities
 import { retrieveAgent } from '../../api';
 import { loadQuickstartAgents } from '../api';
 import { assertEnvironmentPackages, requiredEnvironmentPackages } from './environmentRequirements';
-import * as z from 'zod';
+import { z } from 'zod';
 import {
   authenticationServers,
   loadBuilderVaults,

@@ -2,7 +2,7 @@ import { type ApiError } from '../../shared/api/client';
 import { type Locale } from '../../shared/i18n';
 import { zhTemplateText } from './agentConfigTemplateText';
 import { createAgentToolset, createBlankAgentConfig } from './blankAgentDefaults';
-import * as z from 'zod';
+import { z } from 'zod';
 import { agentModelName, BUILT_IN_AGENT_TOOLSETS } from './agents/AgentsResourcePage';
 import { postQuickstartProxyStream } from './api';
 import {

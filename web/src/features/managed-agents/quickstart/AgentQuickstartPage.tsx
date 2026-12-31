@@ -12,7 +12,6 @@ import { isModelConfigurationUnavailable } from '../../../shared/api/client';
 import { Button } from '../../../shared/ui/button';
 import { LLMProviderRequired } from '../../llm-providers/LLMProviderRequired';
 import { ManagedErrorAlert } from '../components/common';
-import type { AgentModelOption } from '../agents/create-dialog-model';
 import { listCreateAgentModels } from '../agents/create-dialog-api';
 
 export function QuickstartWizardFallback({ startHeader, label }: { startHeader?: ReactNode; label?: string }) {
@@ -122,54 +121,26 @@ export function AgentQuickstartPage() {
         <Button onClick={() => void models.refetch()}>{msg('common.retry', 'Retry')}</Button>
       </div>
     );
-  return (
-    <QuickstartModes
-      accountId={account?.uuid ?? ''}
-      workspaceId={activeWorkspaceId}
-      orgUuid={orgUuid ?? ''}
-      models={models.data}
-      mode={mode}
-      navigationKey={navigationKey}
-      startHeader={startHeader}
-    />
-  );
-}
-
-function QuickstartModes({
-  accountId,
-  workspaceId,
-  orgUuid,
-  models,
-  mode,
-  navigationKey,
-  startHeader,
-}: {
-  accountId: string;
-  workspaceId: string;
-  orgUuid: string;
-  models: AgentModelOption[];
-  mode: string;
-  navigationKey: number;
-  startHeader: ReactNode;
-}) {
+  const accountId = account?.uuid ?? '';
+  const modeKey = `${accountId}:${activeWorkspaceId}:${navigationKey}`;
   return (
     <div className="mx-auto flex h-full min-h-0 w-full min-w-0 flex-1 flex-col gap-[clamp(1rem,3dvh,1.5rem)]">
       {mode === 'chat' ? (
         <BuilderPage
-          key={`${accountId}:${workspaceId}:${navigationKey}`}
+          key={modeKey}
           startHeader={startHeader}
           accountId={accountId}
-          workspaceId={workspaceId}
-          orgUuid={orgUuid}
-          models={models.map((model) => model.id)}
+          workspaceId={activeWorkspaceId}
+          orgUuid={orgUuid ?? ''}
+          models={models.data.map((model) => model.id)}
         />
       ) : (
         <QuickstartWizardPage
-          key={`${accountId}:${workspaceId}:${navigationKey}`}
+          key={modeKey}
           startHeader={startHeader}
-          workspaceID={workspaceId}
+          workspaceID={activeWorkspaceId}
           accountID={accountId}
-          models={models}
+          models={models.data}
         />
       )}
     </div>

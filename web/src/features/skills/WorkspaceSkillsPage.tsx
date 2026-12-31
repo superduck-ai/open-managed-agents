@@ -28,8 +28,12 @@ import {
 } from './api';
 
 const loadSkillDetail = () => import('./SkillDetail');
-const SkillDrawer = lazyExport(loadSkillDetail, 'SkillDrawer', null);
-const DeleteSkillDialog = lazyExport(loadSkillDetail, 'DeleteSkillDialog', null);
+const LazySkillDrawer = lazyExport(loadSkillDetail, 'SkillDrawer', null);
+const LazyDeleteSkillDialog = lazyExport(loadSkillDetail, 'DeleteSkillDialog', null);
+const SkillDrawer = (props: Parameters<typeof LazySkillDrawer>[0]) =>
+  props.skillId ? <LazySkillDrawer {...props} /> : null;
+const DeleteSkillDialog = (props: Parameters<typeof LazyDeleteSkillDialog>[0]) =>
+  props.skill ? <LazyDeleteSkillDialog {...props} /> : null;
 const pageSize = 12;
 export function SkillsPage({
   initialCreateOpen = false,
@@ -258,97 +262,40 @@ export function SkillsPage({
           )}
         </>
       )}
-      <SkillsOverlays
+      <SkillDrawer
+        skillId={selected}
         workspaceId={workspaceId}
-        selected={selected}
-        upload={upload}
-        deleteTarget={deleteTarget}
-        deleting={deleting}
-        deleteError={deleteError}
-        onCloseDrawer={() => setSelected(null)}
-        onRequestDelete={(skill) => {
+        onClose={() => setSelected(null)}
+        onDeleteSkill={(skill) => {
           setDeleteError(null);
           setDeleteTarget(skill);
         }}
-        onCloseUpload={() => setUpload(null)}
-        onCloseDelete={() => {
-          if (!deleting) setDeleteTarget(null);
-        }}
-        onConfirmDelete={() => void confirmDelete()}
-        onChanged={changed}
-        onSelectSkill={setSelected}
+        onVersionChanged={changed}
       />
-    </section>
-  );
-}
-
-function SkillsOverlays({
-  workspaceId,
-  selected,
-  upload,
-  deleteTarget,
-  deleting,
-  deleteError,
-  onCloseDrawer,
-  onRequestDelete,
-  onCloseUpload,
-  onCloseDelete,
-  onConfirmDelete,
-  onChanged,
-  onSelectSkill,
-}: {
-  workspaceId: string;
-  selected: string | null;
-  upload: { target?: ConsoleSkill } | null;
-  deleteTarget: Pick<ConsoleSkill, 'id' | 'display_title' | 'source'> | null;
-  deleting: boolean;
-  deleteError: string | null;
-  onCloseDrawer: () => void;
-  onRequestDelete: (skill: Pick<ConsoleSkill, 'id' | 'display_title' | 'source'>) => void;
-  onCloseUpload: () => void;
-  onCloseDelete: () => void;
-  onConfirmDelete: () => void;
-  onChanged: (id?: string) => Promise<void>;
-  onSelectSkill: (skillId: string | null, replace?: boolean) => void;
-}) {
-  const { msg } = useI18n();
-  return (
-    <>
-      {selected && (
-        <SkillDrawer
-          skillId={selected}
-          workspaceId={workspaceId}
-          onClose={onCloseDrawer}
-          onDeleteSkill={onRequestDelete}
-          onVersionChanged={onChanged}
-        />
-      )}
       {upload && (
         <SkillImportDialog
           title={upload.target ? msg('skills.update', 'Update skill') : undefined}
           submitLabel={upload.target ? msg('skills.update.submit', 'Update') : undefined}
           multiple={!upload.target}
           initialIconKey={upload.target?.icon_key}
-          onClose={onCloseUpload}
+          onClose={() => setUpload(null)}
           onInspect={(entry) => inspectWorkspaceSkill(workspaceId, entry, upload.target)}
           onImport={(entry) => importWorkspaceSkill(workspaceId, entry, upload.target)}
           onCompleted={async (id) => {
-            await onChanged(id);
-            if (id) onSelectSkill(id);
+            await changed(id);
+            if (id) setSelected(id);
           }}
         />
       )}
-      {deleteTarget && (
-        <DeleteSkillDialog
-          skill={deleteTarget}
-          isDeleting={deleting}
-          error={deleteError}
-          onOpenChange={(open) => {
-            if (!open) onCloseDelete();
-          }}
-          onConfirm={onConfirmDelete}
-        />
-      )}
-    </>
+      <DeleteSkillDialog
+        skill={deleteTarget}
+        isDeleting={deleting}
+        error={deleteError}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteTarget(null);
+        }}
+        onConfirm={() => void confirmDelete()}
+      />
+    </section>
   );
 }

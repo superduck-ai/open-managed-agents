@@ -811,8 +811,7 @@ test('sidebar links prefetch lazy chunks on pointer enter and focus and recover 
   let skillsCalls = 0;
   setConsoleRoutePrefetchersForTest({
     '/agent-quickstart': async () => {
-      quickstartCalls += 1;
-      if (quickstartCalls === 1) throw new Error('transient network failure');
+      if (!quickstartCalls++) throw new Error('transient network failure');
     },
     '/skills': async () => {
       skillsCalls += 1;
@@ -833,8 +832,7 @@ test('sidebar links prefetch lazy chunks on pointer enter and focus and recover 
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(quickstartCalls).toBe(2);
     fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
-    const skillsLink = await screen.findByRole('link', { name: 'Skills' });
-    fireEvent.focus(skillsLink);
+    fireEvent.focus(await screen.findByRole('link', { name: 'Skills' }));
     await waitFor(() => expect(skillsCalls).toBe(1));
   } finally {
     setConsoleRoutePrefetchersForTest(null);
@@ -881,16 +879,8 @@ test('default Settings link and rendered settings children match the real prefet
       fireEvent.focus(link);
       await prefetchConsoleRoute(href);
     }
-    for (const unreachable of [
-      '/quickstart',
-      '/api-keys',
-      '/batches',
-      '/logs',
-      '/caching',
-      '/rate-limits',
-      '/workbench',
-    ]) {
-      expect(hasConsoleRoutePrefetcher(unreachable)).toBe(false);
+    for (const dead of ['/quickstart', '/api-keys', '/batches', '/logs', '/caching', '/rate-limits', '/workbench']) {
+      expect(hasConsoleRoutePrefetcher(dead)).toBe(false);
     }
     expect(fetchCount).toBe(0);
   } finally {

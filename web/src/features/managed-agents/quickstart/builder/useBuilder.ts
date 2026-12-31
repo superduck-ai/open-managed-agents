@@ -11,7 +11,7 @@ import { createBlankAgentConfig } from '../../blankAgentDefaults';
 import type { CreateAgentInput } from '../../types';
 import { errorMessage } from '../../utils';
 import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
-import { loadQuickstartEnvironmentsPage } from '../api';
+import { loadQuickstartEnvironmentsPage, nextEnvironmentPageParam } from '../api';
 import {
   builderStorageKey,
   loadBuilderModule,
@@ -85,8 +85,7 @@ export function useBuilder(input: BuilderInput) {
     gcTime: 0,
     initialPageParam: catalog.data?.environmentsNextPage,
     queryFn: ({ pageParam, signal }) => loadQuickstartEnvironmentsPage(input.workspaceId, pageParam, signal),
-    getNextPageParam: ({ nextPage }, _pages, _cursor, cursors) =>
-      nextPage && !cursors.includes(nextPage) ? nextPage : undefined,
+    getNextPageParam: nextEnvironmentPageParam,
   });
   function isActionActive(action: AbortController | null) {
     return Boolean(mounted.current && action && !action.signal.aborted && controller.current === action);
@@ -289,13 +288,7 @@ export function useBuilder(input: BuilderInput) {
     });
   }
   function isCurrentWrite(action: AbortController | null, tool: BuilderTool) {
-    return Boolean(
-      mounted.current &&
-      action &&
-      !action.signal.aborted &&
-      controller.current === action &&
-      current.current.gate?.id === tool.id,
-    );
+    return isActionActive(action) && current.current.gate?.id === tool.id;
   }
   async function write(tool: BuilderTool) {
     const action = controller.current;

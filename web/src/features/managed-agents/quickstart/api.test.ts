@@ -15,26 +15,37 @@ import {
 
 afterEach(resetManagedAgentsTestState);
 
-test('loadQuickstartResources requests only one bounded active environment page and forwards AbortSignal', async () => {
+const envRow = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  type: 'environment',
+  name,
+  archived_at: null,
+  config: { type: 'cloud' },
+  ...extra,
+});
+
+function withFetch(
+  handler: (url: URL, init?: RequestInit, base?: typeof fetch) => Response | Promise<Response> | null,
+) {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
   mockAgentsApi([]);
-  const envUrls: URL[] = [];
-  let capturedSignal: AbortSignal | undefined;
   const baseFetch = globalThis.fetch;
   globalThis.fetch = (async (input, init) => {
-    const url = String(input);
-    if (url.startsWith('/v1/environments?')) {
-      envUrls.push(new URL(url, 'https://oma.duck.ai'));
-      capturedSignal = init?.signal ?? undefined;
-      return jsonResponse({
-        data: [{ id: 'env_1', type: 'environment', name: 'Active', archived_at: null, config: { type: 'cloud' } }],
-        next_page: 'cursor_2',
-      });
-    }
-    return baseFetch(input, init);
+    const response = await handler(new URL(String(input), 'https://oma.duck.ai'), init, baseFetch);
+    return response ?? baseFetch(input, init);
   }) as typeof fetch;
-  const controller = new AbortController();
-  const loaded = await loadQuickstartResources('default', controller.signal);
+}
+
+test('loadQuickstartResources requests only one bounded active environment page and forwards AbortSignal', async () => {
+  const envUrls: URL[] = [];
+  let capturedSignal: AbortSignal | undefined;
+  withFetch((url, init) => {
+    if (url.pathname !== '/v1/environments') return null;
+    envUrls.push(url);
+    capturedSignal = init?.signal ?? undefined;
+    return jsonResponse({ data: [envRow('env_1', 'Active')], next_page: 'cursor_2' });
+  });
+  const loaded = await loadQuickstartResources('default', new AbortController().signal);
   expect(envUrls).toHaveLength(1);
   expect(envUrls[0]?.searchParams.get('include_archived')).toBe('false');
   expect(envUrls[0]?.searchParams.get('limit')).toBe('50');
@@ -44,49 +55,28 @@ test('loadQuickstartResources requests only one bounded active environment page 
 });
 
 test('retrieveQuickstartEnvironment returns active environment and null for archived or 404', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
-  mockAgentsApi([]);
-  globalThis.fetch = (async (input) => {
-    const url = String(input);
-    if (url.includes('/v1/environments/env_active')) {
-      return jsonResponse({ id: 'env_active', type: 'environment', name: 'Active', archived_at: null });
-    }
-    if (url.includes('/v1/environments/env_archived')) {
-      return jsonResponse({
-        id: 'env_archived',
-        type: 'environment',
-        name: 'Archived',
-        archived_at: '2026-10-01T00:00:00Z',
-      });
-    }
+  withFetch((url) => {
+    if (url.pathname.endsWith('/env_active')) return jsonResponse(envRow('env_active', 'Active'));
+    if (url.pathname.endsWith('/env_archived'))
+      return jsonResponse(envRow('env_archived', 'Archived', { archived_at: '2026-10-01T00:00:00Z' }));
     return jsonResponse({ error: { type: 'not_found_error', message: 'Not found' } }, 404);
-  }) as typeof fetch;
+  });
   expect((await retrieveQuickstartEnvironment('env_active', 'default'))?.id).toBe('env_active');
   expect(await retrieveQuickstartEnvironment('env_archived', 'default')).toBeNull();
   expect(await retrieveQuickstartEnvironment('env_missing', 'default')).toBeNull();
 });
 
 test('findQuickstartEnvironmentByName matches exact trimmed name including archived and respects abort', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
-  mockAgentsApi([]);
   const urls: URL[] = [];
-  globalThis.fetch = (async (input) => {
-    const url = new URL(String(input), 'https://oma.duck.ai');
+  withFetch((url) => {
     urls.push(url);
     return jsonResponse(
       url.searchParams.get('page')
-        ? {
-            data: [{ id: 'env_exact', type: 'environment', name: 'Staging', archived_at: '2026-10-01T00:00:00Z' }],
-            next_page: null,
-          }
-        : {
-            data: [{ id: 'env_sub', type: 'environment', name: 'Staging 2', archived_at: null }],
-            next_page: 'next_search_page',
-          },
+        ? { data: [envRow('env_exact', 'Staging', { archived_at: '2026-10-01T00:00:00Z' })], next_page: null }
+        : { data: [envRow('env_sub', 'Staging 2')], next_page: 'next_search_page' },
     );
-  }) as typeof fetch;
-  const match = await findQuickstartEnvironmentByName(' Staging ', 'default');
-  expect(match?.id).toBe('env_exact');
+  });
+  expect((await findQuickstartEnvironmentByName(' Staging ', 'default'))?.id).toBe('env_exact');
   expect(urls).toHaveLength(2);
   expect(urls[0]?.searchParams.get('include_archived')).toBe('true');
   expect(urls[0]?.searchParams.get('search')).toBe('Staging');
@@ -105,24 +95,21 @@ test.each([
 ])(
   'findQuickstartEnvironmentByName finds exact match at position $position (archived=$archivedAt)',
   async ({ position, archivedAt }) => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
-    mockAgentsApi([]);
-    const total = position;
-    const rows = Array.from({ length: total }, (_, index) =>
-      index === position - 1
-        ? { id: `env_pos_${position}`, type: 'environment', name: 'Taken name', archived_at: archivedAt }
-        : { id: `env_prefix_${index}`, type: 'environment', name: `Taken name ${index}`, archived_at: null },
+    const rows = Array.from({ length: position }, (_, i) =>
+      i === position - 1
+        ? envRow(`env_pos_${position}`, 'Taken name', { archived_at: archivedAt })
+        : envRow(`env_prefix_${i}`, `Taken name ${i}`),
     );
     const seenPages: Array<string | null> = [];
-    globalThis.fetch = (async (input) => {
-      const url = new URL(String(input), 'https://oma.duck.ai');
+    withFetch((url) => {
       const cursor = url.searchParams.get('page');
       seenPages.push(cursor);
       const offset = cursor ? Number(cursor) : 0;
-      const slice = rows.slice(offset, offset + 50);
-      const next = offset + 50 < rows.length ? String(offset + 50) : null;
-      return jsonResponse({ data: slice, next_page: next });
-    }) as typeof fetch;
+      return jsonResponse({
+        data: rows.slice(offset, offset + 50),
+        next_page: offset + 50 < rows.length ? String(offset + 50) : null,
+      });
+    });
     const match = await findQuickstartEnvironmentByName(' Taken name ', 'default');
     expect(match?.id).toBe(`env_pos_${position}`);
     expect(match?.archived_at).toBe(archivedAt);
@@ -131,33 +118,22 @@ test.each([
 );
 
 test('findQuickstartEnvironment continues from initialPage without refetching page one', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
-  mockAgentsApi([]);
   const cursors: Array<string | null> = [];
-  globalThis.fetch = (async (input) => {
-    const url = new URL(String(input), 'https://oma.duck.ai');
+  withFetch((url) => {
     cursors.push(url.searchParams.get('page'));
     return jsonResponse({
-      data: [
-        { id: 'env_match', type: 'environment', name: 'Recovered', metadata: { quickstart_operation_id: 'op_1' } },
-      ],
+      data: [envRow('env_match', 'Recovered', { metadata: { quickstart_operation_id: 'op_1' } })],
       next_page: null,
     });
-  }) as typeof fetch;
-  const matches = await findQuickstartEnvironment('op_1', 'default', {
-    environments: [],
-    nextPage: 'p2',
   });
+  const matches = await findQuickstartEnvironment('op_1', 'default', { environments: [], nextPage: 'p2' });
   expect(cursors).toEqual(['p2']);
   expect(matches.map((item) => item.id)).toEqual(['env_match']);
 });
 
 test('Session recovery filters by Agent across every page and matches the exact operation', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
-  mockAgentsApi([]);
   const urls: URL[] = [];
-  globalThis.fetch = (async (input) => {
-    const url = new URL(String(input), 'https://oma.duck.ai');
+  withFetch((url) => {
     urls.push(url);
     return jsonResponse(
       url.searchParams.has('page')
@@ -170,7 +146,7 @@ test('Session recovery filters by Agent across every page and matches the exact 
             next_page: 'next',
           },
     );
-  }) as typeof fetch;
+  });
   const result = await findQuickstartSession('operation', 'default', 'agent_selected');
   expect(result.map((item) => item.id)).toEqual(['sesn_match']);
   expect(urls).toHaveLength(2);

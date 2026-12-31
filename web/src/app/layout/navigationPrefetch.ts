@@ -2,11 +2,11 @@ import { preloadAnthropicSdk } from '../../shared/api/anthropic';
 
 export type RoutePrefetcher = () => Promise<unknown>;
 
-const loadOrganizationSettings: RoutePrefetcher = () => import('../../features/settings/OrganizationSettingsPage');
+const loadOrgSettings: RoutePrefetcher = () => import('../../features/settings/OrganizationSettingsPage');
 const loadAnalytics: RoutePrefetcher = () => import('../../features/analytics/AnalyticsPages');
 
 const defaultPrefetchers: Record<string, RoutePrefetcher> = {
-  '/agent-quickstart': () => preloadAnthropicSdk(),
+  '/agent-quickstart': preloadAnthropicSdk,
   '/skills': () => import('../../features/skills/WorkspaceSkillsPage'),
   '/channels': () => import('../../features/managed-agents/channels/ChannelsPage'),
   '/identities': () => import('../../features/managed-agents/identities/IdentitiesPage'),
@@ -16,12 +16,12 @@ const defaultPrefetchers: Record<string, RoutePrefetcher> = {
   '/observability': () => import('../../features/observability/ObservabilityPage'),
   '/settings/llm': () => import('../../features/llm-providers/LLMModelsPage'),
   '/keys': () => import('../../features/settings/WorkspaceApiKeysPage'),
-  '/settings/telemetry': loadOrganizationSettings,
-  '/settings/members': loadOrganizationSettings,
-  '/settings/workspaces': loadOrganizationSettings,
-  '/settings/organization': loadOrganizationSettings,
-  '/settings/profile': loadOrganizationSettings,
-  '/settings/appearance': loadOrganizationSettings,
+  '/settings/telemetry': loadOrgSettings,
+  '/settings/members': loadOrgSettings,
+  '/settings/workspaces': loadOrgSettings,
+  '/settings/organization': loadOrgSettings,
+  '/settings/profile': loadOrgSettings,
+  '/settings/appearance': loadOrgSettings,
   '/usage': loadAnalytics,
   '/cost': loadAnalytics,
 };
@@ -30,14 +30,16 @@ const prefetched = new Set<string>();
 const inFlight = new Map<string, Promise<void>>();
 let customPrefetchers: Record<string, RoutePrefetcher> | null = null;
 
-function routePrefetchKey(href: string) {
-  const pathname = href.split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/';
-  return pathname.replace(/^\/(?:settings\/)?workspaces\/[^/]+/, '') || '/';
-}
+const routePrefetchKey = (href: string) =>
+  (href.split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/').replace(/^\/(?:settings\/)?workspaces\/[^/]+/, '') || '/';
 
-export function hasConsoleRoutePrefetcher(href: string) {
-  return Boolean((customPrefetchers ?? defaultPrefetchers)[routePrefetchKey(href)]);
-}
+export const hasConsoleRoutePrefetcher = (href: string) =>
+  Boolean((customPrefetchers ?? defaultPrefetchers)[routePrefetchKey(href)]);
+
+export const consoleRoutePrefetchProps = (href: string) => ({
+  onPointerEnter: () => void prefetchConsoleRoute(href),
+  onFocus: () => void prefetchConsoleRoute(href),
+});
 
 export function prefetchConsoleRoute(href: string): Promise<void> {
   const key = routePrefetchKey(href);
@@ -49,14 +51,10 @@ export function prefetchConsoleRoute(href: string): Promise<void> {
   const task = Promise.resolve()
     .then(loader)
     .then(
-      () => {
-        prefetched.add(key);
-      },
+      () => void prefetched.add(key),
       () => undefined,
     )
-    .finally(() => {
-      inFlight.delete(key);
-    });
+    .finally(() => void inFlight.delete(key));
   inFlight.set(key, task);
   return task;
 }

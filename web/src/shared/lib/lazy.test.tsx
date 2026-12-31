@@ -11,34 +11,23 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { I18nProvider } from '../i18n';
 import { lazyExport } from './lazy';
 
-afterEach(() => {
-  cleanup();
-});
+afterEach(cleanup);
 
 test('lazyExport shows local retry fallback on chunk failure and recovers on retry', async () => {
   let attempts = 0;
   const LazyPanel = lazyExport(async () => {
-    attempts += 1;
-    if (attempts === 1) throw new Error('Chunk fetch failed');
-    return {
-      RecoveredPanel: ({ label }: { label: string }) => <div>{label}</div>,
-    };
+    if (!attempts++) throw new Error('Chunk fetch failed');
+    return { RecoveredPanel: ({ label }: { label: string }) => <div>{label}</div> };
   }, 'RecoveredPanel');
-
   render(
     <I18nProvider initialLocale="en">
-      <div>
-        <h1>Host page</h1>
-        <LazyPanel label="Recovered view" />
-      </div>
+      <h1>Host page</h1>
+      <LazyPanel label="Recovered view" />
     </I18nProvider>,
     { onCaughtError: () => undefined },
   );
-
-  const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toContain('Failed to load view');
+  expect((await screen.findByRole('alert')).textContent).toContain('Failed to load view');
   expect(screen.getByRole('heading', { name: 'Host page' })).toBeTruthy();
-
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   expect(await screen.findByText('Recovered view')).toBeTruthy();
   expect(attempts).toBe(2);
@@ -113,26 +102,18 @@ test('a lazy view forwards render errors to the host boundary', async () => {
 });
 
 test('lazyExport renders a visible non-blank skeleton fallback while a lazy route chunk is pending', async () => {
-  let resolveChunk: ((mod: { SkillsView: () => ReactNode }) => void) | null = null;
-  const LazySkillsView = lazyExport(
-    () =>
-      new Promise<{ SkillsView: () => ReactNode }>((resolve) => {
-        resolveChunk = resolve;
-      }),
-    'SkillsView',
-  );
+  const pending = Promise.withResolvers<{ SkillsView: () => ReactNode }>();
+  const LazySkillsView = lazyExport(() => pending.promise, 'SkillsView');
   render(
     <I18nProvider initialLocale="en">
-      <main>
-        <LazySkillsView />
-      </main>
+      <LazySkillsView />
     </I18nProvider>,
   );
   const status = screen.getByRole('status');
   expect(status.getAttribute('aria-busy')).toBe('true');
   expect(status.textContent?.trim()).toBe('Loading…');
   expect(status.querySelectorAll('[data-slot="skeleton"]').length).toBeGreaterThanOrEqual(4);
-  resolveChunk?.({ SkillsView: () => <h1>Skills</h1> });
+  pending.resolve({ SkillsView: () => <h1>Skills</h1> });
   expect(await screen.findByRole('heading', { name: 'Skills' })).toBeTruthy();
   expect(screen.queryByRole('status')).toBeNull();
 });

@@ -5,20 +5,39 @@ import { environmentFormBody, environmentFormValues } from '../environments/mode
 
 const quickstartEnvironmentPageLimit = 50;
 
-export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>, signal?: AbortSignal) {
+export const nextEnvironmentPageParam = (
+  { nextPage }: { nextPage: string | null | undefined },
+  _pages: unknown,
+  _cursor: unknown,
+  cursors: Array<string | null | undefined>,
+) => (nextPage && !cursors.includes(nextPage) ? nextPage : undefined);
+
+async function scanPages<T>(
+  load: (page?: string) => Promise<{ data: T[]; next_page?: string | null }>,
+  options: { startCursor?: string; signal?: AbortSignal; find?: (item: T) => boolean } = {},
+): Promise<{ items: T[]; match: T | null }> {
   const items: T[] = [];
-  const cursors = new Set<string>();
-  let cursor: string | undefined;
+  const cursors = new Set<string>(options.startCursor ? [options.startCursor] : []);
+  let cursor = options.startCursor;
   do {
-    signal?.throwIfAborted();
+    options.signal?.throwIfAborted();
     const page = await load(cursor);
-    signal?.throwIfAborted();
-    items.push(...page.data);
+    options.signal?.throwIfAborted();
+    if (options.find) {
+      const match = page.data.find(options.find);
+      if (match) return { items, match };
+    } else {
+      items.push(...page.data);
+    }
     cursor = page.next_page ?? undefined;
     if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
     if (cursor) cursors.add(cursor);
   } while (cursor);
-  return items;
+  return { items, match: null };
+}
+
+export async function allPages<T>(load: (page?: string) => Promise<PageResponse<T>>, signal?: AbortSignal) {
+  return (await scanPages(load, { signal })).items;
 }
 
 export function loadQuickstartAgents(workspaceID: string, signal?: AbortSignal) {
@@ -60,8 +79,7 @@ export async function retrieveQuickstartEnvironment(
     return environment.archived_at ? null : environment;
   } catch (cause) {
     if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
-    const status = typeof cause === 'object' && cause && 'status' in cause ? Number(cause.status) : 0;
-    if (status === 404) return null;
+    if (typeof cause === 'object' && cause && 'status' in cause && Number(cause.status) === 404) return null;
     throw cause;
   }
 }
@@ -71,11 +89,7 @@ export async function loadQuickstartResources(workspaceID: string, signal?: Abor
     loadQuickstartAgents(workspaceID, signal),
     loadQuickstartEnvironmentsPage(workspaceID, undefined, signal),
   ]);
-  return {
-    agents,
-    environments: environmentsPage.environments,
-    environmentsNextPage: environmentsPage.nextPage,
-  };
+  return { agents, environments: environmentsPage.environments, environmentsNextPage: environmentsPage.nextPage };
 }
 
 export async function findQuickstartEnvironmentByName(
@@ -85,28 +99,22 @@ export async function findQuickstartEnvironmentByName(
 ): Promise<EnvironmentApiResponse | null> {
   const trimmed = name.trim();
   if (!trimmed) return null;
-  const cursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    signal?.throwIfAborted();
-    const result = await anthropicBetaApi.environments.list<EnvironmentApiResponse>(
-      {
-        limit: quickstartEnvironmentPageLimit,
-        include_archived: true,
-        search: trimmed,
-        ...(cursor ? { page: cursor } : {}),
-      },
-      workspaceID,
-      signal,
-    );
-    signal?.throwIfAborted();
-    const match = result.data.find((item) => item.type === 'environment' && item.name.trim() === trimmed);
-    if (match) return match;
-    cursor = result.next_page ?? undefined;
-    if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
-    if (cursor) cursors.add(cursor);
-  } while (cursor);
-  return null;
+  return (
+    await scanPages<EnvironmentApiResponse>(
+      (cursor) =>
+        anthropicBetaApi.environments.list<EnvironmentApiResponse>(
+          {
+            limit: quickstartEnvironmentPageLimit,
+            include_archived: true,
+            search: trimmed,
+            ...(cursor ? { page: cursor } : {}),
+          },
+          workspaceID,
+          signal,
+        ),
+      { signal, find: (item) => item.type === 'environment' && item.name.trim() === trimmed },
+    )
+  ).match;
 }
 
 export async function findQuickstartEnvironment(
@@ -116,18 +124,15 @@ export async function findQuickstartEnvironment(
   signal?: AbortSignal,
 ) {
   const matches = initialPage.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID);
-  const cursors = new Set<string>();
-  let cursor = initialPage.nextPage ?? null;
-  if (cursor) cursors.add(cursor);
-  while (cursor) {
-    signal?.throwIfAborted();
-    const page = await loadQuickstartEnvironmentsPage(workspaceID, cursor, signal);
-    matches.push(...page.environments.filter((item) => item.metadata?.quickstart_operation_id === operationID));
-    cursor = page.nextPage ?? null;
-    if (cursor && cursors.has(cursor)) throw new Error('Resource pagination returned a repeated cursor.');
-    if (cursor) cursors.add(cursor);
-  }
-  return matches;
+  if (!initialPage.nextPage) return matches;
+  const extra = await scanPages<EnvironmentApiResponse>(
+    async (cursor) => {
+      const page = await loadQuickstartEnvironmentsPage(workspaceID, cursor, signal);
+      return { data: page.environments, next_page: page.nextPage };
+    },
+    { startCursor: initialPage.nextPage, signal },
+  );
+  return [...matches, ...extra.items.filter((item) => item.metadata?.quickstart_operation_id === operationID)];
 }
 
 export function quickstartEnvironmentBody(name: string) {

@@ -362,40 +362,36 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	})
 }
 
-type strictJSONObject struct {
-	present bool
-}
-
-func (o *strictJSONObject) UnmarshalJSON(data []byte) error {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(data, &obj); err != nil || obj == nil {
-		return errors.New("expected JSON object")
+func isStaleTimeoutError(err error) bool {
+	if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+		return true
 	}
-	o.present = true
-	return nil
+	var apiErr *e2bapi.ApiError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict
 }
 
 func (p *E2BProvider) postSandboxTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error {
-	if timeout <= 0 {
-		timeout = p.sandboxTimeout()
-	}
 	client, err := p.controlClient()
 	if err != nil {
 		return err
 	}
 	timeoutSec := int(math.Ceil(float64(durationToPositiveMs(timeout)) / 1000.0))
-	var payload strictJSONObject
+	var payload map[string]json.RawMessage
 	resp, err := client.Post(ctx, sandboxPath(sandboxID)+"/timeout", e2bapi.SetTimeoutRequest{Timeout: timeoutSec}, &payload)
 	if err == nil {
-		if code := responseStatusCode(resp); code == http.StatusNoContent || (code == http.StatusOK && payload.present) {
+		if code := responseStatusCode(resp); code == http.StatusNoContent || (code == http.StatusOK && payload != nil) {
 			return nil
 		}
 		return fmt.Errorf("%w: unexpected HTTP status %d", errUnconfirmedTimeout, responseStatusCode(resp))
 	}
-	if resp != nil && resp.StatusCode < http.StatusBadRequest {
-		return fmt.Errorf("%w: %w", errUnconfirmedTimeout, err)
+	if isDirectNotFound(resp, err) {
+		return fmt.Errorf("%w: %w", sandboxruntime.ErrSandboxNotFound, err)
 	}
-	return wrapDirectControlError(resp, err)
+	var apiErr *e2bapi.ApiError
+	if responseStatusCode(resp) == http.StatusConflict && errors.As(err, &apiErr) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errUnconfirmedTimeout, err)
 }
 
 func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
@@ -422,7 +418,7 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 			return ctxErr
 		}
 		p.handles.evictHandle(sandboxID, handle)
-		if errors.Is(err, errUnconfirmedTimeout) {
+		if !isStaleTimeoutError(err) {
 			return err
 		}
 	}
@@ -453,9 +449,6 @@ func (p *E2BProvider) needsLeaseRefresh(startedAt time.Time, reqStartedAt time.T
 }
 
 func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration, reqStartedAt time.Time, expectedEpoch uint64) error {
-	if timeout <= 0 {
-		timeout = p.sandboxTimeout()
-	}
 	for attempt := range 2 {
 		connected, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
 		if err != nil {
@@ -471,7 +464,7 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 				return ctxErr
 			}
 			p.handles.evictHandle(sandboxID, connected.sandbox)
-			if attempt == 0 && needsRefresh && !errors.Is(err, errUnconfirmedTimeout) {
+			if attempt == 0 && needsRefresh && isStaleTimeoutError(err) {
 				reqStartedAt = renewStartedAt
 				expectedEpoch = connected.epoch
 				continue

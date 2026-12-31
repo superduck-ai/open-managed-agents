@@ -926,6 +926,30 @@ func TestCommandSafetyAndBudget(t *testing.T) {
 			t.Fatalf("slow reconnect = %v", err)
 		}
 	})
+
+	t.Run("write_file_from_does_not_replay_on_502", func(t *testing.T) {
+		var uploads atomic.Int32
+		envd := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/files" {
+				_, _ = io.Copy(io.Discard, r.Body)
+				uploads.Add(1)
+				http.Error(w, `{"message":"bad gateway"}`, http.StatusBadGateway)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		f := newFakeE2B(t, func(f *fakeE2B) { f.envdURL = envd.URL })
+		p := f.provider(t)
+		if err := p.SetTimeout(t.Context(), "sbx_wff", 20*time.Second); err != nil {
+			t.Fatalf("warm SetTimeout() = %v", err)
+		}
+		if err := p.WriteFileFrom(t.Context(), "sbx_wff", "/tmp/blob.bin", strings.NewReader("artifact-payload")); err == nil {
+			t.Fatal("WriteFileFrom(502) succeeded, want error")
+		}
+		if _, cached := p.handles.get("sbx_wff", time.Now()); cached || uploads.Load() != 1 || f.connects.Load() != 1 {
+			t.Fatalf("cached=%t uploads=%d connects=%d, want false/1/1", cached, uploads.Load(), f.connects.Load())
+		}
+	})
 }
 
 func TestCachedFallbackDoesNotWakeSandboxAfterPause(t *testing.T) {
@@ -1691,20 +1715,27 @@ func TestSetTimeoutDirectControlClient(t *testing.T) {
 		wantErr, wantMissing, wantCached  bool
 	}{
 		{"302_redirect", "/login", "", "", http.StatusFound, true, false, false},
+		{"302_malformed_location", "http://%xx", "", "", http.StatusFound, true, false, false},
 		{"307_redirect", "/login", "", "", http.StatusTemporaryRedirect, true, false, false},
 		{"200_html", "", "<html>login</html>", "", http.StatusOK, true, false, false},
 		{"200_empty", "", "", "", http.StatusOK, true, false, false},
 		{"200_null", "", "null", "", http.StatusOK, true, false, false},
 		{"200_array", "", "[]", "", http.StatusOK, true, false, false},
+		{"200_string", "", `"ok"`, "", http.StatusOK, true, false, false},
+		{"200_number", "", "123", "", http.StatusOK, true, false, false},
+		{"200_bool", "", "true", "", http.StatusOK, true, false, false},
 		{"200_trailing_garbage", "", "{} extra", "", http.StatusOK, true, false, false},
+		{"200_second_object", "", "{}{}", "", http.StatusOK, true, false, false},
 		{"202_accepted", "", `{}`, "", http.StatusAccepted, true, false, false},
 		{"201_created", "", `{}`, "", http.StatusCreated, true, false, false},
 		{"204_no_content", "", "", "", http.StatusNoContent, false, false, true},
 		{"200_json_object", "", `{}`, "", http.StatusOK, false, false, true},
+		{"200_nonempty_object", "", `{"ok":true}`, "", http.StatusOK, false, false, true},
 		{"404_not_found", "", `{"message":"not found"}`, "", http.StatusNotFound, true, true, false},
 		{"truncated_204_headers", "", "", "HTTP/1.1 204 No Content\r\n", 0, true, false, false},
 		{"truncated_200_body", "", "", "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{", 0, true, false, false},
 		{"truncated_404_body", "", "", "HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\n{\"message\":", 0, true, false, false},
+		{"truncated_409_body", "", "", "HTTP/1.1 409 Conflict\r\nContent-Length: 50\r\n\r\n{\"message\":", 0, true, false, false},
 	}
 
 	for _, pathMode := range []string{"hot_cache", "post_connect"} {
@@ -1715,11 +1746,7 @@ func TestSetTimeoutDirectControlClient(t *testing.T) {
 				f := newFakeE2B(t, func(f *fakeE2B) {
 					f.onConnect = func(w http.ResponseWriter, _ *http.Request, _ int32) {
 						if failConnect.Load() {
-							st := http.StatusServiceUnavailable
-							if tc.wantMissing {
-								st = http.StatusNotFound
-							}
-							http.Error(w, `{"message":"err"}`, st)
+							http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
 							return
 						}
 						writeConnectOK(w, http.StatusOK, "sbx_to", f.envdURL)
@@ -1747,7 +1774,7 @@ func TestSetTimeoutDirectControlClient(t *testing.T) {
 					p.handles.mu.Lock()
 					initialExpiry = p.handles.entries["sbx_to"].Value.(cachedSandboxHandle).expiresAt
 					p.handles.mu.Unlock()
-					if tc.wantMissing || tc.rawTruncate != "" {
+					if tc.wantMissing {
 						failConnect.Store(true)
 					}
 					reqTimeout = 20 * time.Second
@@ -1767,10 +1794,85 @@ func TestSetTimeoutDirectControlClient(t *testing.T) {
 				if tc.wantCached && pathMode == "hot_cache" && !afterExpiry.After(initialExpiry) {
 					t.Fatal("expiry did not advance")
 				}
-				if pathMode == "hot_cache" && tc.wantErr && !tc.wantMissing && tc.rawTruncate == "" && f.connects.Load() != 1 {
+				if pathMode == "hot_cache" && tc.wantErr && !tc.wantMissing && f.connects.Load() != 1 {
 					t.Fatalf("connects=%d, want 1", f.connects.Load())
 				}
 			})
 		}
+	}
+
+	for _, tc := range []struct {
+		name, loc, raw string
+		status         int
+	}{
+		{"truncated_204", "", "HTTP/1.1 204 No Content\r\n", 0},
+		{"truncated_404", "", "HTTP/1.1 404 Not Found\r\nContent-Length: 50\r\n\r\n{\"message\":", 0},
+		{"malformed_302", "http://%xx", "", http.StatusFound},
+	} {
+		t.Run("concurrent_replacement_survives/"+tc.name, func(t *testing.T) {
+			g := newGate()
+			f := newFakeE2B(t, func(f *fakeE2B) {
+				f.onTimeout = func(w http.ResponseWriter, _ *http.Request, n int32) {
+					if n == 1 {
+						g.hit()
+						if tc.raw != "" {
+							hijackRaw(t, w, tc.raw, false)
+							return
+						}
+						w.Header().Set("Location", tc.loc)
+						w.WriteHeader(tc.status)
+						return
+					}
+					http.Error(w, `{"message":"paused"}`, http.StatusConflict)
+				}
+			})
+			p := f.provider(t)
+			if err := p.SetTimeout(t.Context(), "sbx_cr", 20*time.Second); err != nil {
+				t.Fatalf("warm SetTimeout() = %v", err)
+			}
+			aDone := asyncErr(func() error { return p.SetTimeout(t.Context(), "sbx_cr", 20*time.Second) })
+			<-g.entered
+			if err := p.SetTimeout(t.Context(), "sbx_cr", 20*time.Second); err != nil {
+				close(g.release)
+				t.Fatalf("replacement SetTimeout() = %v", err)
+			}
+			replaced, ok := p.handles.get("sbx_cr", time.Now())
+			if !ok {
+				close(g.release)
+				t.Fatal("replacement handle missing")
+			}
+			close(g.release)
+			if err := <-aDone; err == nil {
+				t.Fatal("broken renewal A succeeded, want error")
+			}
+			after, stillCached := p.handles.get("sbx_cr", time.Now())
+			if !stillCached || after != replaced || f.connects.Load() != 2 {
+				t.Fatalf("stillCached=%t same=%t connects=%d, want true/true/2", stillCached, after == replaced, f.connects.Load())
+			}
+		})
+
+		t.Run("stale_shared_renewal_fails_closed/"+tc.name, func(t *testing.T) {
+			f := newFakeE2B(t, func(f *fakeE2B) {
+				f.onConnect = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+					time.Sleep(1050 * time.Millisecond)
+					writeConnectOK(w, http.StatusOK, "sbx_ss", f.envdURL)
+				}
+				f.onTimeout = func(w http.ResponseWriter, _ *http.Request, _ int32) {
+					if tc.raw != "" {
+						hijackRaw(t, w, tc.raw, false)
+						return
+					}
+					w.Header().Set("Location", tc.loc)
+					w.WriteHeader(tc.status)
+				}
+			})
+			p := f.provider(t, func(c *config.E2BConfig) { c.RequestTimeout, c.SandboxTimeout = 3*time.Second, time.Second })
+			if err := p.SetTimeout(t.Context(), "sbx_ss", time.Second); err == nil {
+				t.Fatal("stale shared renewal with broken response succeeded, want error")
+			}
+			if _, cached := p.handles.get("sbx_ss", time.Now()); cached || f.connects.Load() != 1 {
+				t.Fatalf("cached=%t connects=%d, want false/1", cached, f.connects.Load())
+			}
+		})
 	}
 }

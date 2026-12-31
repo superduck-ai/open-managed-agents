@@ -8,7 +8,8 @@ import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/works
 
 const testingLibrary = await import('@testing-library/react');
 const { ConsoleShell } = await import('./ConsoleLayout');
-const { setConsoleRoutePrefetchersForTest } = await import('./navigationPrefetch');
+const { hasConsoleRoutePrefetcher, prefetchConsoleRoute, setConsoleRoutePrefetchersForTest } =
+  await import('./navigationPrefetch');
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
@@ -836,6 +837,64 @@ test('sidebar links prefetch lazy chunks on pointer enter and focus and recover 
     fireEvent.focus(skillsLink);
     await waitFor(() => expect(skillsCalls).toBe(1));
   } finally {
+    setConsoleRoutePrefetchersForTest(null);
+  }
+});
+
+test('default Settings link and rendered settings children match the real prefetcher map without dead aliases', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/dashboard');
+  setConsoleRoutePrefetchersForTest(null);
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = (async (...args) => {
+    fetchCount += 1;
+    return originalFetch(...args);
+  }) as typeof fetch;
+  try {
+    const adminAccount: AuthAccount = {
+      ...testAccount('admin'),
+      effectiveOrganizationUuid: 'org_test',
+      permissions: ['organization:manage', 'members:manage'],
+    };
+    const first = renderWithWorkspaces(
+      <ConsoleShell currentPath="/workspaces/default/dashboard" account={adminAccount} onLogout={() => undefined}>
+        <div>Dashboard content</div>
+      </ConsoleShell>,
+    );
+    const settingsLink = screen.getByRole('link', { name: 'Settings' });
+    const settingsHref = settingsLink.getAttribute('href')!;
+    expect(settingsHref).toBe('/settings/llm');
+    expect(hasConsoleRoutePrefetcher(settingsHref)).toBe(true);
+    fireEvent.pointerEnter(settingsLink);
+    await prefetchConsoleRoute(settingsHref);
+    first.unmount();
+
+    renderWithWorkspaces(
+      <ConsoleShell currentPath="/settings/members" account={adminAccount} onLogout={() => undefined}>
+        <div>Settings content</div>
+      </ConsoleShell>,
+    );
+    for (const label of ['Members', 'Workspaces', 'Organization profile']) {
+      const link = screen.getByRole('link', { name: label });
+      const href = link.getAttribute('href')!;
+      expect(hasConsoleRoutePrefetcher(href)).toBe(true);
+      fireEvent.focus(link);
+      await prefetchConsoleRoute(href);
+    }
+    for (const unreachable of [
+      '/quickstart',
+      '/api-keys',
+      '/batches',
+      '/logs',
+      '/caching',
+      '/rate-limits',
+      '/workbench',
+    ]) {
+      expect(hasConsoleRoutePrefetcher(unreachable)).toBe(false);
+    }
+    expect(fetchCount).toBe(0);
+  } finally {
+    globalThis.fetch = originalFetch;
     setConsoleRoutePrefetchersForTest(null);
   }
 });

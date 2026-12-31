@@ -2,8 +2,10 @@ import { preloadAnthropicSdk } from '../../shared/api/anthropic';
 
 export type RoutePrefetcher = () => Promise<unknown>;
 
+const loadOrganizationSettings: RoutePrefetcher = () => import('../../features/settings/OrganizationSettingsPage');
+const loadAnalytics: RoutePrefetcher = () => import('../../features/analytics/AnalyticsPages');
+
 const defaultPrefetchers: Record<string, RoutePrefetcher> = {
-  '/quickstart': () => preloadAnthropicSdk(),
   '/agent-quickstart': () => preloadAnthropicSdk(),
   '/skills': () => import('../../features/skills/WorkspaceSkillsPage'),
   '/channels': () => import('../../features/managed-agents/channels/ChannelsPage'),
@@ -11,19 +13,17 @@ const defaultPrefetchers: Record<string, RoutePrefetcher> = {
   '/mcp-servers': () => import('../../features/mcp-servers/MCPServersPage'),
   '/mcp-tunnels': () => import('../../features/mcp-tunnels/McpTunnelsPage'),
   '/webhooks': () => import('../../features/settings/WorkspaceWebhooksPage'),
-  '/batches': () => import('../../features/dashboard/batches'),
   '/observability': () => import('../../features/observability/ObservabilityPage'),
-  '/llm-models': () => import('../../features/llm-providers/LLMModelsPage'),
-  '/api-keys': () => import('../../features/settings/WorkspaceApiKeysPage'),
+  '/settings/llm': () => import('../../features/llm-providers/LLMModelsPage'),
   '/keys': () => import('../../features/settings/WorkspaceApiKeysPage'),
-  '/organization': () => import('../../features/settings/OrganizationSettingsPage'),
-  '/members': () => import('../../features/settings/OrganizationSettingsPage'),
-  '/usage': () => import('../../features/analytics/AnalyticsPages'),
-  '/cost': () => import('../../features/analytics/AnalyticsPages'),
-  '/logs': () => import('../../features/analytics/AnalyticsPages'),
-  '/caching': () => import('../../features/analytics/AnalyticsPages'),
-  '/rate-limits': () => import('../../features/analytics/AnalyticsPages'),
-  '/workbench': () => import('../../features/workbench/WorkbenchPage'),
+  '/settings/telemetry': loadOrganizationSettings,
+  '/settings/members': loadOrganizationSettings,
+  '/settings/workspaces': loadOrganizationSettings,
+  '/settings/organization': loadOrganizationSettings,
+  '/settings/profile': loadOrganizationSettings,
+  '/settings/appearance': loadOrganizationSettings,
+  '/usage': loadAnalytics,
+  '/cost': loadAnalytics,
 };
 
 const prefetched = new Set<string>();
@@ -33,6 +33,10 @@ let customPrefetchers: Record<string, RoutePrefetcher> | null = null;
 function routePrefetchKey(href: string) {
   const pathname = href.split(/[?#]/, 1)[0].replace(/\/+$/, '') || '/';
   return pathname.replace(/^\/(?:settings\/)?workspaces\/[^/]+/, '') || '/';
+}
+
+export function hasConsoleRoutePrefetcher(href: string) {
+  return Boolean((customPrefetchers ?? defaultPrefetchers)[routePrefetchKey(href)]);
 }
 
 export function prefetchConsoleRoute(href: string): Promise<void> {

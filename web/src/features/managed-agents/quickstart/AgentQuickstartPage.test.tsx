@@ -867,7 +867,7 @@ test('quickstart renders heading, mode switch, and loading status synchronously 
   expect(screen.getByRole('tab', { name: 'Build with chat' })).toBeTruthy();
   expect(screen.getByRole('tab', { name: 'Manual setup' })).toBeTruthy();
   expect(screen.getByRole('status').textContent).toBe('Loading quickstart…');
-  expect(resolveModels).not.toBeNull();
+  await waitFor(() => expect(resolveModels).not.toBeNull());
   view.unmount();
   resolveModels?.(jsonResponse({ data: [], has_more: false }));
 });

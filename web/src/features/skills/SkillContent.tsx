@@ -6,7 +6,6 @@ import { Button } from '@/shared/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/shared/ui/collapsible';
 import type { SkillFilePreview, SkillContent as SkillContentData } from './api';
 import { SkillCodeBlock, skillCodeLanguage } from './SkillCodeBlock';
-import './skills.css';
 
 type FileNode = { name: string; path: string; children: Map<string, FileNode>; directory: boolean };
 

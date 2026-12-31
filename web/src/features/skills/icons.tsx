@@ -29,7 +29,6 @@ import { Button } from '@/shared/ui/button';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/shared/ui/popover';
 
 import { useI18n } from '@/shared/i18n';
-import './skills.css';
 export const skillIconOptions = [
   { key: 'blocks', label: '通用', Icon: Blocks, tone: 'neutral' },
   { key: 'box', label: '组件', Icon: Box, tone: 'blue' },

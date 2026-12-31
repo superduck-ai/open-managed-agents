@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,12 +22,30 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 )
 
+type forceStopStubState struct {
+	mu           sync.Mutex
+	sandboxState string
+}
+
+func (s *forceStopStubState) setSandboxState(state string) {
+	s.mu.Lock()
+	s.sandboxState = state
+	s.mu.Unlock()
+}
+
+func (s *forceStopStubState) getSandboxState() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sandboxState
+}
+
 type forceStopStubConnector struct {
-	now time.Time
+	now   time.Time
+	state *forceStopStubState
 }
 
 func (c forceStopStubConnector) Connect(context.Context) (driver.Conn, error) {
-	return forceStopStubConn{now: c.now}, nil
+	return forceStopStubConn{now: c.now, state: c.state}, nil
 }
 
 func (c forceStopStubConnector) Driver() driver.Driver {
@@ -40,7 +59,8 @@ func (forceStopStubDriver) Open(string) (driver.Conn, error) {
 }
 
 type forceStopStubConn struct {
-	now time.Time
+	now   time.Time
+	state *forceStopStubState
 }
 
 func (forceStopStubConn) Prepare(string) (driver.Stmt, error) {
@@ -69,7 +89,17 @@ func (forceStopStubTx) Rollback() error {
 	return nil
 }
 
-func (forceStopStubConn) ExecContext(_ context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
+func (c forceStopStubConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.state != nil && strings.Contains(query, "UPDATE environment_sandboxes") {
+		for _, arg := range args {
+			if value, ok := arg.Value.(string); ok {
+				switch value {
+				case "creating", "running", "stopping", "stopped", "failed":
+					c.state.setSandboxState(value)
+				}
+			}
+		}
+	}
 	return driver.RowsAffected(1), nil
 }
 
@@ -110,20 +140,27 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 			rows:    [][]driver.Value{{sesUUID}},
 		}, nil
 	case strings.Contains(query, "FROM environment_sandboxes"):
-		return &forceStopStubRows{
+		state := "running"
+		if c.state != nil {
+			state = c.state.getSandboxState()
+		}
+		res := &forceStopStubRows{
 			columns: []string{
 				"uuid", "external_id", "organization_uuid", "workspace_uuid",
 				"environment_uuid", "environment_external_id", "work_uuid", "work_external_id",
 				"provider", "template", "provider_sandbox_id", "state", "metadata",
 				"last_error", "created_at", "updated_at", "stopped_at",
 			},
-			rows: [][]driver.Value{{
+		}
+		if !strings.Contains(query, "'creating', 'running', 'stopping'") || state == "creating" || state == "running" || state == "stopping" {
+			res.rows = [][]driver.Value{{
 				sbxUUID, "esbx_force", orgUUID, wrkUUID,
 				envUUID, "env_force", workUUID, "work_force",
-				"e2b", "base", "sbx_force", "running", []byte(`{}`),
+				"e2b", "base", "sbx_force", state, []byte(`{}`),
 				nil, c.now, c.now, nil,
-			}},
-		}, nil
+			}}
+		}
+		return res, nil
 	case strings.Contains(query, "UPDATE environment_work"):
 		return &forceStopStubRows{
 			columns: []string{
@@ -191,6 +228,15 @@ func (r *forceStopStubRows) Next(dest []driver.Value) error {
 }
 
 func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
+	exerciseForceStop(t, false)
+}
+
+func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
+	exerciseForceStop(t, true)
+}
+
+func exerciseForceStop(t *testing.T, partial bool) {
+	t.Helper()
 	for _, wiring := range []string{"explicit_killer", "timeout_extender_fallback"} {
 		t.Run(wiring, func(t *testing.T) {
 			var envdStarts atomic.Int32
@@ -214,6 +260,17 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 						return
 					case <-releaseConnect:
 					}
+					if partial {
+						conn, buf, err := w.(http.Hijacker).Hijack()
+						if err != nil {
+							t.Error(err)
+							return
+						}
+						_, _ = fmt.Fprint(buf, "HTTP/1.1 20")
+						_ = buf.Flush()
+						_ = conn.Close()
+						return
+					}
 					_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_force","envdURL":%q}`, envd.URL)
 				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
 					deletes.Add(1)
@@ -232,8 +289,9 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 				SandboxTimeout: 20 * time.Second,
 			}
 			sharedProvider := e2bruntime.NewProvider(e2bCfg)
+			stubState := &forceStopStubState{sandboxState: "running"}
 
-			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC()})
+			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC(), state: stubState})
 			database := db.NewWithSQLDB(sqlDB, nil)
 			t.Cleanup(database.Close)
 
@@ -264,14 +322,20 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 			}()
 			<-connectEntered
 
-			req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
-			rec := httptest.NewRecorder()
+			sendForceStop := func() *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
+				rec := httptest.NewRecorder()
+				server.ServeHTTP(rec, req)
+				return rec
+			}
+
+			var rec *httptest.ResponseRecorder
 			stopDone := make(chan struct{})
 			go func() {
 				defer close(stopDone)
-				server.ServeHTTP(rec, req)
+				rec = sendForceStop()
 			}()
 			if cmdErr := <-connectDone; cmdErr == nil {
 				close(releaseConnect)
@@ -280,117 +344,18 @@ func TestEnvironmentWorkForceStopRouteInvalidatesSharedProvider(t *testing.T) {
 			close(releaseConnect)
 			<-stopDone
 
-			if rec.Code != http.StatusOK {
-				t.Fatalf("force-stop status = %d body = %s, want 200", rec.Code, rec.Body.String())
-			}
-			if deletes.Load() != 1 {
-				t.Fatalf("DELETE /sandboxes/sbx_force calls = %d, want 1", deletes.Load())
-			}
-			if envdStarts.Load() != 0 {
-				t.Fatalf("envd Start calls after force-stop = %d, want 0", envdStarts.Load())
-			}
-		})
-	}
-}
-
-func TestEnvironmentWorkForceStopRejectsPartialConnectResponse(t *testing.T) {
-	for _, wiring := range []string{"explicit_killer", "timeout_extender_fallback"} {
-		t.Run(wiring, func(t *testing.T) {
-			var envdStarts atomic.Int32
-			var deletes atomic.Int32
-			envd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				envdStarts.Add(1)
-				w.WriteHeader(http.StatusOK)
-			}))
-			defer envd.Close()
-
-			connectEntered := make(chan struct{})
-			releaseConnect := make(chan struct{})
-			e2bAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch {
-				case r.Method == http.MethodPost && r.URL.Path == "/sandboxes/sbx_force/connect":
-					_, _ = io.Copy(io.Discard, r.Body)
-					close(connectEntered)
-					select {
-					case <-r.Context().Done():
-						return
-					case <-releaseConnect:
-					}
-					conn, buf, err := w.(http.Hijacker).Hijack()
-					if err != nil {
-						t.Error(err)
-						return
-					}
-					_, _ = fmt.Fprint(buf, "HTTP/1.1 20")
-					_ = buf.Flush()
-					_ = conn.Close()
-				case r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/sbx_force":
-					deletes.Add(1)
-					w.WriteHeader(http.StatusNoContent)
-				default:
-					http.NotFound(w, r)
+			if partial {
+				retryRec := sendForceStop()
+				if rec.Code == http.StatusOK || retryRec.Code == http.StatusOK || deletes.Load() != 0 || stubState.getSandboxState() != "stopping" {
+					t.Fatalf("partial connect force-stop/retry: first=%d retry=%d state=%q deletes=%d", rec.Code, retryRec.Code, stubState.getSandboxState(), deletes.Load())
 				}
-			}))
-			defer e2bAPI.Close()
-
-			e2bCfg := config.E2BConfig{
-				APIKey:         "e2b_0000000000000000000000000000000000000000",
-				APIURL:         e2bAPI.URL,
-				SandboxURL:     e2bAPI.URL,
-				RequestTimeout: 2 * time.Second,
-				SandboxTimeout: 20 * time.Second,
-			}
-			sharedProvider := e2bruntime.NewProvider(e2bCfg)
-
-			sqlDB := sql.OpenDB(forceStopStubConnector{now: time.Now().UTC()})
-			database := db.NewWithSQLDB(sqlDB, nil)
-			t.Cleanup(database.Close)
-
-			credentials, err := codesessions.NewSessionCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create code session credentials: %v", err)
-			}
-			filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
-			if err != nil {
-				t.Fatalf("create filestore credentials: %v", err)
-			}
-
-			deps := ServerDeps{
-				Config:                 config.Config{E2B: e2bCfg},
-				DB:                     database,
-				CodeSessionCredentials: credentials,
-				FilestoreCredentials:   filestoreCredentials,
-				SandboxTimeoutExtender: sharedProvider,
-			}
-			if wiring == "explicit_killer" {
-				deps.SandboxKiller = sharedProvider
-			}
-			server := NewServer(deps)
-
-			connectDone := make(chan error, 1)
-			go func() {
-				connectDone <- sharedProvider.StartBackgroundCommand(t.Context(), "sbx_force", "echo hi", nil)
-			}()
-			<-connectEntered
-
-			req := httptest.NewRequest(http.MethodPost, "/v1/environments/env_force/work/work_force/stop", strings.NewReader(`{"force":true}`))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("X-Api-Key", "sk-ant-force-stop-test")
-			rec := httptest.NewRecorder()
-			stopDone := make(chan struct{})
-			go func() {
-				defer close(stopDone)
-				server.ServeHTTP(rec, req)
-			}()
-			if cmdErr := <-connectDone; cmdErr == nil {
-				close(releaseConnect)
-				t.Fatal("in-flight StartBackgroundCommand() succeeded after HTTP force-stop")
-			}
-			close(releaseConnect)
-			<-stopDone
-
-			if rec.Code == http.StatusOK || deletes.Load() != 0 {
-				t.Fatalf("partial connect response allowed force-stop: status=%d deletes=%d body=%s", rec.Code, deletes.Load(), rec.Body.String())
+			} else {
+				if rec.Code != http.StatusOK {
+					t.Fatalf("force-stop status = %d body = %s, want 200", rec.Code, rec.Body.String())
+				}
+				if deletes.Load() != 1 || stubState.getSandboxState() != "stopped" {
+					t.Fatalf("DELETE calls = %d state = %q, want 1/stopped", deletes.Load(), stubState.getSandboxState())
+				}
 			}
 			if envdStarts.Load() != 0 {
 				t.Fatalf("envd Start calls after force-stop = %d, want 0", envdStarts.Load())

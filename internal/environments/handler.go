@@ -639,7 +639,7 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 	}
 	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
 		message := err.Error()
-		_ = h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "failed", &providerSandboxID, &message, nil)
+		_ = h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopping", &providerSandboxID, &message, nil)
 		return err
 	}
 	stoppedAt := time.Now().UTC()

@@ -2986,3 +2986,239 @@ func TestQueuedConnectSupersededByEvictedFloorDoesNotDial(t *testing.T) {
 		t.Fatalf("calls=%d fresh=%v stale=%v, want 1/nil/%v", calls.Load(), freshErr, staleErr, errStaleSandboxConnect)
 	}
 }
+
+func TestGatewayAuthAndRateLimitDoNotClearPriorUncertainConnect(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadRequest} {
+		for _, op := range []string{"pause", "kill"} {
+			t.Run(fmt.Sprintf("%d_%s", code, op), func(t *testing.T) {
+				release, done := make(chan struct{}), make(chan struct{})
+				var calls, controls atomic.Int32
+				var running atomic.Bool
+				api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if r.URL.Path != "/sandboxes/sbx_gw/connect" {
+						controls.Add(1)
+						running.Store(false)
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					if calls.Add(1) == 1 {
+						conn, _, err := w.(http.Hijacker).Hijack()
+						if err == nil {
+							_ = conn.Close()
+						}
+						<-release
+						running.Store(true)
+						close(done)
+						return
+					}
+					http.Error(w, `{"message":"gateway refused"}`, code)
+				}))
+				defer api.Close()
+
+				provider := NewProvider(config.E2BConfig{
+					APIKey:         "e2b_0000000000000000000000000000000000000000",
+					APIURL:         api.URL,
+					SandboxURL:     api.URL,
+					RequestTimeout: 3 * time.Second,
+					SandboxTimeout: 30 * time.Second,
+				})
+				e1 := provider.SetTimeout(t.Context(), "sbx_gw", 0)
+				blocked := provider.Kill(t.Context(), "sbx_gw")
+				e2 := provider.SetTimeout(t.Context(), "sbx_gw", 0)
+				stop := provider.Pause
+				if op == "kill" {
+					stop = provider.Kill
+				}
+				err := stop(t.Context(), "sbx_gw")
+				close(release)
+				<-done
+				if e1 == nil || e2 == nil || blocked == nil || err == nil || controls.Load() != 0 {
+					t.Fatalf("code=%d op=%s priorBlocked=%t connects=%d stop=%v controls=%d runningAfter=%t", code, op, blocked != nil, calls.Load(), err, controls.Load(), running.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestUncertainConnectCapacityReservesBeforeDispatchAndPreservesFirstID(t *testing.T) {
+	var controls, connects atomic.Int32
+	var reconcileFirst atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/connect") {
+			connects.Add(1)
+			if reconcileFirst.Load() && r.URL.Path == "/sandboxes/1/connect" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, `{"sandboxID":"1","envdURL":"http://127.0.0.1:1"}`)
+				return
+			}
+			http.Error(w, `{"message":"gateway timeout"}`, http.StatusGatewayTimeout)
+			return
+		}
+		controls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer api.Close()
+
+	provider := NewProvider(config.E2BConfig{
+		APIKey:         "e2b_0000000000000000000000000000000000000000",
+		APIURL:         api.URL,
+		SandboxURL:     api.URL,
+		RequestTimeout: 3 * time.Second,
+		SandboxTimeout: 30 * time.Second,
+	})
+	for n := 1; n <= defaultMaxCachedHandles+1; n++ {
+		id := fmt.Sprint(n)
+		if err := provider.SetTimeout(t.Context(), id, 0); err == nil {
+			t.Fatalf("SetTimeout(%s) error = nil, want error", id)
+		}
+		if n < defaultMaxCachedHandles-1 {
+			continue
+		}
+		pauseErr := provider.Pause(t.Context(), "1")
+		killErr := provider.Kill(t.Context(), "1")
+		provider.handles.mu.Lock()
+		uncertainLen := len(provider.handles.uncertain)
+		provider.handles.mu.Unlock()
+		if pauseErr == nil || killErr == nil || uncertainLen > defaultMaxCachedHandles || controls.Load() != 0 {
+			t.Fatalf("n=%d uncertain=%d connects=%d controls=%d pauseErr=%v killErr=%v", n, uncertainLen, connects.Load(), controls.Load(), pauseErr, killErr)
+		}
+	}
+	if connects.Load() != defaultMaxCachedHandles {
+		t.Fatalf("connects at capacity = %d, want %d (4097th must fail pre-dispatch)", connects.Load(), defaultMaxCachedHandles)
+	}
+	reconcileFirst.Store(true)
+	if err := provider.SetTimeout(t.Context(), "1", 0); err != nil {
+		t.Fatalf("reconcile SetTimeout(1) error = %v", err)
+	}
+	if err := provider.Pause(t.Context(), "1"); err != nil {
+		t.Fatalf("Pause(1) after reconciliation error = %v", err)
+	}
+	if controls.Load() != 1 {
+		t.Fatalf("controls after reconciling ID 1 = %d, want 1", controls.Load())
+	}
+	beforeRetry := connects.Load()
+	if err := provider.SetTimeout(t.Context(), "4097", 0); err == nil {
+		t.Fatal("SetTimeout(4097) expected 504 after slot freed")
+	}
+	if connects.Load() != beforeRetry+1 {
+		t.Fatalf("4097 did not dial after slot freed: connects=%d, want %d", connects.Load(), beforeRetry+1)
+	}
+}
+
+func TestWaitingAndSlowConnectDoNotStartOnExpiredOriginalHandle(t *testing.T) {
+	t.Run("parked caller reacquires after original handle expires", func(t *testing.T) {
+		var connects, expiredStarts, liveStarts atomic.Int32
+		expiredEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			expiredStarts.Add(1)
+			http.Error(w, "expired endpoint", http.StatusServiceUnavailable)
+		}))
+		defer expiredEnvd.Close()
+
+		liveEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			liveStarts.Add(1)
+			w.Header().Set("Content-Type", "application/connect+json")
+			_, _ = w.Write(connectStartFrame(42))
+		}))
+		defer liveEnvd.Close()
+
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/sandboxes/sbx_exp_orig/timeout" {
+				http.Error(w, `{"message":"paused"}`, http.StatusConflict)
+				return
+			}
+			dst := expiredEnvd.URL
+			if connects.Add(1) > 1 {
+				dst = liveEnvd.URL
+			}
+			_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_exp_orig","envdURL":%q}`, dst)
+		}))
+		defer api.Close()
+
+		provider := NewProvider(config.E2BConfig{
+			APIKey:         "e2b_0000000000000000000000000000000000000000",
+			APIURL:         api.URL,
+			SandboxURL:     api.URL,
+			RequestTimeout: 3 * time.Second,
+			SandboxTimeout: time.Second,
+		})
+		ctx := &parkedDoneContext{
+			Context: t.Context(),
+			parked:  make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		result := make(chan error, 1)
+		go func() {
+			result <- provider.StartBackgroundCommand(ctx, "sbx_exp_orig", "echo hi", nil)
+		}()
+		<-ctx.parked
+
+		deadline := time.Now().Add(time.Second)
+		for {
+			if _, ok := provider.handles.get("sbx_exp_orig", time.Now()); ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				close(ctx.release)
+				t.Fatal("timed out waiting for H1")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(1100 * time.Millisecond)
+		close(ctx.release)
+		if err := <-result; err != nil {
+			t.Fatalf("StartBackgroundCommand() error = %v, want nil", err)
+		}
+		if expiredStarts.Load() != 0 || liveStarts.Load() != 1 || connects.Load() != 2 {
+			t.Fatalf("expiredStarts=%d liveStarts=%d connects=%d, want 0/1/2", expiredStarts.Load(), liveStarts.Load(), connects.Load())
+		}
+	})
+
+	t.Run("slow connect response exceeding lease reacquires before command Start", func(t *testing.T) {
+		var connects, expiredStarts, liveStarts atomic.Int32
+		expiredEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			expiredStarts.Add(1)
+			http.Error(w, "expired endpoint", http.StatusServiceUnavailable)
+		}))
+		defer expiredEnvd.Close()
+
+		liveEnvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			liveStarts.Add(1)
+			w.Header().Set("Content-Type", "application/connect+json")
+			_, _ = w.Write(connectStartFrame(42))
+		}))
+		defer liveEnvd.Close()
+
+		api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/sandboxes/sbx_slow_orig/timeout" {
+				http.Error(w, `{"message":"paused"}`, http.StatusConflict)
+				return
+			}
+			dst := expiredEnvd.URL
+			if connects.Add(1) > 1 {
+				dst = liveEnvd.URL
+			} else {
+				time.Sleep(1100 * time.Millisecond)
+			}
+			_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_slow_orig","envdURL":%q}`, dst)
+		}))
+		defer api.Close()
+
+		provider := NewProvider(config.E2BConfig{
+			APIKey:         "e2b_0000000000000000000000000000000000000000",
+			APIURL:         api.URL,
+			SandboxURL:     api.URL,
+			RequestTimeout: 3 * time.Second,
+			SandboxTimeout: time.Second,
+		})
+		if err := provider.StartBackgroundCommand(t.Context(), "sbx_slow_orig", "echo hi", nil); err != nil {
+			t.Fatalf("StartBackgroundCommand() error = %v, want nil", err)
+		}
+		if expiredStarts.Load() != 0 || liveStarts.Load() != 1 || connects.Load() != 2 {
+			t.Fatalf("expiredStarts=%d liveStarts=%d connects=%d, want 0/1/2", expiredStarts.Load(), liveStarts.Load(), connects.Load())
+		}
+	})
+}

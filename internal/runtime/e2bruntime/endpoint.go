@@ -46,7 +46,7 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 		if !fromCache {
 			return "", err
 		}
-		fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch)
+		fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch, true)
 		if reconnectErr != nil {
 			return "", classifySandboxError(reconnectErr)
 		}

@@ -73,7 +73,10 @@ type E2BProvider struct {
 
 const defaultSandboxTimeout = 30 * time.Second
 
-var errStaleSandboxConnect = errors.New("sandbox connection invalidated by concurrent lifecycle change")
+var (
+	errStaleSandboxConnect      = errors.New("sandbox connection invalidated by concurrent lifecycle change")
+	errUncertainConnectCapacity = errors.New("uncertain sandbox connect tracking capacity exhausted")
+)
 
 func durationToPositiveMs(d time.Duration) int {
 	if d <= 0 {
@@ -345,7 +348,7 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
 	}
-	connected, err := p.connectFresh(ctx, sandboxID, expectedEpoch)
+	connected, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
 	if err != nil {
 		return classifySandboxError(err)
 	}
@@ -368,7 +371,7 @@ func (p *E2BProvider) resumeSandbox(ctx context.Context, sandboxID string, timeo
 }
 
 func (p *E2BProvider) reconnectAfterStaleLease(ctx context.Context, sandboxID string, timeout time.Duration, reqStartedAt time.Time, expectedEpoch uint64) error {
-	fresh, err := p.connectFresh(ctx, sandboxID, expectedEpoch)
+	fresh, err := p.connectFresh(ctx, sandboxID, expectedEpoch, false)
 	if err != nil {
 		return classifySandboxError(err)
 	}
@@ -444,14 +447,25 @@ func (t *startAttemptTrace) unaccepted() bool {
 	return t != nil && t.getConnCount.Load() == 1 && !t.touchedServer.Load()
 }
 
-func isDefinitiveClientRejection(err error) bool {
+func isSandboxStateRejection(err error) bool {
 	if isSandboxNotFoundError(err) {
 		return true
 	}
 	var notFound *e2bapi.NotFoundError
+	if errors.As(err, &notFound) {
+		return true
+	}
+	var apiErr *e2bapi.ApiError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict
+}
+
+func isDefinitiveClientRejection(err error) bool {
+	if isSandboxStateRejection(err) {
+		return true
+	}
 	var authErr *e2bapi.AuthenticationError
 	var rateErr *e2bapi.RateLimitError
-	if errors.As(err, &notFound) || errors.As(err, &authErr) || errors.As(err, &rateErr) {
+	if errors.As(err, &authErr) || errors.As(err, &rateErr) {
 		return true
 	}
 	var apiErr *e2bapi.ApiError
@@ -517,7 +531,7 @@ func withSandboxHandle[T any](
 		case <-time.After(retryDelay):
 		}
 	}
-	fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch)
+	fresh, reconnectErr := p.connectFresh(ctx, sandboxID, epoch, true)
 	if reconnectErr != nil {
 		return zero, errors.Join(classifySandboxError(reconnectErr), err)
 	}
@@ -808,6 +822,7 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 type connectedSandbox struct {
 	sandbox   *e2b.Sandbox
 	startedAt time.Time
+	expiresAt time.Time
 	epoch     uint64
 }
 
@@ -816,14 +831,14 @@ func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandb
 	if ok {
 		return sandbox, epoch, true, nil
 	}
-	connected, err := p.connectFresh(ctx, sandboxID, epoch)
+	connected, err := p.connectFresh(ctx, sandboxID, epoch, true)
 	if err != nil {
 		return nil, 0, false, err
 	}
 	return connected.sandbox, connected.epoch, false, nil
 }
 
-func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expectedEpoch uint64) (connectedSandbox, error) {
+func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expectedEpoch uint64, requireFresh bool) (connectedSandbox, error) {
 	for range 2 {
 		if err := ctx.Err(); err != nil {
 			return connectedSandbox{}, err
@@ -851,7 +866,7 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expect
 			if flight.err != nil {
 				return connectedSandbox{}, flight.err
 			}
-			resolved, ok, err := p.handles.resolveConnectedHandle(sandboxID, expectedEpoch, flight, time.Now())
+			resolved, ok, err := p.handles.resolveConnectedHandle(sandboxID, expectedEpoch, flight, time.Now(), requireFresh)
 			if err != nil {
 				return connectedSandbox{}, err
 			}
@@ -866,11 +881,17 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string, expect
 func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, connectCtx context.Context) {
 	defer close(flight.done)
 	defer p.handles.abortConnect(sandboxID, flight)
+	defer p.handles.releaseDispatchedConnect(sandboxID, flight)
 	defer flight.cancel()
 	if hook := p.beforeRemoteConnect; hook != nil {
 		hook(sandboxID)
 	}
-	if !p.handles.markConnectDispatched(sandboxID, flight) || connectCtx.Err() != nil {
+	if err := p.handles.markConnectDispatched(sandboxID, flight); err != nil {
+		flight.err = err
+		return
+	}
+	if connectCtx.Err() != nil {
+		p.handles.completeDispatchedConnect(sandboxID, flight, nil, false)
 		flight.err = errStaleSandboxConnect
 		return
 	}
@@ -883,13 +904,15 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 		TimeoutMs:      &timeoutMs,
 	})
 	if err != nil {
+		var drainErr error
+		reconciled := false
 		if !definitiveConnectFailure(err, tracker) {
-			drainErr := fmt.Errorf("in-flight sandbox connect ended without definitive provider response: %w", err)
+			drainErr = fmt.Errorf("in-flight sandbox connect ended without definitive provider response: %w", err)
 			flight.drainErr = drainErr
-			p.handles.recordUncertainConnect(sandboxID, drainErr)
-		} else if isDefinitiveClientRejection(err) {
-			p.handles.clearUncertainConnect(sandboxID, flight.token)
+		} else {
+			reconciled = isSandboxStateRejection(err)
 		}
+		p.handles.completeDispatchedConnect(sandboxID, flight, drainErr, reconciled)
 		select {
 		case <-flight.invalidated:
 			flight.err = errStaleSandboxConnect
@@ -898,13 +921,14 @@ func (p *E2BProvider) runConnectFlight(sandboxID string, flight *connectFlight, 
 		}
 		return
 	}
-	p.handles.clearUncertainConnect(sandboxID, flight.token)
-	epoch, ok := p.handles.finishConnect(sandboxID, flight, sandbox, p.handleTTL(timeout), startedAt)
+	p.handles.completeDispatchedConnect(sandboxID, flight, nil, true)
+	ttl := p.handleTTL(timeout)
+	epoch, ok := p.handles.finishConnect(sandboxID, flight, sandbox, ttl, startedAt)
 	if !ok {
 		flight.err = errStaleSandboxConnect
 		return
 	}
-	flight.result = connectedSandbox{sandbox: sandbox, startedAt: startedAt, epoch: epoch}
+	flight.result = connectedSandbox{sandbox: sandbox, startedAt: startedAt, expiresAt: startedAt.Add(ttl), epoch: epoch}
 }
 
 func (p *E2BProvider) handleTTL(timeout time.Duration) time.Duration {

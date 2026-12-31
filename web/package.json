@@ -12,6 +12,7 @@
     "lint:complexity": "eslint --config eslint.complexity.config.js src",
     "lint:duplicates": "jscpd --config .jscpd.json --no-tips src",
     "lint:naming": "eslint --config eslint.naming.config.js src",
+    "lint:bundle": "bun scripts/check-bundle.mjs",
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "lint:i18n": "bun scripts/check-i18n.mjs"

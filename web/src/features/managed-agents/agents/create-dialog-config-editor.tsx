@@ -1,6 +1,6 @@
 import { useI18n } from '../../../shared/i18n';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../../shared/ui/tabs';
-import { AgentConfigEditor } from '../components/AgentConfigEditor';
+import { LazyAgentConfigEditor } from '../components/LazyAgentConfigEditor';
 import { CopyButton } from '../components/CodeBlocks';
 import { type CodeFormat } from '../types';
 
@@ -81,7 +81,7 @@ function ConfigEditorTab({
     <TabsContent value={format} className="mt-0 flex min-h-0 flex-1 flex-col overflow-hidden">
       {activeFormat === format ? (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <AgentConfigEditor
+          <LazyAgentConfigEditor
             value={configText}
             format={format}
             onChange={onEditorChange}

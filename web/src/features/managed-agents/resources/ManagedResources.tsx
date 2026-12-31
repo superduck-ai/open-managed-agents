@@ -4,16 +4,17 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from '../../../shared/ui/e
 import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { Bot, Brain } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
-import { AgentDetailPage, AgentsResourcePage } from '../agents/AgentsResourcePage';
+import { lazyExport } from '../../../shared/lib/lazy';
+import { AgentsResourcePage } from '../agents/AgentsResourcePage';
 import { CompactChip, StatusPill } from '../components/common';
-import { SessionDetailPage } from '../sessions/SessionDetailPage';
 import { type ManagedAgentSection, type ManagedEntitySection, type ResourceConfig } from '../types';
 import { currentPathname, managedAgentIdFromPath, managedEntityIdFromPath } from '../utils';
-import { ManagedEntityDetailPage } from './detail';
 import { ManagedEntitiesPage } from './entities';
 
-export * from './detail';
-export * from './dialogs';
+const SessionDetailPage = lazyExport(() => import('../sessions/SessionDetailPage'), 'SessionDetailPage');
+const ManagedEntityDetailPage = lazyExport(() => import('./detail'), 'ManagedEntityDetailPage');
+const AgentDetailPage = lazyExport(() => import('../agents/detail'), 'AgentDetailPage');
+
 export * from './entities';
 export * from './model';
 

@@ -5,7 +5,7 @@ import { BuilderHistory } from './BuilderHistory';
 
 afterEach(resetManagedAgentsTestState);
 
-test('resource results preserve historical names and versions while answers remain user messages', () => {
+test('resource results preserve historical names and versions while answers remain user messages', async () => {
   resetTestDom();
   render(
     <I18nProvider initialLocale="en">
@@ -45,9 +45,8 @@ test('resource results preserve historical names and versions while answers rema
   expect(saved[1].textContent).toContain('Sources');
   expect(saved[1].textContent).toContain('v2');
   expect(screen.getAllByRole('article', { name: 'User message' })).toHaveLength(2);
-  expect(screen.getByRole('article', { name: 'Assistant message' }).querySelector('strong')?.textContent).toBe(
-    'Which sources?',
-  );
+  const prompt = await screen.findByText('Which sources?', { selector: 'strong' });
+  expect(prompt.closest('article')?.getAttribute('aria-label')).toBe('Assistant message');
   expect(screen.getByText('Official documentation').closest('article')?.getAttribute('aria-label')).toBe(
     'User message',
   );

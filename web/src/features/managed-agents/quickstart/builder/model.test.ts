@@ -8,7 +8,8 @@ import {
   invalidateBuilderTest,
   builderHistoryText,
 } from './model';
-import { proposedAgentConfig, validatedDeployment, builderTools } from './tools';
+import { proposedAgentConfig, validatedDeployment } from './tools';
+import { builderTools } from './prompt';
 import { authenticationServers, credentialCovers, type BuilderCatalog } from './api';
 import { prepareBuilderTool } from './dispatch';
 import type { VaultCredentialApiResponse } from '../../types';
@@ -26,6 +27,16 @@ const catalog: BuilderCatalog = {
     { slug: 'public', displayName: 'Public', url: 'https://public.example/mcp', authless: true, toolNames: [] },
   ],
 };
+test('list_environments tells the model when more choices exist', async () => {
+  const { result } = await prepareBuilderTool({
+    state: initial(),
+    tool: { id: 'list', name: 'list_environments', input: {} },
+    catalog: { ...catalog, environmentsNextPage: 'more' },
+    models: ['model'],
+    workspaceId: 'workspace',
+  });
+  expect(result).toEqual({ environments: [], has_more: true });
+});
 test('advancing an unsaved draft explains the missing confirmation tool without changing state', async () => {
   const state = initial();
   const before = structuredClone(state);
@@ -65,19 +76,21 @@ test('unknown tools and deployment schedules fail closed', async () => {
       workspaceId: 'workspace',
     }),
   ).rejects.toThrow('Unsupported');
-  expect(() =>
+  await expect(
     validatedDeployment({
       id: 'd',
       name: 'create_deployment',
       input: { name: 'Daily', cron_expression: 'every Tuesday', timezone: 'Unknown/Zone', initial_message: 'Start' },
     }),
-  ).toThrow();
+  ).rejects.toThrow();
   expect(
-    validatedDeployment({
-      id: 'd',
-      name: 'create_deployment',
-      input: { name: 'Daily', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', initial_message: 'Start' },
-    }).timezone,
+    (
+      await validatedDeployment({
+        id: 'd',
+        name: 'create_deployment',
+        input: { name: 'Daily', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', initial_message: 'Start' },
+      })
+    ).timezone,
   ).toBe('Asia/Shanghai');
 });
 test('only explicit authless catalog entries bypass authorization; exact active credential coverage is required', () => {

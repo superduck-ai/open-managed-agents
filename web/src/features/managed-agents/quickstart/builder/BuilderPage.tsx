@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { ArrowLeft, ArrowRight, Settings2 } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';
+import { lazyExport } from '../../../../shared/lib/lazy';
 import { Button } from '../../../../shared/ui/button';
 import { Card, CardContent } from '../../../../shared/ui/card';
 import { ToggleGroup, ToggleGroupItem } from '../../../../shared/ui/toggle-group';
@@ -12,17 +13,18 @@ import {
 } from '../../../../shared/ui/message-scroller';
 import { ManagedErrorAlert } from '../../components/common';
 import { errorMessage } from '../../utils';
-import { BuilderHistory } from './BuilderHistory';
 import { BuilderAvatar } from './BuilderAvatar';
-import { BuilderInspector } from './BuilderInspector';
 import { useBuilder, type Builder } from './useBuilder';
-import { BuilderGate } from './BuilderGate';
-import { BuilderTest } from './BuilderTest';
-import { BuilderIntegration } from './BuilderIntegration';
 import { BuilderEntry } from './BuilderEntry';
-import { BuilderPanels } from './BuilderPanels';
 import { useBuilderPanel } from './panelContext';
 import { BuilderComposer } from './BuilderComposer';
+import { BuilderPanels } from './BuilderPanels';
+import { BuilderHistory } from './BuilderHistory';
+import { BuilderInspector } from './BuilderInspector';
+
+const BuilderGate = lazyExport(() => import('./BuilderGate'), 'BuilderGate', null);
+const BuilderTest = lazyExport(() => import('./BuilderTest'), 'BuilderTest', null);
+const BuilderIntegration = lazyExport(() => import('./BuilderIntegration'), 'BuilderIntegration', null);
 
 export function BuilderPage({
   accountId,
@@ -40,32 +42,39 @@ export function BuilderPage({
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   const builder = useBuilder({ accountId, workspaceId, orgUuid, models });
+  const { catalog } = builder;
   const [active, setActive] = useState(false);
-  if (builder.catalog.isPending)
-    return (
-      <p role="status" className="mx-auto py-12 text-sm text-muted-foreground">
-        {zh ? '正在加载工作区资源…' : 'Loading workspace resources…'}
-      </p>
-    );
-  if (builder.catalog.isError)
-    return (
-      <div className="mx-auto max-w-xl space-y-4 py-12">
-        <ManagedErrorAlert>{errorMessage(builder.catalog.error)}</ManagedErrorAlert>
-        <Button onClick={() => void builder.catalog.refetch()}>{zh ? '重试' : 'Retry'}</Button>
-      </div>
-    );
-  if (!active) return <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />;
   return (
-    <BuilderWorkspace
-      builder={builder}
-      workspaceId={workspaceId}
-      orgUuid={orgUuid}
-      accountId={accountId}
-      onBack={() => {
-        builder.cancel();
-        setActive(false);
-      }}
-    />
+    <>
+      {(catalog.isError || (!catalog.data && catalog.fetchStatus === 'idle')) && (
+        <div className="mx-auto flex w-full max-w-[880px] flex-wrap items-center gap-3">
+          <div className="min-w-0 flex-1">
+            {catalog.isError ? (
+              <ManagedErrorAlert>{errorMessage(catalog.error)}</ManagedErrorAlert>
+            ) : (
+              <p className="text-sm">{zh ? '工作区目录加载已停止。' : 'Workspace catalog loading stopped.'}</p>
+            )}
+          </div>
+          <Button variant="outline" onClick={() => void catalog.refetch()}>
+            {zh ? '重试' : 'Retry'}
+          </Button>
+        </div>
+      )}
+      {!active ? (
+        <BuilderEntry builder={builder} startHeader={startHeader} onEnter={() => setActive(true)} />
+      ) : (
+        <BuilderWorkspace
+          builder={builder}
+          workspaceId={workspaceId}
+          orgUuid={orgUuid}
+          accountId={accountId}
+          onBack={() => {
+            builder.cancel();
+            setActive(false);
+          }}
+        />
+      )}
+    </>
   );
 }
 

@@ -1,6 +1,10 @@
+import { QueryClient } from '@tanstack/react-query';
+import { catalogs } from '../../../../shared/i18n/I18nProvider';
 import { builderActionSystem } from './capabilities';
 import { builderFileDeliverySystem } from './fileDelivery';
 import { builderStorageKey, builderTestBinding, newBuilderState } from './model';
+import { setBuilderDispatchModuleLoaderForTest } from './useBuilder';
+import { setSchedulePreviewLoaderForTest } from './tools';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
 import { installSessionRuntime } from '../sessionRuntime.test-utils';
 import { afterEach, expect, test } from 'bun:test';
@@ -821,9 +825,18 @@ test('pending writes can be abandoned only after a complete empty lookup, withou
   expect(api.requests.some((request) => request.method === 'POST')).toBe(false);
 });
 
+const textStream = (text: string) =>
+  [
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text } },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+    { type: 'message_stop' },
+  ]
+    .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+    .join('');
+
 test('an open test can be left intact when explicitly starting a new build', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
-  const api = setup([]);
+  const api = setup([textStream('What should this new agent do?')]);
   const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
   state.initialized = true;
   state.sessionID = 'session_open';
@@ -1782,5 +1795,520 @@ test.each(['idle', 'terminated'])(
     expect(screen.queryByText(/The user explicitly ended the test/)).toBeNull();
     expect(screen.queryByText(/review_tool_result/)).toBeNull();
     expect(api.requests.some((request) => request.method === 'POST' && request.url.includes('/sessions'))).toBe(false);
+  },
+);
+
+function interceptEnvironments(load: (page: string | null, signal: AbortSignal) => Response | Promise<Response>) {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
+      expect(url).toContain('limit=50');
+      expect(url).toContain('include_archived=false');
+      return load(new URL(url, window.location.href).searchParams.get('page'), init!.signal!);
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+}
+
+function pendingCatalog() {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  const api = setup([]);
+  const pending = Promise.withResolvers<Response>();
+  const signals: AbortSignal[] = [];
+  interceptEnvironments((_, signal) => {
+    signals.push(signal);
+    return pending.promise;
+  });
+  return { api, signals, resolve: pending.resolve };
+}
+
+const builderKey = () => builderStorageKey('acct_managed_agents_test', 'default');
+const readBuilderState = <T = Record<string, unknown>,>() =>
+  JSON.parse(window.sessionStorage.getItem(builderKey())!) as T;
+
+function restoreGate(name = 'pick_environment', extra: Record<string, unknown> = {}) {
+  const state = newBuilderState(createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6'));
+  state.initialized = true;
+  if (name !== 'build_agent_config') {
+    state.agent = { id: 'agent_saved', name: 'Saved Agent', version: 1 };
+    state.savedConfig = state.config;
+    state.step = 'environment';
+  }
+  if (name === 'create_vault_credential' || name === 'pick_vault') {
+    state.config.tools.push({ type: 'mcp_toolset', mcp_server_name: 'private' });
+    state.config.mcp_servers = [{ type: 'url', name: 'private', url: 'https://private.example/mcp' }];
+  }
+  state.gate = {
+    id: 'restore',
+    name,
+    input: name === 'create_vault_credential' ? { mcp_server_name: 'private', vault_id: 'vault' } : {},
+  };
+  state.queue = [state.gate];
+  Object.assign(state, extra);
+  window.sessionStorage.setItem(builderKey(), JSON.stringify(state));
+  return state;
+}
+
+const unavailable = () => jsonResponse({ error: { message: 'Environments temporarily unavailable' } }, 503);
+const environment = (id: string) => ({
+  id,
+  type: 'environment',
+  name: id,
+  archived_at: null,
+  config: { type: 'cloud' },
+});
+const firstPage = () => jsonResponse({ data: [environment('First Env')], next_page: 'two' });
+const resumeBuild = async () => fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+const loadMore = () => fireEvent.click(screen.getByRole('button', { name: 'Load more environments' }));
+
+async function editRestoredDraft(config: object) {
+  fireEvent.click(await screen.findByRole('button', { name: 'Review configuration' }));
+  await screen.findByRole('textbox', { name: 'Agent configuration content' });
+  fireEvent.click(screen.getByRole('button', { name: 'JSON' }));
+  setAgentConfigEditorValue(document.body, JSON.stringify(config), 'Agent configuration content');
+}
+
+async function openRestoredEnvGate(load: (page: string | null, signal: AbortSignal) => Response | Promise<Response>) {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  setup([]);
+  restoreGate();
+  interceptEnvironments(load);
+  const view = renderManagedAgentsPage('quickstart');
+  await resumeBuild();
+  await screen.findByRole('button', { name: /First Env/ });
+  return view;
+}
+
+for (const restored of [false, true]) {
+  test(`late Chinese catalog ${restored ? 'preserves a restored draft and local edits' : 'localizes the first proposal'}`, async () => {
+    resetTestDom('/workspaces/default/agent-quickstart');
+    const api = setup([toolStream('build_agent_config', { name: '订单助手', system: '汇总订单' })]);
+    const original = catalogs['zh-CN'];
+    const delayed = Promise.withResolvers<{ default: Record<string, string> }>();
+    catalogs['zh-CN'] = { load: () => delayed.promise };
+    try {
+      const state = restored && restoreGate('build_agent_config');
+      renderManagedAgentsPage('quickstart', 'zh-CN');
+      await screen.findByRole('textbox', { name: 'Builder message' });
+      expect(api.requests.some(({ url }) => url.startsWith('/v1/models?'))).toBe(true);
+      if (state) {
+        await resumeBuild();
+        await editRestoredDraft({ ...state.config, name: 'Custom' });
+      }
+      await act(async () => delayed.resolve({ default: original.messages! }));
+      if (state) {
+        expect(readBuilderState<{ config: unknown }>().config).toEqual(state.config);
+        fireEvent.click(await screen.findByRole('button', { name: '应用草稿' }));
+        await waitFor(() => expect(readBuilderState<{ config: { name: string } }>().config.name).toBe('Custom'));
+      } else {
+        fireEvent.change(await screen.findByRole('textbox', { name: '构建消息' }), { target: { value: '汇总订单' } });
+        fireEvent.click(screen.getByRole('button', { name: '发送' }));
+        const { config } = readBuilderState<{ config: { name: string; system: string } }>();
+        expect(config.name).toBe('未命名 Agent');
+        expect(config.system).toBe(createDialogAgentConfig(blankAgentTemplate, 'zh-CN').system);
+        await waitFor(() => expect(api.calls).toHaveLength(1));
+        expect(
+          (api.calls[0].system as { text: string }[]).some(({ text }) =>
+            text.includes(`"proposedConfig":${JSON.stringify(config)}`),
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      catalogs['zh-CN'] = original;
+    }
+  });
+}
+
+test('builder entry renders immediately and aborts pending catalog on unmount', async () => {
+  const { signals, resolve } = pendingCatalog();
+  const view = renderManagedAgentsPage('quickstart');
+  expect(await screen.findByRole('textbox', { name: 'Builder message' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  await waitFor(() => expect(signals).toHaveLength(1));
+  expect(signals[0].aborted).toBe(false);
+  view.unmount();
+  expect(signals[0].aborted).toBe(true);
+  resolve(firstPage());
+});
+
+test('first frame shows the message and Stop aborts the catalog despite a late 503', async () => {
+  const { api, signals, resolve } = pendingCatalog();
+  renderManagedAgentsPage('quickstart');
+  await waitFor(() => expect(signals).toHaveLength(1));
+  send('Build a triage helper');
+  expect(screen.getByRole('article', { name: 'User message' }).textContent).toContain('Build a triage helper');
+  expect(signals[0].aborted).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  expect(signals[0].aborted).toBe(true);
+  await act(async () => resolve(unavailable()));
+  await screen.findByRole('button', { name: 'Continue' });
+  expect(screen.getByText('Build a triage helper')).toBeTruthy();
+  expect(api.calls).toHaveLength(0);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('late catalog failure keeps the conversation and ensureCatalog ignores the default retry', async () => {
+  const { resolve } = pendingCatalog();
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, retryDelay: 0 } } });
+  renderManagedAgentsPage('quickstart', 'en', { queryClient });
+  await screen.findByRole('textbox', { name: 'Builder message' });
+  send('Keep this conversation');
+  resolve(unavailable());
+  await screen.findByRole('button', { name: 'Retry' });
+  expect(screen.getByText('Keep this conversation')).toBeTruthy();
+  let attempts = 0;
+  interceptEnvironments(() => {
+    attempts++;
+    return unavailable();
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+  await screen.findByRole('button', { name: 'Continue' });
+  expect(attempts).toBe(1);
+});
+
+test('initial catalog error blocks new builds until retry succeeds', async () => {
+  const { resolve } = pendingCatalog();
+  renderManagedAgentsPage('quickstart');
+  await screen.findByRole('textbox', { name: 'Builder message' });
+  resolve(unavailable());
+  const retry = await screen.findByRole('button', { name: 'Retry' });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Builder message' }), { target: { value: 'Keep draft' } });
+  const sendButton = screen.getByRole('button', { name: 'Send' });
+  expect(sendButton.hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: /Structured extractor/ }).hasAttribute('disabled')).toBe(true);
+  interceptEnvironments(firstPage);
+  fireEvent.click(retry);
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull());
+  expect(sendButton.hasAttribute('disabled')).toBe(false);
+});
+
+test('restored credential cannot be skipped before its server resolves', async () => {
+  const { resolve } = pendingCatalog();
+  restoreGate('create_vault_credential');
+  renderManagedAgentsPage('quickstart');
+  await resumeBuild();
+  expect((await screen.findByRole('button', { name: 'Skip for now' })).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Back to quickstart' }));
+  await resumeBuild();
+  const skip = await screen.findByRole('button', { name: 'Skip for now' });
+  expect(skip.hasAttribute('disabled')).toBe(true);
+  resolve(firstPage());
+  await waitFor(() => expect(skip.hasAttribute('disabled')).toBe(false));
+});
+
+test('Stop leaves an explicit catalog retry that preserves restored draft edits', async () => {
+  const { signals, resolve } = pendingCatalog();
+  const state = restoreGate('build_agent_config');
+  renderManagedAgentsPage('quickstart');
+  await resumeBuild();
+  fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  expect(signals[0].aborted).toBe(true);
+  await act(async () => resolve(firstPage()));
+  await screen.findByRole('button', { name: 'Retry' });
+  await editRestoredDraft({ ...state.config, name: 'Edited' });
+  const apply = await screen.findByRole('button', { name: 'Apply draft' });
+  expect(apply.hasAttribute('disabled')).toBe(true);
+  expect(signals).toHaveLength(1);
+  interceptEnvironments(unavailable);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  await screen.findByText('Environments temporarily unavailable');
+  const retry = Promise.withResolvers<Response>();
+  interceptEnvironments(() => retry.promise);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('button', { name: 'Loading catalog…' })).toBe(apply);
+  expect(apply.hasAttribute('disabled')).toBe(true);
+  retry.resolve(firstPage());
+  await waitFor(() => expect(apply.hasAttribute('disabled')).toBe(false));
+  fireEvent.click(apply);
+  await screen.findByText('Edited', { selector: 'p' });
+  expect(screen.getByRole('button', { name: 'Create agent' }).hasAttribute('disabled')).toBe(false);
+});
+
+test('Stop after template creation releases the pending catalog refresh', async () => {
+  const { signals, api, resolve } = pendingCatalog();
+  renderManagedAgentsPage('quickstart');
+  fireEvent.click(await screen.findByRole('button', { name: /Structured extractor/ }));
+  await screen.findByRole('group', { name: 'Saved result' });
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  await screen.findByRole('button', { name: 'Continue' });
+  expect(signals.at(-1)?.aborted).toBe(true);
+  resolve(firstPage());
+  expect(writes(api.requests)).toHaveLength(1);
+  expect(api.calls).toHaveLength(0);
+});
+
+for (const action of ['First Env', 'New environment', 'Back to quickstart', 'unmount']) {
+  test(`Load more aborts on ${action}`, async () => {
+    const pending = Promise.withResolvers<Response>();
+    let signal: AbortSignal | undefined;
+    const view = await openRestoredEnvGate((page, request) => {
+      if (!page) return firstPage();
+      signal = request;
+      return pending.promise;
+    });
+    loadMore();
+    await waitFor(() => expect(signal?.aborted).toBe(false));
+    if (action === 'unmount') view.unmount();
+    else fireEvent.click(screen.getByRole('button', { name: new RegExp(action) }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => pending.resolve(unavailable()));
+    expect(screen.queryByText('Environments temporarily unavailable')).toBeNull();
+  });
+}
+
+for (const pending of [false, true]) {
+  test(`Load more discards a ${pending ? 'pending' : 'completed'} chain when the first cursor changes`, async () => {
+    const old = Promise.withResolvers<Response>();
+    const pages: (string | null)[] = [];
+    const { queryClient } = await openRestoredEnvGate((page) => {
+      pages.push(page);
+      if (!page) return jsonResponse({ data: [environment('First Env')], next_page: pages.length === 1 ? 'c1' : 'c2' });
+      return page === 'c1' ? old.promise : jsonResponse({ data: [environment('Active Env')] });
+    });
+    loadMore();
+    await waitFor(() => expect(pages).toEqual([null, 'c1']));
+    const stale = () => old.resolve(jsonResponse({ data: [environment('Old Env')] }));
+    if (!pending) {
+      stale();
+      await screen.findByRole('button', { name: /Old Env/ });
+    }
+    await act(async () => queryClient.refetchQueries({ queryKey: ['builder-catalog'] }));
+    if (pending) await act(async () => stale());
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Load more environments' }).hasAttribute('disabled')).toBe(false),
+    );
+    loadMore();
+    await screen.findByRole('button', { name: /Active Env/ });
+    expect(screen.queryByRole('button', { name: /Old Env/ })).toBeNull();
+    expect(pages).toEqual([null, 'c1', null, 'c2']);
+  });
+}
+
+test('Load more retries a failed cursor, deduplicates rows and survives overlapping first-page refreshes', async () => {
+  const refresh = Promise.withResolvers<Response>();
+  const pages: (string | null)[] = [];
+  const { queryClient } = await openRestoredEnvGate((page) => {
+    pages.push(page);
+    if (!page) return pages.length === 1 ? firstPage() : refresh.promise;
+    if (pages.length === 2) return unavailable();
+    if (page === 'two')
+      return jsonResponse({ data: ['First Env', 'Second Env', 'Second Env'].map(environment), next_page: 'three' });
+    return jsonResponse({ data: [environment('Third Env')], next_page: 'two' });
+  });
+  expect(pages).toEqual([null]);
+  loadMore();
+  await screen.findByText('Environments temporarily unavailable');
+  const refreshing = queryClient.refetchQueries({ queryKey: ['builder-catalog'] });
+  await waitFor(() => expect(pages).toHaveLength(3));
+  loadMore();
+  await screen.findByRole('button', { name: /Second Env/ });
+  await act(async () => {
+    refresh.resolve(firstPage());
+    await refreshing;
+  });
+  expect(screen.getAllByRole('button', { name: /Second Env/ })).toHaveLength(1);
+  expect(screen.getAllByRole('button', { name: /First Env/ })).toHaveLength(1);
+  loadMore();
+  await screen.findByRole('button', { name: /Third Env/ });
+  expect(screen.queryByRole('button', { name: 'Load more environments' })).toBeNull();
+  expect(pages).toEqual([null, 'two', null, 'two', 'three']);
+});
+
+test('resuming pick_vault gates confirmation until catalog and vault choices resolve', async () => {
+  const { api, resolve } = pendingCatalog();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/vaults?') && (!init?.method || init.method === 'GET')) {
+      return jsonResponse({
+        data: [{ id: 'vault_saved', type: 'vault', display_name: 'Saved Vault', archived_at: null }],
+        next_page: null,
+      });
+    }
+    if (url.includes('/v1/vaults/vault_saved/credentials')) return jsonResponse({ data: [], next_page: null });
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  restoreGate('pick_vault', { step: 'agent', vaults: [{ id: 'vault_saved', name: 'Saved Vault' }] });
+  renderManagedAgentsPage('quickstart');
+  await resumeBuild();
+  const confirmButton = await screen.findByRole('button', { name: 'Use selected vaults' });
+  expect(confirmButton.hasAttribute('disabled')).toBe(true);
+  expect(screen.getByText('Checking credential coverage…')).toBeTruthy();
+  resolve(firstPage());
+  await waitFor(() => expect(confirmButton.hasAttribute('disabled')).toBe(false));
+  expect(screen.getByRole('checkbox', { name: /Saved Vault/ })).toBeTruthy();
+  fireEvent.click(confirmButton);
+  await waitFor(() => expect(api.calls).toHaveLength(1));
+  expect(readBuilderState<{ vaults: Array<{ id: string; name: string }> }>().vaults).toEqual([
+    { id: 'vault_saved', name: 'Saved Vault' },
+  ]);
+});
+
+test('stopping during list_agents page 1 aborts its signal and makes zero page-2 requests', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  setup([toolStream('list_agents', {}), toolStream('offer_next_step', {})]);
+  const baseFetch = globalThis.fetch;
+  const pageOne = Promise.withResolvers<Response>();
+  let agentListCount = 0;
+  let pageTwoCount = 0;
+  let toolSignal: AbortSignal | null | undefined;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/agents?') && (!init?.method || init.method === 'GET')) {
+      agentListCount += 1;
+      if (url.includes('page=agents_page_2')) {
+        pageTwoCount += 1;
+        return jsonResponse({ data: [], next_page: null });
+      }
+      if (agentListCount === 1) return jsonResponse({ data: [], next_page: null });
+      toolSignal = init?.signal;
+      return pageOne.promise;
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  renderManagedAgentsPage('quickstart');
+  await waitFor(() => expect(agentListCount).toBe(1));
+  send('List my agents first');
+  await waitFor(() => expect(toolSignal).toBeDefined());
+  expect(toolSignal?.aborted).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+  expect(toolSignal?.aborted).toBe(true);
+  pageOne.resolve(
+    jsonResponse({
+      data: [{ id: 'agent_page1', type: 'agent', name: 'Page 1 Agent', version: 1, archived_at: null }],
+      next_page: 'agents_page_2',
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  expect(pageTwoCount).toBe(0);
+});
+
+test('stopping during delayed pick_environment lookup neither persists the environment nor clears the gate', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  const api = setup([toolStream('offer_next_step', {})]);
+  const baseFetch = globalThis.fetch;
+  const lookup = Promise.withResolvers<Response>();
+  let lookupSignal: AbortSignal | null | undefined;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET'))
+      return jsonResponse({ data: [environment('Env A')], next_page: null });
+    if (url.startsWith('/v1/environments/Env%20A?') && (!init?.method || init.method === 'GET')) {
+      lookupSignal = init?.signal;
+      return lookup.promise;
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  restoreGate();
+  renderManagedAgentsPage('quickstart');
+  await resumeBuild();
+  fireEvent.click(await screen.findByRole('button', { name: /Env A/ }));
+  await waitFor(() => expect(lookupSignal).toBeDefined());
+  expect(lookupSignal?.aborted).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).toBeNull());
+  expect(lookupSignal?.aborted).toBe(true);
+  lookup.resolve(jsonResponse(environment('Env A')));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const saved = readBuilderState<{ environment: { id: string } | null; gate: { id: string } | null }>();
+  expect(saved.environment).toBeNull();
+  expect(saved.gate?.id).toBe('restore');
+  expect(api.calls).toHaveLength(0);
+});
+
+test.each([
+  {
+    label: 'builder tool dispatch',
+    toolName: 'build_agent_config',
+    toolInput: { name: 'Order Extractor', model: 'claude-sonnet-4-6', system: 'Extract order fields as JSON.' },
+    errorText: 'Failed to fetch dynamically imported dispatch chunk',
+    confirmButton: 'Create agent',
+    seedDeployState: false,
+    installFailingLoader: (failOnce: () => boolean) => {
+      setBuilderDispatchModuleLoaderForTest(() =>
+        failOnce()
+          ? Promise.reject(new Error('Failed to fetch dynamically imported dispatch chunk'))
+          : import('./dispatch'),
+      );
+      return () => setBuilderDispatchModuleLoaderForTest();
+    },
+  },
+  {
+    label: 'deployment schedule preview',
+    toolName: 'create_deployment',
+    toolInput: {
+      name: 'Daily Digest',
+      cron_expression: '0 9 * * *',
+      timezone: 'UTC',
+      initial_message: 'Summarize daily orders.',
+    },
+    errorText: 'Failed to fetch schedule preview chunk',
+    confirmButton: 'Create scheduled deployment',
+    seedDeployState: true,
+    installFailingLoader: (failOnce: () => boolean) => {
+      setSchedulePreviewLoaderForTest(() =>
+        failOnce()
+          ? Promise.reject(new Error('Failed to fetch schedule preview chunk'))
+          : import('../../resources/deployment-schedule-preview'),
+      );
+      return () => setSchedulePreviewLoaderForTest();
+    },
+  },
+])(
+  '$label dynamic import failure preserves queue without extra LLM retries and resumes on Continue',
+  async ({ toolName, toolInput, errorText, confirmButton, seedDeployState, installFailingLoader }) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+    const api = setup([toolStream(toolName, toolInput)]);
+    if (seedDeployState) {
+      const baseConfig = createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6');
+      window.sessionStorage.setItem(
+        builderKey(),
+        JSON.stringify({
+          ...newBuilderState(baseConfig),
+          initialized: true,
+          step: 'deploy',
+          wantsSchedule: true,
+          testClosed: true,
+          agent: { id: 'agent_sched', name: 'Order Extractor', version: 1 },
+          environment: { id: 'env_sched', name: 'Default' },
+          savedConfig: baseConfig,
+          messages: [{ role: 'user', content: 'Create a daily deployment at 09:00 UTC.' }],
+        }),
+      );
+    }
+    let loads = 0;
+    const restoreLoader = installFailingLoader(() => ++loads === 1);
+    try {
+      renderManagedAgentsPage('quickstart');
+      if (seedDeployState) {
+        await resumeBuild();
+        fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+      } else {
+        await screen.findByRole('textbox', { name: 'Builder message' });
+        send();
+      }
+      const apiPosts = () =>
+        api.requests.filter((request) => request.method === 'POST' && request.url.startsWith('/v1/'));
+      expect(await screen.findByText(errorText)).toBeTruthy();
+      expect(api.calls).toHaveLength(1);
+      expect(apiPosts()).toHaveLength(0);
+      const savedAfterFailure = readBuilderState<{
+        queue: Array<{ name: string }>;
+        gate: unknown;
+        messages: unknown[];
+      }>();
+      expect(savedAfterFailure.queue.map((item) => item.name)).toEqual([toolName]);
+      expect(savedAfterFailure.gate).toBeNull();
+      if (!seedDeployState) expect(savedAfterFailure.messages).toHaveLength(2);
+      fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+      expect(await screen.findByRole('button', { name: confirmButton })).toBeTruthy();
+      expect(api.calls).toHaveLength(1);
+      expect(apiPosts()).toHaveLength(0);
+    } finally {
+      restoreLoader();
+    }
   },
 );

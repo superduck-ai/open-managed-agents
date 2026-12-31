@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
+import { lazyExport } from '../../shared/lib/lazy';
 import { useI18n } from '../../shared/i18n';
 import { ResourcePageHeader } from '../../shared/ui/resource-page-header';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../shared/ui/tabs';
@@ -13,7 +14,6 @@ import {
 } from './api';
 import { DashboardContext, type DashboardInteractions } from './dashboard/context';
 import { DashboardToolbar, FilterVariable, SessionVariable } from './dashboard/DashboardToolbar';
-import { DashboardView } from './dashboard/DashboardView';
 import { useDashboardQuery } from './dashboard/useDashboardQuery';
 import { InspectDialog } from './dashboard/InspectDialog';
 import { useDashboardShortcuts } from './dashboard/useShortcuts';
@@ -22,6 +22,12 @@ import { problemText } from './time/labels';
 import { TimeControls } from './time/TimeControls';
 import { useDashboardTime } from './useDashboardTime';
 import { useSessionOptions } from './useSessionOptions';
+
+const DashboardView = lazyExport(
+  () => import('./dashboard/DashboardView'),
+  'DashboardView',
+  <div className="min-h-72" />,
+);
 
 function dashboardFilters(state: DashboardState): DashboardQuery {
   return {

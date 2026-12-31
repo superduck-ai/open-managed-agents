@@ -5,3 +5,4 @@
 @import './styles/utilities.css';
 @import './styles/motion.css';
 @import './styles/managed-agents/session-create-dialog.css';
+@import './features/skills/skills.css';

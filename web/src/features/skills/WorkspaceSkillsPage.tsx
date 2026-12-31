@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLocation, useNavigate } from '@tanstack/react-router';
 import { Plus, Search } from 'lucide-react';
 import { useI18n } from '@/shared/i18n';
+import { lazyExport } from '@/shared/lib/lazy';
 import { Button } from '@/shared/ui/button';
 import { Input } from '@/shared/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/shared/ui/tabs';
@@ -15,7 +16,6 @@ import { formatSkillSource, useDashboardWorkspaceScope, type ConsoleSkill } from
 import { SkillCard } from './SkillCard';
 import { SkillActions } from './SkillActions';
 import { SkillImportDialog } from './SkillImportDialog';
-import { SkillDrawer, DeleteSkillDialog } from './SkillDetail';
 import {
   skillConsoleRequest,
   downloadSkillPackage,
@@ -27,6 +27,13 @@ import {
   type SkillCatalog,
 } from './api';
 
+const loadSkillDetail = () => import('./SkillDetail');
+const LazySkillDrawer = lazyExport(loadSkillDetail, 'SkillDrawer', null);
+const LazyDeleteSkillDialog = lazyExport(loadSkillDetail, 'DeleteSkillDialog', null);
+const SkillDrawer = (props: Parameters<typeof LazySkillDrawer>[0]) =>
+  props.skillId ? <LazySkillDrawer {...props} /> : null;
+const DeleteSkillDialog = (props: Parameters<typeof LazyDeleteSkillDialog>[0]) =>
+  props.skill ? <LazyDeleteSkillDialog {...props} /> : null;
 const pageSize = 12;
 export function SkillsPage({
   initialCreateOpen = false,

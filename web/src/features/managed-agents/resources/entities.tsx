@@ -32,6 +32,7 @@ import { ResourcePageHeader } from '../../../shared/ui/resource-page-header';
 import { useWorkspace } from '../../../shared/workspaces/context';
 import { Archive, Bot, Copy, Pencil, Play, Plus, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import { agentDetailStatusValues } from '../agents/model';
 import {
   archiveManagedEntity,
@@ -85,15 +86,16 @@ import {
   navigateToInternalHref,
 } from '../utils';
 import { DeploymentEmptyState } from './deployment-list';
-import { SessionQuickView } from '../sessions/SessionQuickView';
 import { SessionListContent } from '../sessions/SessionListContent';
 import { SessionListHeader } from '../sessions/SessionListHeader';
 import { useSessionIdSearch } from '../sessions/useSessionIdSearch';
 import { useSessionListTitleRefresh } from '../sessions/useSessionListTitleRefresh';
-import { ManagedEntityDialog } from './dialogs';
 import { useManagedEntityCells } from './environment-list';
 import { managedEntityErrorMessage } from './environment-model';
 import { columnWidth, entityAgentId, entityAgentLabel, entityDisplayName, entityStatusLabel } from './model';
+
+const SessionQuickView = lazyExport(() => import('../sessions/SessionQuickView'), 'SessionQuickView', null);
+const ManagedEntityDialog = lazyExport(() => import('./dialogs'), 'ManagedEntityDialog', null);
 
 type ManagedFilterMenu = 'agent' | 'created' | 'deployment' | 'status';
 type DeploymentStatusFilter = NonNullable<ManagedEntityListFilters['status']>;

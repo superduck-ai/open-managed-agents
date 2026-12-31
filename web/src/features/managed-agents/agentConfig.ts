@@ -1,8 +1,7 @@
 import { type ApiError } from '../../shared/api/client';
 import { type Locale } from '../../shared/i18n';
 import { zhTemplateText } from './agentConfigTemplateText';
-import { buildPlatformQuickstartRequest } from './quickstart/platformQuickstartRequest';
-import YAML from 'yaml';
+import { createAgentToolset, createBlankAgentConfig } from './blankAgentDefaults';
 import { z } from 'zod';
 import { agentModelName, BUILT_IN_AGENT_TOOLSETS } from './agents/AgentsResourcePage';
 import { postQuickstartProxyStream } from './api';
@@ -16,7 +15,6 @@ import {
   type CreateAgentInput,
 } from './types';
 import { cloneJsonValue, objectRecord, parseToolInput, toRecord } from './utils';
-import { createAgentDraftSchema, normalizeCreateAgentDraft } from './agents/create-dialog-model';
 import { agentEffortSchema, agentModelEffort, normalizeAgentModel } from './agents/model-effort';
 
 export {
@@ -66,18 +64,7 @@ export function codeForTemplate(template: AgentTemplate, format: CodeFormat, loc
   return format === 'YAML' ? yamlForTemplate(template, locale, modelID) : jsonForTemplate(template, locale, modelID);
 }
 
-export function createAgentToolset() {
-  return {
-    type: 'agent_toolset_20260401',
-    configs: [
-      {
-        name: 'ask_user_question',
-        enabled: false,
-        permission_policy: { type: 'always_allow' as const },
-      },
-    ],
-  };
-}
+export { createAgentToolset };
 
 export function createMcpServer(name: string, url: string) {
   return {
@@ -100,16 +87,7 @@ export function createMcpToolset(name: string) {
 }
 
 export const createDialogTemplateConfigs: Record<string, CreateAgentInput> = {
-  blank: {
-    name: 'Untitled agent',
-    description: 'A blank starting point with the core toolset.',
-    model: '',
-    system:
-      "You are a general-purpose agent that can research, write code, run commands, and use connected tools to complete the user's task end to end.",
-    mcp_servers: [],
-    tools: [createAgentToolset()],
-    skills: [],
-  },
+  blank: createBlankAgentConfig('en'),
   'deep-researcher': {
     name: 'Deep researcher',
     description: 'Conducts multi-step web research with source synthesis and citations.',
@@ -447,30 +425,6 @@ export function createAgentConfigText(config: CreateAgentInput, format: CodeForm
   return format === 'YAML' ? yamlStringify(config) : JSON.stringify(config, null, 2);
 }
 
-export function parseCreateAgentConfigText(
-  text: string,
-  format: CodeFormat,
-): { ok: true; input: CreateAgentInput } | { ok: false; error: string } {
-  if (!text.trim()) {
-    return { ok: false, error: 'Agent config is required.' };
-  }
-  try {
-    const parsed = format === 'YAML' ? YAML.parse(text) : JSON.parse(text);
-    const record = toRecord(parsed);
-    if (!record) {
-      return { ok: false, error: 'Agent config must be an object.' };
-    }
-    const result = createAgentDraftSchema.safeParse(record);
-    if (!result.success) {
-      return { ok: false, error: agentEditValidationMessage(result.error.issues) };
-    }
-    return { ok: true, input: normalizeCreateAgentDraft(result.data) };
-  } catch (error) {
-    const message = error instanceof Error && error.message ? error.message : 'Invalid config.';
-    return { ok: false, error: `${format} is not valid: ${message}` };
-  }
-}
-
 export async function generateCreateAgentConfig({
   orgUuid,
   workspaceId,
@@ -488,6 +442,7 @@ export async function generateCreateAgentConfig({
   signal: AbortSignal;
   locale?: Locale;
 }) {
+  const { buildPlatformQuickstartRequest } = await import('./quickstart/platformQuickstartRequest');
   const requestBody = {
     ...buildPlatformQuickstartRequest({
       step: 'agent',
@@ -705,31 +660,6 @@ export function agentEditModelInput(model: AgentApiResponse['model']): AgentMode
 
 export function agentEditConfigText(config: AgentEditConfig, format: CodeFormat) {
   return format === 'YAML' ? yamlStringify(config) : JSON.stringify(config, null, 2);
-}
-
-export function parseAgentEditConfigText(
-  text: string,
-  format: CodeFormat,
-): { ok: true; config: AgentEditConfig } | { ok: false; error: string } {
-  if (!text.trim()) {
-    return { ok: false, error: 'Agent configuration is required.' };
-  }
-
-  try {
-    const parsed = format === 'YAML' ? YAML.parse(text) : JSON.parse(text);
-    const record = toRecord(parsed);
-    if (!record) {
-      return { ok: false, error: 'Agent configuration must be an object.' };
-    }
-    const result = agentEditConfigSchema.safeParse(record);
-    if (!result.success) {
-      return { ok: false, error: agentEditValidationMessage(result.error.issues) };
-    }
-    return { ok: true, config: result.data };
-  } catch (error) {
-    const message = error instanceof Error && error.message ? error.message : 'Invalid configuration.';
-    return { ok: false, error: `${format} is not valid: ${message}` };
-  }
 }
 
 export function agentEditValidationMessage(issues: z.ZodIssue[]) {

@@ -43,7 +43,7 @@ import {
   navigateToInternalHref,
   objectRecord,
 } from '../utils';
-import { SessionStatusPill } from './sessionTimeline';
+import { SessionStatusPill } from './SessionStatusPill';
 
 export type SessionListActions = {
   onQuickView: (session: SessionApiResponse) => void;

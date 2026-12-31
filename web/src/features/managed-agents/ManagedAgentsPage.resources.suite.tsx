@@ -274,7 +274,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Memory one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create memory store' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create memory store' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create memory store' });
     expect(within(dialog).getByLabelText('Name').className).toContain('managed-resource-field');
     expect(within(dialog).getByLabelText('Name').className).toContain('focus-visible:shadow-none');
     expect(within(dialog).getByLabelText('Description').className).toContain('managed-resource-field');
@@ -2232,7 +2232,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add resource' }));
     fireEvent.click(screen.getByRole('menuitem', { name: 'File' }));
     expect(within(dialog).getByLabelText('File ID')).toBeTruthy();
@@ -2266,7 +2266,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add resource' }));
     expect(screen.getByRole('menuitem', { name: 'File' })).toBeTruthy();
     expect(screen.getByRole('menuitem', { name: 'Memory store' })).toBeTruthy();
@@ -2299,7 +2299,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Paged memory session' } });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
@@ -2348,7 +2348,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
     );
@@ -2668,7 +2668,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeTruthy();
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Opened session' } });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
@@ -2690,7 +2690,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Console session' } });
     expect(within(dialog).getByText('Mount files, Git repositories, or memory stores into the session.')).toBeTruthy();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add resource' }));
@@ -2773,7 +2773,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
     );
@@ -2823,7 +2823,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
     );
@@ -2853,7 +2853,7 @@ export function registerManagedAgentsResourceTests() {
     render(<ManagedAgentsPage section="deployments" />);
     await screen.findByText('Deployment one');
     fireEvent.click(screen.getByRole('button', { name: 'Create deployment' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create deployment' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create deployment' });
     fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Scheduled triage' } });
     await selectManagedComboboxOption(dialog, 'Agent', 'Option agent');
     await selectManagedComboboxOption(dialog, 'Environment', 'Option environment');
@@ -2901,7 +2901,7 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Deployment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create deployment' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Create deployment' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create deployment' });
     expect(dialog.dataset.slot).toBe('dialog-content');
     expect(dialog.className.includes('bg-secondary')).toBe(false);
     expect(dialog.className.includes('bg-popover')).toBe(true);
@@ -2959,7 +2959,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
     );
@@ -2979,7 +2979,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create session' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create session' });
     fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Memory session' } });
     await waitFor(() =>
       expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
@@ -3014,7 +3014,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Deployment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create deployment' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create deployment' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create deployment' });
     fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Memory deployment' } });
     await selectManagedComboboxOption(dialog, 'Agent', 'Option agent');
     fireEvent.change(within(dialog).getByLabelText('Initial message'), { target: { value: 'Run with memory.' } });
@@ -3051,7 +3051,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Deployment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create deployment' }));
-    const dialog = screen.getByRole('dialog', { name: 'Create deployment' });
+    const dialog = await screen.findByRole('dialog', { name: 'Create deployment' });
     fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'No memory deployment' } });
     await selectManagedComboboxOption(dialog, 'Agent', 'Option agent');
     fireEvent.change(within(dialog).getByLabelText('Initial message'), { target: { value: 'No store attached.' } });
@@ -4018,7 +4018,7 @@ export function registerManagedAgentsResourceTests() {
       '/workspaces/default/environments',
     );
     expect(breadcrumb.querySelector('[data-slot="breadcrumb-page"]')?.textContent).toBe('Environment one');
-    expect(screen.getByRole('heading', { name: 'General' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'General' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
     const detailActionMenu = screen
       .getByRole('menuitem', { name: 'Archive' })
@@ -4042,7 +4042,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
     for (const name of ['General', 'Networking', 'Packages', 'Metadata']) {
-      const section = screen.getByRole('heading', { name }).closest('section');
+      const section = (await screen.findByRole('heading', { name })).closest('section');
       expect(section).toBeTruthy();
       expect(section?.querySelector('[data-slot="card"]')).toBeNull();
     }
@@ -4060,7 +4060,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
     expect(screen.getByRole('link', { name: '环境' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '基本信息' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: '基本信息' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '网络访问' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '软件包' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '元数据' })).toBeTruthy();
@@ -4089,7 +4089,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    const nameInput = screen.getByRole('textbox', { name: 'Name' });
+    const nameInput = await screen.findByRole('textbox', { name: 'Name' });
     fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
     fireEvent.change(nameInput, { target: { value: 'Environment Updated' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add Python packages' }));
@@ -4131,7 +4131,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add metadata entry' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata key 2' }), { target: { value: 'Team' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata value 2' }), { target: { value: 'Runtime' } });
     fireEvent.click(screen.getByRole('button', { name: 'Remove Owner' }));
@@ -4165,7 +4165,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), {
       target: { value: 'Environment with flag' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
@@ -4193,7 +4193,9 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Metadata value 1' }), { target: { value: 'updated' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Metadata value 1' }), {
+      target: { value: 'updated' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata key 2' }), { target: { value: 'FOO' } });
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata value 2' }), { target: { value: 'right' } });
@@ -4213,7 +4215,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    const nameInput = screen.getByRole('textbox', { name: 'Name' }) as HTMLInputElement;
+    const nameInput = (await screen.findByRole('textbox', { name: 'Name' })) as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: `  ${nameInput.value}  ` } });
     fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
     expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
@@ -4229,7 +4231,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), {
       target: { value: 'Environment changed' },
     });
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
@@ -4261,7 +4263,7 @@ export function registerManagedAgentsResourceTests() {
     renderManagedAgentsPage('environments', 'zh-CN');
 
     expect(await screen.findByText('此环境为只读状态。其配置和工作队列仍可供查看。')).toBeTruthy();
-    expect((screen.getByRole('textbox', { name: '名称' }) as HTMLInputElement).readOnly).toBe(true);
+    expect(((await screen.findByRole('textbox', { name: '名称' })) as HTMLInputElement).readOnly).toBe(true);
     expect(screen.getByRole('heading', { name: '网络访问' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '软件包' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: '元数据' })).toBeTruthy();
@@ -4292,7 +4294,9 @@ export function registerManagedAgentsResourceTests() {
     expect(await screen.findByText('Environment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: 'Create environment' }));
     await screen.findByRole('heading', { name: 'Create environment' });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Description (optional)' }), { target: { value: '   ' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Description (optional)' }), {
+      target: { value: '   ' },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
     await waitFor(() => expect(window.location.pathname).toBe('/workspaces/default/environments'));
@@ -4310,7 +4314,7 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.getByRole('columnheader', { name: '更新时间' })).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: '创建环境' }));
     await screen.findByRole('heading', { name: '创建环境' });
-    const dialog = screen.getByRole('button', { name: '创建环境' }).closest('form') as HTMLFormElement;
+    const dialog = (await screen.findByRole('button', { name: '创建环境' })).closest('form') as HTMLFormElement;
     fireEvent.change(within(dialog).getByRole('textbox', { name: '名称' }), { target: { value: '中文环境' } });
     fireEvent.change(within(dialog).getByRole('textbox', { name: '描述 （可选）' }), { target: { value: '用于测试' } });
     expect(within(dialog).getByText('云端')).toBeTruthy();

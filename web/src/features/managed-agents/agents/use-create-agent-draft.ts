@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
-import { createAgentConfigText, parseCreateAgentConfigText } from '../agentConfig';
+import { createAgentConfigText } from '../agentConfig';
+import { parseCreateAgentConfigText } from '../agentConfigParse';
 import { type CodeFormat, type CreateAgentInput } from '../types';
 import { createAgentDraftSchema, normalizeCreateAgentDraft, type CreateAgentView } from './create-dialog-model';
 

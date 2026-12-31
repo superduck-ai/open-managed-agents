@@ -15,27 +15,24 @@ import {
   type Locale,
   type MessageValues,
 } from './context';
-import enMessages from './messages/en.json';
-import zhCnMessages from './messages/zh-CN.json';
-
 const storageKey = 'oma.locale';
 const intlCache = createIntlCache();
 
-const messageCatalogs: Record<Locale, Record<string, string>> = {
-  en: enMessages,
-  'zh-CN': zhCnMessages,
+type Catalog = {
+  load: () => Promise<{ default: Record<string, string> }>;
+  messages?: Record<string, string>;
 };
 
-export function initializeLocale() {
-  if (typeof window === 'undefined') {
-    return;
-  }
-  applyLocale(readLocale());
-}
+export const catalogs: Record<Locale, Catalog> = {
+  en: { load: () => import('./messages/en.json') },
+  'zh-CN': { load: () => import('./messages/zh-CN.json') },
+};
 
 export function I18nProvider({ children, initialLocale }: { children: ReactNode; initialLocale?: Locale }) {
-  const [locale, setLocaleState] = useState<Locale>(() => initialLocale ?? readLocale());
-  const messages = messageCatalogs[locale];
+  const [requested, setLocale] = useState<Locale | null>(() => initialLocale ?? readLocale());
+  const [active, setActive] = useState(() => (requested && catalogs[requested].messages ? requested : null));
+  const locale = active ?? defaultLocale;
+  const messages = catalogs[locale].messages;
   const intl = useMemo(
     () =>
       createIntl(
@@ -51,17 +48,36 @@ export function I18nProvider({ children, initialLocale }: { children: ReactNode;
   );
 
   useEffect(() => {
-    applyLocale(locale);
-    try {
-      window.localStorage.setItem(storageKey, locale);
-    } catch {
-      // Locale still applies for the current session when storage is unavailable.
+    if (!requested) return;
+    const catalog = catalogs[requested];
+    if (catalog.messages) {
+      setActive(requested);
+      return;
     }
-  }, [locale]);
+    let cancelled = false;
+    void catalog
+      .load()
+      .then(({ default: messages }) => {
+        catalog.messages = messages;
+        if (!cancelled) setActive(requested);
+      })
+      .catch(() => {
+        if (!cancelled) setLocale(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [requested]);
 
-  const setLocale = useCallback((nextLocale: Locale) => {
-    setLocaleState(nextLocale);
-  }, []);
+  useEffect(() => {
+    if (!active) return;
+    applyLocale(active);
+    try {
+      window.localStorage.setItem(storageKey, active);
+    } catch {
+      return;
+    }
+  }, [active]);
 
   const msg = useCallback(
     (id: string, defaultMessage: string, values?: MessageValues) =>

@@ -1,8 +1,10 @@
+import { QuickstartWizardFallback } from './AgentQuickstartPage';
 import { installSessionRuntime } from './sessionRuntime.test-utils';
 import { afterEach, expect, test, spyOn } from 'bun:test';
 import {
   fireEvent,
   mockAgentsApi,
+  render,
   renderManagedAgentsPage,
   resetManagedAgentsTestState,
   resetTestDom,
@@ -14,6 +16,7 @@ import {
   act,
   jsonResponse,
 } from '../ManagedAgentsPage.test-utils';
+import { I18nProvider } from '../../../shared/i18n';
 
 afterEach(() => {
   resetManagedAgentsTestState();
@@ -381,91 +384,400 @@ test('Session ID is requested only for follow-up application calls and shared be
   );
 });
 
-test('no Default environment is invented and archived names block new creation', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
-  const api = mockAgentsApi([]);
+const envRow = (id: string, name: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  type: 'environment',
+  name,
+  archived_at: null,
+  config: { type: 'cloud' },
+  ...extra,
+});
+
+function interceptQuickstartFetch(handler: (url: URL, init?: RequestInit) => Response | Promise<Response> | null) {
   const baseFetch = globalThis.fetch;
   globalThis.fetch = (async (input, init) => {
-    if (String(input).startsWith('/v1/environments?') && (!init?.method || init.method === 'GET'))
-      return jsonResponse({
-        data: [{ id: 'env_archived', type: 'environment', name: 'Taken name', archived_at: '2026-10-01T00:00:00Z' }],
-        next_page: null,
-      });
-    return baseFetch(input, init);
+    const response = await handler(new URL(String(input), 'https://oma.duck.ai'), init);
+    return response ?? baseFetch(input, init);
   }) as typeof fetch;
+}
+
+const envPostCount = (api: ReturnType<typeof mockAgentsApi>) =>
+  api.requests.filter((request) => request.method === 'POST' && request.url.includes('/environments')).length;
+
+function seedQuickstartProgress(overrides: Record<string, unknown>) {
+  window.sessionStorage.setItem(
+    'oma-quickstart-v1:acct_managed_agents_test:default',
+    JSON.stringify({
+      version: 1,
+      step: 2,
+      scenarioID: 'hello',
+      drafts: {
+        hello: {
+          name: 'Hello World Agent',
+          description: '',
+          modelID: 'claude-sonnet-4-6',
+          system: 'Saved prompt.',
+        },
+      },
+      agentID: 'agent_saved',
+      environmentID: '',
+      environmentName: '',
+      sessionID: '',
+      sessionBinding: '',
+      pending: null,
+      unconfirmedMessage: '',
+      ...overrides,
+    }),
+  );
+}
+
+const abortablePromise = (signal?: AbortSignal | null) =>
+  new Promise<Response>((_resolve, reject) => {
+    signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+  });
+
+async function advanceToEnvironmentStep(openNew = false) {
   renderManagedAgentsPage('quickstart');
   await startAgentConfiguration();
   fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
-  expect(await screen.findByText('No active environments. Create one to continue.')).toBeTruthy();
-  expect(
-    api.requests.filter((request) => request.method === 'POST' && request.url.includes('/environments')),
-  ).toHaveLength(0);
-  fireEvent.click(screen.getByRole('radio', { name: 'Create a new environment' }));
+  await screen.findByRole('heading', { name: 'Configure the runtime environment' });
+  if (openNew) fireEvent.click(screen.getByRole('radio', { name: 'Create a new environment' }));
+}
+
+test('no Default environment is invented and archived names block new creation on demand', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  const api = mockAgentsApi([]);
+  const environmentRequests: URL[] = [];
+  const rows = [envRow('env_archived', 'Taken name', { archived_at: '2026-10-01T00:00:00Z' })];
+  interceptQuickstartFetch((url, init) => {
+    if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+    environmentRequests.push(url);
+    const includeArchived = url.searchParams.get('include_archived') === 'true';
+    const search = (url.searchParams.get('search') ?? '').toLowerCase();
+    return jsonResponse({
+      data: rows.filter(
+        (item) => (includeArchived || !item.archived_at) && (!search || item.name.toLowerCase().includes(search)),
+      ),
+      next_page: null,
+    });
+  });
+  await advanceToEnvironmentStep(true);
+  expect(screen.getByText('No active environments. Create one to continue.')).toBeTruthy();
+  expect(environmentRequests).toHaveLength(1);
+  expect(environmentRequests[0]?.searchParams.get('include_archived')).toBe('false');
+  expect(envPostCount(api)).toBe(0);
   fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: 'Taken name' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
   expect(
-    screen.getByText(
+    await screen.findByText(
       'An archived environment already uses this name. Choose another name or manage the existing environment.',
     ),
   ).toBeTruthy();
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create and continue' }).disabled).toBe(true);
+  expect(envPostCount(api)).toBe(0);
+  expect(environmentRequests[1]?.searchParams.get('include_archived')).toBe('true');
+  expect(environmentRequests[1]?.searchParams.get('search')).toBe('Taken name');
   fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: 'New runtime' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
   expect(await screen.findByRole('heading', { name: 'Run your first conversation' })).toBeTruthy();
-  const created = api.requests.find((request) => request.method === 'POST' && request.url.includes('/environments'));
-  expect(created?.body).toMatchObject({
+  expect(api.requests.find((r) => r.method === 'POST' && r.url.includes('/environments'))?.body).toMatchObject({
     name: 'New runtime',
     config: { type: 'cloud', networking: { type: 'unrestricted' } },
   });
 });
 
-test('all environment pages are scanned before choosing Default or reusing a same-name environment', async () => {
+test('creating an environment reuses an active match outside the first 50 rows without posting', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
   const api = mockAgentsApi([]);
-  const baseFetch = globalThis.fetch;
-  const pages: string[] = [];
-  globalThis.fetch = (async (input, init) => {
-    const url = String(input);
-    if (url.startsWith('/v1/environments?') && (!init?.method || init.method === 'GET')) {
-      const page = new URL(url, 'https://oma.duck.ai').searchParams.get('page');
-      pages.push(page ?? 'first');
-      return jsonResponse(
-        page
-          ? {
-              data: [
-                {
-                  id: 'env_default',
-                  type: 'environment',
-                  name: 'Default',
-                  archived_at: null,
-                  config: { type: 'cloud' },
-                },
-              ],
-              next_page: null,
-            }
-          : {
-              data: [
-                { id: 'env_other', type: 'environment', name: 'Other', archived_at: null, config: { type: 'cloud' } },
-              ],
-              next_page: 'environment_page_two',
-            },
-      );
+  const firstPage = Array.from({ length: 50 }, (_, i) => envRow(`env_${i + 1}`, `Active ${i + 1}`));
+  const laterMatch = envRow('env_51', 'Shared runtime', {
+    config: { type: 'cloud', networking: { type: 'unrestricted' } },
+  });
+  const environmentRequests: URL[] = [];
+  interceptQuickstartFetch((url, init) => {
+    if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+    environmentRequests.push(url);
+    const search = url.searchParams.get('search');
+    if (search) {
+      return jsonResponse({
+        data: laterMatch.name.toLowerCase().includes(search.toLowerCase()) ? [laterMatch] : [],
+        next_page: null,
+      });
     }
-    return baseFetch(input, init);
-  }) as typeof fetch;
-  renderManagedAgentsPage('quickstart');
-  await startAgentConfiguration();
+    return jsonResponse({ data: firstPage, next_page: 'page_2' });
+  });
+  await advanceToEnvironmentStep(true);
+  expect(environmentRequests).toHaveLength(1);
+  fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: ' Shared runtime ' } });
   fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
-  await screen.findByRole('heading', { name: 'Configure the runtime environment' });
-  expect(screen.getByRole('radio', { name: /Default/ }).getAttribute('aria-checked')).toBe('true');
-  expect(pages).toEqual(['first', 'environment_page_two']);
+  await screen.findByRole('heading', { name: 'Run your first conversation' });
+  expect(codeBlockContaining('/v1/sessions?').textContent).toContain('env_51');
+  expect(envPostCount(api)).toBe(0);
+  expect(environmentRequests).toHaveLength(2);
+  expect(environmentRequests[1]?.searchParams.get('include_archived')).toBe('true');
+  expect(environmentRequests[1]?.searchParams.get('search')).toBe('Shared runtime');
+});
+
+test('manual quickstart loads one bounded active environment page and loads more only on explicit click', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  const api = mockAgentsApi([]);
+  const environmentRequests: URL[] = [];
+  interceptQuickstartFetch((url, init) => {
+    if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+    environmentRequests.push(url);
+    return jsonResponse(
+      url.searchParams.get('page')
+        ? { data: [envRow('env_default', 'Default')], next_page: null }
+        : { data: [envRow('env_other', 'Other')], next_page: 'environment_page_two' },
+    );
+  });
+  await advanceToEnvironmentStep();
+  expect(environmentRequests).toHaveLength(1);
+  expect(environmentRequests[0]?.searchParams.get('include_archived')).toBe('false');
+  expect(environmentRequests[0]?.searchParams.get('limit')).toBe('50');
+  expect(environmentRequests[0]?.searchParams.get('page')).toBeNull();
+  expect(screen.queryByRole('radio', { name: /Default/ })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Load more environments' }));
+  expect(await screen.findByRole('radio', { name: /Default/ })).toBeTruthy();
+  expect(environmentRequests).toHaveLength(2);
+  expect(environmentRequests[1]?.searchParams.get('page')).toBe('environment_page_two');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Load more environments' })).toBeNull());
   fireEvent.click(screen.getByRole('radio', { name: 'Create a new environment' }));
   fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: ' Default ' } });
   fireEvent.click(screen.getByRole('button', { name: 'Use existing and continue' }));
   await screen.findByRole('heading', { name: 'Run your first conversation' });
   expect(codeBlockContaining('/v1/sessions?').textContent).toContain('env_default');
-  expect(
-    api.requests.filter((request) => request.method === 'POST' && request.url.includes('/environments')),
-  ).toHaveLength(0);
+  expect(envPostCount(api)).toBe(0);
+});
+
+test('manual quickstart recovers a saved environment outside the first page by direct ID lookup', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([{ id: 'agent_saved', name: 'Hello World Agent', system: 'Saved prompt.', version: 1 }]);
+  seedQuickstartProgress({
+    environmentID: 'env_later_page',
+    pending: { kind: 'session', id: 'op_pending_restore' },
+  });
+  const listUrls: URL[] = [];
+  const retrieveUrls: URL[] = [];
+  interceptQuickstartFetch((url, init) => {
+    if (init?.method && init.method !== 'GET') return null;
+    if (url.pathname === '/v1/environments') {
+      listUrls.push(url);
+      return jsonResponse({ data: [envRow('env_first', 'First page')], next_page: 'page_two' });
+    }
+    if (url.pathname === '/v1/environments/env_later_page') {
+      retrieveUrls.push(url);
+      return jsonResponse(
+        envRow('env_later_page', 'Saved later environment', {
+          config: { type: 'cloud', networking: { type: 'unrestricted' } },
+        }),
+      );
+    }
+    return null;
+  });
+  renderManagedAgentsPage('quickstart');
+  expect((await screen.findByRole('radio', { name: /Saved later environment/ })).getAttribute('aria-checked')).toBe(
+    'true',
+  );
+  expect(listUrls).toHaveLength(1);
+  expect(listUrls[0]?.searchParams.get('include_archived')).toBe('false');
+  expect(listUrls[0]?.searchParams.get('limit')).toBe('50');
+  expect(retrieveUrls).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+test('unmounting manual quickstart aborts in-flight environment requests', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([]);
+  let envSignal: AbortSignal | undefined;
+  interceptQuickstartFetch((url, init) => {
+    if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+    envSignal = init?.signal ?? undefined;
+    return abortablePromise(init?.signal);
+  });
+  const view = renderManagedAgentsPage('quickstart');
+  await waitFor(() => expect(envSignal).toBeDefined());
+  expect(envSignal?.aborted).toBe(false);
+  view.unmount();
+  expect(envSignal?.aborted).toBe(true);
+});
+
+test.each([
+  { position: 500, archivedAt: null },
+  { position: 500, archivedAt: '2026-10-01T00:00:00Z' },
+  { position: 501, archivedAt: null },
+  { position: 501, archivedAt: '2026-10-01T00:00:00Z' },
+])(
+  'creating an environment handles exact match at search position $position without posting (archived=$archivedAt)',
+  async ({ position, archivedAt }) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+    const api = mockAgentsApi([]);
+    const rows = Array.from({ length: position }, (_, i) =>
+      i === position - 1
+        ? envRow(`env_exact_${position}`, 'Taken name', {
+            archived_at: archivedAt,
+            config: { type: 'cloud', networking: { type: 'unrestricted' } },
+          })
+        : envRow(`env_other_${i}`, `Taken name ${i}`),
+    );
+    interceptQuickstartFetch((url, init) => {
+      if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+      const includeArchived = url.searchParams.get('include_archived') === 'true';
+      const search = (url.searchParams.get('search') ?? '').toLowerCase();
+      const offset = Number(url.searchParams.get('page') ?? '0');
+      const filtered = rows.filter(
+        (item) => (includeArchived || !item.archived_at) && (!search || item.name.toLowerCase().includes(search)),
+      );
+      return jsonResponse({
+        data: filtered.slice(offset, offset + 50),
+        next_page: offset + 50 < filtered.length ? String(offset + 50) : null,
+      });
+    });
+    await advanceToEnvironmentStep(true);
+    fireEvent.change(screen.getByLabelText('Environment name'), { target: { value: 'Taken name' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create and continue' }));
+    if (archivedAt) {
+      expect(
+        await screen.findByText(
+          'An archived environment already uses this name. Choose another name or manage the existing environment.',
+        ),
+      ).toBeTruthy();
+      expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Create and continue' }).disabled).toBe(true);
+    } else {
+      await screen.findByRole('heading', { name: 'Run your first conversation' });
+      expect(codeBlockContaining('/v1/sessions?').textContent).toContain(`env_exact_${position}`);
+    }
+    expect(envPostCount(api)).toBe(0);
+  },
+);
+
+test('saved environment 503 preserves step 3 binding and pending message until Retry succeeds', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([{ id: 'agent_saved', name: 'Hello World Agent', system: 'Saved prompt.', version: 1 }]);
+  installSessionRuntime();
+  const binding = 'agent_saved:1:env_later_503';
+  seedQuickstartProgress({
+    step: 3,
+    environmentID: 'env_later_503',
+    sessionID: 'sesn_saved_503',
+    sessionBinding: binding,
+    unconfirmedMessage: 'Keep my unsent prompt',
+  });
+  let retrieveAttempts = 0;
+  interceptQuickstartFetch((url, init) => {
+    if (init?.method && init.method !== 'GET') return null;
+    if (url.pathname === '/v1/environments') {
+      return jsonResponse({ data: [envRow('env_first', 'First page')], next_page: 'page_two' });
+    }
+    if (url.pathname === '/v1/environments/env_later_503') {
+      retrieveAttempts += 1;
+      return retrieveAttempts === 1
+        ? jsonResponse({ error: { message: 'Temporary environment outage' } }, 503)
+        : jsonResponse(
+            envRow('env_later_503', 'Recovered runtime', {
+              config: { type: 'cloud', networking: { type: 'unrestricted' } },
+            }),
+          );
+    }
+    if (url.pathname === '/v1/sessions/sesn_saved_503') {
+      return jsonResponse({
+        id: 'sesn_saved_503',
+        type: 'session',
+        status: 'idle',
+        agent: { id: 'agent_saved', version: 1 },
+        environment_id: 'env_later_503',
+        metadata: {},
+      });
+    }
+    return null;
+  });
+  renderManagedAgentsPage('quickstart');
+  expect(await screen.findByText('Temporary environment outage')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByRole('heading', { name: 'Run your first conversation' })).toBeTruthy();
+  expect(retrieveAttempts).toBe(2);
+  expect(codeBlockContaining('/v1/sessions?').textContent).toContain('env_later_503');
+  expect(await screen.findByDisplayValue('Keep my unsent prompt')).toBeTruthy();
+  const stored = JSON.parse(
+    window.sessionStorage.getItem('oma-quickstart-v1:acct_managed_agents_test:default') ?? '{}',
+  );
+  expect(stored).toMatchObject({
+    environmentID: 'env_later_503',
+    sessionID: 'sesn_saved_503',
+    sessionBinding: binding,
+    unconfirmedMessage: 'Keep my unsent prompt',
+  });
+});
+
+test('manual environment recovery reuses refreshed page 1 and aborts follow-up pages on unmount', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  mockAgentsApi([{ id: 'agent_saved', name: 'Hello World Agent', system: 'Saved prompt.', version: 1 }]);
+  seedQuickstartProgress({
+    environmentID: 'new',
+    environmentName: 'Pending env',
+    pending: { kind: 'environment', id: 'op_recover_env' },
+  });
+  const envCalls: URL[] = [];
+  let pageTwoSignal: AbortSignal | undefined;
+  interceptQuickstartFetch((url, init) => {
+    if (url.pathname !== '/v1/environments' || (init?.method && init.method !== 'GET')) return null;
+    envCalls.push(url);
+    if (url.searchParams.get('page') === 'page_2') {
+      pageTwoSignal = init?.signal ?? undefined;
+      return abortablePromise(init?.signal);
+    }
+    return jsonResponse({ data: [envRow('env_page1', 'First')], next_page: 'page_2' });
+  });
+  const view = renderManagedAgentsPage('quickstart');
+  const checkButton = await screen.findByRole('button', { name: 'Check saved result' });
+  expect(envCalls).toHaveLength(1);
+  fireEvent.click(checkButton);
+  await waitFor(() => expect(pageTwoSignal).toBeDefined());
+  expect(envCalls.map((item) => item.searchParams.get('page'))).toEqual([null, null, 'page_2']);
+  expect(pageTwoSignal?.aborted).toBe(false);
+  view.unmount();
+  expect(pageTwoSignal?.aborted).toBe(true);
+});
+
+test('quickstart renders heading, mode switch, and loading status synchronously while models are pending', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  mockAgentsApi([]);
+  const pending = Promise.withResolvers<Response>();
+  let requested = false;
+  interceptQuickstartFetch((url) => {
+    if (!url.pathname.includes('/v1/models')) return null;
+    requested = true;
+    return pending.promise;
+  });
+  const view = renderManagedAgentsPage('quickstart');
+  expect(await screen.findByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  expect(screen.getByRole('tab', { name: 'Build with chat' })).toBeTruthy();
+  expect(screen.getByRole('tab', { name: 'Manual setup' })).toBeTruthy();
+  expect(screen.getByRole('status').textContent).toBe('Loading quickstart…');
+  await waitFor(() => expect(requested).toBe(true));
+  view.unmount();
+  pending.resolve(jsonResponse({ data: [], has_more: false }));
+});
+
+test('manual quickstart lazy fallback preserves page heading, mode switch, and loading status', () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart?mode=api');
+  render(
+    <I18nProvider initialLocale="en">
+      <QuickstartWizardFallback
+        startHeader={
+          <header>
+            <h1>What would you like to build?</h1>
+            <button type="button">Build with chat</button>
+            <button type="button">Manual setup</button>
+          </header>
+        }
+      />
+    </I18nProvider>,
+  );
+  expect(screen.getByRole('heading', { name: 'What would you like to build?' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Build with chat' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Manual setup' })).toBeTruthy();
+  expect(screen.getByRole('status').textContent).toBe('Loading manual setup…');
 });
 
 test('selecting the same scenario or returning home keeps edited drafts and required-field validation', async () => {

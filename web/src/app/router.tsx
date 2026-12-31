@@ -1,40 +1,90 @@
-import { OAuthProvidersPage } from '../features/platform-admin/oauth/OAuthProvidersPage';
-import { LLMModelsPage } from '../features/llm-providers/LLMModelsPage';
-import { FileDetailsPage } from '../features/dashboard/FileDetailsPage';
-import { SystemSkillsPage } from '../features/platform-admin/skills/SystemSkillsPage';
+import { EvaluationsPage } from '../features/evaluations/EvaluationsPage';
+import { lazyExport } from '../shared/lib/lazy';
 import { createRootRoute, createRoute, createRouter, Navigate, redirect } from '@tanstack/react-router';
-import { PlatformAdminLayout } from '../features/platform-admin/PlatformAdminLayout';
-import { SuperAdministratorsPage } from '../features/platform-admin/SuperAdministratorsPage';
-import { OrganizationsPage } from '../features/platform-admin/OrganizationsPage';
-import { OrganizationDetailPage } from '../features/platform-admin/OrganizationDetailPage';
 import { organizationSection, type OrganizationSection } from '../features/platform-admin/organizationNavigation';
 import { InvitationEntryGate } from '../features/organizations/InvitationEntryGate';
-import { InvitationsPage } from '../features/organizations/InvitationsPage';
 import { invitationReturnTo } from '../features/organizations/api';
 import { ConsoleLayout } from './layout/ConsoleLayout';
 import { ProtectedConsoleLayout } from './layout/ProtectedConsoleLayout';
 import { DashboardPage } from '../features/dashboard/DashboardPage';
-import { WorkspaceSettingsRedirect } from '../features/settings/WorkspaceSettingsRedirect';
-import { CachingPage, CostPage, LogsPage, RateLimitsPage, UsagePage } from '../features/analytics/AnalyticsPages';
 import { LoginPage } from '../features/auth/LoginPage';
-import { DatasetDetailPage } from '../features/evaluations/DatasetDetailPage';
-import { EvaluationsPage } from '../features/evaluations/EvaluationsPage';
-import { TaskDetailPage } from '../features/evaluations/TaskDetailPage';
 import { ManagedAgentsPage } from '../features/managed-agents/ManagedAgentsPage';
-import { ChannelsPage } from '../features/managed-agents/channels/ChannelsPage';
-import { IdentitiesPage } from '../features/managed-agents/identities/IdentitiesPage';
-import { ChannelWizardPage } from '../features/managed-agents/channels/ChannelWizardPage';
-import { ChannelDetailPage } from '../features/managed-agents/channels/ChannelDetailPage';
 import { channelSessionsReturnTo } from '../features/managed-agents/sessions/sessionReturn';
 import { LegacyLLMSettingsRedirect, LegacySettingsRedirect } from './layout/LegacySettingsRedirect';
-import { CreateMCPServerPage, MCPServerDetailPage, MCPServersPage } from '../features/mcp-servers/MCPServersPage';
-import { McpTunnelsPage } from '../features/mcp-tunnels/McpTunnelsPage';
-import { McpTunnelDetailPage } from '../features/mcp-tunnels/McpTunnelDetailPage';
-import { OrganizationSettingsPage } from '../features/settings/OrganizationSettingsPage';
-import { WorkspaceApiKeysPage } from '../features/settings/WorkspaceApiKeysPage';
-import { WorkspaceWebhooksPage } from '../features/settings/WorkspaceWebhooksPage';
-import { WorkbenchPage } from '../features/workbench/WorkbenchPage';
 import { normalizeReturnTo } from '../shared/auth/redirects';
+
+const loadAnalytics = () => import('../features/analytics/AnalyticsPages');
+const loadMcpServers = () => import('../features/mcp-servers/MCPServersPage');
+const WorkbenchRoutePage = lazyExport(() => import('../features/workbench/WorkbenchPage'), 'WorkbenchPage');
+const PlatformAdminLayoutRoute = lazyExport(
+  () => import('../features/platform-admin/PlatformAdminLayout'),
+  'PlatformAdminLayout',
+);
+const OrganizationsRoutePage = lazyExport(
+  () => import('../features/platform-admin/OrganizationsPage'),
+  'OrganizationsPage',
+);
+const SuperAdministratorsRoutePage = lazyExport(
+  () => import('../features/platform-admin/SuperAdministratorsPage'),
+  'SuperAdministratorsPage',
+);
+const SystemSkillsRoutePage = lazyExport(
+  () => import('../features/platform-admin/skills/SystemSkillsPage'),
+  'SystemSkillsPage',
+);
+const OAuthProvidersRoutePage = lazyExport(
+  () => import('../features/platform-admin/oauth/OAuthProvidersPage'),
+  'OAuthProvidersPage',
+);
+const OrganizationDetailRoutePage = lazyExport(
+  () => import('../features/platform-admin/OrganizationDetailPage'),
+  'OrganizationDetailPage',
+);
+const InvitationsPage = lazyExport(() => import('../features/organizations/InvitationsPage'), 'InvitationsPage');
+const FileDetailsPage = lazyExport(() => import('../features/dashboard/FileDetailsPage'), 'FileDetailsPage');
+const LLMModelsPage = lazyExport(() => import('../features/llm-providers/LLMModelsPage'), 'LLMModelsPage');
+const UsagePage = lazyExport(loadAnalytics, 'UsagePage');
+const CachingPage = lazyExport(loadAnalytics, 'CachingPage');
+const RateLimitsPage = lazyExport(loadAnalytics, 'RateLimitsPage');
+const CostPage = lazyExport(loadAnalytics, 'CostPage');
+const LogsPage = lazyExport(loadAnalytics, 'LogsPage');
+const DatasetDetailPage = lazyExport(() => import('../features/evaluations/DatasetDetailPage'), 'DatasetDetailPage');
+const TaskDetailPage = lazyExport(() => import('../features/evaluations/TaskDetailPage'), 'TaskDetailPage');
+const ChannelsPage = lazyExport(() => import('../features/managed-agents/channels/ChannelsPage'), 'ChannelsPage');
+const ChannelWizardPage = lazyExport(
+  () => import('../features/managed-agents/channels/ChannelWizardPage'),
+  'ChannelWizardPage',
+);
+const ChannelDetailPage = lazyExport(
+  () => import('../features/managed-agents/channels/ChannelDetailPage'),
+  'ChannelDetailPage',
+);
+const IdentitiesPage = lazyExport(
+  () => import('../features/managed-agents/identities/IdentitiesPage'),
+  'IdentitiesPage',
+);
+const MCPServersPage = lazyExport(loadMcpServers, 'MCPServersPage');
+const CreateMCPServerPage = lazyExport(loadMcpServers, 'CreateMCPServerPage');
+const MCPServerDetailPage = lazyExport(loadMcpServers, 'MCPServerDetailPage');
+const McpTunnelsPage = lazyExport(() => import('../features/mcp-tunnels/McpTunnelsPage'), 'McpTunnelsPage');
+const McpTunnelDetailPage = lazyExport(
+  () => import('../features/mcp-tunnels/McpTunnelDetailPage'),
+  'McpTunnelDetailPage',
+);
+const OrganizationSettingsPage: (props: { section?: 'organization' | 'members' | 'retired' }) => React.ReactElement =
+  lazyExport(() => import('../features/settings/OrganizationSettingsPage'), 'OrganizationSettingsPage');
+const WorkspaceApiKeysPage = lazyExport(
+  () => import('../features/settings/WorkspaceApiKeysPage'),
+  'WorkspaceApiKeysPage',
+);
+const WorkspaceWebhooksPage = lazyExport(
+  () => import('../features/settings/WorkspaceWebhooksPage'),
+  'WorkspaceWebhooksPage',
+);
+const WorkspaceSettingsRedirect = lazyExport(
+  () => import('../features/settings/WorkspaceSettingsRedirect'),
+  'WorkspaceSettingsRedirect',
+);
 
 const rootRoute = createRootRoute({
   component: InvitationEntryGate,
@@ -52,17 +102,17 @@ const invitationsRoute = createRoute({
 const platformAdminRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'platform-admin',
-  component: PlatformAdminLayout,
+  component: PlatformAdminLayoutRoute,
 });
 const platformOrganizationsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: '/',
-  component: OrganizationsPage,
+  component: OrganizationsRoutePage,
 });
 const platformAdministratorsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: 'administrators',
-  component: SuperAdministratorsPage,
+  component: SuperAdministratorsRoutePage,
 });
 const platformSkillsRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
@@ -70,12 +120,12 @@ const platformSkillsRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { skill?: string } => ({
     skill: typeof search.skill === 'string' ? search.skill : undefined,
   }),
-  component: SystemSkillsPage,
+  component: SystemSkillsRoutePage,
 });
 const platformOAuthRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
   path: 'oauth',
-  component: OAuthProvidersPage,
+  component: OAuthProvidersRoutePage,
 });
 const platformOrganizationDetailRoute = createRoute({
   getParentRoute: () => platformAdminRoute,
@@ -83,7 +133,7 @@ const platformOrganizationDetailRoute = createRoute({
   validateSearch: (search: Record<string, unknown>): { view?: OrganizationSection } => ({
     view: organizationSection(search.view),
   }),
-  component: OrganizationDetailPage,
+  component: OrganizationDetailRoutePage,
 });
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
@@ -121,13 +171,13 @@ const dashboardAliasRoute = createRoute({
 const workbenchRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'workbench',
-  component: WorkbenchPage,
+  component: WorkbenchRoutePage,
 });
 
 const workbenchPromptRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'workbench/$promptId',
-  component: WorkbenchPage,
+  component: WorkbenchRoutePage,
 });
 
 const playgroundRoute = createRoute({

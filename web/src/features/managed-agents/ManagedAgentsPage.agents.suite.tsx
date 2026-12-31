@@ -40,7 +40,7 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
 
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('No models configured');
@@ -62,9 +62,8 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
 
-    const emptyState = await within(screen.getByRole('main', { name: 'Create agent' })).findByTestId(
-      'llm-provider-required',
-    );
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
+    const emptyState = await within(dialog).findByTestId('llm-provider-required');
     expect(emptyState.textContent).toContain('Configure a model to get started.');
     expect(within(emptyState).getByRole('button', { name: 'Configure models' })).toBeTruthy();
   });
@@ -104,7 +103,7 @@ export function registerManagedAgentsAgentsTests() {
 
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
 
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     expect(within(dialog).queryByText('Start from a template or describe what you need.')).toBeNull();
     const startingPointTablist = within(dialog).getByRole('tablist', { name: 'Starting point' });
@@ -130,13 +129,13 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(dialog).getByDisplayValue('Untitled agent')).toBeTruthy();
     expect(within(dialog).getByText('Description (optional)').closest('label')?.className).toContain('grid gap-2');
     fireEvent.click(within(dialog).getByRole('tab', { name: 'Raw' }));
+    const yamlEditor = await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(dialog.textContent).toContain('name: Untitled agent');
     expect(dialog.textContent).toContain('mcp_servers: []');
     expect(within(dialog).getByRole('tab', { name: 'YAML' }).getAttribute('aria-selected')).toBe('true');
     const configFormatTablist = within(dialog).getByRole('tablist', { name: 'Config format' });
     expect(configFormatTablist.dataset.slot).toBe('tabs-list');
     expect(configFormatTablist.className.includes('bg-muted/70')).toBe(false);
-    const yamlEditor = within(dialog).getByRole('textbox', { name: 'Agent config YAML' });
     expect(yamlEditor.closest('.cm-editor')?.className).toContain('cm-editor');
     expect(yamlEditor.closest('.agent-config-codemirror')?.parentElement?.className).toContain('flex-1');
     expect(yamlEditor.closest('.agent-config-codemirror')?.parentElement?.className).toContain('overflow-hidden');
@@ -270,8 +269,8 @@ export function registerManagedAgentsAgentsTests() {
     ]);
 
     fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
-    expect(screen.getByRole('main', { name: 'Create agent' })).toBeTruthy();
-    fireEvent.click(within(screen.getByRole('main', { name: 'Create agent' })).getByRole('button', { name: 'Cancel' }));
+    const reopened = await screen.findByRole('main', { name: 'Create agent' });
+    fireEvent.click(within(reopened).getByRole('button', { name: 'Cancel' }));
     expect(screen.queryByRole('main', { name: 'Create agent' })).toBeNull();
   });
 
@@ -322,11 +321,12 @@ export function registerManagedAgentsAgentsTests() {
 
     expect(await screen.findByText('No agents yet')).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: 'Create agent' })[0]);
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
 
     fireEvent.click(within(dialog).getByRole('tab', { name: 'Raw' }));
     fireEvent.click(within(dialog).getByRole('tab', { name: 'JSON' }));
+    await within(dialog).findByRole('textbox', { name: 'Agent config JSON' });
     setAgentConfigEditorValue(dialog, '{', 'Agent config JSON');
     expect(within(dialog).getByText(/JSON is not valid/i)).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: 'Create agent' }).hasAttribute('disabled')).toBe(true);
@@ -409,7 +409,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
     expect(await screen.findByText('Could not load options.')).toBeTruthy();
@@ -523,7 +523,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.change(within(dialog).getByDisplayValue('Untitled agent'), { target: { value: 'Rendered agent' } });
 
@@ -659,7 +659,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.change(within(dialog).getByDisplayValue('Untitled agent'), { target: { value: 'Tunnel agent' } });
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
@@ -761,7 +761,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
     fireEvent.click(await screen.findByRole('option', { name: /Private reports/ }));
@@ -806,7 +806,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
     fireEvent.click(await screen.findByRole('option', { name: /Offline private tools/ }));
@@ -867,7 +867,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
 
@@ -898,7 +898,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add MCP server' }));
 
@@ -938,7 +938,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const createDialog = screen.getByRole('main', { name: 'Create agent' });
+    const createDialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(createDialog);
     fireEvent.change(within(createDialog).getByDisplayValue('Untitled agent'), {
       target: { value: 'Multi-channel agent' },
@@ -1019,7 +1019,7 @@ export function registerManagedAgentsAgentsTests() {
     render(<ManagedAgentsPage section="agents" />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Subagents' }));
     fireEvent.click(await within(dialog).findByRole('combobox', { name: 'Add agent' }));
@@ -1054,7 +1054,7 @@ export function registerManagedAgentsAgentsTests() {
     render(<ManagedAgentsPage section="agents" />);
 
     fireEvent.click(await screen.findByRole('button', { name: 'Create agent' }));
-    const dialog = screen.getByRole('main', { name: 'Create agent' });
+    const dialog = await screen.findByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add skill' }));
 
@@ -1968,7 +1968,7 @@ export function registerManagedAgentsAgentsTests() {
 
     expect(within(dialog).getByRole('tab', { name: 'YAML' }).getAttribute('aria-selected')).toBe('true');
     expect(within(dialog).getByRole('button', { name: 'Copy code' })).toBeTruthy();
-    const configTextbox = within(dialog).getByRole('textbox', { name: 'Agent config YAML' });
+    const configTextbox = await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(configTextbox.closest('.cm-editor')?.className).toContain('cm-editor');
     expect(dialog.textContent).toContain('name: Editable agent');
 
@@ -2100,6 +2100,7 @@ export function registerManagedAgentsAgentsTests() {
     fireEvent.click(within(dialog).getByRole('tab', { name: 'JSON' }));
     expect(within(dialog).getByRole('tab', { name: 'JSON' }).getAttribute('aria-selected')).toBe('true');
 
+    await within(dialog).findByRole('textbox', { name: 'Agent config JSON' });
     setAgentConfigEditorValue(dialog, '{', 'Agent config JSON');
 
     expect(within(dialog).getByText(/JSON is not valid/i)).toBeTruthy();
@@ -2308,6 +2309,7 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(dialog).getByRole('tab', { name: 'Raw' }).getAttribute('aria-selected')).toBe('true');
     expect(within(dialog).getByRole('tab', { name: 'Rendered' }).getAttribute('aria-disabled')).toBe('true');
     expect(within(dialog).getByText(/cannot be edited safely in Rendered mode/i)).toBeTruthy();
+    await within(dialog).findByRole('textbox', { name: 'Agent config YAML' });
     expect(dialog.textContent).toContain('future_toolset_20269999');
   });
 
@@ -2588,7 +2590,7 @@ export function registerManagedAgentsAgentsTests() {
 
     expect(await screen.findByText('No agents yet')).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: 'Create agent' })[0]);
-    expect(screen.getByRole('main', { name: 'Create agent' })).toBeTruthy();
+    expect(await screen.findByRole('main', { name: 'Create agent' })).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(Boolean(screen.queryByRole('main', { name: 'Create agent' }))).toBe(true);
     expect(window.location.pathname).toBe('/workspaces/default/agents/new');

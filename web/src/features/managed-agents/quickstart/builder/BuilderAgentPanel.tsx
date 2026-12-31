@@ -4,7 +4,7 @@ import { diffLines } from 'diff';
 import { useI18n } from '../../../../shared/i18n';
 import { Button } from '../../../../shared/ui/button';
 import { ToggleGroup, ToggleGroupItem } from '../../../../shared/ui/toggle-group';
-import { AgentConfigEditor } from '../../components/AgentConfigEditor';
+import { LazyAgentConfigEditor } from '../../components/LazyAgentConfigEditor';
 import { createAgentDraftSchema } from '../../agents/create-dialog-model';
 import { ManagedErrorAlert } from '../../components/common';
 import { errorMessage } from '../../utils';
@@ -17,9 +17,10 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
   const labels = panelLabels(locale === 'zh-CN');
   const { state } = builder;
   const proposal = state.gate?.name === 'build_agent_config';
+  const original = proposal && state.savedConfig;
   const value = proposal ? state.config : (state.savedConfig ?? state.config);
   const [format, setFormat] = useState<CodeFormat>('YAML');
-  const [view, setView] = useState(proposal && state.savedConfig ? 'changes' : 'config');
+  const [view, setView] = useState(original ? 'changes' : 'config');
   const [draft, setDraft] = useState('');
   const serialized = serializeConfig(value, format);
   const text = builder.draftEditing ? draft : serialized;
@@ -43,7 +44,7 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
         <p className="text-sm text-muted-foreground">{configStatus(state, proposal, locale === 'zh-CN')}</p>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {proposal && state.savedConfig && (
+        {original && (
           <ToggleGroup
             value={[view]}
             onValueChange={(values) => {
@@ -66,14 +67,10 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
         </ToggleGroup>
       </div>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-        {view === 'changes' && proposal && state.savedConfig ? (
-          <ConfigChanges
-            original={serializeConfig(state.savedConfig, format)}
-            proposed={serialized}
-            label={labels.changes}
-          />
+        {view === 'changes' && original ? (
+          <ConfigChanges original={serializeConfig(original, format)} proposed={serialized} label={labels.changes} />
         ) : (
-          <AgentConfigEditor
+          <LazyAgentConfigEditor
             value={text}
             format={format}
             onChange={(next) => {
@@ -93,12 +90,12 @@ export function BuilderAgentPanel({ builder }: { builder: Builder }) {
       {builder.draftEditing && (
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           <Button
-            disabled={Boolean(validation) || builder.busy}
+            disabled={Boolean(validation) || builder.busy || !builder.catalog.data}
             onClick={async () => {
               if (await builder.editDraft(read(text))) setDraft('');
             }}
           >
-            {labels.apply}
+            {builder.catalog.isLoading ? labels.loading : labels.apply}
           </Button>
           <Button
             variant="outline"
@@ -131,6 +128,7 @@ function panelLabels(zh: boolean) {
         format: '配置格式',
         content: '智能体配置内容',
         apply: '应用草稿',
+        loading: '正在加载目录…',
         discard: '放弃编辑',
         notice: '有未应用修改',
       }
@@ -141,6 +139,7 @@ function panelLabels(zh: boolean) {
         format: 'Configuration format',
         content: 'Agent configuration content',
         apply: 'Apply draft',
+        loading: 'Loading catalog…',
         discard: 'Discard edits',
         notice: 'Unapplied changes',
       };

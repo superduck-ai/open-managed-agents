@@ -31,6 +31,7 @@ import {
   visibleSettingsGroups,
 } from '../../shared/navigation/settings-navigation';
 import type { IconComponent, NavGroupItem } from '../../shared/navigation/navigation';
+import { consoleRoutePrefetchProps } from './navigationPrefetch';
 
 type NavigationProps = { currentPath: string; onNavigate?: (href: string) => void | Promise<void> };
 
@@ -60,14 +61,15 @@ export function CompactNavigationGroup({
         <DropdownMenuContent side="right" align="start" className="console-navigation-menu min-w-48">
           {items.map((item) => {
             const ItemIcon = item.icon;
+            const href = navigationHref(item.href, activeWorkspaceId);
             return (
               <DropdownMenuItem
                 key={item.href}
-                render={<a href={navigationHref(item.href, activeWorkspaceId)} />}
+                render={<a href={href} {...consoleRoutePrefetchProps(href)} />}
                 onClick={(event) => {
                   if (onNavigate && isPlainNavigationClick(event)) {
                     event.preventDefault();
-                    void onNavigate(navigationHref(item.href, activeWorkspaceId));
+                    void onNavigate(href);
                   }
                 }}
                 aria-current={isActivePath(currentPath, item.href) ? 'page' : undefined}
@@ -158,14 +160,15 @@ export function SettingsNavigation({
                   <SidebarMenuSub className="mx-0 translate-x-0 border-0 px-0" data-settings-navigation-children="true">
                     {group.children.map((item) => {
                       const ItemIcon = item.icon;
+                      const href = navigationHref(item.href, activeWorkspaceId);
                       return (
                         <SidebarMenuSubItem key={item.href}>
                           <SidebarMenuSubButton
-                            render={<a href={navigationHref(item.href, activeWorkspaceId)} />}
+                            render={<a href={href} {...consoleRoutePrefetchProps(href)} />}
                             onClick={(event) => {
                               if (!isPlainNavigationClick(event)) return;
                               event.preventDefault();
-                              navigate(navigationHref(item.href, activeWorkspaceId));
+                              navigate(href);
                             }}
                             aria-current={isActivePath(currentPath, item.href) ? 'page' : undefined}
                             isActive={isActivePath(currentPath, item.href)}

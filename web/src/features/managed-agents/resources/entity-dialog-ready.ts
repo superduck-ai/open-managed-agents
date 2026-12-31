@@ -1,7 +1,7 @@
 import { budgetValid } from './budget';
 import { sessionEditBody } from '../sessions/sessionEdit';
 import { managedResourceFieldsValid } from './git-resource';
-import { previewSchedule } from './deployment-schedule';
+import { previewSchedule } from './deployment-schedule-preview';
 import type { ManagedEntityFormValues, ManagedEntitySection } from '../types';
 
 type DialogReadiness = {

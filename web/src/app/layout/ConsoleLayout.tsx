@@ -8,6 +8,7 @@ import {
 import { currentOrganizationName, isSettingsPath, settingScope } from '../../shared/navigation/settings-navigation';
 import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
 import { SettingsNavigation, SettingsLocation, SettingsAccess, CompactNavigationGroup } from './SettingsNavigation';
+import { prefetchConsoleRoute } from './navigationPrefetch';
 import { useSettingsHistory } from './use-settings-navigation';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
 import { ConsoleTopbar } from '../../features/console-topbar/ConsoleTopbar';
@@ -98,7 +99,7 @@ type ShellLinkProps = Omit<AnchorHTMLAttributes<HTMLAnchorElement>, 'href'> & {
 const interactiveMotionClass = 'transition-colors duration-150 ease-out motion-reduce:transition-none';
 
 const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLink(
-  { href, onNavigate, onClick, target, children, ...props },
+  { href, onNavigate, onClick, onPointerEnter, onFocus, target, children, ...props },
   ref,
 ) {
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
@@ -112,7 +113,21 @@ const ShellLink = forwardRef<HTMLAnchorElement, ShellLinkProps>(function ShellLi
   };
 
   return (
-    <a {...props} ref={ref} href={href} target={target} onClick={handleClick}>
+    <a
+      {...props}
+      ref={ref}
+      href={href}
+      target={target}
+      onClick={handleClick}
+      onPointerEnter={(event) => {
+        onPointerEnter?.(event);
+        if (!target) void prefetchConsoleRoute(href);
+      }}
+      onFocus={(event) => {
+        onFocus?.(event);
+        if (!target) void prefetchConsoleRoute(href);
+      }}
+    >
       {children}
     </a>
   );

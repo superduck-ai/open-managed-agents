@@ -15,7 +15,6 @@ import { sessionFileResourcePayload } from './sessions/file-resource-form';
 import { managedResourcesBody } from './resources/git-resource';
 import { budgetCreateBody, budgetUpdateBody } from './resources/budget';
 import { sessionEditBody } from './sessions/sessionEdit';
-import { sessionEventType } from './sessions/sessionTraceModel';
 import {
   type AgentApiResponse,
   type AgentCreatedFilter,
@@ -59,6 +58,10 @@ import {
 } from './types';
 import { isContentSha256, toRecord } from './utils';
 
+function sessionEventType(event: QuickstartSessionEvent) {
+  return typeof event.type === 'string' && event.type ? event.type : 'event';
+}
+
 export function workspaceHeaders(workspaceId: string) {
   return workspaceId ? { 'x-workspace-id': workspaceId } : undefined;
 }
@@ -95,6 +98,7 @@ export function listAgents(
   page?: PageCursor,
   filters: AgentListFilters = defaultAgentFilters,
   limit = agentsListLimit,
+  signal?: AbortSignal,
 ) {
   const params: Record<string, string | number | boolean> = {
     limit,
@@ -107,7 +111,7 @@ export function listAgents(
   if (page) {
     params.page = page;
   }
-  return anthropicBetaApi.agents.list<AgentApiResponse>(params, workspaceId) as Promise<AgentPageResponse>;
+  return anthropicBetaApi.agents.list<AgentApiResponse>(params, workspaceId, signal) as Promise<AgentPageResponse>;
 }
 
 export function searchAgentsByNamePage(
@@ -180,12 +184,12 @@ export function archiveAgent(agentId: string, workspaceId: string) {
   return anthropicBetaApi.agents.archive<AgentApiResponse>(agentId, workspaceId);
 }
 
-export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null) {
+export function retrieveAgent(agentId: string, workspaceId: string, version?: number | null, signal?: AbortSignal) {
   const params: Record<string, number> = {};
   if (version) {
     params.version = version;
   }
-  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId);
+  return anthropicBetaApi.agents.retrieve<AgentApiResponse>(agentId, params, workspaceId, signal);
 }
 
 export function listAgentVersions(agentId: string, workspaceId: string) {
@@ -337,14 +341,14 @@ export function listConsoleSessions(
   });
 }
 
-export function listManagedEntities(
+function managedEntityListParams(
   section: ManagedEntitySection,
-  workspaceId: string,
   page?: PageCursor,
   filters?: ManagedEntityListFilters,
+  limit = managedEntityListLimit,
 ) {
   const params: Record<string, unknown> = {
-    limit: managedEntityListLimit,
+    limit,
     include_archived: filters?.includeArchived ?? false,
   };
   if (page) {
@@ -381,25 +385,37 @@ export function listManagedEntities(
       params.status = filters.status;
     }
   }
+  return params;
+}
+
+export function listManagedEntities(
+  section: ManagedEntitySection,
+  workspaceId: string,
+  page?: PageCursor,
+  filters?: ManagedEntityListFilters,
+  limit = managedEntityListLimit,
+  signal?: AbortSignal,
+) {
+  const params = managedEntityListParams(section, page, filters, limit);
   switch (section) {
     case 'sessions':
-      return anthropicBetaApi.sessions.list<SessionApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.sessions.list<SessionApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'deployments':
-      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.deployments.list<DeploymentApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'environments':
-      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.environments.list<EnvironmentApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'credential-vaults':
-      return anthropicBetaApi.vaults.list<VaultApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.vaults.list<VaultApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
     case 'memory-stores':
-      return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId) as Promise<
+      return anthropicBetaApi.memoryStores.list<MemoryStoreApiResponse>(params, workspaceId, signal) as Promise<
         PageResponse<ManagedEntityApiResponse>
       >;
   }
@@ -1598,11 +1614,12 @@ export async function quickstartStreamError(response: Response) {
   return new Error(response.statusText || `Request failed with status ${response.status}`);
 }
 
-export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string) {
+export function listVaultCredentials(vaultId: string, workspaceId: string, page?: string, signal?: AbortSignal) {
   return anthropicBetaApi.vaults.credentials.list<VaultCredentialApiResponse>(
     vaultId,
     { limit: 50, include_archived: false, ...(page ? { page } : {}) },
     workspaceId,
+    signal,
   ) as Promise<PageResponse<VaultCredentialApiResponse>>;
 }
 

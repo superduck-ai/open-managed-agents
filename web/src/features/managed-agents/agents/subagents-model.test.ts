@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { createAgentConfigText, parseCreateAgentConfigText } from '../agentConfig';
+import { createAgentConfigText } from '../agentConfig';
+import { parseCreateAgentConfigText } from '../agentConfigParse';
 import type { AgentDelegationInput, CreateAgentInput } from '../types';
 import { normalizeCreateAgentDraft } from './create-dialog-model';
 import { multiagentSchema, selectedSubagentReferences, subagentSettings, updateSubagents } from './subagents-model';

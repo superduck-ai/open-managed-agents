@@ -10,28 +10,26 @@ let directoryRequest: Promise<McpDirectoryServer[]> | undefined;
 // generation 防止测试 reset 后已在途的旧请求回填新缓存。
 let directoryGeneration = 0;
 
-export function loadMcpDirectoryServers() {
+export async function fetchMcpDirectoryServers(signal?: AbortSignal) {
+  signal?.throwIfAborted();
   if (directoryCache && directoryCache.expiresAt > Date.now()) {
-    return Promise.resolve(directoryCache.servers);
+    return directoryCache.servers;
   }
-  if (directoryRequest) {
-    return directoryRequest;
-  }
-
   const generation = directoryGeneration;
-  const request = consoleApi<unknown>(MCP_DIRECTORY_PATH)
-    .then((payload) => {
-      const servers = normalizeMcpDirectoryServers(payload);
-      if (generation === directoryGeneration && directoryRequest === request) {
-        directoryCache = { expiresAt: Date.now() + MCP_DIRECTORY_CACHE_MS, servers };
-      }
-      return servers;
-    })
-    .finally(() => {
-      if (directoryRequest === request) {
-        directoryRequest = undefined;
-      }
-    });
+  const payload = await consoleApi<unknown>(MCP_DIRECTORY_PATH, { signal });
+  signal?.throwIfAborted();
+  const servers = normalizeMcpDirectoryServers(payload);
+  if (generation === directoryGeneration) {
+    directoryCache = { expiresAt: Date.now() + MCP_DIRECTORY_CACHE_MS, servers };
+  }
+  return servers;
+}
+
+export function loadMcpDirectoryServers() {
+  if (directoryRequest) return directoryRequest;
+  const request = fetchMcpDirectoryServers().finally(() => {
+    if (directoryRequest === request) directoryRequest = undefined;
+  });
   directoryRequest = request;
   return request;
 }

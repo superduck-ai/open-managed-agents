@@ -28,7 +28,7 @@ function errorResponse(message: string, status = 400) {
 
 async function openDirtyEnvironmentEditor() {
   expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-  fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), {
     target: { value: 'Environment changed' },
   });
 }
@@ -57,7 +57,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     renderManagedAgentsPage('environments', 'zh-CN');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: '名称' }), { target: { value: '服务器校验' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: '名称' }), { target: { value: '服务器校验' } });
     const knownErrors = [
       ['Environment name already exists', '已存在同名环境。'],
       ['name is required', '请输入环境名称。'],
@@ -90,7 +90,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     renderManagedAgentsPage('environments');
 
     expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: '   ' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), { target: { value: '   ' } });
     await replacePythonPackage('httpx==1.0.0', 'x'.repeat(256));
     fireEvent.click(screen.getByRole('button', { name: 'Add metadata entry' }));
     fireEvent.change(screen.getByRole('textbox', { name: 'Metadata key 2' }), { target: { value: 'Owner' } });
@@ -226,10 +226,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     mockManagedResourceApi();
     renderManagedAgentsPage('environments');
 
-    expect(await screen.findByRole('heading', { name: 'Environment one' })).toBeTruthy();
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), {
-      target: { value: 'Environment changed' },
-    });
+    await openDirtyEnvironmentEditor();
     expect(fireEvent.click(screen.getByRole('link', { name: 'Environments' }), { metaKey: true })).toBe(true);
     expect(screen.queryByRole('alertdialog', { name: 'Discard unsaved changes?' })).toBeNull();
   });
@@ -249,7 +246,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     expect(await screen.findByText('Environment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: 'Create environment' }));
     await screen.findByRole('heading', { name: 'Create environment' });
-    fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'Pending create' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name' }), { target: { value: 'Pending create' } });
     fireEvent.click(screen.getByRole('button', { name: 'Create environment' }));
 
     expect(screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled')).toBe(true);
@@ -311,7 +308,7 @@ export function registerManagedAgentsEnvironmentFailureTests() {
     expect(await screen.findByText('Environment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('link', { name: '创建环境' }));
     await screen.findByRole('heading', { name: '创建环境' });
-    fireEvent.change(screen.getByRole('textbox', { name: '名称' }), { target: { value: '失败环境' } });
+    fireEvent.change(await screen.findByRole('textbox', { name: '名称' }), { target: { value: '失败环境' } });
     fireEvent.click(screen.getByRole('button', { name: '创建环境' }));
     expect(await screen.findByText('无法创建环境。')).toBeTruthy();
     expect((screen.getByRole('textbox', { name: '名称' }) as HTMLInputElement).value).toBe('失败环境');

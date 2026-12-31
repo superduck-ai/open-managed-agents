@@ -1,8 +1,7 @@
 import { expect, test } from 'bun:test';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
 import { newBuilderState } from './model';
-import { builderSystem } from './prompt';
-import { builderTools } from './tools';
+import { builderSystem, builderTools } from './prompt';
 
 for (const locale of ['en', 'zh-CN'] as const) {
   test(`builder removes saved-editor assumptions for an unsaved draft (${locale})`, () => {

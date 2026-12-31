@@ -1,29 +1,20 @@
-import { optimizeBuilderPrompt } from './optimizePrompt';
 import { requiredEnvironmentPackages } from './environmentRequirements';
 import {
   quickstartChatReplyToolResult,
   quickstartTurnMessages,
   type QuickstartToolExecutionResult,
 } from '../chatModel';
-import { useEffect, useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { queryOptions, useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useI18n } from '../../../../shared/i18n';
-import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
+import { createBlankAgentConfig } from '../../blankAgentDefaults';
 import type { CreateAgentInput } from '../../types';
 import { errorMessage } from '../../utils';
-import {
-  BuilderOperationNotFoundError,
-  BuilderCredentialReadError,
-  authenticationServers,
-  loadBuilderVaults,
-  builderBackend,
-  loadBuilderCatalog,
-  recoverBuilderOperation,
-  selectBuilderEnvironment,
-  missingBuilderCredentials,
-} from './api';
+import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
+import { loadQuickstartEnvironmentsPage, nextEnvironmentPageParam } from '../api';
 import {
   builderStorageKey,
+  loadBuilderModule,
   loadBuilderState,
   newBuilderState,
   saveBuilderState,
@@ -34,28 +25,38 @@ import {
   type BuilderState,
   type BuilderTool,
 } from './model';
-import { builderSystem } from './prompt';
-import { builderTools } from './tools';
-import { prepareBuilderTool, type BuilderVaultOption } from './dispatch';
-import { streamBuilderTurn } from './protocol';
-import {
-  BuilderVersionConflictError,
-  operationKind,
-  prepareBuilderMutation,
-  reloadBuilderAgent,
-  savedBuilderOperationResult,
-} from './mutations';
+import type { BuilderVaultOption } from './dispatch';
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
+type BuilderDispatchModule = typeof import('./dispatch');
+let dispatchModuleLoader: () => Promise<BuilderDispatchModule> = () => import('./dispatch');
+
+export function setBuilderDispatchModuleLoaderForTest(loader?: () => Promise<BuilderDispatchModule>) {
+  dispatchModuleLoader = loader ?? (() => import('./dispatch'));
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 export function useBuilder(input: BuilderInput) {
   const { locale } = useI18n();
+  const queryClient = useQueryClient();
   const key = builderStorageKey(input.accountId, input.workspaceId);
-  const [state, setState] = useState(
-    () =>
-      loadBuilderState(key) ??
-      newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])),
-  );
+  const catalogQueryKey = ['builder-catalog', input.accountId, input.workspaceId] as const;
+  const [saved, setState] = useState(() => loadBuilderState(key));
+  const model = input.models[0];
+  const state = useMemo(() => saved ?? newBuilderState(createBlankAgentConfig(locale, model)), [saved, locale, model]);
   const current = useRef(state);
+  useLayoutEffect(() => {
+    if (!saved) current.current = state;
+  }, [saved, state]);
   const mounted = useRef(true);
   const lock = useRef(false);
   const controller = useRef<AbortController | null>(null);
@@ -68,12 +69,31 @@ export function useBuilder(input: BuilderInput) {
   const [vaultRevision, setVaultRevision] = useState(0);
   const [vaultsLoading, setVaultsLoading] = useState(false);
   const [vaultsError, setVaultsError] = useState('');
+  const [vaultsResolvedKey, setVaultsResolvedKey] = useState('');
   const testEvents = useRef('');
-  const catalog = useQuery({
-    queryKey: ['builder-catalog', input.accountId, input.workspaceId],
-    queryFn: () => loadBuilderCatalog(input.orgUuid, input.workspaceId),
+  const catalogOptions = queryOptions({
+    queryKey: catalogQueryKey,
+    queryFn: ({ signal }) => loadBuilderCatalog(input.orgUuid, input.workspaceId, signal),
     retry: false,
   });
+  const catalog = useQuery(catalogOptions);
+  const pagesKey = ['builder-environments', key, state.gate?.id, catalog.data?.environmentsNextPage];
+  const more = useInfiniteQuery({
+    queryKey: pagesKey,
+    enabled: false,
+    retry: false,
+    gcTime: 0,
+    initialPageParam: catalog.data?.environmentsNextPage,
+    queryFn: ({ pageParam, signal }) => loadQuickstartEnvironmentsPage(input.workspaceId, pageParam, signal),
+    getNextPageParam: nextEnvironmentPageParam,
+  });
+  function isActionActive(action: AbortController | null) {
+    return Boolean(mounted.current && action && !action.signal.aborted && controller.current === action);
+  }
+  async function ensureCatalog(signal?: AbortSignal): Promise<BuilderCatalog> {
+    signal?.throwIfAborted();
+    return queryClient.ensureQueryData(catalogOptions);
+  }
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -81,29 +101,38 @@ export function useBuilder(input: BuilderInput) {
       controller.current?.abort();
     };
   }, []);
+  const activeVaultGateKey = ['pick_vault', 'select_vault'].includes(state.gate?.name ?? '')
+    ? `${input.workspaceId}:${state.gate?.id ?? ''}:${vaultRevision}`
+    : '';
   useEffect(() => {
-    if (!catalog.data || !['pick_vault', 'select_vault'].includes(state.gate?.name ?? '')) return;
+    if (!catalog.data || !activeVaultGateKey) return;
     let active = true;
+    const vaultController = new AbortController();
     setVaultsLoading(true);
     setVaultsError('');
-    const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data);
-    void loadBuilderVaults(input.workspaceId, servers)
+    void import('./api')
+      .then(({ authenticationServers, loadBuilderVaults }) => {
+        const servers = authenticationServers(state.savedConfig ?? state.config, catalog.data!);
+        return loadBuilderVaults(input.workspaceId, servers, vaultController.signal);
+      })
       .then((options) => {
         if (active) {
           setVaults(options);
+          setVaultsResolvedKey(activeVaultGateKey);
           setVaultsLoading(false);
         }
       })
       .catch((cause) => {
-        if (active) {
+        if (active && !vaultController.signal.aborted && (cause as Error)?.name !== 'AbortError') {
           setVaultsError(errorMessage(cause));
           setVaultsLoading(false);
         }
       });
     return () => {
       active = false;
+      vaultController.abort();
     };
-  }, [state.gate?.id, catalog.data, input.workspaceId, vaultRevision]);
+  }, [activeVaultGateKey, catalog.data, input.workspaceId]);
   function update(change: (value: BuilderState) => BuilderState) {
     if (!mounted.current) return;
     const next = change(current.current);
@@ -114,6 +143,7 @@ export function useBuilder(input: BuilderInput) {
   }
   async function run(action: () => Promise<void>) {
     if (lock.current) return;
+    if (current.current.gate?.name === 'pick_environment') void queryClient.cancelQueries({ queryKey: pagesKey });
     lock.current = true;
     controller.current = new AbortController();
     setBusy(true);
@@ -121,7 +151,12 @@ export function useBuilder(input: BuilderInput) {
     try {
       await action();
     } catch (cause) {
-      if (mounted.current && (cause as Error).name !== 'AbortError') setError(errorMessage(cause));
+      if (
+        isActionActive(controller.current) &&
+        (cause as Error).name !== 'AbortError' &&
+        cause !== queryClient.getQueryState(catalogQueryKey)?.error
+      )
+        setError(errorMessage(cause));
     } finally {
       lock.current = false;
       if (mounted.current) {
@@ -130,17 +165,27 @@ export function useBuilder(input: BuilderInput) {
       }
     }
   }
-  async function executeQuickstartTool(call: BuilderTool): Promise<QuickstartToolExecutionResult | null> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
-    try {
-      const prepared = await prepareBuilderTool({
+  async function prepareTool(tool: BuilderTool, catalog: BuilderCatalog, signal?: AbortSignal) {
+    const { prepareBuilderTool } = await awaitWithAbort(loadBuilderModule(dispatchModuleLoader), signal);
+    return awaitWithAbort(
+      prepareBuilderTool({
         state: current.current,
-        tool: call,
-        catalog: catalog.data,
+        tool,
+        catalog,
         models: input.models,
         workspaceId: input.workspaceId,
-      });
-      if (!mounted.current || controller.current?.signal.aborted) return null;
+        signal,
+      }),
+      signal,
+    );
+  }
+  async function executeQuickstartTool(call: BuilderTool): Promise<QuickstartToolExecutionResult | null> {
+    const action = controller.current;
+    const loadedCatalog = await ensureCatalog(action?.signal);
+    if (!isActionActive(action)) return null;
+    try {
+      const prepared = await prepareTool(call, loadedCatalog, action?.signal);
+      if (!isActionActive(action)) return null;
       if (prepared.vaults) setVaults(prepared.vaults);
       update((value) => ({ ...value, ...prepared.patch, ...(prepared.gate ? { gate: call } : {}) }));
       if (prepared.gate) return null;
@@ -148,23 +193,39 @@ export function useBuilder(input: BuilderInput) {
         content: typeof prepared.result === 'string' ? prepared.result : JSON.stringify(prepared.result ?? null),
       };
     } catch (cause) {
-      if (cause instanceof BuilderCredentialReadError) {
+      if ((cause as Error).name === 'AbortError' || !isActionActive(action)) return null;
+      if ((cause as Error).name === 'BuilderModuleLoadError') throw cause;
+      if ((cause as Error).name === 'BuilderCredentialReadError') {
         update((value) => ({ ...value, gate: call, readError: errorMessage(cause) }));
         return null;
       }
       return { content: errorMessage(cause), isError: true };
     }
   }
+  async function runToolQueue(toolCalls: BuilderTool[]) {
+    const action = controller.current;
+    for (const call of toolCalls) {
+      if (!isActionActive(action)) return false;
+      const result = await executeQuickstartTool(call);
+      if (!result || !isActionActive(action)) return false;
+      update((value) => toolResult(value, call, result.content, result.isError));
+    }
+    return true;
+  }
   async function startQuickstartTurn(round = 0): Promise<void> {
-    if (!catalog.data) throw new Error('Load the workspace catalog before continuing.');
-    if (!mounted.current || current.current.operation || current.current.gate) return;
+    const action = controller.current;
+    if (!isActionActive(action)) return;
+    const loadedCatalog = await ensureCatalog(action?.signal);
+    if (!isActionActive(action) || current.current.operation || current.current.gate) return;
     if (round >= 16) throw new Error('The builder paused after several steps. Continue to resume.');
     let toolCalls = current.current.queue;
     if (!toolCalls.length) {
-      controller.current?.abort();
-      const turnController = new AbortController();
-      controller.current = turnController;
       const value = current.current;
+      const [{ builderSystem, builderTools }, { builderBackend }, { streamBuilderTurn }] = await awaitWithAbort(
+        Promise.all([import('./prompt'), import('./api'), import('./protocol')]),
+        action?.signal,
+      );
+      if (!isActionActive(action) || current.current.operation || current.current.gate) return;
       const baseMessages = quickstartTurnMessages(value.messages, {
         step: value.step,
         wantsSchedule: value.wantsSchedule,
@@ -175,39 +236,31 @@ export function useBuilder(input: BuilderInput) {
       const turn = await streamBuilderTurn({
         ...input,
         model: input.models[0],
-        backend: builderBackend(input.models[0], catalog.data),
+        backend: builderBackend(input.models[0], loadedCatalog),
         system: builderSystem(
           value,
           locale,
           input.models,
-          catalog.data.skills,
+          loadedCatalog.skills,
           value.sessionID && !value.testClosed ? testEvents.current : '',
-          catalog.data.agents,
-          catalog.data.capabilities,
+          loadedCatalog.agents,
+          loadedCatalog.capabilities,
         ),
         tools: builderTools(input.models),
         messages: baseMessages,
-        signal: turnController.signal,
+        signal: action!.signal,
         onText: (text) => {
-          if (mounted.current && !turnController.signal.aborted) setPartial(text);
+          if (isActionActive(action)) setPartial(text);
         },
       });
-      if (!mounted.current || turnController.signal.aborted) return;
-      update((value) => ({ ...value, messages: [...value.messages, turn.message], queue: turn.tools }));
+      if (!isActionActive(action)) return;
+      update((prev) => ({ ...prev, messages: [...prev.messages, turn.message], queue: turn.tools }));
       setPartial('');
       toolCalls = turn.tools;
     }
-    let hasAwaitingTool = false;
-    for (const call of toolCalls) {
-      if (!mounted.current || controller.current?.signal.aborted) return;
-      const result = await executeQuickstartTool(call);
-      if (!result) {
-        hasAwaitingTool = true;
-        break;
-      }
-      update((value) => toolResult(value, call, result.content, result.isError));
+    if (toolCalls.length && (await runToolQueue(toolCalls)) && isActionActive(action)) {
+      await startQuickstartTurn(round + 1);
     }
-    if (toolCalls.length && !hasAwaitingTool) await startQuickstartTurn(round + 1);
   }
   function sendChatReply(text: string) {
     const trimmedReply = text.trim();
@@ -235,17 +288,22 @@ export function useBuilder(input: BuilderInput) {
     });
   }
   function isCurrentWrite(action: AbortController | null, tool: BuilderTool) {
-    return Boolean(
-      mounted.current &&
-      action &&
-      !action.signal.aborted &&
-      controller.current === action &&
-      current.current.gate?.id === tool.id,
-    );
+    return isActionActive(action) && current.current.gate?.id === tool.id;
   }
   async function write(tool: BuilderTool) {
-    const operation = { id: crypto.randomUUID(), kind: operationKind(tool), toolId: tool.id };
     const action = controller.current;
+    const [
+      {
+        BuilderVersionConflictError,
+        operationKind,
+        prepareBuilderMutation,
+        reloadBuilderAgent,
+        savedBuilderOperationResult,
+      },
+      { authenticationServers },
+    ] = await awaitWithAbort(Promise.all([import('./mutations'), import('./api')]), action?.signal);
+    if (!isCurrentWrite(action, tool)) return;
+    const operation = { id: crypto.randomUUID(), kind: operationKind(tool), toolId: tool.id };
     try {
       const sendMutation = await prepareBuilderMutation(
         current.current,
@@ -292,13 +350,7 @@ export function useBuilder(input: BuilderInput) {
       const value = current.current;
       if (value.agent || value.operation || value.gate?.name !== 'build_agent_config' || !catalog.data) return;
       const tool = { ...value.gate, input: config };
-      const prepared = await prepareBuilderTool({
-        state: value,
-        tool,
-        catalog: catalog.data,
-        models: input.models,
-        workspaceId: input.workspaceId,
-      });
+      const prepared = await prepareTool(tool, catalog.data, controller.current?.signal);
       update((state) => ({
         ...state,
         ...prepared.patch,
@@ -319,28 +371,29 @@ export function useBuilder(input: BuilderInput) {
     });
     return applied;
   };
+  async function saveAndContinue(tool: BuilderTool) {
+    const action = controller.current;
+    await write(tool);
+    if (!isActionActive(action)) return;
+    await catalog.refetch();
+    await startQuickstartTurn();
+  }
   const confirm = () =>
     run(async () => {
+      const action = controller.current;
       const tool = current.current.gate;
       if (!tool || current.current.operation || draftEditing) return;
-      if (!catalog.data) throw new Error('Load the workspace catalog before saving.');
-      const prepared = await prepareBuilderTool({
-        state: current.current,
-        tool,
-        catalog: catalog.data,
-        models: input.models,
-        workspaceId: input.workspaceId,
-      });
-      if (!mounted.current || controller.current?.signal.aborted) return;
+      const loadedCatalog = await ensureCatalog(action?.signal);
+      if (!isActionActive(action)) return;
+      const prepared = await prepareTool(tool, loadedCatalog, action?.signal);
+      if (!isActionActive(action)) return;
       if (!prepared.gate) {
         update((value) => toolResult({ ...value, ...prepared.patch }, tool, prepared.result));
         await startQuickstartTurn();
         return;
       }
       if (prepared.patch) update((value) => ({ ...value, ...prepared.patch }));
-      await write(tool);
-      await catalog.refetch();
-      await startQuickstartTurn();
+      await saveAndContinue(tool);
     });
   const startTemplate = (config: CreateAgentInput) =>
     run(async () => {
@@ -360,14 +413,16 @@ export function useBuilder(input: BuilderInput) {
         queue: [tool],
         gate: tool,
       }));
-      await write(tool);
-      await catalog.refetch();
-      await startQuickstartTurn();
+      await saveAndContinue(tool);
     });
   const recover = () =>
     run(async () => {
       const tool = current.current.queue.find((item) => item.id === current.current.operation?.toolId);
       setUnmatchedOperationId('');
+      const [
+        { BuilderOperationNotFoundError, recoverBuilderOperation },
+        { operationKind, savedBuilderOperationResult },
+      ] = await Promise.all([import('./api'), import('./mutations')]);
       const recovered = await recoverBuilderOperation(current.current, input.workspaceId).catch((cause) => {
         if (mounted.current && cause instanceof BuilderOperationNotFoundError)
           setUnmatchedOperationId(current.current.operation?.id ?? '');
@@ -391,13 +446,21 @@ export function useBuilder(input: BuilderInput) {
     });
   const selectEnvironment = (id: string) =>
     run(async () => {
+      const action = controller.current;
       const tool = current.current.gate;
-      if (!tool) return;
-      const environment = await selectBuilderEnvironment(
-        id,
-        input.workspaceId,
-        requiredEnvironmentPackages(current.current.savedConfig ?? current.current.config),
+      if (!tool || !isActionActive(action)) return;
+      const { selectBuilderEnvironment } = await awaitWithAbort(import('./api'), action?.signal);
+      if (!isActionActive(action) || current.current.gate?.id !== tool.id) return;
+      const environment = await awaitWithAbort(
+        selectBuilderEnvironment(
+          id,
+          input.workspaceId,
+          requiredEnvironmentPackages(current.current.savedConfig ?? current.current.config),
+          action?.signal,
+        ),
+        action?.signal,
       );
+      if (!isActionActive(action) || current.current.gate?.id !== tool.id) return;
       await completeAwaitingTool(
         tool,
         { ...environment, runtime_verified: false, selected: true },
@@ -409,6 +472,7 @@ export function useBuilder(input: BuilderInput) {
       if (!catalog.data) return;
       const tool = current.current.gate;
       if (!tool) return;
+      const { authenticationServers, missingBuilderCredentials } = await import('./api');
       const server = authenticationServers(current.current.savedConfig ?? current.current.config, catalog.data).find(
         (item) => item.name === tool.input.mcp_server_name,
       );
@@ -472,6 +536,12 @@ export function useBuilder(input: BuilderInput) {
     vaults,
     vaultsLoading,
     vaultsError,
+    vaultsReady: Boolean(
+      activeVaultGateKey && catalog.data && vaultsResolvedKey === activeVaultGateKey && !vaultsLoading && !vaultsError,
+    ),
+    more,
+    hasMoreEnvironments: more.data ? more.hasNextPage : Boolean(catalog.data?.environmentsNextPage),
+    entryBlocked: busy || catalog.isError || Boolean(state.operation) || Boolean(state.unconfirmedMessage),
     retryVaults: () => setVaultRevision((value) => value + 1),
     retryRead: () =>
       run(async () => {
@@ -481,7 +551,7 @@ export function useBuilder(input: BuilderInput) {
       }),
     update,
     optimizePrompt: async (text: string, signal: AbortSignal) => {
-      const available = await catalog.refetch();
+      const [available, { optimizeBuilderPrompt }] = await Promise.all([catalog.refetch(), import('./optimizePrompt')]);
       if (!available.data || available.error)
         throw new Error(
           locale === 'zh-CN' ? '无法读取工作区能力，请重试。' : 'Unable to load workspace capabilities. Retry.',
@@ -494,7 +564,7 @@ export function useBuilder(input: BuilderInput) {
     startTemplate,
     restart: () => {
       if (current.current.operation || current.current.unconfirmedMessage || lock.current) return false;
-      update(() => newBuilderState(createDialogAgentConfig(blankAgentTemplate, locale, undefined, input.models[0])));
+      update(() => newBuilderState(createBlankAgentConfig(locale, input.models[0])));
       return true;
     },
     recover,
@@ -528,7 +598,11 @@ export function useBuilder(input: BuilderInput) {
     },
     next: completeOfferNextStep,
     resume: () => run(() => startQuickstartTurn()),
-    cancel: () => controller.current?.abort(),
+    cancel: () => {
+      controller.current?.abort();
+      void queryClient.cancelQueries({ queryKey: pagesKey });
+      if (lock.current) void queryClient.cancelQueries({ queryKey: catalogQueryKey });
+    },
   };
 }
 export type Builder = ReturnType<typeof useBuilder>;

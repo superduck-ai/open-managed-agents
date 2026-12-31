@@ -2,8 +2,14 @@ import { z } from 'zod';
 import { BuilderAvatar } from './BuilderAvatar';
 import { Bot, Check, Layers } from 'lucide-react';
 import { useI18n } from '../../../../shared/i18n';
-import { MarkdownTranscriptContent } from '../../sessions/SessionTranscriptContent';
+import { lazyExport } from '../../../../shared/lib/lazy';
 import { builderHistoryText, type BuilderMessage } from './model';
+
+const MarkdownTranscriptContent = lazyExport(
+  () => import('../../sessions/SessionTranscriptContent'),
+  'MarkdownTranscriptContent',
+  ({ value }) => <p>{value}</p>,
+);
 
 const savedResourceSchema = z.object({ id: z.string(), name: z.string(), version: z.number().optional() });
 const savedResultSchema = z.object({

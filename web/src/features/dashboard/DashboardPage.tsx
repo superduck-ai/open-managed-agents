@@ -1,6 +1,4 @@
-import { WorkspaceApiKeysContent } from '../settings/WorkspaceApiKeysPage';
-import { WorkspaceWebhooksContent } from '../settings/WorkspaceWebhooksPage';
-import { BatchesPage } from './batches';
+import { lazyExport } from '../../shared/lib/lazy';
 import {
   ClaudeCodeSettingsPage,
   ClaudeCodeUsagePage,
@@ -8,20 +6,22 @@ import {
   PlaygroundPage,
   WorkbenchPage,
 } from './feature-pages';
-import { FilesPage } from './files';
 import { DashboardHome } from './home';
+import { FilesPage } from './files';
 import { RetiredConsolePage } from './RetiredConsolePage';
 import { currentSkillId } from './model';
-import { SkillsPage } from '../skills/WorkspaceSkillsPage';
+
+const BatchesPage = lazyExport(() => import('./batches'), 'BatchesPage');
+const WorkspaceApiKeysContent = lazyExport(() => import('../settings/WorkspaceApiKeysPage'), 'WorkspaceApiKeysContent');
+const WorkspaceWebhooksContent = lazyExport(
+  () => import('../settings/WorkspaceWebhooksPage'),
+  'WorkspaceWebhooksContent',
+);
+const SkillsPage = lazyExport(() => import('../skills/WorkspaceSkillsPage'), 'SkillsPage');
 
 type DashboardPageProps = {
   section?: string;
 };
-
-export { BatchesPage } from './batches';
-export { ConsolePlaceholderPage, MembersPage } from './feature-pages';
-export { FilesPage } from './files';
-export { SkillsPage };
 
 export function DashboardPage({ section = 'dashboard' }: DashboardPageProps) {
   if (section === 'api-keys') {

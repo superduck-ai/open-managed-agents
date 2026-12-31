@@ -1,8 +1,8 @@
+import { lazyExport } from '@/shared/lib/lazy';
 import { useI18n } from '@/shared/i18n';
 import { Alert, AlertDescription } from '@/shared/ui/alert';
 import { Card, CardContent, CardHeader, CardTitle } from '@/shared/ui/card';
 import { AnalyticsPageRoot, FilterBar, FilterControl } from './analytics-chrome';
-import { RuntimeCostChart } from './RuntimeCostChart';
 import {
   apiErrorStatus,
   isRuntimeCostReport,
@@ -10,9 +10,15 @@ import {
   useRuntimeCost,
   type RuntimeCostReport,
 } from './runtimeCost';
-import { UsageResults } from './UsageResults';
 import { money, monthOptions, reportRange, type UsageReport } from './usage-api';
 import { useUsageReport } from './use-usage-report';
+
+const RuntimeCostChart = lazyExport(
+  () => import('./RuntimeCostChart'),
+  'RuntimeCostChart',
+  <div className="h-[360px] w-full" />,
+);
+const UsageResults = lazyExport(() => import('./UsageResults'), 'UsageResults', <div className="min-h-72" />);
 
 export function UsagePage() {
   return <MeteredAnalyticsPage cost={false} />;

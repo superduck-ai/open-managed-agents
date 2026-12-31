@@ -1,10 +1,10 @@
 import { CalendarDays, Check, ChevronDown, Clock } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
+import { lazyExport } from '../../../shared/lib/lazy';
 import type { DateRange } from 'react-day-picker';
 import { useI18n } from '../../../shared/i18n';
 import { cn } from '../../../shared/lib/utils';
 import { Button } from '../../../shared/ui/button';
-import { Calendar } from '../../../shared/ui/calendar';
 import {
   Command,
   CommandEmpty,
@@ -31,6 +31,12 @@ import {
   type TimeZoneMode,
 } from './range';
 import { readRecentRanges, rememberRange } from './recent';
+
+const Calendar = lazyExport(
+  () => import('../../../shared/ui/calendar'),
+  'Calendar',
+  <div className="h-72 self-center" />,
+);
 
 function dayText(date: Date, time: string) {
   const pad = (value: number) => String(value).padStart(2, '0');

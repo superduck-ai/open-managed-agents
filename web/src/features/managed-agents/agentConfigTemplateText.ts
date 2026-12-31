@@ -1,18 +1,13 @@
+import { blankAgentTemplateText } from './blankAgentDefaults';
+
 export type LocalizedAgentTemplateText = {
   name: string;
   description: string;
   system: string;
 };
 
-// Names follow what each template actually does rather than using literal title
-// translations. The technical template configuration is kept in agentConfig.ts and
-// combined with these user-facing fields at the configuration boundary.
 export const zhTemplateText: Record<string, LocalizedAgentTemplateText> = {
-  blank: {
-    name: '未命名 Agent',
-    description: '内置核心工具集的空白起点，可按需自行配置。',
-    system: '你是一个通用 Agent：可以检索资料、写代码、跑命令，并用已连接的工具把用户任务认真完成。',
-  },
+  blank: blankAgentTemplateText('zh-CN'),
   'deep-researcher': {
     name: '深度调研助手',
     description: '围绕问题多轮检索权威来源，综合成带引用的调研报告。',

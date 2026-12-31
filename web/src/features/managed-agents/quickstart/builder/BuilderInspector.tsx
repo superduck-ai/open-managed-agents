@@ -12,7 +12,7 @@ import {
 import { useI18n } from '../../../../shared/i18n';
 import { Button, ButtonLink } from '../../../../shared/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '../../../../shared/ui/card';
-import { stableStringify } from '../platformQuickstartRequest';
+import { stableStringify } from '../quickstartContext';
 import { downloadTextFile } from '../../utils';
 import { builderExportConfig } from './model';
 import type { Builder } from './useBuilder';

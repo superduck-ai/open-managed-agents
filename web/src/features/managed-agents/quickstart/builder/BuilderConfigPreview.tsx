@@ -1,14 +1,18 @@
 import { useI18n } from '../../../../shared/i18n';
 import { Accordion, AccordionItem, AccordionTrigger, AccordionContent } from '../../../../shared/ui/accordion';
-import { environmentInputSchema, validatedDeployment } from './tools';
+import { environmentInputSchema, parseDeploymentInput } from './tools';
 import type { BuilderState, BuilderTool } from './model';
-import { cronToSchedule, previewSchedule } from '../../resources/deployment-schedule';
+import { cronToSchedule } from '../../resources/deployment-schedule';
+import { previewSchedule } from '../../resources/deployment-schedule-preview';
 
 export function BuilderConfigPreview({ state, tool }: { state: BuilderState; tool: BuilderTool }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   if (tool.name === 'create_environment') return <EnvironmentPreview tool={tool} />;
-  const deployment = validatedDeployment(tool);
+  const deployment = parseDeploymentInput(tool);
+  if (previewSchedule(deployment.cron_expression, deployment.timezone).error) {
+    throw new Error('Invalid deployment schedule or timezone.');
+  }
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-3 break-words">
       <dt>{zh ? '名称' : 'Name'}</dt>

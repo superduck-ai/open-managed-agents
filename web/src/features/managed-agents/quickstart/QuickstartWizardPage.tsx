@@ -71,7 +71,7 @@ export function QuickstartWizardPage({
           </nav>
         )}
         <div className="max-h-24 shrink-0 overflow-y-auto">
-          {wizard.resources.isPending && wizard.progress.step !== 0 && (
+          {wizard.restoringResources && wizard.progress.step !== 0 && (
             <p role="status" className="mt-6 text-sm text-muted-foreground">
               {text.restore}
             </p>
@@ -79,8 +79,8 @@ export function QuickstartWizardPage({
           {(wizard.error || wizard.resources.error) && (
             <div className="mt-6 space-y-3">
               <ManagedErrorAlert>{wizard.error ?? errorMessage(wizard.resources.error)}</ManagedErrorAlert>
-              {wizard.resources.isError && (
-                <Button variant="outline" onClick={() => void wizard.resources.refetch()}>
+              {wizard.resourceRetryNeeded && (
+                <Button variant="outline" onClick={wizard.retryResources}>
                   {text.retry}
                 </Button>
               )}

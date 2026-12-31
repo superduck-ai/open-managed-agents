@@ -8,6 +8,8 @@ import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/works
 
 const testingLibrary = await import('@testing-library/react');
 const { ConsoleShell } = await import('./ConsoleLayout');
+const { hasConsoleRoutePrefetcher, prefetchConsoleRoute, setConsoleRoutePrefetchersForTest } =
+  await import('./navigationPrefetch');
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
@@ -801,4 +803,88 @@ test.each([
   const container = screen.getByText('Quickstart route content').parentElement;
   expect(container?.classList.contains('console-quickstart-content')).toBe(true);
   expect(container?.parentElement?.classList.contains('console-quickstart-inset')).toBe(true);
+});
+
+test('sidebar links prefetch lazy chunks on pointer enter and focus and recover silently after failure', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/dashboard');
+  let quickstartCalls = 0;
+  let skillsCalls = 0;
+  setConsoleRoutePrefetchersForTest({
+    '/agent-quickstart': async () => {
+      if (!quickstartCalls++) throw new Error('transient network failure');
+    },
+    '/skills': async () => {
+      skillsCalls += 1;
+    },
+  });
+  try {
+    renderWithWorkspaces(
+      <ConsoleShell currentPath="/workspaces/default/dashboard" account={testAccount()} onLogout={() => undefined}>
+        <div>Dashboard content</div>
+      </ConsoleShell>,
+    );
+    const quickstartLink = screen.getByRole('link', { name: 'Quickstart' });
+    fireEvent.pointerEnter(quickstartLink);
+    await waitFor(() => expect(quickstartCalls).toBe(1));
+    fireEvent.focus(quickstartLink);
+    await waitFor(() => expect(quickstartCalls).toBe(2));
+    fireEvent.pointerEnter(quickstartLink);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(quickstartCalls).toBe(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    fireEvent.focus(await screen.findByRole('link', { name: 'Skills' }));
+    await waitFor(() => expect(skillsCalls).toBe(1));
+  } finally {
+    setConsoleRoutePrefetchersForTest(null);
+  }
+});
+
+test('default Settings link and rendered settings children match the real prefetcher map without dead aliases', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/dashboard');
+  setConsoleRoutePrefetchersForTest(null);
+  const originalFetch = globalThis.fetch;
+  let fetchCount = 0;
+  globalThis.fetch = (async (...args) => {
+    fetchCount += 1;
+    return originalFetch(...args);
+  }) as typeof fetch;
+  try {
+    const adminAccount: AuthAccount = {
+      ...testAccount('admin'),
+      effectiveOrganizationUuid: 'org_test',
+      permissions: ['organization:manage', 'members:manage'],
+    };
+    const first = renderWithWorkspaces(
+      <ConsoleShell currentPath="/workspaces/default/dashboard" account={adminAccount} onLogout={() => undefined}>
+        <div>Dashboard content</div>
+      </ConsoleShell>,
+    );
+    const settingsLink = screen.getByRole('link', { name: 'Settings' });
+    const settingsHref = settingsLink.getAttribute('href')!;
+    expect(settingsHref).toBe('/settings/llm');
+    expect(hasConsoleRoutePrefetcher(settingsHref)).toBe(true);
+    fireEvent.pointerEnter(settingsLink);
+    await prefetchConsoleRoute(settingsHref);
+    first.unmount();
+
+    renderWithWorkspaces(
+      <ConsoleShell currentPath="/settings/members" account={adminAccount} onLogout={() => undefined}>
+        <div>Settings content</div>
+      </ConsoleShell>,
+    );
+    for (const label of ['Members', 'Workspaces', 'Organization profile']) {
+      const link = screen.getByRole('link', { name: label });
+      const href = link.getAttribute('href')!;
+      expect(hasConsoleRoutePrefetcher(href)).toBe(true);
+      fireEvent.focus(link);
+      await prefetchConsoleRoute(href);
+    }
+    for (const dead of ['/quickstart', '/api-keys', '/batches', '/logs', '/caching', '/rate-limits', '/workbench']) {
+      expect(hasConsoleRoutePrefetcher(dead)).toBe(false);
+    }
+    expect(fetchCount).toBe(0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setConsoleRoutePrefetchersForTest(null);
+  }
 });

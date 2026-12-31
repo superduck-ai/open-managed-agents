@@ -1,5 +1,7 @@
 import { useState } from 'react';
+import { Link } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
+import { lazyExport } from '@/shared/lib/lazy';
 import { useWorkspace, getPrimaryOrganizationUuid } from '@/shared/workspaces/context';
 import { useAuth } from '@/shared/auth/context';
 import { isModelConfigurationUnavailable } from '@/shared/api/client';
@@ -7,10 +9,8 @@ import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-ap
 import { LLMProviderRequired } from '../llm-providers/LLMProviderRequired';
 import { loadWorkspaceOverview, overviewChartPoints, type WorkspaceOverview } from './overview-api';
 import { Activity, ArrowUpRight, ChevronDown, CircleAlert, Info, Plus } from 'lucide-react';
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from 'recharts';
 import { productIcons } from '@/shared/icons/product-icons';
 import { Button, ButtonLink } from '@/shared/ui/button';
-import { ChartContainer, ChartTooltip, ChartTooltipContent } from '@/shared/ui/chart';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/shared/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/shared/ui/select';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/shared/ui/tooltip';
@@ -21,6 +21,12 @@ import { localizedWorkspaceName } from '@/shared/workspaces/display-name';
 import { quickstartModelSetupHref } from '@/shared/workspaces/model-setup-navigation';
 import { OverviewOperations } from './overview-operations';
 import { useDashboardWorkspaceScope } from './model';
+
+const OverviewSessionChart = lazyExport(
+  () => import('./overview-chart'),
+  'OverviewSessionChart',
+  <div className="mt-6 h-52 w-full" />,
+);
 
 function overviewMetrics(data: WorkspaceOverview | undefined, period: string, zh: boolean) {
   const sessions = data?.session_count ?? 0;
@@ -206,12 +212,12 @@ export function OverviewPage() {
             note,
             label: (
               <>
-                <a
-                  href={`${workspacePath}/${path}`}
+                <Link
+                  to={`${workspacePath}/${path}` as never}
                   className="hover:underline focus-visible:outline-[0.5px] focus-visible:outline-foreground"
                 >
                   {label}
-                </a>
+                </Link>
                 <Tooltip>
                   <TooltipTrigger
                     render={
@@ -263,29 +269,11 @@ export function OverviewPage() {
             ) : null}
           </div>
           {ready ? (
-            <ChartContainer
-              config={{ sessions: { label: text('会话数', 'Sessions'), color: 'var(--chart-1)' } }}
-              className="mt-6 h-52 w-full aspect-auto"
-              aria-label={text(
-                `过去 ${period} 天每日创建的会话数`,
-                `Daily sessions created in the past ${period} days`,
-              )}
-            >
-              <AreaChart data={points} accessibilityLayer margin={{ left: -15, right: 8, top: 8, bottom: 0 }}>
-                <CartesianGrid vertical={false} stroke="var(--border)" />
-                <XAxis dataKey="date" tickLine={false} axisLine={false} minTickGap={36} tickMargin={10} />
-                <YAxis tickLine={false} axisLine={false} allowDecimals={false} tickMargin={10} />
-                <ChartTooltip content={<ChartTooltipContent />} />
-                <Area
-                  type="monotone"
-                  dataKey="sessions"
-                  stroke="var(--chart-1)"
-                  strokeWidth={1.5}
-                  fill="var(--violet-a3)"
-                  isAnimationActive={false}
-                />
-              </AreaChart>
-            </ChartContainer>
+            <OverviewSessionChart
+              data={points}
+              label={text('会话数', 'Sessions')}
+              ariaLabel={text(`过去 ${period} 天每日创建的会话数`, `Daily sessions created in the past ${period} days`)}
+            />
           ) : (
             <div className="flex min-h-52 flex-col items-center justify-center gap-3 text-muted-foreground">
               <Activity className="size-6" strokeWidth={1.5} aria-hidden />

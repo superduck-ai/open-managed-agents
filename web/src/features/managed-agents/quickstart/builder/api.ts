@@ -4,12 +4,8 @@ import {
   type EnvironmentPackages,
 } from './environmentRequirements';
 import { z } from 'zod';
-import { loadBuilderCapabilities, builderCapabilityDirectory } from './capabilities';
-import { loadMcpDirectoryServers } from '../../agents/tools/api';
 import { errorMessage } from '../../utils';
 import { anthropicBetaApi } from '../../../../shared/api/anthropic';
-import { listOrganizationLLMProviders } from '../../../llm-providers/api';
-import { listCreateAgentSkills } from '../../agents/create-dialog-api';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { buildAgentUpdateInput } from '../../agentConfig';
 import { createAgent, updateAgentDetail, retrieveAgent, listManagedEntities, listVaultCredentials } from '../../api';
@@ -21,22 +17,12 @@ import type {
   VaultCredentialApiResponse,
   DeploymentApiResponse,
 } from '../../types';
-import { allPages, loadQuickstartResources, findQuickstartSession, createQuickstartSession } from '../api';
+import { allPages, loadQuickstartAgents, findQuickstartSession, createQuickstartSession } from '../api';
+import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
 import { environmentInputSchema, validatedDeployment } from './tools';
 import { invalidateBuilderTest, builderTestBinding, type BuilderState, type BuilderTool } from './model';
 
-export async function loadBuilderCatalog(orgUuid: string, workspaceId: string) {
-  const [resources, skills, providers] = await Promise.all([
-    loadQuickstartResources(workspaceId),
-    listCreateAgentSkills(workspaceId),
-    listOrganizationLLMProviders(orgUuid),
-  ]);
-  const capabilities = await loadBuilderCapabilities(orgUuid, workspaceId, resources.agents);
-  const metadata = capabilities.length ? await loadMcpDirectoryServers().catch(() => []) : [];
-  const directory = builderCapabilityDirectory(capabilities, metadata);
-  return { ...resources, capabilities, directory, skills, providers };
-}
-export type BuilderCatalog = Awaited<ReturnType<typeof loadBuilderCatalog>>;
+export { loadBuilderCatalog, type BuilderCatalog };
 export function builderBackend(model: string, catalog: BuilderCatalog) {
   const qualified = catalog.providers.find((provider) =>
     provider.models.some((item) => model === `${provider.id}/${item.id}` || model === `${provider.slug}/${item.id}`),
@@ -57,18 +43,22 @@ export function credentialCovers(credential: VaultCredentialApiResponse, url: st
   const auth = credentialAuthSchema.safeParse(credential.auth);
   return !credential.archived_at && auth.success && auth.data.mcp_server_url === url;
 }
-export async function loadBuilderVaults(workspaceId: string, servers: Array<{ name: string; url: string }>) {
+export async function loadBuilderVaults(
+  workspaceId: string,
+  servers: Array<{ name: string; url: string }>,
+  signal?: AbortSignal,
+) {
   try {
     const vaults = await allPages<VaultApiResponse>(async (page) => {
-      const response = await listManagedEntities('credential-vaults', workspaceId, page);
+      const response = await listManagedEntities('credential-vaults', workspaceId, page, undefined, undefined, signal);
       return {
         ...response,
         data: response.data.filter((item): item is VaultApiResponse => item.type === 'vault' && !item.archived_at),
       };
-    });
+    }, signal);
     return await Promise.all(
       vaults.map(async (vault) => {
-        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page));
+        const credentials = await allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), signal);
         return {
           id: vault.id,
           name: vault.display_name,
@@ -79,16 +69,24 @@ export async function loadBuilderVaults(workspaceId: string, servers: Array<{ na
       }),
     );
   } catch (cause) {
+    if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
-export async function missingBuilderCredentials(state: BuilderState, catalog: BuilderCatalog, workspaceId: string) {
+export async function missingBuilderCredentials(
+  state: BuilderState,
+  catalog: BuilderCatalog,
+  workspaceId: string,
+  signal?: AbortSignal,
+) {
   const servers = authenticationServers(state.savedConfig ?? state.config, catalog);
   if (!servers.length) return [];
   try {
     const credentials = (
       await Promise.all(
-        state.vaults.map((vault) => allPages((page) => listVaultCredentials(vault.id, workspaceId, page))),
+        state.vaults.map((vault) =>
+          allPages((page) => listVaultCredentials(vault.id, workspaceId, page, signal), signal),
+        ),
       )
     ).flat();
     return servers.filter(
@@ -97,6 +95,7 @@ export async function missingBuilderCredentials(state: BuilderState, catalog: Bu
         !credentials.some((credential) => credentialCovers(credential, server.url)),
     );
   } catch (cause) {
+    if (signal?.aborted || (cause as Error)?.name === 'AbortError') throw cause;
     throw new BuilderCredentialReadError(cause);
   }
 }
@@ -138,8 +137,11 @@ export async function selectBuilderEnvironment(
   id: string,
   workspaceId: string,
   requirements: EnvironmentPackages = { type: 'packages' },
+  signal?: AbortSignal,
 ) {
-  const environment = await anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id, workspaceId);
+  signal?.throwIfAborted();
+  const environment = await anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(id, workspaceId, signal);
+  signal?.throwIfAborted();
   if (environment.archived_at) throw new Error('This environment is archived. Choose an active environment.');
   assertEnvironmentPackages(environment.config, requirements);
   return { id: environment.id, name: environment.name };
@@ -203,7 +205,7 @@ export async function prepareBuilderDeployment(
     workspaceId,
     requiredEnvironmentPackages(state.savedConfig ?? state.config),
   );
-  const input = validatedDeployment(tool);
+  const input = await validatedDeployment(tool);
   const agent = state.agent;
   const environmentId = state.environment.id;
   const vaultIds = state.vaults.map((vault) => vault.id);
@@ -245,7 +247,7 @@ export async function recoverBuilderOperation(state: BuilderState, workspaceId: 
   if (operation.kind === 'agent') {
     const resources = state.agent
       ? [await retrieveAgent(state.agent.id, workspaceId)]
-      : (await loadQuickstartResources(workspaceId)).agents;
+      : await loadQuickstartAgents(workspaceId);
     const found = resources.filter((agent) => agent.metadata.quickstart_operation_id === operation.id);
     const saved = requireUniqueResult(found, 'Multiple saved results require review.');
     return { ...invalidateBuilderTest(state, true), ...savedBuilderAgent(saved), operation: null };

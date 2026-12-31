@@ -9,6 +9,7 @@ import { authenticationServers } from './api';
 import { BuilderQuestions } from './BuilderQuestions';
 import { invalidateBuilderTest } from './model';
 import { environmentFormValues } from '../../environments/model';
+import { errorMessage } from '../../utils';
 import { ManagedErrorAlert } from '../../components/common';
 import type { Builder } from './useBuilder';
 import { useBuilderPanel } from './panelContext';
@@ -108,6 +109,11 @@ function ConfirmationGate({ builder }: GateProps) {
 }
 
 function EnvironmentGate({ builder }: GateProps) {
+  const environments = [
+    ...(builder.catalog.data?.environments ?? []),
+    ...(builder.more.data?.pages.flatMap((page) => page.environments) ?? []),
+  ];
+  const unique = new Map(environments.map((item) => [item.id, item]));
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   return (
@@ -118,7 +124,7 @@ function EnvironmentGate({ builder }: GateProps) {
           ? '环境决定智能体可以访问的网络和使用的软件。选择已有环境，或创建一个新环境。'
           : 'An environment defines the network and software available to your agent. Choose an existing environment or create one.'}
       </p>
-      {builder.catalog.data?.environments
+      {[...unique.values()]
         .filter((environment) => !environment.archived_at)
         .map((environment) => (
           <Button
@@ -142,6 +148,22 @@ function EnvironmentGate({ builder }: GateProps) {
             </span>
           </Button>
         ))}
+      {builder.more.error && <ManagedErrorAlert>{errorMessage(builder.more.error)}</ManagedErrorAlert>}
+      {builder.hasMoreEnvironments && (
+        <Button
+          variant="outline"
+          disabled={builder.busy || builder.more.isFetching}
+          onClick={() => void builder.more.fetchNextPage({ cancelRefetch: false })}
+        >
+          {builder.more.isFetching
+            ? zh
+              ? '正在加载更多环境…'
+              : 'Loading more environments…'
+            : zh
+              ? '加载更多环境'
+              : 'Load more environments'}
+        </Button>
+      )}
       <Button
         variant="secondary"
         disabled={builder.busy}
@@ -163,9 +185,11 @@ function VaultGate({ builder }: GateProps) {
   const zh = locale === 'zh-CN';
   const { state } = builder;
   const [selected, setSelected] = useState(state.vaults.map((vault) => vault.id));
+  const resolvingVaults = builder.vaultsLoading || (!builder.vaultsError && !builder.vaultsReady);
+  const resolvedVaults = builder.vaults.filter((vault) => selected.includes(vault.id));
   return (
     <div className="space-y-3">
-      {builder.vaultsLoading && (
+      {resolvingVaults && (
         <p role="status" className="text-sm text-muted-foreground">
           {zh ? '正在检查凭据覆盖…' : 'Checking credential coverage…'}
         </p>
@@ -178,7 +202,7 @@ function VaultGate({ builder }: GateProps) {
           </Button>
         </div>
       )}
-      {!builder.vaultsLoading &&
+      {!resolvingVaults &&
         !builder.vaultsError &&
         builder.vaults.map((vault) => (
           <label key={vault.id} className="flex items-center gap-3 rounded-lg border-[0.5px] border-border p-3">
@@ -197,15 +221,13 @@ function VaultGate({ builder }: GateProps) {
         ))}
       <div className="flex gap-2">
         <Button
-          disabled={builder.busy || builder.vaultsLoading || Boolean(builder.vaultsError) || !selected.length}
+          disabled={builder.busy || !builder.vaultsReady || Boolean(builder.vaultsError) || !resolvedVaults.length}
           onClick={() =>
             void builder.resolve(
-              { selected_vaults: selected },
+              { selected_vaults: resolvedVaults.map((vault) => vault.id) },
               {
                 ...invalidateBuilderTest(state),
-                vaults: builder.vaults
-                  .filter((vault) => selected.includes(vault.id))
-                  .map(({ id, name }) => ({ id, name })),
+                vaults: resolvedVaults.map(({ id, name }) => ({ id, name })),
               },
             )
           }
@@ -252,11 +274,12 @@ function CredentialGate({ builder, workspaceId, orgUuid }: GateProps) {
         </Button>
         <Button
           variant="ghost"
-          disabled={builder.busy}
+          disabled={builder.busy || !server}
           onClick={() =>
+            server &&
             void builder.resolve(
               { authorized: false, skipped: true, service: tool.input.mcp_server_name },
-              { skippedServers: [...state.skippedServers, ...(server ? [server.url] : [])] },
+              { skippedServers: [...state.skippedServers, server.url] },
             )
           }
         >

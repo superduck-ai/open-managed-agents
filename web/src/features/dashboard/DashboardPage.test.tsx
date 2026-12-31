@@ -16,7 +16,10 @@ import { defaultWorkspace, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { consoleResourceListLimit } from '../../shared/console-list';
 import { resetTestDom } from '../../test/setup';
-import { BatchesPage, DashboardPage, FilesPage, SkillsPage } from './DashboardPage';
+import { BatchesPage } from './batches';
+import { DashboardPage } from './DashboardPage';
+import { FilesPage } from './files';
+import { SkillsPage } from '../skills/WorkspaceSkillsPage';
 
 const testingLibrary = await import('@testing-library/react');
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
@@ -351,6 +354,13 @@ describe('Files page', () => {
     expect(uploadedFile.name).toBe('session-input.txt');
     expect(await uploadedFile.text()).toBe('session input');
     expect(uploadRequest?.headers.get('x-workspace-id')).toBe('default');
+  });
+
+  test('renders FilesPage synchronously on first mount without a lazy blank fallback', () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/files');
+    mockFilesList(() => ({ data: [], has_more: false }));
+    renderFilesPage();
+    expect(screen.getByRole('heading', { name: 'Files' })).toBeTruthy();
   });
 
   test('returns to the first page and refreshes successful files after a partial upload failure', async () => {

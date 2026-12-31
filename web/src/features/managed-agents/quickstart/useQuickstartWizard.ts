@@ -1,5 +1,5 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Locale } from '../../../shared/i18n';
 import type { AgentModelOption } from '../agents/create-dialog-model';
 import { createAgent } from '../api';
@@ -7,8 +7,13 @@ import type { AgentApiResponse, EnvironmentApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { quickstartCopy } from './copy';
 import {
+  findQuickstartEnvironment,
+  findQuickstartEnvironmentByName,
   findQuickstartSession,
+  loadQuickstartEnvironmentsPage,
   loadQuickstartResources,
+  nextEnvironmentPageParam,
+  retrieveQuickstartEnvironment,
   saveQuickstartEnvironment,
   saveQuickstartSession,
 } from './api';
@@ -28,6 +33,112 @@ import {
   type QuickstartProgress,
 } from './progress';
 
+function mergeUniqueEnvironments(...lists: Array<EnvironmentApiResponse[] | undefined>) {
+  const merged = new Map<string, EnvironmentApiResponse>();
+  for (const list of lists) {
+    for (const item of list ?? []) merged.set(item.id, item);
+  }
+  return [...merged.values()];
+}
+
+function useWizardEnvironments(
+  accountID: string,
+  workspaceID: string,
+  environmentID: string,
+  initialEnvironments: EnvironmentApiResponse[] | undefined,
+  initialNextPage: string | null | undefined,
+) {
+  const moreEnvironments = useInfiniteQuery({
+    queryKey: ['quickstart-environments-more', accountID, workspaceID, initialNextPage],
+    enabled: false,
+    retry: false,
+    gcTime: 0,
+    initialPageParam: initialNextPage,
+    queryFn: ({ pageParam, signal }) => loadQuickstartEnvironmentsPage(workspaceID, pageParam, signal),
+    getNextPageParam: nextEnvironmentPageParam,
+  });
+  const loadedEnvironments = useMemo(
+    () =>
+      mergeUniqueEnvironments(
+        initialEnvironments,
+        moreEnvironments.data?.pages.flatMap((page) => page.environments),
+      ),
+    [initialEnvironments, moreEnvironments.data?.pages],
+  );
+  const missingSavedEnvironmentID =
+    initialEnvironments &&
+    environmentID &&
+    environmentID !== 'new' &&
+    !loadedEnvironments.some((item) => item.id === environmentID)
+      ? environmentID
+      : '';
+  const savedEnvironment = useQuery({
+    queryKey: ['quickstart-saved-environment', accountID, workspaceID, missingSavedEnvironmentID],
+    enabled: Boolean(missingSavedEnvironmentID),
+    queryFn: ({ signal }) => retrieveQuickstartEnvironment(missingSavedEnvironmentID, workspaceID, signal),
+    retry: false,
+  });
+  const environments = useMemo(
+    () =>
+      savedEnvironment.data ? mergeUniqueEnvironments([savedEnvironment.data], loadedEnvironments) : loadedEnvironments,
+    [loadedEnvironments, savedEnvironment.data],
+  );
+  const activeEnvironments = useMemo(() => environments.filter((item) => !item.archived_at), [environments]);
+  return {
+    environments,
+    activeEnvironments,
+    missingSavedEnvironmentID,
+    savedEnvironment,
+    hasMoreEnvironments: moreEnvironments.data ? moreEnvironments.hasNextPage : Boolean(initialNextPage),
+    loadingMoreEnvironments: moreEnvironments.isFetching,
+    moreEnvironmentsError: moreEnvironments.error ? errorMessage(moreEnvironments.error) : null,
+    loadMoreEnvironments: () => void moreEnvironments.fetchNextPage({ cancelRefetch: false }),
+  };
+}
+
+function preferredDefaultEnvironment(activeEnvironments: EnvironmentApiResponse[], hasMoreInitial: boolean) {
+  return (
+    activeEnvironments.find((item) => item.name === 'Default') ??
+    (!hasMoreInitial && activeEnvironments.length === 1 ? activeEnvironments[0] : undefined)
+  );
+}
+
+function deriveWizardState(
+  progress: QuickstartProgress,
+  agents: AgentApiResponse[],
+  environments: EnvironmentApiResponse[],
+  activeEnvironments: EnvironmentApiResponse[],
+  models: AgentModelOption[],
+  busy: boolean,
+  checkedNamedEnvironment: EnvironmentApiResponse | null,
+) {
+  const agent = agents.find((item) => item.id === progress.agentID) ?? null;
+  const environment = activeEnvironments.find((item) => item.id === progress.environmentID) ?? null;
+  const draft = agent ? quickstartSavedDraft(agent) : progress.drafts[progress.scenarioID];
+  const candidates = agents.filter((item) => item.name.trim() === draft.name.trim());
+  const trimmedEnvironmentName = progress.environmentName.trim();
+  const namedEnvironment =
+    progress.environmentID === 'new' && trimmedEnvironmentName
+      ? (environments.find((item) => item.name.trim() === trimmedEnvironmentName) ??
+        (checkedNamedEnvironment?.name.trim() === trimmedEnvironmentName ? checkedNamedEnvironment : undefined))
+      : undefined;
+  const modelAvailable = models.some((model) => model.id === draft.modelID);
+  const agentValid = Boolean((agent || (draft.name.trim() && draft.system.trim())) && modelAvailable);
+  const reachableStep = agent && modelAvailable ? (environment ? 3 : 2) : 1;
+  const navigationDisabled = busy || Boolean(progress.pending);
+  return {
+    agent,
+    environment,
+    draft,
+    candidates,
+    namedEnvironment,
+    modelAvailable,
+    agentValid,
+    reachableStep,
+    navigationDisabled,
+  };
+}
+
 export function useQuickstartWizard(
   workspaceID: string,
   accountID: string,
@@ -41,7 +152,7 @@ export function useQuickstartWizard(
   const resourceKey = ['quickstart-resources', accountID, workspaceID];
   const resources = useQuery({
     queryKey: resourceKey,
-    queryFn: () => loadQuickstartResources(workspaceID),
+    queryFn: ({ signal }) => loadQuickstartResources(workspaceID, signal),
     retry: false,
   });
   const [progress, setProgress] = useState(() => {
@@ -56,13 +167,17 @@ export function useQuickstartWizard(
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [checkedNamedEnvironment, setCheckedNamedEnvironment] = useState<EnvironmentApiResponse | null>(null);
   const [unmatchedOperationID, setUnmatchedOperationID] = useState('');
   const [storageAvailable, setStorageAvailable] = useState(true);
   const mounted = useRef(true);
+  const actionController = useRef<AbortController | null>(null);
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      actionController.current?.abort();
+      actionController.current = null;
     };
   }, []);
   const update = useCallback(
@@ -77,20 +192,34 @@ export function useQuickstartWizard(
     [storageKey, client],
   );
   const agents = resources.data?.agents ?? [];
-  const environments = resources.data?.environments ?? [];
-  const activeEnvironments = environments.filter((item) => !item.archived_at);
-  const agent = agents.find((item) => item.id === progress.agentID) ?? null;
-  const environment = activeEnvironments.find((item) => item.id === progress.environmentID) ?? null;
-  const draft = agent ? quickstartSavedDraft(agent) : progress.drafts[progress.scenarioID];
-  const candidates = agents.filter((item) => item.name.trim() === draft.name.trim());
-  const namedEnvironment =
-    progress.environmentID === 'new'
-      ? environments.find((item) => item.name.trim() === progress.environmentName.trim())
-      : undefined;
-  const modelAvailable = models.some((model) => model.id === draft.modelID);
-  const agentValid = Boolean((agent || (draft.name.trim() && draft.system.trim())) && modelAvailable);
-  const reachableStep = agent && modelAvailable ? (environment ? 3 : 2) : 1;
-  const navigationDisabled = busy || Boolean(progress.pending);
+  const environmentState = useWizardEnvironments(
+    accountID,
+    workspaceID,
+    progress.environmentID,
+    resources.data?.environments,
+    resources.data?.environmentsNextPage,
+  );
+  const {
+    environments,
+    activeEnvironments,
+    missingSavedEnvironmentID,
+    savedEnvironment,
+    hasMoreEnvironments,
+    loadingMoreEnvironments,
+    moreEnvironmentsError,
+    loadMoreEnvironments,
+  } = environmentState;
+  const {
+    agent,
+    environment,
+    draft,
+    candidates,
+    namedEnvironment,
+    modelAvailable,
+    agentValid,
+    reachableStep,
+    navigationDisabled,
+  } = deriveWizardState(progress, agents, environments, activeEnvironments, models, busy, checkedNamedEnvironment);
   const canNavigate = (step: number) =>
     !navigationDisabled && step >= 0 && step <= 3 && (step <= progress.step || step <= reachableStep);
   const navigate = (step: number) => {
@@ -100,8 +229,7 @@ export function useQuickstartWizard(
   useEffect(() => {
     if (!resources.data) return;
     if (!current.current.environmentID) {
-      const active = resources.data.environments.filter((item) => !item.archived_at);
-      const preferred = active.find((item) => item.name === 'Default') ?? (active.length === 1 ? active[0] : undefined);
+      const preferred = preferredDefaultEnvironment(activeEnvironments, Boolean(resources.data.environmentsNextPage));
       if (preferred) update((value) => ({ ...value, environmentID: preferred.id }));
     }
     if (
@@ -112,15 +240,27 @@ export function useQuickstartWizard(
       update((value) => ({ ...value, agentID: '', sessionID: '', step: Math.min(value.step, 1) }));
       setError(text.restoreFailed);
     }
+    const pendingSavedLookup =
+      missingSavedEnvironmentID === current.current.environmentID &&
+      (savedEnvironment.isPending || savedEnvironment.isError);
     if (
+      !pendingSavedLookup &&
       current.current.environmentID !== 'new' &&
       current.current.environmentID &&
-      !resources.data.environments.some((item) => item.id === current.current.environmentID && !item.archived_at)
+      !activeEnvironments.some((item) => item.id === current.current.environmentID)
     ) {
       update((value) => ({ ...value, environmentID: '', sessionID: '', step: Math.min(value.step, 2) }));
       setError(text.restoreFailed);
     }
-  }, [resources.data, text.restoreFailed, update]);
+  }, [
+    activeEnvironments,
+    missingSavedEnvironmentID,
+    resources.data,
+    savedEnvironment.isError,
+    savedEnvironment.isPending,
+    text.restoreFailed,
+    update,
+  ]);
 
   const defaultAgent = progress.step === 1 && !progress.agentID ? candidates[0] : undefined;
   useEffect(() => {
@@ -172,65 +312,100 @@ export function useQuickstartWizard(
       end();
     }
   };
+  const runAbortable = async (
+    work: (signal: AbortSignal, aborted: () => boolean) => Promise<void>,
+    onError: (cause: unknown) => void,
+  ) => {
+    actionController.current?.abort();
+    const controller = new AbortController();
+    actionController.current = controller;
+    const aborted = (cause?: unknown) =>
+      controller.signal.aborted || !mounted.current || (cause as Error)?.name === 'AbortError';
+    try {
+      await work(controller.signal, aborted);
+    } catch (cause) {
+      if (!aborted(cause)) onError(cause);
+    } finally {
+      if (actionController.current === controller) actionController.current = null;
+      end();
+    }
+  };
   const saveEnvironment = async () => {
     if (
       current.current.pending ||
       (!environment && (progress.environmentID !== 'new' || !progress.environmentName.trim())) ||
-      namedEnvironment?.archived_at ||
-      !begin()
+      namedEnvironment?.archived_at
     )
       return;
-    try {
-      const existing = environment ?? namedEnvironment;
-      if (existing?.archived_at) throw new Error(text.archivedName);
+    const known = environment ?? namedEnvironment;
+    if (known) {
+      if (lock.current) return;
+      setError(null);
+      addResource(known);
+      update((value) => ({ ...value, environmentID: known.id, step: 3 }));
+      return;
+    }
+    if (!begin()) return;
+    await runAbortable(async (signal, aborted) => {
+      const existing = await findQuickstartEnvironmentByName(progress.environmentName, workspaceID, signal);
+      if (aborted()) return;
+      if (existing?.archived_at) {
+        setCheckedNamedEnvironment(existing);
+        return;
+      }
       if (existing) {
+        addResource(existing);
         update((value) => ({ ...value, environmentID: existing.id, step: 3 }));
         return;
       }
       const id = crypto.randomUUID();
       update((value) => ({ ...value, pending: { kind: 'environment', id } }));
       const saved = await saveQuickstartEnvironment(progress.environmentName, id, workspaceID);
+      if (!mounted.current) return;
       addResource(saved);
       update((value) => ({ ...value, environmentID: saved.id, step: 3, pending: null }));
-    } catch (cause) {
-      failed(cause);
-    } finally {
-      end();
-    }
+    }, failed);
   };
   const recover = async () => {
     const pending = current.current.pending;
     if (!pending || !begin()) return;
     setUnmatchedOperationID('');
-    try {
-      const loaded = await loadQuickstartResources(workspaceID);
-      client.setQueryData(resourceKey, loaded);
-      const results =
-        pending.kind === 'session'
-          ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID)
-          : (pending.kind === 'agent' ? loaded.agents : loaded.environments).filter(
-              (item) => item.metadata?.quickstart_operation_id === pending.id,
-            );
-      if (results.length !== 1) {
-        if (!results.length) setUnmatchedOperationID(pending.id);
-        setError(results.length ? text.duplicate : text.notFound);
-        return;
-      }
-      const saved = results[0];
-      update((value) => ({
-        ...value,
-        pending: null,
-        ...(pending.kind === 'agent'
-          ? { agentID: saved.id, step: 2 }
-          : pending.kind === 'environment'
-            ? { environmentID: saved.id, step: 3 }
-            : { sessionID: saved.id }),
-      }));
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      end();
-    }
+    await runAbortable(
+      async (signal, aborted) => {
+        const loaded = await loadQuickstartResources(workspaceID, signal);
+        if (aborted()) return;
+        client.setQueryData(resourceKey, loaded);
+        const results =
+          pending.kind === 'session'
+            ? await findQuickstartSession(pending.id, workspaceID, current.current.agentID, signal)
+            : pending.kind === 'environment'
+              ? await findQuickstartEnvironment(
+                  pending.id,
+                  workspaceID,
+                  { environments: loaded.environments, nextPage: loaded.environmentsNextPage },
+                  signal,
+                )
+              : loaded.agents.filter((item) => item.metadata?.quickstart_operation_id === pending.id);
+        if (aborted()) return;
+        if (results.length !== 1) {
+          if (!results.length) setUnmatchedOperationID(pending.id);
+          setError(results.length ? text.duplicate : text.notFound);
+          return;
+        }
+        const saved = results[0];
+        if (pending.kind === 'environment') addResource(saved as EnvironmentApiResponse);
+        update((value) => ({
+          ...value,
+          pending: null,
+          ...(pending.kind === 'agent'
+            ? { agentID: saved.id, step: 2 }
+            : pending.kind === 'environment'
+              ? { environmentID: saved.id, step: 3 }
+              : { sessionID: saved.id }),
+        }));
+      },
+      (cause) => setError(errorMessage(cause)),
+    );
   };
   const canAbandonPending = () =>
     Boolean(current.current.pending && current.current.pending.id === unmatchedOperationID && !lock.current);
@@ -281,14 +456,26 @@ export function useQuickstartWizard(
     navigate,
     update,
     resources,
+    restoringResources:
+      resources.isPending ||
+      (Boolean(missingSavedEnvironmentID) && (savedEnvironment.isPending || savedEnvironment.isFetching)),
+    resourceRetryNeeded: resources.isError || savedEnvironment.isError,
+    retryResources: () => {
+      if (resources.isError) void resources.refetch();
+      if (savedEnvironment.isError) void savedEnvironment.refetch();
+    },
     agent,
     environment,
     draft,
     candidates,
     activeEnvironments,
+    hasMoreEnvironments,
+    loadingMoreEnvironments,
+    moreEnvironmentsError,
+    loadMoreEnvironments,
     namedEnvironment,
     busy,
-    error,
+    error: error ?? (savedEnvironment.error ? errorMessage(savedEnvironment.error) : null),
     storageAvailable,
     saveAgent,
     saveEnvironment,

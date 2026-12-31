@@ -15,6 +15,7 @@ import {
 import { currentToolTrace, traceHooks } from "../observability/trace-context.ts";
 import { object, type Payload } from "../json.ts";
 import { type RemoteTool } from "../runtime/contracts.ts";
+import { InvalidExternalMcpCatalogError, validateExternalMcpCatalog } from "./catalog.ts";
 import type { ExternalServer } from "./config.ts";
 
 export function mcpInvocation(tool: RemoteTool, args: Payload, legacy = false): string {
@@ -105,6 +106,7 @@ export class ExternalMcpClient {
       signal,
       timeout: 30_000,
     });
+    validateExternalMcpCatalog(this.server.prefix, tools);
     return tools
       .filter((tool) => !this.server.disabledTools.has(tool.name))
       .map((tool) => ({
@@ -141,7 +143,16 @@ export class ExternalMcpClient {
           const mayRetry = tool.readOnly === true || this.notForwarded !== undefined;
           await authorize(mayRetry);
           if (mayRetry) {
-            const tools = await this.reconnect(signal);
+            let tools: RemoteTool[];
+            try {
+              tools = await this.reconnect(signal);
+            } catch (reconnectError) {
+              if (reconnectError instanceof InvalidExternalMcpCatalogError) {
+                await this.client.close().catch(() => {});
+                return { isError: true, content: [{ type: "text", text: "授权后工具目录校验失败，原操作未重放。" }] };
+              }
+              throw reconnectError;
+            }
             const current = tools.find(candidate => candidate.remoteName === tool.remoteName);
             if (!current || !isDeepStrictEqual(current.inputSchema, tool.inputSchema) || tool.readOnly && !current.readOnly)
               return { isError: true, content: [{ type: "text", text: "授权后工具定义已变化，原操作未重放。" }] };
@@ -206,12 +217,14 @@ export class ExternalMcpClient {
     try {
       await this.client.connect(this.transport, { signal, timeout: 30_000 });
       const { tools } = await this.client.listTools(undefined, { signal, timeout: 30_000 });
+      validateExternalMcpCatalog(this.server.prefix, tools);
       const current = tools.find(candidate => candidate.name === tool.remoteName);
       if (!current || this.server.disabledTools.has(current.name) || !isDeepStrictEqual(current.inputSchema, tool.inputSchema))
         return { isError: true, content: [{ type: "text" as const, text: "MCP tool definition changed after session expiration; tool was not replayed." }] };
     } catch (error) {
       signal.throwIfAborted();
       if (this.authenticationRejected) throw error;
+      if (error instanceof InvalidExternalMcpCatalogError) await this.client.close().catch(() => {});
       return { isError: true, content: [{ type: "text" as const, text: "MCP session reinitialization failed; tool was not replayed." }] };
     }
     return this.requestTool(tool, args, signal);

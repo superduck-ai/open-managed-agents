@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 )
 
 const runtimeTestTunnelURL = "https://oma.example/v1/mcp/tunnel_0123456789abcdef0123456789abcdef"
@@ -186,5 +190,96 @@ func TestRemoteMCPURLUsesStreamableBeforeLegacyFallback(t *testing.T) {
 		if got := remoteMCPTransportType(test.kind, test.url); got != test.want {
 			t.Errorf("type=%q url=%q got=%q want=%q", test.kind, test.url, got, test.want)
 		}
+	}
+}
+
+func TestSessionContextAPIBaseURLUsesRequestOriginForBrainClaim(t *testing.T) {
+	brainRecord := db.CodeSession{
+		ExternalID: "cse_brain",
+		Metadata:   json.RawMessage(`{"config":{"worker_transport":"` + brainWorkerTransport + `"}}`),
+	}
+	sandboxRecord := db.CodeSession{
+		ExternalID: "cse_sandbox",
+		Metadata:   json.RawMessage(`{"config":{"worker_transport":"sandbox"}}`),
+	}
+	fallback := "https://oma.external.example"
+
+	internalReq := httptest.NewRequest(http.MethodGet, "http://oma-server:8080/v2/sessions/cse_brain", nil)
+	if got := sessionContextAPIBaseURL(internalReq, brainRecord, fallback); got != "http://oma-server:8080" {
+		t.Fatalf("brain internal origin = %q, want %q", got, "http://oma-server:8080")
+	}
+
+	proxiedReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/v2/sessions/cse_brain", nil)
+	proxiedReq.Header.Set("X-Forwarded-Proto", "https")
+	proxiedReq.Header.Set("X-Forwarded-Host", "oma-internal.example:8443")
+	if got := sessionContextAPIBaseURL(proxiedReq, brainRecord, fallback); got != "https://oma-internal.example:8443" {
+		t.Fatalf("brain forwarded origin = %q, want %q", got, "https://oma-internal.example:8443")
+	}
+
+	emptyHostReq := httptest.NewRequest(http.MethodGet, "/v2/sessions/cse_brain", nil)
+	emptyHostReq.Host = ""
+	if got := sessionContextAPIBaseURL(emptyHostReq, brainRecord, fallback); got != fallback {
+		t.Fatalf("brain empty host fallback = %q, want %q", got, fallback)
+	}
+
+	malformedForwardedReq := httptest.NewRequest(http.MethodGet, "/v2/sessions/cse_brain", nil)
+	malformedForwardedReq.Host = ""
+	malformedForwardedReq.Header.Set("X-Forwarded-Host", ", ")
+	if got := sessionContextAPIBaseURL(malformedForwardedReq, brainRecord, fallback); got != fallback {
+		t.Fatalf("brain malformed forwarded host fallback = %q, want %q", got, fallback)
+	}
+
+	if got := sessionContextAPIBaseURL(internalReq, sandboxRecord, fallback); got != fallback {
+		t.Fatalf("sandbox transport base URL = %q, want %q", got, fallback)
+	}
+
+	source := json.RawMessage(`{"worker_transport":"` + brainWorkerTransport + `","mcp_servers":[{"name":"local","type":"url","url":"` + runtimeTestTunnelURL + `/sse"}]}`)
+	metadata, err := managedAgentCodeSessionMetadata(ManagedAgentCreateInput{Config: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := db.CodeSession{ExternalID: "cse_brain", Metadata: metadata}
+	sessionCtx, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{
+		CodeSessionID:       record.ExternalID,
+		SessionIngressToken: "current-token",
+		APIBaseURL:          sessionContextAPIBaseURL(internalReq, record, fallback),
+	}, config.Config{Tunnel: runtimeMCPTestConfig()}, builtinToolCatalog{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := decodeRuntimeMCPTestDocument(t, sessionCtx["mcp_config"].(json.RawMessage))
+	wantURL := "http://oma-server:8080/v2/ccr-sessions/cse_brain/mcp/local"
+	if servers["local"].URL != wantURL {
+		t.Fatalf("brain tunnel url = %q, want %q", servers["local"].URL, wantURL)
+	}
+}
+
+func TestSessionMCPConfigFailureMapsDeterministicErrorsToInvalidArgument(t *testing.T) {
+	malformedSource := json.RawMessage(`{"mcp_servers":[{"name":"bad","type":"url","url":"https://oma.example/v1/mcp/tunnel_0123456789abcdef0123456789abcdef?x=1"}]}`)
+	_, malformedErr := BuildMCPRuntimeConfig(malformedSource, runtimeMCPTestIdentity(), runtimeMCPTestConfig())
+	if !errors.Is(malformedErr, tunnels.ErrInvalidTarget) {
+		t.Fatalf("malformed tunnel error = %v, want ErrInvalidTarget", malformedErr)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		cause    error
+		wantKind apperr.Kind
+	}{
+		{name: "malformed tunnel target", cause: malformedErr, wantKind: apperr.InvalidArgument},
+		{name: "invalid declaration", cause: ErrMCPDeclarationInvalid, wantKind: apperr.InvalidArgument},
+		{name: "missing runtime identity", cause: ErrMCPRuntimeIdentityMissing, wantKind: apperr.Internal},
+		{name: "missing gateway base URL", cause: ErrMCPGatewayMissing, wantKind: apperr.Internal},
+		{name: "unexpected storage failure", cause: errors.New("db unavailable"), wantKind: apperr.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			appErr, ok := errors.AsType[*apperr.Error](sessionMCPConfigFailure(tc.cause))
+			if !ok {
+				t.Fatalf("expected *apperr.Error")
+			}
+			if appErr.Kind != tc.wantKind {
+				t.Fatalf("error kind = %v, want %v", appErr.Kind, tc.wantKind)
+			}
+		})
 	}
 }

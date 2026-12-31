@@ -473,7 +473,7 @@ func (h *Handler) patchSession(r *http.Request, current db.Session, body *sessio
 		}
 	}
 	if len(body.Agent) > 0 {
-		next.AgentSnapshot, err = patchSessionAgent(next.AgentSnapshot, body.Agent)
+		next.AgentSnapshot, err = patchSessionAgent(next.AgentSnapshot, body.Agent, h.cfg.Tunnel)
 		if err != nil {
 			return db.Session{}, invalidRequest(err)
 		}

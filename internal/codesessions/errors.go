@@ -9,6 +9,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
+	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
@@ -118,6 +119,9 @@ func sessionBillingContextFailure(cause error) error {
 }
 
 func sessionMCPConfigFailure(cause error) error {
+	if errors.Is(cause, ErrMCPDeclarationInvalid) || errors.Is(cause, tunnels.ErrInvalidTarget) {
+		return apperr.New(apperr.InvalidArgument, "Invalid session MCP configuration", cause)
+	}
 	return internalError("Could not build session MCP configuration", cause)
 }
 

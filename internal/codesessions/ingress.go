@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -736,7 +737,7 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 	sessionContext, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{
 		CodeSessionID:       record.ExternalID,
 		SessionIngressToken: auth.ExtractAPIKey(r),
-		APIBaseURL:          h.cfg.CodeSession.SandboxAPIBaseURL,
+		APIBaseURL:          sessionContextAPIBaseURL(r, record, h.cfg.CodeSession.SandboxAPIBaseURL),
 		InteractiveOAuth:    h.service.allowsToolOAuth(r.Context(), record),
 	}, h.cfg, h.service.builtinTools())
 	if err != nil {
@@ -769,6 +770,18 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
 		"session_context": sessionContext,
 	})
+}
+
+func sessionContextAPIBaseURL(r *http.Request, record db.CodeSession, fallback string) string {
+	if !usesBrainClaimTransport(record) {
+		return fallback
+	}
+	baseURL := httpapi.RequestBaseURL(r)
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fallback
+	}
+	return baseURL
 }
 
 func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIdentity, cfg config.Config, catalog builtinToolCatalog) (map[string]any, error) {

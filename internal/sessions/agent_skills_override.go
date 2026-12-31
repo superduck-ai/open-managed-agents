@@ -2,11 +2,13 @@ package sessions
 
 import (
 	"encoding/json"
+
 	"github.com/superduck-ai/open-managed-agents/internal/agents"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-func applySessionConfigurationOverrides(agent db.Agent, tools, servers, skills json.RawMessage) (db.Agent, error) {
+func applySessionConfigurationOverrides(agent db.Agent, tools, servers, skills json.RawMessage, tunnelCfg config.TunnelConfig) (db.Agent, error) {
 	if len(skills) > 0 {
 		normalized, err := agents.NormalizeSessionSkillsOverride(skills)
 		if err != nil {
@@ -14,7 +16,7 @@ func applySessionConfigurationOverrides(agent db.Agent, tools, servers, skills j
 		}
 		agent.Skills = normalized
 	}
-	effective, err := applySessionToolConfigurationOverrides(agent, tools, servers)
+	effective, err := applySessionToolConfigurationOverrides(agent, tools, servers, tunnelCfg)
 	if err != nil {
 		return db.Agent{}, err
 	}

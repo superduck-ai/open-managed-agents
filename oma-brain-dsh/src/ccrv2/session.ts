@@ -145,10 +145,13 @@ export class CcrSession {
       )),
     }, {
       onDiagnostic: diagnostic => recordRuntimeDiagnostic(this.id, diagnostic),
-      onExternalMcpConnectionFailure: (serverName) => this.reportError({
+      onExternalMcpConnectionFailure: (serverName, failure) => this.reportError({
         type: "session.error", uuid: crypto.randomUUID(), processed_at: new Date().toISOString(),
-        error: { type: "mcp_connection_failed_error", mcp_server_name: serverName,
-          message: "MCP server connection failed during tool discovery.", retry_status: { type: "exhausted" } },
+        error: failure?.reason === "invalid_catalog"
+          ? { type: "mcp_connection_failed_error", mcp_server_name: serverName,
+            message: "MCP server returned an invalid or oversized tool catalog during discovery.", retry_status: { type: "terminal" } }
+          : { type: "mcp_connection_failed_error", mcp_server_name: serverName,
+            message: "MCP server connection failed during tool discovery.", retry_status: { type: "exhausted" } },
       }),
       onExternalMcpAuthenticationFailure: (serverName, phase) => this.reportError({
         type: "session.error", uuid: phase === "tool_call" ? crypto.randomUUID() : `${this.id}_mcp_auth_${serverName}`,

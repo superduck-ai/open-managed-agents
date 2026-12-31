@@ -2,6 +2,8 @@ package sessions
 
 import (
 	"encoding/json"
+
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -29,7 +31,7 @@ func parseSessionAgentToolUpdate(raw json.RawMessage) (sessionAgentToolUpdate, e
 	return sessionAgentToolUpdate{Tools: fields["tools"], MCPServers: fields["mcp_servers"]}, nil
 }
 
-func patchSessionAgent(current json.RawMessage, raw json.RawMessage) (json.RawMessage, error) {
+func patchSessionAgent(current json.RawMessage, raw json.RawMessage, tunnelCfg config.TunnelConfig) (json.RawMessage, error) {
 	patch, err := parseSessionAgentToolUpdate(raw)
 	if err != nil {
 		return nil, err
@@ -42,7 +44,7 @@ func patchSessionAgent(current json.RawMessage, raw json.RawMessage) (json.RawMe
 	if err = json.Unmarshal(current, &snapshot); err != nil {
 		return nil, errStoredSessionAgentInvalid
 	}
-	effective, err := applySessionToolConfigurationOverrides(db.Agent{Tools: rawOrDefault(snapshot.Tools, "[]"), MCPServers: rawOrDefault(snapshot.MCPServers, "[]"), Skills: snapshot.Skills}, patch.Tools, patch.MCPServers)
+	effective, err := applySessionToolConfigurationOverrides(db.Agent{Tools: rawOrDefault(snapshot.Tools, "[]"), MCPServers: rawOrDefault(snapshot.MCPServers, "[]"), Skills: snapshot.Skills}, patch.Tools, patch.MCPServers, tunnelCfg)
 	if err != nil {
 		return nil, err
 	}

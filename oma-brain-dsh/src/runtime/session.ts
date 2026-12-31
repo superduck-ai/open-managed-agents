@@ -91,8 +91,8 @@ export class SessionRuntime {
     this.hostTools = await this.config.setupTools?.(scope, this.bridge, this.config.tools, this.parent ? this.config.id : undefined, toolPermissions);
     await this.externalMcp.register(scope, this.bridge, this.abort.signal, async (serverName, phase) => {
       await this.hooks.onExternalMcpAuthenticationFailure?.(serverName, phase);
-    }, scope.get("sandboxExecutor")!, async (serverName) => {
-      await this.hooks.onExternalMcpConnectionFailure?.(serverName);
+    }, scope.get("sandboxExecutor")!, async (serverName, failure) => {
+      await this.hooks.onExternalMcpConnectionFailure?.(serverName, failure);
     }, this.parent ? this.config.id : undefined);
     scope.on("tools/pre-execute", async (exec, next) => {
       const decision = await next();

@@ -5,15 +5,18 @@ import (
 	jsonv2 "encoding/json/v2"
 	"slices"
 	"strings"
+	"time"
 )
 
 const ToolPermissionRequestMetadataKey = "managed_agent_tool_permission_request"
 
 type toolPermissionRequestMetadata struct {
-	PublicEventID   string `json:"public_event_id"`
-	RequestID       string `json:"request_id"`
-	ToolUseID       string `json:"provider_tool_use_id"`
-	SessionThreadID string `json:"session_thread_id"`
+	RequestedAt     time.Time `json:"requested_at,omitzero"`
+	PublicEventID   string    `json:"public_event_id"`
+	EventType       string    `json:"event_type"`
+	RequestID       string    `json:"request_id"`
+	ToolUseID       string    `json:"provider_tool_use_id"`
+	SessionThreadID string    `json:"session_thread_id"`
 }
 
 // PendingToolEventIDs is shared by locked input acceptance and public status.
@@ -31,26 +34,42 @@ func PendingToolEventIDs(raw []byte, primaryID, threadID string) ([]string, erro
 	return slices.Compact(ids), nil
 }
 
-func ResolvePendingToolEventID(raw []byte, codeSessionID, primaryID, threadID, eventID string) (string, error) {
-	references, err := PendingToolEventReferences(raw, codeSessionID, primaryID, threadID, eventID)
-	if err != nil || len(references) == 0 {
-		return "", err
-	}
-	return references[0], nil
+type PendingToolMatch struct {
+	PublicEventID  string
+	HistoryEventID string
+	EventType      string
+	OwnerThreadID  string
 }
 
-func PendingToolEventReferences(raw []byte, codeSessionID, primaryID, threadID, eventID string) ([]string, error) {
+func ResolvePendingToolEventID(raw []byte, codeSessionID, primaryID, threadID, eventID string) (string, error) {
+	match, found, err := MatchPendingToolEvent(raw, codeSessionID, primaryID, threadID, eventID)
+	if err != nil || !found {
+		return "", err
+	}
+	return match.PublicEventID, nil
+}
+
+func MatchPendingToolEvent(raw []byte, codeSessionID, primaryID, threadID, eventID string) (PendingToolMatch, bool, error) {
 	requests, err := pendingToolRequests(raw, primaryID, threadID)
 	if err != nil {
-		return nil, err
+		return PendingToolMatch{}, false, err
 	}
 	for _, request := range requests {
 		historyID := ToolUseEventID(codeSessionID, request.ToolUseID, request.SessionThreadID)
 		if request.PublicEventID == eventID || historyID == eventID {
-			return []string{request.PublicEventID, historyID}, nil
+			owner := request.SessionThreadID
+			if owner == "" {
+				owner = primaryID
+			}
+			return PendingToolMatch{
+				PublicEventID:  request.PublicEventID,
+				HistoryEventID: historyID,
+				EventType:      request.EventType,
+				OwnerThreadID:  owner,
+			}, true, nil
 		}
 	}
-	return nil, nil
+	return PendingToolMatch{}, false, nil
 }
 
 func pendingToolRequests(raw []byte, primaryID, threadID string) ([]toolPermissionRequestMetadata, error) {
@@ -92,13 +111,30 @@ func pendingToolRequests(raw []byte, primaryID, threadID string) ([]toolPermissi
 }
 
 func ClearPendingToolRequests(raw []byte, primaryID, threadID string) ([]byte, error) {
-	ids, err := PendingToolEventIDs(raw, primaryID, threadID)
-	if err != nil || len(ids) == 0 {
-		return raw, err
+	updated, _, err := ClearPendingToolRequestsBefore(raw, primaryID, threadID, time.Time{})
+	return updated, err
+}
+
+func ClearPendingToolRequestsBefore(raw []byte, primaryID, threadID string, cutoff time.Time) ([]byte, []string, error) {
+	requests, err := pendingToolRequests(raw, primaryID, threadID)
+	if err != nil || len(requests) == 0 {
+		return raw, nil, err
+	}
+	ids := make([]string, 0, len(requests))
+	removedRequestIDs := make([]string, 0, len(requests))
+	for _, request := range requests {
+		if !cutoff.IsZero() && !request.RequestedAt.IsZero() && request.RequestedAt.After(cutoff) {
+			continue
+		}
+		ids = append(ids, request.PublicEventID)
+		removedRequestIDs = append(removedRequestIDs, request.RequestID)
+	}
+	if len(ids) == 0 {
+		return raw, nil, nil
 	}
 	var metadata map[string]json.RawMessage
 	if err := jsonv2.Unmarshal(raw, &metadata); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, id := range ids {
 		delete(metadata, ToolPermissionRequestMetadataKey+":"+id)
@@ -106,13 +142,14 @@ func ClearPendingToolRequests(raw []byte, primaryID, threadID string) ([]byte, e
 	if value, ok := metadata[ToolPermissionRequestMetadataKey]; ok {
 		var request toolPermissionRequestMetadata
 		if err := jsonv2.Unmarshal(value, &request); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if slices.Contains(ids, request.PublicEventID) {
 			delete(metadata, ToolPermissionRequestMetadataKey)
 		}
 	}
-	return jsonv2.Marshal(metadata)
+	updated, err := jsonv2.Marshal(metadata)
+	return updated, removedRequestIDs, err
 }
 
 func SettlePendingToolRequest(raw []byte, codeSessionID, primaryID, threadID, eventID string) ([]byte, error) {

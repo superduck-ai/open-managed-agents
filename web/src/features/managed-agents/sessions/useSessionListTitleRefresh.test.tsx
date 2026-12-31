@@ -28,8 +28,12 @@ function session(id = 'sesn_title', title: string | null = null): SessionApiResp
   };
 }
 
-function renderRefresh(entities: ManagedEntityApiResponse[], pageRevision = { current: 0 }) {
-  const filters: ManagedEntityListFilters = { agentId: 'agent_title', statuses: ['running'] };
+function renderRefresh(
+  entities: ManagedEntityApiResponse[],
+  pageRevision = { current: 0 },
+  sortBy: ManagedEntityListFilters['sortBy'] = 'updated_at',
+) {
+  const filters: ManagedEntityListFilters = { agentId: 'agent_title', statuses: ['running'], sortBy };
   return renderHook(
     ({ workspaceId }) => {
       const [rows, setRows] = useState(entities);
@@ -39,6 +43,7 @@ function renderRefresh(entities: ManagedEntityApiResponse[], pageRevision = { cu
         loading: false,
         searching: false,
         entities: rows,
+        orgUuid: 'org_title',
         workspaceId,
         cursor: 'page_two',
         filters,
@@ -92,8 +97,10 @@ test('updates the title and removes rows that no longer match the current filter
   await showPage();
   await waitFor(() => expect(hook.result.current[0]?.title).toBe('Generated'));
   expect(hook.result.current.map((row) => row.id)).toEqual([initial.id]);
+  expect(requestUrl).toContain('/api/console/organizations/org_title/workspaces/workspace_title/sessions?');
   expect(requestUrl).toContain('page=page_two');
   expect(requestUrl).toContain('agent_id=agent_title');
+  expect(new URL(requestUrl, 'https://oma.duck.ai').searchParams.get('sort_by')).toBe('updated_at');
   expect(new URL(requestUrl, 'https://oma.duck.ai').searchParams.getAll('statuses[]')).toEqual(['running']);
 });
 

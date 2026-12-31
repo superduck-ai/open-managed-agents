@@ -8,15 +8,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/sandboxmount"
 )
 
 type channelArtifactDelivery struct {
-	OAuthCards    map[string]string     `json:"oauth_cards,omitempty"`
-	Continuations map[string]string     `json:"continuations,omitempty"`
-	Baseline      artifactBaseline      `json:"baseline"`
-	Planned       bool                  `json:"planned,omitzero"`
-	Files         []channelArtifactFile `json:"files"`
+	OAuthCards     map[string]string           `json:"oauth_cards,omitempty"`
+	Continuations  map[string]string           `json:"continuations,omitempty"`
+	Baseline       artifactBaseline            `json:"baseline"`
+	Planned        bool                        `json:"planned,omitzero"`
+	CardCompleted  bool                        `json:"card_completed,omitzero"`
+	CardState      *contracts.ReplyStreamState `json:"card_state,omitempty"`
+	FinalMessageID string                      `json:"final_message_id,omitempty"`
+	Files          []channelArtifactFile       `json:"files"`
 }
 
 type channelArtifactFile struct {

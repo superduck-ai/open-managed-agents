@@ -142,14 +142,21 @@ export function CreateDialogPickerList({
   onSearchChange,
 }: CreateDialogPickerListProps) {
   const { msg } = useI18n();
+  const [localSearch, setLocalSearch] = useState('');
+  const query = searchValue ?? localSearch;
+  const changeSearch = (value: string) => {
+    setLocalSearch(value);
+    onSearchChange?.(value);
+  };
+  const visibleOptions = onSearchChange ? options : filterPickerOptions(options, query);
   const selected = options.find((option) => selectedIds.includes(option.id) && !option.disabled);
   return (
     <Command
       defaultValue={selected ? `${selected.label} ${selected.id}` : undefined}
       label={searchPlaceholder}
-      shouldFilter={!onSearchChange}
+      shouldFilter={false}
     >
-      <CommandInput placeholder={searchPlaceholder} value={searchValue} onValueChange={onSearchChange} />
+      <CommandInput placeholder={searchPlaceholder} value={query} onValueChange={changeSearch} />
       <CommandList className="max-h-72">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
@@ -168,7 +175,7 @@ export function CreateDialogPickerList({
         ) : (
           <>
             <CommandEmpty>{emptyLabel}</CommandEmpty>
-            {groupPickerOptions(options).map((group) => (
+            {groupPickerOptions(visibleOptions).map((group) => (
               <CommandGroup key={group.label || 'default'} heading={group.label || undefined}>
                 {group.options.map((option) => {
                   const selected = selectedIds.includes(option.id);
@@ -204,6 +211,14 @@ export function CreateDialogPickerList({
         )}
       </CommandList>
     </Command>
+  );
+}
+
+function filterPickerOptions(options: CreateDialogPickerOption[], query: string) {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return options;
+  return options.filter((option) =>
+    [option.label, option.id, option.description].some((field) => field?.toLowerCase().includes(needle)),
   );
 }
 

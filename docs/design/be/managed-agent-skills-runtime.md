@@ -110,16 +110,15 @@ HTTP 只读 Token 和 rclone `readonly=true` 构成 Sandbox 的只读边界；`/
 
 Filestore 在第一次访问某个具体 archive 时按需下载并建立内存索引：
 
-- 压缩 archive 最大 8 MiB，并同时校验 DB size 和 SHA-256；
+- 压缩 archive 最大 30 MiB，并同时校验 DB size 和 SHA-256；
 - 必须是有效 zip，且只有与投影目录一致的单一顶层目录；
 - 顶层必须包含 `SKILL.md`；
 - 拒绝绝对路径、反斜杠、NUL、空段、`.`、`..`、重复路径、文件/目录冲突和 symlink；
 - 解压大小按 archive header 累加并限制为 500 MiB；
 - 读取单个成员时流式解压；range offset 通过丢弃前缀实现，不把解压结果整体缓存。
 
-进程内以 `bucket + key + sha256 + archive path` 为 key，使用最多 20 个 archive 的有界
-LRU 缓存压缩 archive 和目录索引。单个压缩 archive 最大 8 MiB，因此缓存中的压缩数据
-理论上最多为 160 MiB，另有目录索引开销。同一个 key 的并发 cache miss 通过 singleflight
+进程内以 `bucket + key + sha256 + archive path` 为 key，使用最多 20 个 archive 且压缩数据总字节不超过 160 MiB 的有界
+LRU 缓存压缩 archive 和目录索引（按 30 MiB 大包计算最多保留 5 个，小包最多保留 20 个），另加目录索引开销。Brain 通过 `ReadSessionSkill` 读取 `SKILL.md` 正文时仍保留独立的 8 MiB 上限。同一个 key 的并发 cache miss 通过 singleflight
 合并，只有一个共享任务下载、校验并建立索引。共享任务使用独立的 30 秒服务端超时，不继承
 首个请求的取消信号，避免 leader 断开导致其他等待者一起失败；每个调用者通过自己的 context
 独立等待，取消只会结束该调用者，不会终止或 Forget 仍可服务其他请求的共享任务。所有调用者

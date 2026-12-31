@@ -12,13 +12,14 @@ func (d *DB) GetSessionEventByUUID(ctx context.Context, workspaceUUID, sessionUU
 }
 
 type OAuthContinuation struct {
-	InputUUID   string `json:"input_uuid,omitempty"`
-	ChannelID   string `json:"channel_id,omitempty"`
-	SessionUUID string `json:"session_uuid"`
-	EventUUID   string `json:"event_uuid"`
-	ChannelUUID string `json:"channel_uuid"`
-	BrowserHash string `json:"browser_hash"`
-	Identity    bool   `json:"identity,omitzero"`
+	PairingProvider string `json:"pairing_provider,omitempty"`
+	InputUUID       string `json:"input_uuid,omitempty"`
+	ChannelID       string `json:"channel_id,omitempty"`
+	SessionUUID     string `json:"session_uuid"`
+	EventUUID       string `json:"event_uuid"`
+	ChannelUUID     string `json:"channel_uuid"`
+	BrowserHash     string `json:"browser_hash"`
+	Identity        bool   `json:"identity,omitzero"`
 }
 
 func oauthContinuationJSON(value *OAuthContinuation) (*string, error) {

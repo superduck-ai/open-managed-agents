@@ -63,7 +63,9 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	}
 	var agent db.Agent
 	var err error
-	if version > 0 {
+	if h.loadAgent != nil {
+		agent, err = h.loadAgent(r.Context(), principal.WorkspaceUUID, agentID, version)
+	} else if version > 0 {
 		agent, err = h.db.GetAgentVersion(r.Context(), principal.WorkspaceUUID, agentID, version)
 	} else {
 		agent, err = h.db.GetAgent(r.Context(), principal.WorkspaceUUID, agentID)
@@ -536,11 +538,6 @@ func appendOutcomeEvaluation(raw json.RawMessage, outcomeID string, maxIteration
 	return httpapi.MarshalRaw(outcomes)
 }
 
-// responseFromSession renders a session API response. refreshUsage controls
-// whether the live usage aggregate is recomputed: single-session reads pass
-// true for freshness, list routes pass false to avoid a per-row aggregation
-// over session_events (the stored usage projection is kept fresh by budget
-// enforcement after every persisted batch).
 func (h *Handler) responseFromSession(r *http.Request, session db.Session, refreshUsage bool) (sessionResponse, error) {
 	resources, err := h.db.ListSessionResources(r.Context(), session.WorkspaceUUID, session.ExternalID)
 	if err != nil {
@@ -548,7 +545,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 	}
 	usage := httpapi.RawOr(session.Usage, `{}`)
 	if refreshUsage {
-		totals, err := h.db.SumSessionUsageTotals(r.Context(), session.WorkspaceUUID, session.ExternalID)
+		totals, err := h.db.SumSessionCostTotals(r.Context(), session.WorkspaceUUID, session.ExternalID)
 		if err != nil {
 			return sessionResponse{}, fmt.Errorf("sum session usage: %w", err)
 		}

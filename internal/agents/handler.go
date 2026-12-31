@@ -27,6 +27,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
@@ -940,8 +941,8 @@ func normalizeSkills(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &skills); err != nil {
 		return nil, errors.New("skills must be an array")
 	}
-	if len(skills) > 20 {
-		return nil, errors.New("skills must contain at most 20 skills")
+	if len(skills) > skillsapi.MaxSessionSkills {
+		return nil, fmt.Errorf("skills must contain at most %d skills", skillsapi.MaxSessionSkills)
 	}
 	normalized := make([]map[string]string, 0, len(skills))
 	for _, skill := range skills {

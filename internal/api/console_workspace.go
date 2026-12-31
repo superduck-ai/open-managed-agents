@@ -8,7 +8,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/platformapi"
 )
 
-func (s *Server) skillConsoleScope(next http.Handler) http.Handler {
+func (s *Server) consoleWorkspaceScope(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope, ok := platformapi.ResolveConsoleWorkspaceRequest(w, r, s.db)
 		if !ok {

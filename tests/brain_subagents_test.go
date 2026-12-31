@@ -5,6 +5,8 @@ package tests
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"reflect"
 	"testing"
 	"time"
@@ -118,6 +120,64 @@ func TestBrainSubagentAssignmentPinsDatabaseVersion(t *testing.T) {
 	expected.Agents[0].AgentSnapshot = launch.Subagents.Agents[0].AgentSnapshot
 	if !reflect.DeepEqual(launch.Subagents, expected) || launch.System != "parent" || launch.Future.N.String() != "9007199254740993" || len(launch.Skills) != 1 || launch.Skills[0].Name != "skill" {
 		t.Fatalf("pinned launch changed: %+v", launch)
+	}
+}
+
+func TestCodeSessionWorkerMissingSubagentThreadReturns404(t *testing.T) {
+	app := newPayloadIntegrationApp(t, newFakeStore("brain-subagents-missing-thread"))
+	code, epoch := newPayloadIntegrationSession(t, app)
+	token := codeSessionIngressToken(t, app, code.ExternalID)
+
+	missingResp := doSessionBearerRequest(
+		t,
+		app,
+		http.MethodGet,
+		"/v1/code/sessions/"+code.ExternalID+"/worker/subagent-threads/sthr_missing?worker_epoch="+url.QueryEscape(epoch),
+		nil,
+		token,
+		false,
+	)
+	assertError(t, missingResp, http.StatusNotFound, "not_found_error")
+
+	ctxReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, app.baseURL+"/v2/sessions/"+code.ExternalID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxReq.Header.Set("Authorization", "Bearer "+token)
+	ctxReq.Header.Set("X-OMA-Session-Thread-ID", "sthr_missing")
+	ctxResp, err := http.DefaultClient.Do(ctxReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertError(t, ctxResp, http.StatusNotFound, "not_found_error")
+
+	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(
+		epoch,
+		`{"type":"session.thread_created","uuid":"sthr_present_created","session_thread_id":"sthr_present","parent_thread_id":`+quoteJSON(code.ExternalID)+`,"agent_name":"worker","agent":{"type":"inline","name":"worker","system":"Inspect"}}`,
+	))
+	presentResp := doSessionBearerRequest(
+		t,
+		app,
+		http.MethodGet,
+		"/v1/code/sessions/"+code.ExternalID+"/worker/subagent-threads/sthr_present?worker_epoch="+url.QueryEscape(epoch),
+		nil,
+		token,
+		false,
+	)
+	defer presentResp.Body.Close()
+	if presentResp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", presentResp.StatusCode)
+	}
+	var state struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Archived bool   `json:"archived"`
+	}
+	if err := json.NewDecoder(presentResp.Body).Decode(&state); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	if state.ID != "sthr_present" || state.Archived {
+		t.Fatalf("unexpected subagent thread state: %+v", state)
 	}
 }
 

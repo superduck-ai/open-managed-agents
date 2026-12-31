@@ -28,14 +28,16 @@ export class CcrSubagentBridge implements SubagentBridge {
   private readonly recoveredCompletions = new Map<string, boolean>();
   constructor(readonly session: CcrSession) {}
   async restoreThreads(): Promise<void> {
-    const ids = new Set((await this.session.ctx.sessionPersistence.list())
-      .filter(({ header }) => header.origin === "subagent" && header.parentSession === this.session.id)
-      .map(({ header }) => header.id));
+    const ids = new Set<SessionId>(
+      await this.session.ctx.ccrReplication.localSubagents(this.session.id, this.session.abort.signal),
+    );
     const payloads = await this.session.backend.privateEvents(this.session.id, { subagents: true, signal: this.session.abort.signal });
     for (const payload of payloads) {
       assertPersistenceFormat(payload, this.session.id);
-      if (payload.type === "dsh_log" && payload.data?.origin === "subagent" && payload.data.parentSession === this.session.id)
-        ids.add(SessionId(payload.data.id));
+      if (payload.type === "dsh_log" && payload.data?.origin === "subagent" && payload.data.parentSession === this.session.id) {
+        const childId = SessionId(payload.data.id);
+        if (!this.session.ctx.ccrReplication.isEvictedOrphan(childId)) ids.add(childId);
+      }
     }
     for (const id of ids) {
       this.bindPersistence(id);
@@ -59,7 +61,12 @@ export class CcrSubagentBridge implements SubagentBridge {
       let state;
       try { state = await this.session.backend.getSubagentThread(this.session.id, id, this.session.abort.signal); }
       catch (error) {
-        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) continue;
+        if (!hasTurns && error instanceof CcrHttpError && error.status === 404) {
+          this.recoveredCompletions.delete(id);
+          if (!dshConfig) this.session.ctx.ccrReplication.evictOrphanSubagent(id);
+          else this.session.ctx.ccrReplication.forget(id);
+          continue;
+        }
         throw error;
       }
       if (state.id !== id) throw new Error("Invalid authoritative subagent thread identity");
@@ -99,6 +106,7 @@ export class CcrSubagentBridge implements SubagentBridge {
     return archived;
   }
   threads(): SubagentThread[] { return this.retained; }
+  consumeThreadError(threadId: string): string | undefined { return this.session.consumeThreadError(threadId); }
   bindPersistence(threadId: string): void {
     this.session.ctx.ccrReplication.bindThread(threadId, this.session.id);
   }
@@ -117,11 +125,20 @@ export class CcrSubagentBridge implements SubagentBridge {
         break;
       case "running":
         this.recoveredCompletions.delete(thread.id);
+        this.session.consumeThreadError(thread.id);
         fields = { type: "session.thread_status_running" }; break;
       case "terminated": fields = { type: "session.thread_status_terminated" }; break;
       case "idle": {
         const completed = this.recoveredCompletions.get(thread.id) ?? event.completed;
         this.recoveredCompletions.delete(thread.id);
+        if (event.errorText && !completed) {
+          this.session.pendingEvents.push({
+            type: "system.message",
+            session_thread_id: thread.id,
+            uuid: crypto.randomUUID(),
+            content: [{ type: "text", text: event.errorText }],
+          });
+        }
         fields = { type: "session.thread_status_idle", stop_reason: { type: this.session.consumeInterruptedApproval(thread.id) || completed ? "end_turn" : "interrupted" } }; break;
       }
       case "message-sent":

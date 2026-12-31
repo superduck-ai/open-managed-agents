@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,34 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
+
+type EnvOAuthProviderPolicy func(context.Context, db.CodeSession) (EnvOAuthAccess, error)
+
+func (s *Service) WithEnvOAuthProviderPolicy(policy EnvOAuthProviderPolicy) {
+	s.envOAuthProviderPolicy = policy
+}
+
+type EnvOAuthAccess struct {
+	Providers     []string
+	Restricted    bool
+	ReuseExisting bool
+}
+
+func (s *Service) envOAuthAccess(ctx context.Context, code db.CodeSession) (EnvOAuthAccess, error) {
+	if s.envOAuthProviderPolicy == nil {
+		return EnvOAuthAccess{}, nil
+	}
+	access, err := s.envOAuthProviderPolicy(ctx, code)
+	if err != nil {
+		s.logger.ErrorContext(ctx, "load channel OAuth policy", "code_session_id", code.ExternalID, "error", err)
+		return EnvOAuthAccess{}, errChannelOAuthUnavailable
+	}
+	return access, nil
+}
+
+func (a EnvOAuthAccess) allows(provider string) bool {
+	return !a.Restricted || slices.Contains(a.Providers, provider)
+}
 
 func (s *Service) WithToolOAuthAvailability(available func(context.Context, db.CodeSession) bool) {
 	s.toolOAuthAvailable = available
@@ -24,18 +53,21 @@ func (s *Service) allowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 }
 
 type OAuthRequest struct {
-	ResumeThreadID string `json:"-"`
-	ResumeEventID  string `json:"-"`
-	Kind           string `json:"kind"`
-	Provider       string `json:"provider,omitempty"`
-	TargetHost     string `json:"target_host,omitempty"`
-	ProviderName   string `json:"provider_name,omitempty"`
-	SecretName     string `json:"secret_name,omitempty"`
-	MCPServerName  string `json:"mcp_server_name,omitempty"`
-	MCPServerURL   string `json:"mcp_server_url,omitempty"`
-	ParentCallID   string `json:"parent_call_id"`
-	Reason         string `json:"reason"`
-	InvocationID   string `json:"invocation_id,omitempty"`
+	NextTurn                bool   `json:"-"`
+	ResumeThreadID          string `json:"-"`
+	ResumeEventID           string `json:"-"`
+	FailedCredentialID      string `json:"-"`
+	FailedCredentialVersion int64  `json:"-"`
+	Kind                    string `json:"kind"`
+	Provider                string `json:"provider,omitempty"`
+	TargetHost              string `json:"target_host,omitempty"`
+	ProviderName            string `json:"provider_name,omitempty"`
+	SecretName              string `json:"secret_name,omitempty"`
+	MCPServerName           string `json:"mcp_server_name,omitempty"`
+	MCPServerURL            string `json:"mcp_server_url,omitempty"`
+	ParentCallID            string `json:"parent_call_id"`
+	Reason                  string `json:"reason"`
+	InvocationID            string `json:"invocation_id,omitempty"`
 }
 
 func (r OAuthRequest) Validate() error {

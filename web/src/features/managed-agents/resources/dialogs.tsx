@@ -53,7 +53,6 @@ import { ManagedDialogCloseControl, ManagedDialogHeader, ManagedEntityDialogActi
 import { DeploymentFormFields } from './deployment-form-fields';
 import { DeploymentDialogActions, DeploymentDialogHeader } from './deployment-dialog-components';
 import { EnvironmentEntityDialog } from './environment-dialog';
-import { useManagedReferenceOptions } from './useManagedReferenceOptions';
 import { SessionCreateDialog } from '../sessions/SessionCreateDialog';
 
 type VaultOAuthCompleteMessage = {
@@ -908,25 +907,10 @@ function GenericManagedEntityDialog({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-  const needsReferences = section === 'deployments';
-  const {
-    environments,
-    vaults,
-    memoryStores,
-    loading: loadingOptions,
-    error: referenceError,
-  } = useManagedReferenceOptions(workspaceId, needsReferences);
-  useEffect(() => {
-    if (!needsReferences || loadingOptions || referenceError) return;
-    setValues((current) => ({
-      ...current,
-      agentId: lockedAgent?.id || current.agentId,
-    }));
-  }, [environments, loadingOptions, lockedAgent, needsReferences, referenceError, section]);
 
   const canSubmit = managedEntityDialogCanSubmit(section, values, {
     submitting,
-    loadingOptions: loadingOptions || Boolean(referenceError),
+    loadingOptions: false,
     editing: Boolean(entity),
   });
 
@@ -967,18 +951,14 @@ function GenericManagedEntityDialog({
                 values={values}
                 lockedAgent={lockedAgent}
                 workspaceId={workspaceId}
-                environments={environments}
-                vaults={vaults}
-                memoryStores={memoryStores}
-                loadingOptions={loadingOptions}
                 editing={Boolean(entity)}
                 onChange={(patch) => setValues((current) => ({ ...current, ...patch }))}
               />
             </div>
 
-            {submitError || referenceError ? (
+            {submitError ? (
               <p role="alert" className="mt-4 text-sm text-destructive">
-                {budgetErrorMessage(submitError, msg) || referenceError}
+                {budgetErrorMessage(submitError, msg)}
               </p>
             ) : null}
 
@@ -1025,9 +1005,9 @@ function GenericManagedEntityDialog({
             ) : null}
           </div>
 
-          {submitError || referenceError ? (
+          {submitError ? (
             <p role="alert" className="mt-4 text-sm text-destructive">
-              {budgetErrorMessage(submitError, msg) || referenceError}
+              {budgetErrorMessage(submitError, msg)}
             </p>
           ) : null}
 

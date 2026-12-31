@@ -93,18 +93,25 @@ export function syncOrganizationLLMProvider(orgUuid: string, providerId: string,
 export function previewOrganizationProviderModels(
   orgUuid: string,
   input: { base_url: string; api_key: string; api_backend: APIBackend },
+  signal: AbortSignal,
   csrfToken?: string,
 ) {
   return consoleApi<{ models: LLMModel[] }>(`${organizationLLMProviderPath(orgUuid)}/preview_models`, {
     method: 'POST',
+    signal,
     body: JSON.stringify(input),
     csrfToken,
   });
 }
 
-export function previewSavedProviderModels(orgUuid: string, provider: LLMProvider, csrfToken?: string) {
+export function previewSavedProviderModels(
+  orgUuid: string,
+  provider: LLMProvider,
+  signal: AbortSignal,
+  csrfToken?: string,
+) {
   const path = `${organizationLLMProviderPath(orgUuid)}/${encodeURIComponent(provider.id)}`;
-  return consoleApi<{ models: LLMModel[] }>(`${path}/models/preview`, { method: 'POST', csrfToken });
+  return consoleApi<{ models: LLMModel[] }>(`${path}/models/preview`, { method: 'POST', signal, csrfToken });
 }
 
 export type LLMProviderPreset = {

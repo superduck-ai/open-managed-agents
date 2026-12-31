@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { multiagentSchema } from './subagents-model';
 export { selectedSubagentReferences, toggleSubagent } from './subagents-model';
 import { type AgentModelInput, type AgentSkillInput, type CreateAgentInput } from '../types';
-import { agentEffortSchema, type AgentEffortLevel, normalizeAgentModel } from './model-effort';
+import { agentEffortSchema, type AgentModelEffort, normalizeAgentModel } from './model-effort';
 import { cloneJsonValue, toRecord } from '../utils';
 import {
   isHTTPMCPServerURL,
@@ -24,8 +24,7 @@ export type EditablePermission = Exclude<ToolPermissionState, 'custom'>;
 export type AgentModelOption = {
   id: string;
   displayName: string;
-  efforts?: AgentEffortLevel[];
-  effortsKnown?: boolean;
+  effort?: AgentModelEffort;
 };
 
 export type AgentSkillOption = {
@@ -205,6 +204,8 @@ const metadataSchema = z.record(z.string().min(1), z.string()).superRefine((meta
   }
 });
 
+export const MAX_AGENT_SKILLS = 500;
+
 export const createAgentDraftSchema = z
   .object({
     name: z.string().trim().min(1, 'Name is required.'),
@@ -213,7 +214,7 @@ export const createAgentDraftSchema = z
     system: z.string().nullable().optional(),
     mcp_servers: z.array(mcpServerSchema).max(20),
     tools: z.array(toolSchema),
-    skills: z.array(skillSchema).max(20),
+    skills: z.array(skillSchema).max(MAX_AGENT_SKILLS),
     metadata: metadataSchema.optional(),
     multiagent: multiagentSchema.nullable().optional(),
   })

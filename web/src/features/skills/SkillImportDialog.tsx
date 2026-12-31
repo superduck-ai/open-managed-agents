@@ -8,6 +8,8 @@ import { SkillIconPicker } from './icons';
 import { filesFromDataTransfer, pickSkillFolder, skillFilePath } from './files';
 import { skillErrorMessage } from './api';
 
+const MAX_SKILL_PACKAGE_BYTES = 30 * 1024 * 1024;
+
 export type SkillImportMetadata = { id: string; name: string; existing: boolean; iconKey?: string };
 export type SkillImportEntry = {
   key: string;
@@ -80,7 +82,7 @@ export function SkillImportDialog({
       throw new Error(msg('skills.import.invalidType', 'Choose a ZIP or SKILL package.'));
     if (!entry.directory && entry.files.some((file) => file.size === 0))
       throw new Error(msg('skills.upload.errors.emptyFile', 'Skill package files cannot be empty.'));
-    if (entry.files.reduce((sum, file) => sum + file.size, 0) > 8 * 1024 * 1024)
+    if (entry.files.reduce((sum, file) => sum + file.size, 0) > MAX_SKILL_PACKAGE_BYTES)
       throw new Error(msg('skills.upload.errors.tooLarge', 'Skill package exceeds maximum size.'));
     if (entry.directory && !entry.files.some((file) => skillFilePath(file) === `${entry.label}/SKILL.md`))
       throw new Error(msg('skills.import.missingSkill', 'The skill folder must contain SKILL.md at its root.'));
@@ -222,7 +224,7 @@ export function SkillImportDialog({
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                {msg('skills.import.formats', 'Drop a ZIP, SKILL or skill folder, up to 8 MiB')}
+                {msg('skills.import.formats', 'Drop a ZIP, SKILL or skill folder, up to 30 MiB')}
               </p>
             </div>
           ) : (

@@ -57,6 +57,16 @@ func TestNewServerUsesDefaultLoggerForHTTPAccess(t *testing.T) {
 }
 
 func TestNewServerLoadsOptionalPricingConfig(t *testing.T) {
+	const pricing = `pricing:
+  response_costs:
+    example:
+      currency: CNY
+      exchange_rate: "7.2"
+      protocols:
+        messages:
+          non_streaming:
+            amount_pointer: /receipt/amount
+`
 	credentials, err := codesessions.NewSessionCredentials(config.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -76,16 +86,17 @@ func TestNewServerLoadsOptionalPricingConfig(t *testing.T) {
 		{name: "文件缺失", missing: true, warn: true},
 		{name: "未知配置", content: "database: {}\n", warn: true},
 		{name: "规则无效", content: "pricing:\n  response_costs:\n    example: {}\n", warn: true},
-		{name: "规则生效", cost: true, content: `pricing:
-  response_costs:
-    example:
-      currency: CNY
-      exchange_rate: "7.2"
-      protocols:
-        messages:
-          non_streaming:
-            amount_pointer: /receipt/amount
+		{name: "映射校验失败", warn: true, cost: true, content: pricing + `llm_providers:
+  model_list_capabilities:
+    - base_url: https://gateway.example.com
+      fields: {context_window: limit}
+    - base_url: https://gateway.example.com/v1
+      fields: {context_window: other}
 `},
+		{name: "映射为空", warn: true, cost: true, content: pricing + "llm_providers: null\n"},
+		{name: "映射字段未知", warn: true, cost: true, content: pricing + "llm_providers: {unknown: true}\n"},
+		{name: "映射类型错误", warn: true, cost: true, content: pricing + "llm_providers: {model_list_capabilities: invalid}\n"},
+		{name: "规则生效", cost: true, content: pricing},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var path string

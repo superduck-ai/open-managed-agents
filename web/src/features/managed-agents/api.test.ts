@@ -5,7 +5,6 @@ import { type SessionDetailEventCache } from './types';
 import {
   addSessionFileResource,
   postSessionToolConfirmation,
-  listMemoryStoreOptions,
   listSessionFileOptions,
   listSessionFiles,
   mergeSessionEventCache,
@@ -1246,34 +1245,6 @@ describe('managed agents API', () => {
       expect(init?.credentials).toBe('include');
       expect(init?.signal).toBeDefined();
     }
-  });
-
-  test('loads every memory store page for session attach options', async () => {
-    const firstPage = Array.from({ length: 100 }, (_, index) => memoryStore(index));
-    const extraStore = memoryStore(100);
-    const requestedPages: Array<string | null> = [];
-    const requestedLimits: string[] = [];
-    globalThis.fetch = (async (input) => {
-      const url = new URL(requestURL(input), 'http://127.0.0.1');
-      requestedPages.push(url.searchParams.get('page'));
-      requestedLimits.push(url.searchParams.get('limit') ?? '');
-      const response = url.searchParams.get('page')
-        ? { data: [extraStore], next_page: null }
-        : { data: firstPage, next_page: 'memory_100' };
-      return new Response(JSON.stringify(response), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }) as typeof fetch;
-    setAnthropicClientForTest(null);
-
-    const page = await listMemoryStoreOptions('workspace_123');
-
-    expect(requestedLimits).toEqual(['100', '100']);
-    expect(requestedPages).toEqual([null, 'memory_100']);
-    expect(page.data).toHaveLength(101);
-    expect(page.data.at(-1)?.id).toBe('memstore_100');
-    expect(page.next_page).toBeNull();
   });
 
   test('adds a file through the session resource endpoint', async () => {

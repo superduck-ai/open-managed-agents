@@ -1,33 +1,26 @@
 import { Database, Trash2 } from 'lucide-react';
+
 import { useI18n } from '../../../shared/i18n';
 import { Button, ButtonLink } from '../../../shared/ui/button';
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from '../../../shared/ui/card';
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from '../../../shared/ui/combobox';
 import { Field, FieldDescription, FieldError, FieldLabel } from '../../../shared/ui/field';
 import { Input } from '../../../shared/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
 import type { EntityOption, MemoryAttachFormValue } from '../types';
+import { MemoryStoreSelectField } from './async-pickers';
 import { MAX_MEMORY_ATTACH_INSTRUCTIONS, memoryInstructionsCodePointCount } from './memory-attach';
 
 export function MemoryStoreResourceCards({
   attaches,
-  options,
   workspaceId,
   onChange,
 }: {
   attaches: MemoryAttachFormValue[];
-  options: EntityOption[];
+  options?: EntityOption[];
   workspaceId: string;
   onChange: (attaches: MemoryAttachFormValue[]) => void;
 }) {
-  const selectedIds = new Set(attaches.map((attach) => attach.memoryStoreId).filter(Boolean));
+  const selectedIds = attaches.map((attach) => attach.memoryStoreId).filter(Boolean);
   return (
     <>
       {attaches.map((attach, index) => (
@@ -35,7 +28,7 @@ export function MemoryStoreResourceCards({
           key={`${attach.memoryStoreId}-${index}`}
           attach={attach}
           index={index}
-          options={options.filter((option) => option.id === attach.memoryStoreId || !selectedIds.has(option.id))}
+          excludeIds={selectedIds.filter((id) => id !== attach.memoryStoreId)}
           workspaceId={workspaceId}
           onChange={(patch) =>
             onChange(attaches.map((item, itemIndex) => (itemIndex === index ? { ...item, ...patch } : item)))
@@ -50,14 +43,14 @@ export function MemoryStoreResourceCards({
 function MemoryStoreResourceCard({
   attach,
   index,
-  options,
+  excludeIds,
   workspaceId,
   onChange,
   onRemove,
 }: {
   attach: MemoryAttachFormValue;
   index: number;
-  options: EntityOption[];
+  excludeIds: string[];
   workspaceId: string;
   onChange: (patch: Partial<MemoryAttachFormValue>) => void;
   onRemove: () => void;
@@ -106,7 +99,14 @@ function MemoryStoreResourceCard({
               {msg('managedAgents.memoryStores.manage', 'Manage memory stores')}
             </ButtonLink>
           </div>
-          <MemoryStoreCombobox id={storeId} options={options} value={attach.memoryStoreId} onChange={onChange} />
+          <MemoryStoreSelectField
+            id={storeId}
+            workspaceId={workspaceId}
+            value={attach.memoryStoreId}
+            excludeIds={excludeIds}
+            ariaLabel={msg('managedAgents.memoryStores.kindTitle', 'Memory store')}
+            onChange={(memoryStoreId) => onChange({ memoryStoreId })}
+          />
         </Field>
         <Field>
           <FieldLabel htmlFor={accessId}>{msg('managedAgents.memoryStores.attach.access', 'Access')}</FieldLabel>
@@ -176,52 +176,5 @@ function MemoryStoreResourceCard({
         </Field>
       </CardContent>
     </Card>
-  );
-}
-
-function MemoryStoreCombobox({
-  id,
-  options,
-  value,
-  onChange,
-}: {
-  id: string;
-  options: EntityOption[];
-  value: string;
-  onChange: (patch: Partial<MemoryAttachFormValue>) => void;
-}) {
-  const { msg } = useI18n();
-  const selected = options.find((option) => option.id === value) ?? null;
-  const emptyText = msg('managedAgents.memoryStores.attach.noStores', 'No memory stores found');
-  return (
-    <Combobox
-      items={options}
-      value={selected}
-      autoHighlight
-      itemToStringLabel={(option) => option.label}
-      itemToStringValue={(option) => option.id}
-      isItemEqualToValue={(option, current) => option.id === current.id}
-      filter={(option, query) =>
-        `${option.label}\n${option.id}`.toLocaleLowerCase().includes(query.toLocaleLowerCase())
-      }
-      onValueChange={(option) => onChange({ memoryStoreId: option?.id ?? '' })}
-    >
-      <ComboboxInput
-        id={id}
-        required
-        placeholder={msg('managedAgents.memoryStores.attach.selectStore', 'Select a memory store')}
-        aria-label={msg('managedAgents.memoryStores.kindTitle', 'Memory store')}
-      />
-      <ComboboxContent>
-        <ComboboxEmpty>{emptyText}</ComboboxEmpty>
-        <ComboboxList>
-          {(option: EntityOption) => (
-            <ComboboxItem key={option.id} value={option}>
-              <span className="min-w-0 truncate">{option.label}</span>
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
   );
 }

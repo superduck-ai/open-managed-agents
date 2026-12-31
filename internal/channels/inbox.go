@@ -10,7 +10,11 @@ import (
 )
 
 func (w *channelWorker) inputScope() db.ChannelInputScope {
-	return db.ChannelInputScope{OrganizationUUID: w.record.OrganizationUUID, WorkspaceUUID: w.record.WorkspaceUUID, ChannelUUID: w.record.UUID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID}
+	return channelInputScope(w.record)
+}
+
+func channelInputScope(record db.ChannelRecord) db.ChannelInputScope {
+	return db.ChannelInputScope{OrganizationUUID: record.OrganizationUUID, WorkspaceUUID: record.WorkspaceUUID, ChannelUUID: record.UUID, ChannelType: record.ChannelType, AccountID: record.AppID}
 }
 
 func (w *channelWorker) receiveNewSessionMenu(ctx context.Context, eventID, actorID string) error {
@@ -69,12 +73,15 @@ func (w *channelWorker) claimAndDispatchInput(ctx context.Context, inputUUID str
 	}
 	msg.Input = &row
 	if row.State == "buffering" {
+		if msg.OAuthTurn != nil {
+			return w.supervisor.oauthTurns.processOAuthTurn(ctx, w, &msg)
+		}
 		if msg.PairingCard != "" {
 			if err := w.adapter.ResumeReply(msg.PairingCard).Update(ctx, contracts.Reply{Status: "已连接", Blocks: []contracts.ReplyBlock{{Text: "已连接"}}, Ended: true}); err != nil {
 				w.supervisor.logger.WarnContext(ctx, "更新配对授权卡失败", "input_uuid", row.UUID, "error", err)
 			}
 		}
-		if msg.ChatID != "" && msg.ChatType == "p2p" && msg.PairingID == "" && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
+		if msg.ChatID != "" && (msg.ChatType == "p2p" || msg.ChatType == "group") && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
 			held, err := w.supervisor.pairingPrompt(ctx, w, &msg)
 			if err != nil || held {
 				return err

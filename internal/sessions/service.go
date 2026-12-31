@@ -236,62 +236,27 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	limit, err := httpapi.ParseLimit(r, 1000)
+	return h.listSessions(w, r, principal, false)
+}
+
+func (h *Handler) consoleList(w http.ResponseWriter, r *http.Request) error {
+	principal, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		return sessionAuthenticationRequired()
+	}
+	if principal.CredentialType != auth.CredentialTypePlatformSession || principal.WorkspaceUUID == "" {
+		return consoleSessionAccessDenied()
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	return h.listSessions(w, r, principal, true)
+}
+
+func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal auth.Principal, consoleMode bool) error {
+	params, err := parseListSessionsRequest(r, principal.WorkspaceUUID, consoleMode)
 	if err != nil {
 		return invalidRequest(err)
 	}
-	cursor, err := decodeSessionCursor(r.URL.Query().Get("page"))
-	if err != nil {
-		return invalidRequest(err)
-	}
-	order, err := parseOrder(r, "desc")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	includeArchived, err := parseOptionalBool(r, "include_archived")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	agentVersion, err := parseOptionalPositiveInt(r, "agent_version")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	createdAtGT, err := httpapi.ParseOptionalTime(r, "created_at[gt]")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	createdAtGTE, err := httpapi.ParseOptionalTime(r, "created_at[gte]")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	createdAtLT, err := httpapi.ParseOptionalTime(r, "created_at[lt]")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	createdAtLTE, err := httpapi.ParseOptionalTime(r, "created_at[lte]")
-	if err != nil {
-		return invalidRequest(err)
-	}
-	statuses, err := parseRepeatedStatuses(r)
-	if err != nil {
-		return invalidRequest(err)
-	}
-	records, hasMore, err := h.db.ListSessionsPage(r.Context(), db.ListSessionsPageParams{
-		WorkspaceUUID:   principal.WorkspaceUUID,
-		Limit:           limit,
-		Cursor:          cursor,
-		Order:           order,
-		IncludeArchived: includeArchived,
-		AgentExternalID: strings.TrimSpace(r.URL.Query().Get("agent_id")),
-		AgentVersion:    agentVersion,
-		DeploymentID:    strings.TrimSpace(r.URL.Query().Get("deployment_id")),
-		MemoryStoreID:   strings.TrimSpace(r.URL.Query().Get("memory_store_id")),
-		Statuses:        statuses,
-		CreatedAtGT:     createdAtGT,
-		CreatedAtGTE:    createdAtGTE,
-		CreatedAtLT:     createdAtLT,
-		CreatedAtLTE:    createdAtLTE,
-	})
+	records, hasMore, err := h.db.ListSessionsPage(r.Context(), params)
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list sessions: %w", err))
 	}
@@ -305,17 +270,92 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	}
 	var nextPage *string
 	if hasMore && len(records) > 0 {
-		value := encodeSessionCursor(records[len(records)-1])
+		var value string
+		if consoleMode {
+			value = encodeConsoleSessionCursor(records[len(records)-1], params.SortBy, params.Order)
+		} else {
+			value = encodeSessionCursor(records[len(records)-1])
+		}
 		nextPage = &value
 	}
 	httpapi.WriteJSON(w, http.StatusOK, pageResponse[sessionResponse]{Data: data, NextPage: nextPage})
 	return nil
 }
 
+func parseListSessionsRequest(r *http.Request, workspaceUUID string, consoleMode bool) (db.ListSessionsPageParams, error) {
+	limit, err := httpapi.ParseLimit(r, 1000)
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	order, err := parseOrder(r, "desc")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	sortBy := db.SessionSortByCreatedAt
+	var cursor *db.SessionPageCursor
+	if consoleMode {
+		sortBy, err = parseSessionSortBy(r, db.SessionSortByUpdatedAt)
+		if err != nil {
+			return db.ListSessionsPageParams{}, err
+		}
+		cursor, err = decodeConsoleSessionCursor(r.URL.Query().Get("page"), sortBy, order)
+	} else {
+		cursor, err = decodeSessionCursor(r.URL.Query().Get("page"))
+	}
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	includeArchived, err := parseOptionalBool(r, "include_archived")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	agentVersion, err := parseOptionalPositiveInt(r, "agent_version")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	createdAtGT, err := httpapi.ParseOptionalTime(r, "created_at[gt]")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	createdAtGTE, err := httpapi.ParseOptionalTime(r, "created_at[gte]")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	createdAtLT, err := httpapi.ParseOptionalTime(r, "created_at[lt]")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	createdAtLTE, err := httpapi.ParseOptionalTime(r, "created_at[lte]")
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	statuses, err := parseRepeatedStatuses(r)
+	if err != nil {
+		return db.ListSessionsPageParams{}, err
+	}
+	return db.ListSessionsPageParams{
+		WorkspaceUUID:   workspaceUUID,
+		Limit:           limit,
+		Cursor:          cursor,
+		Order:           order,
+		SortBy:          sortBy,
+		IncludeArchived: includeArchived,
+		AgentExternalID: strings.TrimSpace(r.URL.Query().Get("agent_id")),
+		AgentVersion:    agentVersion,
+		DeploymentID:    strings.TrimSpace(r.URL.Query().Get("deployment_id")),
+		MemoryStoreID:   strings.TrimSpace(r.URL.Query().Get("memory_store_id")),
+		Statuses:        statuses,
+		CreatedAtGT:     createdAtGT,
+		CreatedAtGTE:    createdAtGTE,
+		CreatedAtLT:     createdAtLT,
+		CreatedAtLTE:    createdAtLTE,
+	}, nil
+}
+
 func (h *Handler) retrieveRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSessionWithActivity(r, sessionID, sessionAccessRead)
 	if err != nil {
 		return err
 	}
@@ -494,7 +534,7 @@ func (h *Handler) applyBudgetUpdate(r *http.Request, next *db.Session, raw json.
 	if err := h.codeSessions.Billing().ValidateSnapshot(r.Context(), next.OrganizationUUID, next.WorkspaceUUID, next.AgentSnapshot); err != nil {
 		return invalidRequest(err)
 	}
-	totals, err := h.db.SumSessionUsageTotals(r.Context(), next.WorkspaceUUID, next.ExternalID)
+	totals, err := h.db.SumSessionCostTotals(r.Context(), next.WorkspaceUUID, next.ExternalID)
 	if err != nil {
 		return internalError("Could not update session", fmt.Errorf("sum session usage: %w", err))
 	}
@@ -722,6 +762,10 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if err := json.Unmarshal(body.Events, &inputs); err != nil || len(inputs) == 0 {
 		return invalidRequest(errors.New("events must be a non-empty array"))
 	}
+	oauthTurn, err := parseChannelOAuthTurnGuard(r.Header.Get(db.ChannelOAuthTurnHeader), inputs)
+	if err != nil {
+		return invalidRequest(err)
+	}
 
 	session, err := h.authorizeSession(r, sessionID, sessionAccessEventsSend)
 	if err != nil {
@@ -787,9 +831,12 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if outcomesChanged {
 		outcomeEvaluations = normalizedSession.OutcomeEvaluations
 	}
-	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, h.enqueueTitle)
+	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, oauthTurn, h.enqueueTitle)
 	if err != nil {
 		recordSessionEventsRejected(r.Context(), sessionEventRejectionReason(err))
+		if errors.Is(err, db.ErrChannelOAuthTurnStale) {
+			return channelOAuthTurnStale(err)
+		}
 		if errors.Is(err, db.ErrInvalidState) {
 			return invalidRequest(errors.New("archived sessions do not accept new events"))
 		}
@@ -1010,7 +1057,7 @@ func (h *Handler) archiveThreadRoute(w http.ResponseWriter, r *http.Request) err
 	sessionID := chi.URLParam(r, "session_id")
 	threadID := chi.URLParam(r, "thread_id")
 
-	session, found, err := h.db.GetSession(r.Context(), principal.WorkspaceUUID, sessionID)
+	session, found, err := h.db.GetSessionCore(r.Context(), principal.WorkspaceUUID, sessionID)
 	if err != nil {
 		return mapSessionLoadError(err, sessionID)
 	}

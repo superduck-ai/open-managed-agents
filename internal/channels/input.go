@@ -4,16 +4,19 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"slices"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 type channelInputMetadata struct {
-	ChannelID  string   `json:"channel_id"`
-	Type       string   `json:"channel_type"`
-	AccountID  string   `json:"channel_account_id"`
-	MessageID  string   `json:"channel_message_id"`
-	MessageIDs []string `json:"channel_message_ids,omitempty"`
-	ChatID     string   `json:"channel_chat_id"`
-	ActorID    string   `json:"channel_actor_id"`
+	ChannelID  string                    `json:"channel_id"`
+	Type       string                    `json:"channel_type"`
+	AccountID  string                    `json:"channel_account_id"`
+	MessageID  string                    `json:"channel_message_id"`
+	MessageIDs []string                  `json:"channel_message_ids,omitempty"`
+	ChatID     string                    `json:"channel_chat_id"`
+	ActorID    string                    `json:"channel_actor_id"`
+	oauthTurn  *db.ChannelOAuthTurnGuard `json:"-"`
 }
 
 func (m channelInputMetadata) matches(other channelInputMetadata) bool {

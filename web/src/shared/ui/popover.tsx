@@ -15,6 +15,7 @@ function PopoverTrigger({ ...props }: PopoverPrimitive.Trigger.Props) {
 
 function PopoverContent({
   className,
+  anchor,
   align = 'center',
   alignOffset = 0,
   side = 'bottom',
@@ -22,11 +23,15 @@ function PopoverContent({
   collisionAvoidance,
   ...props
 }: PopoverPrimitive.Popup.Props &
-  Pick<PopoverPrimitive.Positioner.Props, 'align' | 'alignOffset' | 'side' | 'sideOffset' | 'collisionAvoidance'>) {
+  Pick<
+    PopoverPrimitive.Positioner.Props,
+    'anchor' | 'align' | 'alignOffset' | 'side' | 'sideOffset' | 'collisionAvoidance'
+  >) {
   return (
     <PopoverPrimitive.Portal>
       <PopoverPrimitive.Positioner
         positionMethod="fixed"
+        anchor={anchor}
         align={align}
         alignOffset={alignOffset}
         side={side}

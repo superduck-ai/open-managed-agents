@@ -199,7 +199,7 @@ test('Chat accepts absent, empty and whitespace arguments for parameterless tool
   }
 });
 
-test('text-only optimization requests omit tool configuration for both backends', async () => {
+test('text-only optimization requests omit tool configuration for Messages and Chat', async () => {
   for (const backend of ['messages', 'chat_completions'] as const) {
     let body: Record<string, unknown> = {};
     globalThis.fetch = (async (_url, init) => {
@@ -221,14 +221,102 @@ test('text-only optimization requests omit tool configuration for both backends'
   }
 });
 
-test('Responses builder requests fail before sending another protocol', async () => {
-  let called = false;
-  globalThis.fetch = (() => {
-    called = true;
-    throw new Error('unexpected request');
+test('Responses rejects truncated, failed, malformed and duplicate calls before dispatch', async () => {
+  const call = { type: 'function_call', call_id: 'call_1', name: 'list_environments', arguments: '{}' };
+  const done = { type: 'response.output_item.done', output_index: 0, item: call };
+  const complete = (...output: unknown[]) => ({
+    type: 'response.completed',
+    response: { status: 'completed', output },
+  });
+  for (const events of [
+    [done],
+    [done, { type: 'response.incomplete', response: { status: 'incomplete', output: [call] } }],
+    [done, { type: 'response.failed', response: { error: { message: 'Failed' } } }],
+    [done, { type: 'error', message: 'Failed' }],
+    [complete({ ...call, arguments: '{' })],
+    [complete({ ...call, status: 'in_progress' })],
+    [complete({ ...call, call_id: '', id: 'fc_1' })],
+    [complete(call, call)],
+  ]) {
+    globalThis.fetch = (async () => stream(events)) as typeof fetch;
+    await expect(streamBuilderTurn(input('responses'))).rejects.toThrow();
+  }
+});
+
+test('Responses preserves message phases and omits null phases during history replay', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return stream([
+      {
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output:
+            bodies.length === 1
+              ? [
+                  {
+                    type: 'message',
+                    phase: 'commentary',
+                    content: [{ type: 'output_text', text: 'Checking sources.' }],
+                  },
+                  {
+                    type: 'message',
+                    phase: null,
+                    content: [{ type: 'output_text', text: 'Sources found.' }],
+                  },
+                  {
+                    type: 'message',
+                    phase: 'final_answer',
+                    content: [{ type: 'output_text', text: 'Done.' }],
+                  },
+                ]
+              : [{ type: 'message', content: [{ type: 'output_text', text: 'Next' }] }],
+        },
+      },
+    ]);
   }) as typeof fetch;
-  await expect(streamBuilderTurn(input('responses'))).rejects.toThrow(
-    'Agent builder requires a Messages or Chat Completions model.',
-  );
-  expect(called).toBe(false);
+  const base = input('responses');
+  const first = await streamBuilderTurn(base);
+  expect(first.message.content).toEqual([
+    { type: 'text', text: 'Checking sources.', phase: 'commentary' },
+    { type: 'text', text: 'Sources found.' },
+    { type: 'text', text: 'Done.', phase: 'final_answer' },
+  ]);
+  const second = await streamBuilderTurn({ ...base, messages: [...base.messages, first.message] });
+  expect(bodies[1].input).toEqual([
+    { role: 'user', content: 'Build an extractor' },
+    { role: 'assistant', content: 'Checking sources.', phase: 'commentary' },
+    { role: 'assistant', content: 'Sources found.' },
+    { role: 'assistant', content: 'Done.', phase: 'final_answer' },
+  ]);
+  expect(second.message.content).toEqual([{ type: 'text', text: 'Next' }]);
+});
+
+test('Responses streams text and uses the completed output once through the scoped proxy', async () => {
+  setConsoleRequestContext({ csrfToken: 'csrf_test' });
+  const partial: string[] = [];
+  globalThis.fetch = (async (url, init) => {
+    expect(String(url)).toBe('/api/organizations/org_test/proxy/v1/responses');
+    const headers = new Headers(init?.headers);
+    expect(headers.get('X-CSRF-Token')).toBe('csrf_test');
+    expect(headers.get('X-Organization-UUID')).toBe('org_test');
+    expect(headers.get('X-Workspace-ID')).toBe('workspace_test');
+    expect(headers.has('Authorization')).toBe(false);
+    return stream([
+      { type: 'response.output_text.delta', delta: 'Improved' },
+      { type: 'response.output_text.delta', delta: ' draft' },
+      {
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'Improved draft' }] }],
+        },
+      },
+    ]);
+  }) as typeof fetch;
+  const turn = await streamBuilderTurn({ ...input('responses'), onText: (text) => partial.push(text) });
+  expect(partial).toEqual(['Improved', 'Improved draft']);
+  expect(turn.message.content).toEqual([{ type: 'text', text: 'Improved draft' }]);
+  expect(turn.tools).toEqual([]);
 });

@@ -45,11 +45,21 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
 		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID, ThreadID: "root", CallID: input.ParentCallID,
 	})
-	if err != nil || parent.SandboxUUID == nil || *parent.SandboxUUID != claims.SandboxUUID || parent.State != "running" || parent.ToolName != "bash" || parent.UUID != r.Header.Get("X-OMA-Tool-Call") || input.InvocationID == "" {
+	if err != nil || parent.SandboxUUID == nil || *parent.SandboxUUID != claims.SandboxUUID || parent.State != "running" || parent.CancelRequestedAt != nil || parent.ToolName != "bash" || parent.UUID != r.Header.Get("X-OMA-Tool-Call") || input.InvocationID == "" {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "OAuth request requires its running Bash call"))
 		return
 	}
-	selectedCredential, err := h.sandboxOAuthCredential(r.Context(), claims, *input)
+	code, found, err := h.db.GetScopedCodeSession(r.Context(), claims.OrganizationUUID, claims.WorkspaceUUID, claims.SessionID)
+	if err != nil || !found {
+		httpapi.WriteError(w, r, httpapi.NewError(http.StatusNotFound, "not_found_error", "Session unavailable"))
+		return
+	}
+	access, err := h.service.envOAuthAccess(r.Context(), code)
+	if err != nil {
+		h.errorAdapter.Write(w, r, toolCallOperationError(err))
+		return
+	}
+	selectedCredential, err := h.sandboxOAuthCredential(r.Context(), claims, *input, access)
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallOperationError(err))
 		return
@@ -61,7 +71,7 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		provider, err = h.resolveSandboxOAuthProvider(r.Context(), *input, selectedCredential)
+		provider, err = h.resolveSandboxOAuthProvider(r.Context(), *input, selectedCredential, access)
 		if err != nil {
 			httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 			return
@@ -69,32 +79,17 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		input.Provider = provider.ProviderKey
 		input.ProviderName = provider.Name
 	}
-	code, found, err := h.db.GetScopedCodeSession(r.Context(), claims.OrganizationUUID, claims.WorkspaceUUID, claims.SessionID)
-	if err != nil || !found {
-		httpapi.WriteError(w, r, httpapi.NewError(http.StatusNotFound, "not_found_error", "Session unavailable"))
-		return
-	}
-	report := db.SandboxToolCallReport{Scope: db.SandboxToolCallScope{
-		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
-		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID,
-	}, CallUUID: parent.UUID, Attempt: parent.Attempt, Event: "oauth_wait"}
-	if _, err := h.db.ReportSandboxToolCall(r.Context(), report); err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
-	}
-	result, err := h.oauthCredentials(r.Context(), code, *input, h.prepareEnvOAuth)
-	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	defer cancel()
-	report.Event = "oauth_resume"
-	if _, resumeErr := h.db.ReportSandboxToolCall(resumeCtx, report); err == nil {
-		err = resumeErr
-	}
+	input.NextTurn = r.Header.Get("X-OMA-OAuth-Mode") == "next-turn"
+	result, err := h.requestSandboxCredential(r.Context(), claims, code, *input, parent)
 	if err != nil {
 		if errors.Is(err, errInteractiveToolOAuthUnavailable) {
 			httpapi.WriteError(w, r, toolOAuthAuthenticationFailed())
 			return
 		}
 		message := "OAuth 未完成，当前操作未继续"
+		if errors.Is(err, errChannelOAuthDenied) {
+			message = errChannelOAuthDenied.Error()
+		}
 		if errors.Is(err, vaults.ErrCredentialAuthorizationManaged) {
 			message = vaults.ErrCredentialAuthorizationManaged.Error()
 		}
@@ -104,8 +99,29 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 	httpapi.WriteJSON(w, http.StatusOK, result)
 }
 
-func (h *Handler) sandboxOAuthCredential(ctx context.Context, claims SessionCredentialClaims, input OAuthRequest) (*db.VaultCredential, error) {
-	if input.Provider != "" && input.Provider != vaults.EnvOAuthProviderInline {
+func (h *Handler) requestSandboxCredential(ctx context.Context, claims SessionCredentialClaims, code db.CodeSession, input OAuthRequest, parent db.SandboxToolCall) (json.RawMessage, error) {
+	if input.NextTurn {
+		return h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
+	}
+	report := db.SandboxToolCallReport{Scope: db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID,
+	}, CallUUID: parent.UUID, Attempt: parent.Attempt, Event: "oauth_wait"}
+	if _, err := h.db.ReportSandboxToolCall(ctx, report); err != nil {
+		return nil, toolCallOperationError(err)
+	}
+	result, err := h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
+	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	report.Event = "oauth_resume"
+	if _, resumeErr := h.db.ReportSandboxToolCall(resumeCtx, report); err == nil && resumeErr != nil {
+		return nil, toolCallOperationError(resumeErr)
+	}
+	return result, err
+}
+
+func (h *Handler) sandboxOAuthCredential(ctx context.Context, claims SessionCredentialClaims, input OAuthRequest, access EnvOAuthAccess) (*db.VaultCredential, error) {
+	if input.Provider != "" && input.Provider != vaults.EnvOAuthProviderInline && !access.ReuseExisting {
 		return nil, nil
 	}
 	scope, err := h.db.GetCodeSessionCredentialScope(ctx, claims.SessionID, claims.OrganizationUUID, claims.WorkspaceUUID)
@@ -124,7 +140,11 @@ func (h *Handler) sandboxOAuthCredential(ctx context.Context, claims SessionCred
 	return nil, nil
 }
 
-func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRequest, credential *db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error) {
+func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRequest, credential *db.VaultCredential, access EnvOAuthAccess) (vaults.EnvOAuthProviderSnapshot, error) {
+	reuse := access.ReuseExisting && credential != nil && input.Reason == "missing"
+	if !reuse && (access.Restricted && len(access.Providers) == 0 || input.Provider != "" && !access.allows(input.Provider)) {
+		return vaults.EnvOAuthProviderSnapshot{}, errChannelOAuthDenied
+	}
 	var candidates []vaults.EnvOAuthProviderSnapshot
 	if credential != nil {
 		provider, err := h.resolveEnvOAuthCredential(ctx, *credential)
@@ -150,6 +170,9 @@ func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRe
 	}
 	var selected *vaults.EnvOAuthProviderSnapshot
 	for _, provider := range candidates {
+		if !reuse && !access.allows(provider.ProviderKey) {
+			continue
+		}
 		if !provider.Enabled || !provider.Configured || provider.DefaultSecretName != input.SecretName {
 			continue
 		}
@@ -165,6 +188,9 @@ func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRe
 		selected = new(provider)
 	}
 	if selected == nil {
+		if access.Restricted {
+			return vaults.EnvOAuthProviderSnapshot{}, errChannelOAuthDenied
+		}
 		return vaults.EnvOAuthProviderSnapshot{}, fmt.Errorf("没有匹配当前变量和目标服务的可用 OAuth 客户端")
 	}
 	return *selected, nil
@@ -173,6 +199,15 @@ func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRe
 func (s *Service) RequestSandboxOAuth(ctx context.Context, code db.CodeSession, input OAuthRequest) (string, error) {
 	if err := input.Validate(); err != nil {
 		return "", err
+	}
+	if input.Kind == "env_oauth" {
+		access, err := s.envOAuthAccess(ctx, code)
+		if err != nil {
+			return "", err
+		}
+		if !access.allows(input.Provider) {
+			return "", errChannelOAuthDenied
+		}
 	}
 	if !s.allowsToolOAuth(ctx, code) {
 		return "", errInteractiveToolOAuthUnavailable

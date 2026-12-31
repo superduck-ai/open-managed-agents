@@ -227,3 +227,18 @@ func TestInternalSubscriptionServicesMaintenanceDuringReplay(t *testing.T) {
 		t.Fatalf("维护信号不能吞掉补读事件: %+v %v", event, err)
 	}
 }
+
+func TestInternalSubscriptionMarksReplayingUntilFinalQueuedEvent(t *testing.T) {
+	_, sub := subscriptionFixture(t)
+	sub.replay = []sessionStreamEvent{
+		{ExternalID: "first", EventType: "agent.tool_use", PrimaryThread: true},
+		{ExternalID: "second", EventType: "agent.tool_result", PrimaryThread: true},
+		{ExternalID: "final", EventType: "agent.message", PrimaryThread: true},
+	}
+	for index, wantReplaying := range []bool{true, true, false} {
+		event, err := sub.Receive(t.Context())
+		if err != nil || event.Replaying != wantReplaying {
+			t.Fatalf("第 %d 条补读事件 Replaying=%v want=%v err=%v", index, event.Replaying, wantReplaying, err)
+		}
+	}
+}

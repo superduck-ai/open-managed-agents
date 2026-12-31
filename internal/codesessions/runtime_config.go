@@ -97,7 +97,7 @@ func (s *Service) currentRuntimeToolPolicies(ctx context.Context, record db.Code
 			return nil, err
 		}
 	} else {
-		session, found, err := s.db.GetSession(ctx, record.WorkspaceUUID, record.SessionExternalID)
+		session, found, err := s.db.GetSessionCore(ctx, record.WorkspaceUUID, record.SessionExternalID)
 		if err != nil {
 			return nil, err
 		}

@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -25,6 +26,7 @@ const maxSessionBodySize = 4 << 20
 const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
+	queueOAuthTurn    func(context.Context, db.CodeSession, codesessions.OAuthRequest) error
 	attachments       codesessions.SessionAttachmentStore
 	secretService     *secrets.Service
 	eventPayloads     *eventpayload.Store
@@ -45,6 +47,10 @@ type Handler struct {
 	enqueueTitle      db.SessionTitleEnqueuer
 	ports             *sessionports.Settings
 	modelCapabilities *modelcaps.Store
+	loadAgent         func(context.Context, string, string, int) (db.Agent, error)
+	lookupModel       func(context.Context, string, string) (llmproviders.CatalogModel, error)
+	budgetStore       sessionBudgetStore
+	appendCodeEvents  func(context.Context, db.Session, []db.SessionEvent, *db.CodeSessionClaim) (db.SessionEventChanges, error)
 }
 
 type SessionEventObserver interface {

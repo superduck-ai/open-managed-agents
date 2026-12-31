@@ -64,6 +64,13 @@ export class CcrActivity {
     this.idle();
   }
 
+  hasActiveApiCall(): boolean {
+    for (const key of this.active.keys()) {
+      if (key.includes(',"api_call",')) return true;
+    }
+    return false;
+  }
+
   private idle(): void {
     if (this.active.size) return;
     this.cancelTimer?.();

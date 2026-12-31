@@ -53,6 +53,8 @@ export type WorkerStateReadResult = {
 
 export type SessionState = 'idle' | 'running' | 'requires_action'
 
+export type { RecoveredQuestionResult as QuestionResultResponse } from '../runtime/contracts.ts'
+
 /**
  * Context carried with requires_action transitions so downstream
  * surfaces (CCR sidebar, push notifications) can show what the

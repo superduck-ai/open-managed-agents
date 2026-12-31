@@ -94,7 +94,7 @@ Builtin retrieve、versions 和 content/download 都从 DB metadata 定位 S3-co
 版本 ID 保持可用，`skill_version_` 前缀可作为相同后缀 `skver_` ID 的输入别名。`versions/latest`
 直接返回最新版本。执行端和 Agent 版本固定继续通过同一个 DB 查询解析 ID 或既有版本值。
 正式版不返回旧版 `directory`、`version`；路径和下载归档仍统一带 Skill name 顶层目录。
-正式版后续上传不得更改 name。正式上传包上限为 30 MiB，旧版保留 8 MiB 上限。
+正式版后续上传不得更改 name。正式 API、Console、超管导入/下载与运行时挂载统一为 30 MiB，仅旧版 `skills-2025-10-02` API 保留 8 MiB 上限。
 
 迁移 `00081_skills_display_names.sql` 把 active display title 唯一索引改为普通查询索引，保留现有
 非空列。创建事务使用 workspace 锁，旧版在锁内检查重名；正式版在同一锁下允许创建独立同名

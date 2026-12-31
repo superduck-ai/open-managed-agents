@@ -13,7 +13,7 @@ import {
   saveWorkspaceManagementOrigin,
 } from './layout/use-workspace-management-history';
 
-const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
+const { act, cleanup, fireEvent, render, screen, waitFor, within } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 const originalScrollTo = Object.getOwnPropertyDescriptor(globalThis, 'scrollTo');
 let queryClient: QueryClient | undefined;
@@ -210,9 +210,17 @@ test('organization catalog includes all connections with creator permissions', a
       can_manage: false,
     },
   ]);
-  expect(await screen.findAllByText('Shared gateway')).toBeTruthy();
-  fireEvent.click(screen.getByRole('button', { name: 'Shared gateway', exact: true }));
-  expect(screen.getByText('Created by Alice')).toBeTruthy();
-  expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+  const sharedGroup = await screen.findByTestId('llm-provider-group-other');
+  expect(within(sharedGroup).getByText('Alice')).toBeTruthy();
+  expect(within(sharedGroup).getByText('Read-only')).toBeTruthy();
+  expect(within(sharedGroup).queryByRole('button', { name: /Edit/ })).toBeNull();
+  expect(within(sharedGroup).queryByRole('button', { name: /More actions/ })).toBeNull();
+  fireEvent.click(within(sharedGroup).getByRole('button', { name: 'Shared gateway models' }));
+  expect(await within(sharedGroup).findByText('shared/seeded-model')).toBeTruthy();
+  expect(within(sharedGroup).queryByRole('button', { name: /Edit/ })).toBeNull();
+
+  const primaryGroup = screen.getByTestId(`llm-provider-group-${workspaceProvider.id}`);
+  expect(within(primaryGroup).getByRole('button', { name: `Edit ${workspaceProvider.name}` })).toBeTruthy();
+  expect(within(primaryGroup).getByRole('button', { name: `More actions for ${workspaceProvider.name}` })).toBeTruthy();
   expect(screen.queryByRole('link', { name: 'Manage organization models' })).toBeNull();
 });

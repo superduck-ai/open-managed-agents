@@ -27,9 +27,9 @@ test('展开身份后可以加载后续 Agent，并保留已加载项', async ()
   }) as typeof fetch;
   const row: IdentityDirectoryRow = {
     id: 'idn_test',
-    namespace: 'test',
-    external_subject_id: 'user-test',
-    display_name: '验收身份',
+    namespace: 'feishu:cli_test',
+    external_subject_id: 'ou_test',
+    display_name: '张三',
     enabled: true,
     created_at: '2026-11-18T07:00:00Z',
     active: true,
@@ -55,6 +55,8 @@ test('展开身份后可以加载后续 Agent，并保留已加载项', async ()
       </I18nProvider>
     </QueryClientProvider>,
   );
+  expect(screen.getByText('张三')).toBeTruthy();
+  expect(screen.getByText('ou_test')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: '展开 Agent' }));
   await screen.findByText('agent-first');
   fireEvent.click(screen.getByRole('button', { name: '加载更多 Agent' }));

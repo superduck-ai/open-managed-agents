@@ -1,5 +1,5 @@
 import { useEffect, type RefObject } from 'react';
-import { listManagedEntities } from '../api';
+import { listConsoleSessions } from '../api';
 import type {
   ManagedEntityApiResponse,
   ManagedEntityListFilters,
@@ -24,6 +24,7 @@ export function useSessionListTitleRefresh({
   loading,
   searching,
   entities,
+  orgUuid,
   workspaceId,
   cursor,
   filters,
@@ -34,6 +35,7 @@ export function useSessionListTitleRefresh({
   loading: boolean;
   searching: boolean;
   entities: ManagedEntityApiResponse[];
+  orgUuid: string;
   workspaceId: string;
   cursor: PageCursor;
   filters: ManagedEntityListFilters | undefined;
@@ -49,7 +51,7 @@ export function useSessionListTitleRefresh({
       if (document.visibilityState !== 'visible' || pending || revision !== pageRevision.current) return;
       pending = true;
       try {
-        const page = await listManagedEntities('sessions', workspaceId, cursor, filters);
+        const page = await listConsoleSessions(orgUuid, workspaceId, cursor, filters);
         if (active && revision === pageRevision.current) onPage(page);
       } catch {
         return;
@@ -72,5 +74,5 @@ export function useSessionListTitleRefresh({
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [section, loading, searching, entities, workspaceId, cursor, filters, pageRevision, onPage]);
+  }, [section, loading, searching, entities, orgUuid, workspaceId, cursor, filters, pageRevision, onPage]);
 }

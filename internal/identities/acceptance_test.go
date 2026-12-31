@@ -340,6 +340,16 @@ func (s *acceptanceStore) CreateBusinessIdentity(context.Context, db.InsertIdent
 func (s *acceptanceStore) ListBusinessIdentities(context.Context, db.ListIdentityParams) ([]db.IdentityRecord, error) {
 	return nil, nil
 }
+func (s *acceptanceStore) FillPersonalIdentityName(_ context.Context, _, id, actorID, name string) (bool, error) {
+	row := s.identities[id]
+	if row.DisplayName != actorID {
+		return false, nil
+	}
+	row.DisplayName = name
+	s.identities[id] = row
+	return true, nil
+}
+
 func (s *acceptanceStore) UpdateBusinessIdentity(context.Context, db.UpdateIdentityParams) error {
 	return nil
 }

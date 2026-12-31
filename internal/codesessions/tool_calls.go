@@ -298,7 +298,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			}{Calls: []toolCallResponse{}}
 			for _, call := range calls {
 				item := toolCallReply(call)
-				item.Input = call.Input
+				item.Input = sandboxDispatchInput(call)
 				reply.Calls = append(reply.Calls, item)
 			}
 			writeToolCallJSON(w, 200, reply)

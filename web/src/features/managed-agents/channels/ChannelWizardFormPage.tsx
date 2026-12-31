@@ -1,12 +1,13 @@
 import { toast } from '../../../shared/ui/sonner';
 import { gitResourceBody, resourceFormValues } from '../resources/git-resource';
 import { sessionFileResourcePayload } from '../sessions/file-resource-form';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button } from '../../../shared/ui/button';
+import { retrieveAgent } from '../api';
 import { ManagedDetailBreadcrumb } from '../components/breadcrumbs';
 import { channelApi, channelVaultIds, channelResourceValues, type Channel, type ChannelQr } from './api';
 import {
@@ -21,12 +22,9 @@ import {
 } from './ChannelWizardForm';
 import { menuSetupMessage } from './menuSetupMessage';
 import { channelTargetsReady, channelWizardStepReady, wizardStepAllowed } from './channelInput';
-import { useChannelResources } from './channelResources';
 import { useChannelAuthorization } from './useChannelAuthorization';
-import { listChannelEnvironments } from './channelEnvironments';
-import { listAllWorkspaceAgents } from './workspaceChannels';
 import { channelDetailPath, channelsListPath } from './paths';
-import type { AgentApiResponse, EnvironmentApiResponse } from '../types';
+import type { EnvironmentApiResponse, MemoryStoreApiResponse, VaultApiResponse } from '../types';
 import { errorMessage, toRecord } from '../utils';
 
 function WizardStepFields({
@@ -39,8 +37,6 @@ function WizardStepFields({
   qr,
   busy,
   workspaceId,
-  agents,
-  environments,
   agentLocked,
   onGenerateQr,
   showQr,
@@ -54,8 +50,6 @@ function WizardStepFields({
   qr: ChannelQr | null;
   busy: boolean;
   workspaceId: string;
-  agents: AgentApiResponse[];
-  environments: EnvironmentApiResponse[];
   agentLocked: boolean;
   onGenerateQr: (openAuthorization?: boolean) => void;
   showQr: boolean;
@@ -63,16 +57,7 @@ function WizardStepFields({
   if (step === 2)
     return <StepStrategy workspaceId={workspaceId} value={value} onChange={onChange} modeLocked={Boolean(saved)} />;
   if (step === 3) {
-    return (
-      <StepMa
-        workspaceId={workspaceId}
-        value={value}
-        onChange={onChange}
-        agents={agents}
-        environments={environments}
-        agentLocked={agentLocked}
-      />
-    );
+    return <StepMa workspaceId={workspaceId} value={value} onChange={onChange} agentLocked={agentLocked} />;
   }
   return (
     <StepConnect
@@ -131,13 +116,36 @@ export function ChannelWizardFormPage({
   } = useChannelAuthorization(workspaceId, binding === 'qr', onAuthorized, setError);
   const busy = saving || authorizing;
 
-  const agentsQuery = useQuery({
-    queryKey: ['workspace-channel-agents', workspaceId],
-    queryFn: () => listAllWorkspaceAgents(workspaceId),
+  const selectedAgentQuery = useQuery({
+    queryKey: ['agent-picker', 'selected', workspaceId, value.agentId],
+    queryFn: () => retrieveAgent(value.agentId, workspaceId),
+    enabled: Boolean(workspaceId && value.agentId),
+    staleTime: 60_000,
+    retry: false,
   });
-  const environmentsQuery = useQuery({
-    queryKey: ['channel-environment-options', workspaceId],
-    queryFn: () => listChannelEnvironments(workspaceId),
+  const selectedEnvironmentQuery = useQuery({
+    queryKey: ['environment-picker', 'selected', workspaceId, value.environmentId],
+    queryFn: () => anthropicBetaApi.environments.retrieve<EnvironmentApiResponse>(value.environmentId, workspaceId),
+    enabled: Boolean(workspaceId && value.environmentId),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const selectedMemoryQuery = useQuery({
+    queryKey: ['memory-store-picker', 'selected', workspaceId, value.memory_store_id ?? ''],
+    queryFn: () => anthropicBetaApi.memoryStores.retrieve<MemoryStoreApiResponse>(value.memory_store_id!, workspaceId),
+    enabled: Boolean(workspaceId && value.memory_store_id),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const selectedVaultIds = channelVaultIds(value);
+  const selectedVaultQueries = useQueries({
+    queries: selectedVaultIds.map((vaultId) => ({
+      queryKey: ['vault-picker', 'selected', workspaceId, vaultId],
+      queryFn: () => anthropicBetaApi.vaults.retrieve<VaultApiResponse>(vaultId, workspaceId),
+      enabled: Boolean(workspaceId && vaultId),
+      staleTime: 60_000,
+      retry: false,
+    })),
   });
 
   const targetAgentId = value.agentId || initialAgentId;
@@ -188,9 +196,6 @@ export function ChannelWizardFormPage({
     };
   }, [saved, targetAgentId, workspaceId, queryClient, authorizationId, binding, qrStatus, setQr, i18n]);
 
-  const agents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data]);
-  const environments = useMemo(() => environmentsQuery.data ?? [], [environmentsQuery.data]);
-  const channelResources = useChannelResources(workspaceId);
   const agentLocked = Boolean(saved);
 
   const access = useMemo(() => ({ binding, saved, qrStatus: qr?.status ?? null }), [binding, saved, qr?.status]);
@@ -247,38 +252,42 @@ export function ChannelWizardFormPage({
 
   const targetNames = useMemo(() => {
     const resources: WizardSideResource[] = [];
-    const environment = environments.find((item) => item.id === value.environmentId);
-    if (environment) resources.push({ kind: 'environment', label: environment.name });
-    const memoryName = channelResources.data?.memoryStores.find((item) => item.id === value.memory_store_id)?.label;
-    if (value.memory_store_id) resources.push({ kind: 'memory', label: memoryName ?? value.memory_store_id });
-    for (const vaultId of channelVaultIds(value)) {
-      const vaultName = channelResources.data?.vaults.find((item) => item.id === vaultId)?.label;
-      resources.push({ kind: 'vault', label: vaultName ?? vaultId });
+    if (value.environmentId) {
+      resources.push({
+        kind: 'environment',
+        label: selectedEnvironmentQuery.data?.name || value.environmentId,
+      });
+    }
+    if (value.memory_store_id) {
+      resources.push({
+        kind: 'memory',
+        label: selectedMemoryQuery.data?.name || value.memory_store_id,
+      });
+    }
+    for (let index = 0; index < selectedVaultIds.length; index += 1) {
+      const vaultId = selectedVaultIds[index]!;
+      const vaultName = selectedVaultQueries[index]?.data?.display_name;
+      resources.push({ kind: 'vault', label: vaultName || vaultId });
     }
     for (const file of value.fileResources) resources.push({ kind: 'file', label: file.fileId });
     for (const git of value.gitResources) if (git.url) resources.push({ kind: 'git', label: git.url });
     return {
-      agentName: agents.find((agent) => agent.id === value.agentId)?.name ?? '',
+      agentName: selectedAgentQuery.data?.name || value.agentId || '',
       resources,
     };
   }, [
-    agents,
-    environments,
-    channelResources.data,
+    selectedAgentQuery.data,
+    selectedEnvironmentQuery.data,
+    selectedMemoryQuery.data,
+    selectedVaultIds,
+    selectedVaultQueries,
     value.agentId,
     value.environmentId,
     value.memory_store_id,
-    value.vault_id,
-    value.vault_ids,
     value.gitResources,
     value.fileResources,
   ]);
-  const visibleError = [
-    error,
-    pollError,
-    authorizationPollError,
-    ...[agentsQuery.error, environmentsQuery.error].filter(Boolean).map(errorMessage),
-  ].find(Boolean);
+  const visibleError = [error, pollError, authorizationPollError].find(Boolean);
   const listHref = channelsListPath(workspaceId);
   return (
     <section className="flex min-h-[calc(100dvh-112px)] min-w-0 flex-col text-foreground md:min-h-[calc(100dvh-48px)]">
@@ -306,8 +315,6 @@ export function ChannelWizardFormPage({
             qr={qr}
             busy={busy}
             workspaceId={workspaceId}
-            agents={agents}
-            environments={environments}
             agentLocked={agentLocked}
             onGenerateQr={(openAuthorization) => {
               setPollError('');
@@ -404,13 +411,14 @@ function connectTargetError(value: WizardValue, msg: ReturnType<typeof useI18n>[
 }
 
 function channelPayload(value: WizardValue, binding: string) {
+  const providers = value.mode === 'pairing' ? (value.personal_oauth_providers ?? []) : [];
   const appId = value.app_id?.trim() ?? '';
   const appSecret = value.app_secret?.trim() ?? '';
   return {
     name: value.name.trim(),
     mode: value.mode,
-    pairing_oauth_provider: value.mode === 'pairing' ? (value.pairing_oauth_provider ?? '') : '',
-    ...(value.mode === 'pairing' && value.pairing_oauth_provider ? { identity_resolution: { mode: 'pairing' } } : {}),
+    personal_oauth_providers: providers,
+    ...(providers.length ? { identity_resolution: { mode: 'pairing' } } : {}),
     agent_version: value.agent_version ?? null,
     memory_store_id: value.memory_store_id ?? null,
     vault_ids: channelVaultIds(value),

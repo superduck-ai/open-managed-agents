@@ -9,6 +9,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 type sessionAgentReference struct {
@@ -35,14 +36,31 @@ func (h *Handler) applySessionModelOverride(r *http.Request, principal auth.Prin
 	if len(raw) == 0 {
 		return agent, nil
 	}
-	var selected llmproviders.CatalogModel
-	model, err := agents.NormalizeSessionModelOverride(raw, func(modelID string) (string, error) {
-		found, lookupErr := llmproviders.LookupConfiguredModel(
+	return applySessionModelOverrideWithLookup(agent, raw, h.modelCapabilities, func(modelID string) (llmproviders.CatalogModel, error) {
+		if h.lookupModel != nil {
+			return h.lookupModel(r.Context(), principal.OrganizationUUID, modelID)
+		}
+		return llmproviders.LookupConfiguredModel(
 			r.Context(),
 			h.db,
 			principal.OrganizationUUID,
 			modelID,
 		)
+	})
+}
+
+func applySessionModelOverrideWithLookup(
+	agent db.Agent,
+	raw json.RawMessage,
+	capabilities *modelcaps.Store,
+	lookup func(modelID string) (llmproviders.CatalogModel, error),
+) (db.Agent, error) {
+	if len(raw) == 0 {
+		return agent, nil
+	}
+	var selected llmproviders.CatalogModel
+	model, err := agents.NormalizeSessionModelOverride(raw, func(modelID string) (string, error) {
+		found, lookupErr := lookup(modelID)
 		switch {
 		case errors.Is(lookupErr, llmproviders.ErrModelNotConfigured):
 			return "", errSessionOverrideModelNotConfigured
@@ -58,7 +76,7 @@ func (h *Handler) applySessionModelOverride(r *http.Request, principal auth.Prin
 		return db.Agent{}, err
 	}
 	if err := agents.RejectUnsupportedModelEffort(
-		h.modelCapabilities,
+		capabilities,
 		selected.UpstreamModelID,
 		selected.Provider.APIBackend,
 		agents.ModelEffortLevel(model),

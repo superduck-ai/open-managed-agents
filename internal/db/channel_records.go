@@ -6,6 +6,13 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func (d *DB) ListChannelSessionActors(ctx context.Context, channel ChannelRecord, sessionIDs []string) ([]ChannelSessionActor, error) {
+	if len(sessionIDs) == 0 {
+		return nil, nil
+	}
+	return NewChannelRecordMapper(d.mapperDB).ListSessionActors(ctx, channel, sessionIDs)
+}
+
 func (d *DB) CreateChannelRecord(ctx context.Context, params ChannelRecordInput) (ChannelRecord, error) {
 	var record ChannelRecord
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
@@ -123,6 +130,7 @@ func (d *DB) CountChannelPairingRecords(ctx context.Context, channelExternalID s
 func (d *DB) InsertChannelPairingRecord(ctx context.Context, channelExternalID string, pairing ChannelPairingInput) error {
 	return NewChannelRecordMapper(d.mapperDB).InsertPairing(ctx, insertChannelPairingParams{
 		ExternalID:        pairing.ExternalID,
+		Status:            pairing.Status,
 		ChannelExternalID: channelExternalID,
 		Kind:              pairing.Kind,
 		Target:            pairing.Target,
@@ -207,6 +215,7 @@ type ChannelRecordUpdate struct {
 }
 
 type ChannelPairingInput struct {
+	Status      string
 	ExternalID  string
 	Kind        string
 	Target      string

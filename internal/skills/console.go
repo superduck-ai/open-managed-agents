@@ -90,7 +90,7 @@ func (h *Handler) consoleContent(w http.ResponseWriter, r *http.Request) error {
 		bucket, key = record.S3Bucket, record.S3Key
 	}
 	if r.URL.Query().Get("download") == "1" || r.URL.Query().Get("path") != "" {
-		return h.servePackage(w, r, bucket, key, pkg, 30*1024*1024)
+		return h.servePackage(w, r, bucket, key, pkg, MaxSkillPackageBytes)
 	}
 	if meta == nil {
 		skill, err := h.db.GetSkill(r.Context(), principal.WorkspaceUUID, skillID)
@@ -100,7 +100,7 @@ func (h *Handler) consoleContent(w http.ResponseWriter, r *http.Request) error {
 		item := responseFromSkill(skill)
 		meta = &item
 	}
-	loaded, err := h.loadPackage(r.Context(), bucket, key, pkg, 30*1024*1024)
+	loaded, err := h.loadPackage(r.Context(), bucket, key, pkg, MaxSkillPackageBytes)
 	if err != nil {
 		return err
 	}

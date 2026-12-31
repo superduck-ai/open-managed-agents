@@ -1,9 +1,18 @@
-import type { Dispatch, SetStateAction } from 'react';
+import { Eye, EyeOff } from 'lucide-react';
+import { useState, type Dispatch, type SetStateAction } from 'react';
 import { useI18n } from '../../shared/i18n';
-import { Field, FieldDescription, FieldLabel, FieldError } from '../../shared/ui/field';
+import { Button } from '../../shared/ui/button';
+import { Field, FieldDescription, FieldError, FieldLabel } from '../../shared/ui/field';
 import { Input } from '../../shared/ui/input';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../../shared/ui/input-group';
 import type { LLMProvider } from './api';
-import { providerRequestURL, type ProviderForm, type ProviderFieldErrors } from './provider-form';
+import {
+  hasEndpointChanged,
+  providerBaseURL,
+  providerRequestURL,
+  type ProviderFieldErrors,
+  type ProviderForm,
+} from './provider-form';
 import { ProviderBackendField } from './ProviderBackendField';
 
 export function ProviderConnectionFields({
@@ -75,27 +84,145 @@ export function ProviderAPIKeyField({
   setForm,
   provider,
   errors,
+  onClearApiKeyError,
 }: {
   form: ProviderForm;
   setForm: Dispatch<SetStateAction<ProviderForm>>;
   provider: LLMProvider | null;
   errors: ProviderFieldErrors;
+  onClearApiKeyError?: () => void;
+}) {
+  const [replacing, setReplacing] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const endpointKey = `${providerBaseURL(form.baseUrl)}|${form.apiBackend}`;
+  const [lastEndpointKey, setLastEndpointKey] = useState(endpointKey);
+  if (endpointKey !== lastEndpointKey) {
+    setLastEndpointKey(endpointKey);
+    if (revealed) setRevealed(false);
+    if (replacing) setReplacing(false);
+  }
+  const endpointChanged = hasEndpointChanged(form, provider);
+  const showReadOnly = Boolean(provider) && !replacing && !endpointChanged && !form.apiKey && !errors.apiKey;
+
+  if (showReadOnly && provider) {
+    return (
+      <SavedApiKeyDisplay
+        last4={provider.api_key_last4}
+        onReplace={() => {
+          setReplacing(true);
+          setRevealed(false);
+        }}
+      />
+    );
+  }
+
+  return (
+    <EditableApiKeyField
+      apiKey={form.apiKey}
+      hasProvider={Boolean(provider)}
+      endpointChanged={endpointChanged}
+      revealed={revealed}
+      error={errors.apiKey}
+      onChange={(apiKey) => {
+        setRevealed(false);
+        setForm((value) => ({ ...value, apiKey }));
+      }}
+      onToggleReveal={() => setRevealed((current) => !current)}
+      onCancelReplace={() => {
+        setReplacing(false);
+        setRevealed(false);
+        onClearApiKeyError?.();
+        setForm((value) => ({ ...value, apiKey: '' }));
+      }}
+    />
+  );
+}
+
+function SavedApiKeyDisplay({ last4, onReplace }: { last4: string; onReplace: () => void }) {
+  const { msg } = useI18n();
+  const masked = last4 ? `•••••••••••• ${last4}` : '••••••••••••';
+  return (
+    <Field>
+      <FieldLabel>{msg('llmModels.apiKey', 'API key')}</FieldLabel>
+      <div className="flex h-9 items-center justify-between gap-2 rounded-lg border-[0.5px] border-border bg-muted/40 pr-1.5 pl-3">
+        <span className="font-mono text-sm text-muted-foreground">{masked}</span>
+        <Button type="button" variant="ghost" size="sm" onClick={onReplace}>
+          {msg('llmModels.replaceApiKey', 'Replace')}
+        </Button>
+      </div>
+    </Field>
+  );
+}
+
+function EditableApiKeyField({
+  apiKey,
+  hasProvider,
+  endpointChanged,
+  revealed,
+  error,
+  onChange,
+  onToggleReveal,
+  onCancelReplace,
+}: {
+  apiKey: string;
+  hasProvider: boolean;
+  endpointChanged: boolean;
+  revealed: boolean;
+  error?: string;
+  onChange: (apiKey: string) => void;
+  onToggleReveal: () => void;
+  onCancelReplace: () => void;
 }) {
   const { msg } = useI18n();
+  const placeholder = !hasProvider
+    ? undefined
+    : endpointChanged
+      ? msg('llmModels.enterNewKey', 'Enter a new API key')
+      : msg('llmModels.keepKey', 'Leave blank to keep the current key');
+
   return (
     <Field>
       <FieldLabel htmlFor="llm-provider-key">{msg('llmModels.apiKey', 'API key')}</FieldLabel>
-      <Input
-        id="llm-provider-key"
-        aria-invalid={Boolean(errors.apiKey)}
-        aria-describedby={errors.apiKey ? 'llm-provider-key-error' : undefined}
-        type="password"
-        value={form.apiKey}
-        onChange={(event) => setForm((value) => ({ ...value, apiKey: event.target.value }))}
-        placeholder={provider ? msg('llmModels.keepKey', 'Leave blank to keep the current key') : undefined}
-        autoComplete="new-password"
-      />
-      {errors.apiKey ? <FieldError id="llm-provider-key-error">{errors.apiKey}</FieldError> : null}
+      <div className="flex items-center gap-2">
+        <InputGroup className="flex-1 shadow-none">
+          <InputGroupInput
+            id="llm-provider-key"
+            aria-invalid={Boolean(error)}
+            aria-describedby={error ? 'llm-provider-key-error' : undefined}
+            type={revealed ? 'text' : 'password'}
+            value={apiKey}
+            onChange={(event) => onChange(event.target.value)}
+            placeholder={placeholder}
+            autoComplete="new-password"
+          />
+          {apiKey ? (
+            <InputGroupAddon align="inline-end">
+              <InputGroupButton
+                type="button"
+                size="icon-xs"
+                aria-label={
+                  revealed ? msg('llmModels.hideApiKey', 'Hide API key') : msg('llmModels.showApiKey', 'Show API key')
+                }
+                aria-pressed={revealed}
+                onClick={onToggleReveal}
+              >
+                {revealed ? <EyeOff aria-hidden /> : <Eye aria-hidden />}
+              </InputGroupButton>
+            </InputGroupAddon>
+          ) : null}
+        </InputGroup>
+        {hasProvider && !endpointChanged ? (
+          <Button type="button" variant="ghost" size="sm" onClick={onCancelReplace}>
+            {msg('common.cancel', 'Cancel')}
+          </Button>
+        ) : null}
+      </div>
+      {endpointChanged && !error ? (
+        <FieldDescription className="text-[var(--amber-11)]">
+          {msg('llmModels.changedEndpointKeyRequired', 'Enter a new API key after changing the endpoint or protocol.')}
+        </FieldDescription>
+      ) : null}
+      {error ? <FieldError id="llm-provider-key-error">{error}</FieldError> : null}
     </Field>
   );
 }

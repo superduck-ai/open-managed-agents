@@ -2,7 +2,7 @@ import type { CcrPersistArgs } from "./persistence-contracts.ts";
 import { createHash } from "node:crypto";
 import type { CcrBackend } from "./contracts.ts";
 import type {
-  ClientEvent, DeliveryUpdate, InternalEvent,
+  ClientEvent, DeliveryUpdate, InternalEvent, QuestionResultResponse,
   RequiresActionDetails, SessionExternalMetadata, SessionState, WorkerEvent, WorkerStateResponse,
 } from "./wire.ts";
 import { abortable, retryDelay, sleep } from "./retry.ts";
@@ -438,7 +438,7 @@ export class CcrClient implements CcrBackend {
       : ownerSignal ?? requestSignal;
     const send = async () => {
       try {
-        return await this.worker(id, path, method, snapshot, signal, 10_000, workerEpoch);
+        return await this.worker(id, path, method, snapshot, signal, 25_000, workerEpoch);
       } catch (error) {
         if (method === "PUT" && path === "" && (!signal?.aborted || error instanceof CcrHttpError)) {
           const failure = leaseFailure(error, workerEpoch);
@@ -482,6 +482,38 @@ export class CcrClient implements CcrBackend {
     const value = await response.json() as Record<string, unknown>;
     if (value.id !== threadId || typeof value.archived !== "boolean" || !["idle", "running", "rescheduling", "terminated"].includes(String(value.status))) throw new Error("Invalid authoritative subagent thread state");
     return {id: threadId, status: value.status as string, archived: value.archived};
+  }
+
+  async getQuestionResult(id: string, callId: string, signal?: AbortSignal): Promise<QuestionResultResponse> {
+    signal?.throwIfAborted();
+    if (!callId) throw new Error("Missing question call ID");
+    const credentials = this.config.credentials(id);
+    if (!credentials.token) throw new MissingWorkerCredentialsError();
+    const epoch = credentials.workerEpoch;
+    if (!Number.isSafeInteger(epoch) || epoch <= 0) throw new Error("Invalid worker epoch");
+    const observers = [...this.writeObservers.get(id) ?? []].filter((observer) => observer.workerEpoch === epoch);
+    const scope = observers[0];
+    const requestSignal = scope ? (signal ? AbortSignal.any([scope.abort.signal, signal]) : scope.abort.signal) : signal;
+    let body: unknown;
+    try {
+      const response = await this.worker(
+        id,
+        `/question-result?worker_epoch=${epoch}&call_id=${encodeURIComponent(callId)}`,
+        "GET",
+        undefined,
+        requestSignal,
+        10_000,
+        epoch,
+      );
+      body = await response.json();
+      requestSignal?.throwIfAborted();
+    } catch (error) {
+      requestSignal?.throwIfAborted();
+      const failure = leaseFailure(error, epoch);
+      if (failure.status === "rejected") this.notifyWrites(id, observers, failure, error instanceof Error ? error : undefined);
+      throw error;
+    }
+    return parseQuestionResultResponse(body);
   }
 
   /** Read external metadata; ordinary GET failures return null after ten attempts. */
@@ -742,7 +774,7 @@ export class CcrClient implements CcrBackend {
         try {
           const response = await this.worker(id, "/events/delivery", "POST", {
             updates: batch.map((update) => ({ event_id: update.eventId, status: update.status })),
-          }, requestSignal, 10_000, epoch);
+          }, requestSignal, 25_000, epoch);
           // Like superduck, any 2xx confirms the batch. ignored updates are valid:
           // a lost reply or an expired ACK mapping must not poison later receipts.
           await response.body?.cancel().catch(() => {});
@@ -868,4 +900,28 @@ export class CcrClient implements CcrBackend {
 class InboundProtocolError extends Error {}
 class MissingWorkerCredentialsError extends Error {
   constructor() { super("CCRv2 worker credentials unavailable"); }
+}
+
+function parseQuestionResultResponse(body: unknown): QuestionResultResponse {
+  const value = record(body);
+  if (value.status === "pending" || value.status === "interrupted" || value.status === "not_requested") {
+    return { status: value.status };
+  }
+  if (value.status !== "answered" || typeof value.is_error !== "boolean" || typeof value.interrupted_after !== "boolean" || !Array.isArray(value.content)) {
+    throw new Error("Invalid question result response");
+  }
+  const content: { type: string; text?: string }[] = [];
+  for (const item of value.content) {
+    const block = record(item);
+    if (typeof block.type !== "string" || (block.text !== undefined && typeof block.text !== "string")) {
+      throw new Error("Invalid question result content block");
+    }
+    content.push({ type: block.type, ...(block.text !== undefined ? { text: block.text } : {}) });
+  }
+  return {
+    status: "answered",
+    content,
+    is_error: value.is_error,
+    interrupted_after: value.interrupted_after,
+  };
 }

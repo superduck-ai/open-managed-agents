@@ -50,13 +50,12 @@ sequenceDiagram
 ## 直接发布与 PostgreSQL 边界
 
 系统没有 `event_outbox`，也不使用 `last_inbound_sequence_num`。普通发布在 Yourbatis 事务中锁定
-Code Session，确认状态为 active，然后在锁内直接 Publish 并等待 PubAck。事务不写入站数据；它只
-防止 termination 在状态检查与 PubAck 之间清空 subject。
-payload 转换、cleanup job 提交和 S3 上传都在该事务之前完成；进入事务后只校验状态并发布。
+Code Session，确认状态为 active，然后在锁内直接 Publish 并等待 PubAck。行锁防止 termination 在状态检查与 PubAck 之间清空 subject。
+claim 模式下，用户消息在锁内确认发布后登记领取请求，事务提交后才发送唤醒通知。
+payload 转换、cleanup job 提交和 S3 上传都在该事务之前完成。
 整个请求的发布流程最多 1 分钟，确定未尝试发布的对象在退出事务后加速清理。
 
-公开 Send Events 已经先把事件提交到 `session_events`。若随后 Publish 失败，API 返回 503，但
-服务端没有后台补发记录。调用方必须重试。存在 payload UUID 或 request ID 时，服务端据此派生稳定
+公开 Send Events 已经先把事件提交到 `session_events`。claim 模式的用户消息发布失败且仍有时间时，服务端只重试该条消息一次，复用同一信封、对象引用和消息 ID。它不会重发整个批次。仍失败时 API 返回 503。服务端没有后台补发记录，调用方可携带原幂等键重试。存在 payload UUID 或 request ID 时，服务端据此派生稳定
 `csev_* Nats-Msg-Id`；PubAck 已成功但响应丢失时，JetStream 在配置允许的去重窗口内去重，默认 24 小时。无稳定 ID 的调用
 被视为新事件。
 
@@ -98,7 +97,8 @@ Publish initialize 和历史，并在全部 PubAck 后更新 active。部分发�
 - `MaxAckPending`：不显式指定，当前 NATS 2.14.6 默认 1000；
 - `MaxDeliver=-1`；
 - backoff 为 1 分钟、5 分钟、15 分钟，之后保持 15 分钟；
-- 单次 pull batch 为 1。
+- 单次 pull batch 为 1；
+- 订阅时两条 lane 并行创建/绑定 consumer，单进程通过信号量限制最多 8 路并发 ensure；当前版本保持默认 FileStorage 创建，同时在遇到 NATS `storage` 不可变冲突时校验 `FilterSubject` / `AckPolicy` / `DeliverPolicy` 后按已有 consumer 的存储类型更新可变配置（含 `InactiveThreshold`），作为后续两阶段切换 `MemoryStorage=true` 且支持无停机回滚的兼容基线。空闲 consumer 继续依赖 `InactiveThreshold` 自动回收，公开会话退役时由 `reclaimClosedSubscription` 清理。
 
 SSE 断开只关闭当前 pull subscription，不删除 consumer。新的 API 实例重新绑定同名 consumer 后继续
 未 ACK 消息。

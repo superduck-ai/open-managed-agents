@@ -273,9 +273,12 @@ func (w *channelWorker) finishInterruptedReplies(tasks []*channelReplyTask, apiK
 
 func (w *channelWorker) compatibleSessionConfiguration(session omaSession, environmentID, personalID string) bool {
 	version := parseChannelMounts(w.record.Mounts).AgentVersion
-	policy := ""
-	if version > 0 {
-		policy = strconv.Itoa(version)
+	return session.Agent.ID == w.record.AgentExternalID && matchesAgentVersion(session, version) && session.EnvironmentID == environmentID && w.compatibleMounts(session, personalID)
+}
+
+func matchesAgentVersion(session omaSession, version int) bool {
+	if version == 0 {
+		return session.Metadata["agent_version"] == ""
 	}
-	return session.Agent.ID == w.record.AgentExternalID && session.Metadata["agent_version"] == policy && (version == 0 || session.Agent.Version == version) && session.EnvironmentID == environmentID && w.compatibleMounts(session, personalID)
+	return session.Agent.Version == version && session.Metadata["agent_version"] == strconv.Itoa(version)
 }

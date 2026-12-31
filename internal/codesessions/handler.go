@@ -16,7 +16,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetryexport"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
-	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 	"golang.org/x/sync/singleflight"
 )
@@ -47,6 +46,9 @@ type Handler struct {
 	loadMCPPolicyContext      func(ctx context.Context, identity upstreamProxyIdentity) (mcpProxyPolicyContext, error)
 	loadMemoryToolMounts      func(context.Context, db.CodeSession) ([]db.SessionMemoryMount, error)
 	loadMemoryToolVersion     func(context.Context, db.CodeSession, string, string) (memoryToolVersion, error)
+	loadCodeSession           func(ctx context.Context, codeSessionID string) (db.CodeSession, bool, error)
+	loadSessionThread         func(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (db.SessionThread, error)
+	loadSessionCore           func(ctx context.Context, workspaceUUID, sessionExternalID string) (db.Session, bool, error)
 	otlpSink                  otlpSink
 	otlpAdmission             *otlpAdmission
 	traceExporter             *telemetryexport.Exporter
@@ -122,16 +124,9 @@ func NewHandler(cfg config.Config, service *Service, sandboxTimeoutExtender Sand
 // rewriting (placeholder substitution + Git Smart HTTP Authorization) on MITM
 // via MITMEgress.Prepare. Platform OAuth client secrets are re-resolved from
 // cfg at refresh time.
-func (h *Handler) WithVaultSecrets(secretSvc *secrets.Service, refreshLease vaults.OAuthRefreshLease, webhookEnqueuer *webhooks.Enqueuer) *Handler {
+func (h *Handler) WithVaultSecrets(secretSvc *secrets.Service, injector *vaults.Injector) *Handler {
 	if h == nil || h.db == nil || secretSvc == nil {
 		return h
-	}
-	injector := vaults.NewInjector(h.db, secretSvc, h.logger).
-		WithPlatformOAuthClients(h.cfg.Vault.PlatformOAuthClients).
-		WithEnvOAuthProviders(h.envOAuthProviders).
-		WithWebhooks(webhookEnqueuer)
-	if refreshLease != nil {
-		injector = injector.WithRefreshLease(refreshLease)
 	}
 	h.wrapMCPVaultTransport = func(ctx context.Context, claims SessionCredentialClaims, target *url.URL, base http.RoundTripper) http.RoundTripper {
 		return injector.WrapMCPTransport(

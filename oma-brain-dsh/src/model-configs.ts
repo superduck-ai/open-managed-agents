@@ -1,3 +1,4 @@
+import { fitDefaultCompletionBudget } from "@deepseek-ai/dsh-compaction-basic";
 import { ReasoningEffortId, type LlmCallConfig, type LlmModelReasoningInfo, type LlmResolvedModelInfo } from "@deepseek-ai/dsh-llm";
 import type { Assignment, ModelConfig } from "./assignment.ts";
 import { DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_OUTPUT_TOKENS } from "./model-defaults.ts";
@@ -22,14 +23,21 @@ function modelReasoning(efforts: readonly string[] | undefined): LlmModelReasoni
   return allowed.length ? { efforts: allowed.map((level) => ({ id: ReasoningEffortId(level), name: level })) } : undefined;
 }
 
+export function automaticOutputTokens(config: ModelConfig | undefined): number {
+  if (config?.context_window === undefined && config?.max_output_tokens === undefined) return DEFAULT_MAX_OUTPUT_TOKENS;
+  const declared = config?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
+  return fitDefaultCompletionBudget(config?.context_window ?? DEFAULT_CONTEXT_WINDOW, declared) ?? declared;
+}
+
 export function omaModelInfo(assignment: Assignment | undefined, provider: string, model: string): LlmResolvedModelInfo {
   const config = modelConfig(assignment, model);
   const reasoning = modelReasoning(config?.efforts);
+  const output = automaticOutputTokens(config);
   return { provider, id: model, name: model,
     ...(reasoning ? { reasoning } : {}),
     inputModalities: config?.input_modalities ?? ["text"],
     context: { contextWindow: config?.context_window ?? DEFAULT_CONTEXT_WINDOW },
-    ...(config?.max_output_tokens === undefined ? {} : { defaultMaxTokens: config.max_output_tokens }) };
+    ...(config?.max_output_tokens === undefined && output === DEFAULT_MAX_OUTPUT_TOKENS ? {} : { defaultMaxTokens: output }) };
 }
 
 export function selectedModel(config: { provider: string; model: string; reasoningEffort?: LlmCallConfig["reasoningEffort"] }) {
@@ -41,5 +49,5 @@ export function reasoningEffortFor(effort: string | undefined, allowed: readonly
 }
 
 export function configureOmaModel(assignment: Assignment, provider: string, call: LlmCallConfig): LlmCallConfig {
-  return { ...call, provider, maxTokens: modelConfig(assignment, call.model)?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS };
+  return { ...call, provider, maxTokens: automaticOutputTokens(modelConfig(assignment, call.model)) };
 }

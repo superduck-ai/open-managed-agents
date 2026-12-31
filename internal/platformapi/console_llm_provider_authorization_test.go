@@ -57,7 +57,7 @@ func TestLLMProviderActorUsesAccountAndOrganizationRole(t *testing.T) {
 func TestUnauthorizedSavedPreviewStopsBeforeDecrypt(t *testing.T) {
 	response := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	syncProviderFromUpstream(response, req, nil, nil, nil, db.LLMProvider{OrganizationUUID: "org", CreatedByAccountUUID: "other"}, consoleLLMProviderActor{"org", "actor", false}, false)
+	(providerModelDiscovery{}).syncProviderFromUpstream(response, req, nil, nil, db.LLMProvider{OrganizationUUID: "org", CreatedByAccountUUID: "other"}, consoleLLMProviderActor{"org", "actor", false}, false)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403 before decrypt", response.Code)
 	}

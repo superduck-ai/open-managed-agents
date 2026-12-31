@@ -5,18 +5,15 @@ import { Button } from '../../shared/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../shared/ui/collapsible';
 
 export function ProviderAdvancedSettings({
-  enabled,
   open,
   onOpenChange,
   children,
 }: {
-  enabled: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   children: ReactNode;
 }) {
   const { msg } = useI18n();
-  if (!enabled) return <>{children}</>;
   return (
     <Collapsible open={open} onOpenChange={onOpenChange} className="border-t-[0.5px] border-border pt-3">
       <CollapsibleTrigger

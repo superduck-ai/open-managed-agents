@@ -4,10 +4,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -72,6 +77,56 @@ func TestSessionContextPublishesModelEffort(t *testing.T) {
 	context, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
 	if err != nil || context["model_effort"] != "low" {
 		t.Fatalf("model effort = %#v %v", context["model_effort"], err)
+	}
+}
+
+func TestSessionContextProjectsUncatalogedModelEffortsForBrain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model-capabilities.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"models":[{"id":"glm-5.3","efforts":{"messages":["low","high"]}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "zai", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "glm-5.3"}}},
+		{Slug: "pro", APIBackend: llmproviders.Responses, Models: db.LLMModels{{ID: "gpt-6.3-astra-ptu"}}},
+	}).RuntimeModels(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := db.CodeSession{
+		Model:    "pro/gpt-6.3-astra-ptu",
+		Metadata: json.RawMessage(`{"config":{"model":"pro/gpt-6.3-astra-ptu","model_effort":"high"}}`),
+	}
+	sessionContext, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionContext["models"] = models
+	encoded, err := json.Marshal(sessionContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		ModelEffort string `json:"model_effort"`
+		Models      map[string]struct {
+			APIBackend string   `json:"api_backend"`
+			Efforts    []string `json:"efforts"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.ModelEffort != "high" {
+		t.Fatalf("model_effort = %q", decoded.ModelEffort)
+	}
+	if !slices.Equal(decoded.Models["zai/glm-5.3"].Efforts, []string{"low", "high"}) {
+		t.Fatalf("cataloged efforts = %v", decoded.Models["zai/glm-5.3"].Efforts)
+	}
+	if !slices.Equal(decoded.Models["pro/gpt-6.3-astra-ptu"].Efforts, []string{"low", "medium", "high", "xhigh", "max"}) {
+		t.Fatalf("uncataloged efforts = %v", decoded.Models["pro/gpt-6.3-astra-ptu"].Efforts)
 	}
 }
 

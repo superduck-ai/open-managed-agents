@@ -61,7 +61,7 @@ func (h *Handler) sessionPortURL(ctx context.Context, claims SessionCredentialCl
 	if !found || codeSession.OrganizationUUID != claims.OrganizationUUID || codeSession.WorkspaceUUID != claims.WorkspaceUUID {
 		return "", portToolContextFailure(db.ErrNotFound)
 	}
-	session, found, err := h.db.GetSession(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 	if err != nil {
 		return "", portToolContextFailure(err)
 	}

@@ -68,24 +68,34 @@ type FilestoreTokenIssuer interface {
 // Runner. NewRunner validates these once so runtime branches do not silently
 // disable Code Session, skill, or filestore behavior when a dependency is nil.
 type RunnerDependencies struct {
-	DB              *db.DB
-	Provider        e2bruntime.Provider
-	Config          config.Config
-	CodeSessions    CodeSessionRuntime
-	Skills          RuntimeSkillResolver
-	FilestoreTokens FilestoreTokenIssuer
-	Logger          *slog.Logger
+	DB                            *db.DB
+	Provider                      e2bruntime.Provider
+	Config                        config.Config
+	CodeSessions                  CodeSessionRuntime
+	Skills                        RuntimeSkillResolver
+	FilestoreTokens               FilestoreTokenIssuer
+	Logger                        *slog.Logger
+	UpstreamProxyCACertificatePEM []byte
 }
 
+type PendingEnvOAuthResolver func(context.Context, db.Session) ([]vaults.EnvOAuthProviderSnapshot, error)
+
 type Runner struct {
-	db               *db.DB
-	provider         e2bruntime.Provider
-	cfg              config.Config
-	codeSessions     CodeSessionRuntime
-	skills           RuntimeSkillResolver
-	filestoreTokens  FilestoreTokenIssuer
-	managerArtifacts *managerArtifactSource
-	logger           *slog.Logger
+	db                 *db.DB
+	provider           e2bruntime.Provider
+	cfg                config.Config
+	codeSessions       CodeSessionRuntime
+	skills             RuntimeSkillResolver
+	filestoreTokens    FilestoreTokenIssuer
+	managerArtifacts   *managerArtifactSource
+	logger             *slog.Logger
+	upstreamProxyCAPEM []byte
+	pendingEnvOAuth    PendingEnvOAuthResolver
+}
+
+func (r *Runner) WithPendingEnvOAuth(resolver PendingEnvOAuthResolver) *Runner {
+	r.pendingEnvOAuth = resolver
+	return r
 }
 
 type managedAgentLaunchPreparation struct {
@@ -95,6 +105,7 @@ type managedAgentLaunchPreparation struct {
 	WorkDir               string
 	Title                 string
 	RecoveryCodeSessionID string
+	SandboxEnv            map[string]string
 	EnvPlaceholders       map[string]string
 	MemoryMounts          []memoryRuntimeMount
 	RuntimeSkills         []skillsapi.RuntimeSkill
@@ -125,18 +136,25 @@ func NewRunner(deps RunnerDependencies) (*Runner, error) {
 		return nil, errors.New("environment runner skill resolver is required")
 	case deps.FilestoreTokens == nil:
 		return nil, errors.New("environment runner filestore token issuer is required")
+	case deps.Config.CodeSession.UpstreamProxyMITMEnabled && len(deps.UpstreamProxyCACertificatePEM) == 0:
+		return nil, errors.New("environment runner upstream proxy CA certificate is required when MITM is enabled")
+	}
+	var upstreamProxyCAPEM []byte
+	if deps.Config.CodeSession.UpstreamProxyMITMEnabled {
+		upstreamProxyCAPEM = append([]byte(nil), deps.UpstreamProxyCACertificatePEM...)
 	}
 
 	logger := logging.LoggerOrDefault(deps.Logger)
 	return &Runner{
-		db:               deps.DB,
-		provider:         deps.Provider,
-		cfg:              deps.Config,
-		codeSessions:     deps.CodeSessions,
-		skills:           deps.Skills,
-		filestoreTokens:  deps.FilestoreTokens,
-		managerArtifacts: newManagerArtifactSource(deps.Config.EnvironmentRunner.ManagerArtifact, nil, logger),
-		logger:           logger,
+		db:                 deps.DB,
+		provider:           deps.Provider,
+		cfg:                deps.Config,
+		codeSessions:       deps.CodeSessions,
+		skills:             deps.Skills,
+		filestoreTokens:    deps.FilestoreTokens,
+		managerArtifacts:   newManagerArtifactSource(deps.Config.EnvironmentRunner.ManagerArtifact, nil, logger),
+		logger:             logger,
+		upstreamProxyCAPEM: upstreamProxyCAPEM,
 	}, nil
 }
 
@@ -373,6 +391,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 
 	// Cloud Session 还需创建 Code Session，并在 Sandbox 内启动 Environment Manager。
 	if preparation != nil {
+		preparation.SandboxEnv = resolution.Envs
 		launch, err := r.prepareSandboxRuntimeLaunch(ctx, run, env, *work, *preparation, existingLaunch, record.UUID)
 		if err != nil {
 			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
@@ -380,7 +399,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 		}
 		ctx = run.begin(ctx, "manager_start")
 		managerCtx := trace.ContextWithSpan(runtimeCtx, trace.SpanFromContext(ctx))
-		managerCommand := environmentManagerShellCommand(launch.CodeSessionID, r.cfg)
+		managerCommand := environmentManagerShellCommand(launch.CodeSessionID, r.cfg, r.upstreamProxyCAPEM)
 		if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, launch.Manager.Payload); err != nil {
 			publicError := r.logManagedAgentRuntimeStageFailure(
 				ctx,
@@ -755,7 +774,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	if err != nil {
 		return nil, err
 	}
-	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session)
+	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session, env.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -777,7 +796,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	}, nil
 }
 
-func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session) (map[string]string, error) {
+func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session, envConfig json.RawMessage) (map[string]string, error) {
 	if len(session.VaultIDs) == 0 {
 		return nil, nil
 	}
@@ -796,7 +815,35 @@ func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session d
 	if err != nil {
 		return nil, err
 	}
+	if r.cfg.CodeSession.UpstreamProxyMITMEnabled && r.pendingEnvOAuth != nil {
+		candidates, err := r.pendingEnvOAuth(ctx, session)
+		if err != nil {
+			r.logger.WarnContext(ctx, "resolve pending env oauth placeholders failed",
+				"session_id", session.ExternalID,
+				"error", err,
+			)
+		} else {
+			if configuredVars, cfgErr := environmentVariablesFromConfig(envConfig); cfgErr == nil {
+				candidates = filterPendingEnvOAuthByConfiguredEnv(candidates, configuredVars)
+			}
+			placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
+		}
+	}
 	return placeholders, nil
+}
+
+func filterPendingEnvOAuthByConfiguredEnv(candidates []vaults.EnvOAuthProviderSnapshot, configured map[string]string) []vaults.EnvOAuthProviderSnapshot {
+	if len(candidates) == 0 || len(configured) == 0 {
+		return candidates
+	}
+	filtered := make([]vaults.EnvOAuthProviderSnapshot, 0, len(candidates))
+	for _, candidate := range candidates {
+		if value, exists := configured[candidate.DefaultSecretName]; exists && value != "" {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	return filtered
 }
 
 func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun, env db.Environment, work db.EnvironmentWork, preparation managedAgentLaunchPreparation, existing *managedAgentRuntimeLaunch, sandboxUUID string) (managedAgentRuntimeLaunch, error) {
@@ -815,7 +862,7 @@ func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
-		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.SandboxEnv, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
@@ -854,7 +901,7 @@ func (r *Runner) createManagedAgentRuntimeLaunch(
 		return managedAgentRuntimeLaunch{}, err
 	}
 	if r.cfg.EnvironmentRunner.AgentMode == "brain" {
-		manager, err := brainSandboxManagerCommand(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommand(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.SandboxEnv, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}

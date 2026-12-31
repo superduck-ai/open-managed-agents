@@ -17,20 +17,23 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	skillNamespacePath                     = "/skills"
-	maxSkillArchiveBytes            int64  = 8 * 1024 * 1024
-	maxSkillUncompressedBytes       uint64 = 500 * 1024 * 1024
-	defaultSkillArchiveCacheEntries        = 20
-	defaultSkillArchiveLoadTimeout         = 30 * time.Second
+	skillNamespacePath                      = "/skills"
+	maxSkillArchiveBytes             int64  = 30 * 1024 * 1024
+	maxSessionSkillInstructionsBytes int64  = 8 * 1024 * 1024
+	maxSkillUncompressedBytes        uint64 = 500 * 1024 * 1024
+	defaultSkillArchiveCacheEntries         = 20
+	defaultSkillArchiveCacheBytes    int64  = 160 * 1024 * 1024
+	defaultSkillArchiveLoadTimeout          = 30 * time.Second
 )
 
 type skillArchiveNode struct {
@@ -46,20 +49,84 @@ type loadedSkillArchive struct {
 	nodes map[string]skillArchiveNode
 }
 
+type skillArchiveCache struct {
+	mu         sync.Mutex
+	lru        *simplelru.LRU[string, *loadedSkillArchive]
+	maxEntries int
+	maxBytes   int64
+	totalBytes int64
+}
+
 type skillArchivePathBackend struct {
 	db           filestoreDatabase
 	store        storage.ObjectStore
-	cache        *lru.Cache[string, *loadedSkillArchive]
+	cache        *skillArchiveCache
 	archiveLoads singleflight.Group
 	loadTimeout  time.Duration
 }
 
-func newSkillArchiveCache(maxEntries int) *lru.Cache[string, *loadedSkillArchive] {
-	cache, err := lru.New[string, *loadedSkillArchive](maxEntries)
+func newSkillArchiveCache(maxEntries int, maxBytes int64) *skillArchiveCache {
+	cache := &skillArchiveCache{
+		maxEntries: maxEntries,
+		maxBytes:   maxBytes,
+	}
+	entries, err := simplelru.NewLRU(maxEntries, func(_ string, archive *loadedSkillArchive) {
+		if archive != nil {
+			cache.totalBytes -= int64(len(archive.data))
+		}
+	})
 	if err != nil {
 		panic(fmt.Sprintf("create skill archive cache: %v", err))
 	}
+	cache.lru = entries
 	return cache
+}
+
+func (c *skillArchiveCache) Get(key string) (*loadedSkillArchive, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Get(key)
+}
+
+func (c *skillArchiveCache) Peek(key string) (*loadedSkillArchive, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Peek(key)
+}
+
+func (c *skillArchiveCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lru.Len()
+}
+
+func (c *skillArchiveCache) Bytes() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.totalBytes
+}
+
+func (c *skillArchiveCache) Add(key string, archive *loadedSkillArchive) {
+	if archive == nil {
+		return
+	}
+	size := int64(len(archive.data))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.maxEntries <= 0 || (c.maxBytes > 0 && size > c.maxBytes) {
+		c.lru.Remove(key)
+		return
+	}
+	if previous, ok := c.lru.Peek(key); ok {
+		if previous != nil {
+			c.totalBytes -= int64(len(previous.data))
+		}
+	}
+	c.lru.Add(key, archive)
+	c.totalBytes += size
+	for c.maxBytes > 0 && c.totalBytes > c.maxBytes && c.lru.Len() > 0 {
+		c.lru.RemoveOldest()
+	}
 }
 
 func (b *skillArchivePathBackend) namespaceRoot() string {

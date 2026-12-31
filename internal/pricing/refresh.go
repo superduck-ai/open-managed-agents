@@ -19,6 +19,9 @@ type priceSource struct {
 func (s *Store) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	if !s.config.ReadOnly {
+		workers.Go(func() { s.runCapacityRefresh(ctx, catalogClient(), endpoint) })
+	}
 	if s.config.ReadOnly {
 		workers.Go(func() { s.watch(ctx) })
 	} else {
@@ -30,7 +33,7 @@ func (s *Store) Start(ctx context.Context) func() {
 }
 
 func (s *Store) refreshLoop(ctx context.Context, source priceSource) {
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := catalogClient()
 	fetched := s.current.Load().file.Sources[source.name].FetchedAt
 	delay := max(time.Duration(0), time.Until(fetched.Add(s.config.RefreshInterval)))
 	failures := 0
@@ -53,24 +56,9 @@ func (s *Store) refreshLoop(ctx context.Context, source priceSource) {
 }
 
 func (s *Store) refresh(ctx context.Context, client *http.Client, source priceSource) error {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source.url, nil)
+	body, err := fetchCatalog(ctx, client, source.url)
 	if err != nil {
 		return err
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return errors.New("模型价格源返回非成功状态")
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
-	if err != nil {
-		return err
-	}
-	if len(body) > 8<<20 {
-		return errors.New("模型价格目录超过大小限制")
 	}
 	prices, err := source.parse(body)
 	if err != nil {
@@ -104,4 +92,31 @@ func wait(ctx context.Context, delay time.Duration) bool {
 func retryDelay(failures int) time.Duration {
 	delays := [...]time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, time.Hour}
 	return delays[min(max(failures-1, 0), len(delays)-1)]
+}
+
+func catalogClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func fetchCatalog(ctx context.Context, client *http.Client, url string) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, errors.New("模型价格源返回非成功状态")
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 8<<20 {
+		return nil, errors.New("模型价格目录超过大小限制")
+	}
+	return body, nil
 }

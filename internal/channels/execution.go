@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -15,7 +16,7 @@ func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, 
 		return nil
 	}
 	if msg.ThreadID != "" && isDirectTopicScope(msg.ChatType, scopeKey) {
-		msg.ThreadReplyTo = msg.MessageID
+		msg.ThreadReplyTo = messageThreadReplyTo(msg)
 	}
 	text := msg.Content
 	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && (msg.Input == nil || msg.Input.State != "accepted") {
@@ -224,7 +225,7 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	task.artifactBaseline = baseline
 	content, mounted, err := w.inputContent(task.ctx, apiKey, task.sessionID, msg)
 	if err != nil {
-		w.failInput(task.ctx, msg, "附件准备失败，本轮尚未提交："+err.Error())
+		w.handleAttachmentFailure(task.ctx, msg, err)
 		return
 	}
 	task.inbound = mounted
@@ -238,9 +239,21 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	var metadata *channelInputMetadata
 	if msg.MessageID != "" {
 		metadata = new(channelInputMetadata{ChannelID: w.record.ExternalID, Type: w.record.ChannelType, AccountID: w.record.AppID, MessageID: msg.MessageID, MessageIDs: msg.MessageIDs, ChatID: msg.ChatID, ActorID: msg.UserID})
+		if msg.OAuthTurn != nil && msg.Input != nil {
+			metadata.oauthTurn = &db.ChannelOAuthTurnGuard{
+				ChannelExternalID: w.record.ExternalID, ChannelUUID: w.record.UUID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID,
+				ScopeKey: msg.Input.ScopeKey, Provider: msg.PairingProvider, OriginID: msg.OAuthTurn.OriginID, OriginMessageID: msg.OAuthTurn.ReplyTo, SessionID: msg.OAuthTurn.SessionID,
+			}
+		}
 	}
 	ids, err := w.supervisor.oma.sendContent(task.ctx, apiKey, task.sessionID, content, metadata)
 	if err != nil {
+		if errors.Is(err, errChannelOAuthTurnStale) {
+			if completeErr := w.completeInput(task.ctx, msg); completeErr != nil {
+				w.supervisor.logger.WarnContext(task.ctx, "complete stale OAuth turn", "channel_id", w.record.ExternalID, "error", completeErr)
+			}
+			return
+		}
 		w.supervisor.logger.WarnContext(task.ctx, "send channel message", "channel_id", w.record.ExternalID, "error", err)
 		notice := "消息发送失败，请稍后重试。"
 		if errors.Is(err, errChannelInputUnconfirmed) {
@@ -266,6 +279,20 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	}
 	if task.normalEnd && w.sessionBound(task.ctx, task) {
 		w.sendArtifacts(task.ctx, task, msg, apiKey)
+	}
+}
+
+func (w *channelWorker) handleAttachmentFailure(ctx context.Context, msg *channelMessage, err error) {
+	reason := err.Error()
+	if rejection, ok := errors.AsType[contracts.AttachmentRejection](err); ok {
+		if completeErr := w.completeInput(ctx, msg); completeErr != nil {
+			w.supervisor.logger.WarnContext(ctx, "complete rejected attachment input", "channel_id", w.record.ExternalID, "error", completeErr)
+			return
+		}
+		reason = rejection.Error()
+	}
+	if replyErr := w.replyText(ctx, msg, "附件准备失败，本轮尚未提交："+reason); replyErr != nil {
+		w.supervisor.logger.WarnContext(ctx, "notify channel attachment failure", "channel_id", w.record.ExternalID, "error", replyErr)
 	}
 }
 

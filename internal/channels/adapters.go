@@ -25,6 +25,7 @@ func adapterConfig(worker *channelWorker, secret string) contracts.AdapterConfig
 }
 
 type Dependencies struct {
+	FeishuNames       func(context.Context, []string) map[string]string
 	Adapters          map[string]contracts.AdapterFactory
 	Registrar         contracts.Registrar
 	EnsureDefaultMenu contracts.MenuSetup

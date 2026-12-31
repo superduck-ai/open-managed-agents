@@ -1,6 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
-import { useWorkspace } from '@/shared/workspaces/context';
-import { listEnvOAuthProviders } from '../api';
+import { PersonalOAuthProvidersField } from './PersonalOAuthProvidersField';
 import { ManagedResourceFields } from '../resources/ManagedResourceFields';
 import type { resourceFormValues } from '../resources/git-resource';
 import { useId, type ReactNode } from 'react';
@@ -15,7 +13,8 @@ import { Label } from '../../../shared/ui/label';
 import { RadioGroup, RadioGroupItem } from '../../../shared/ui/radio-group';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
 import { Switch } from '../../../shared/ui/switch';
-import type { AgentApiResponse, EnvironmentApiResponse } from '../types';
+import { AgentSelectField } from '../agents/AgentSelectField';
+import { EnvironmentSelectField } from '../resources/async-pickers';
 import type { Channel, ChannelInput, ChannelQr } from './api';
 import { ChannelResourceFields } from './ChannelResourceFields';
 import { ChannelAgentVersionField } from './ChannelAgentVersionField';
@@ -329,59 +328,6 @@ function QrBindPanel({
   );
 }
 
-function PairingProviderField({
-  workspaceId,
-  value,
-  onChange,
-}: {
-  workspaceId: string;
-  value: string;
-  onChange: (id: string) => void;
-}) {
-  const { orgUuid } = useWorkspace();
-  const { msg } = useI18n();
-  const fieldId = useId();
-  const query = useQuery({
-    queryKey: ['env-oauth-providers', orgUuid, workspaceId],
-    enabled: Boolean(orgUuid),
-    queryFn: () => listEnvOAuthProviders(orgUuid!, workspaceId),
-  });
-  const options = (query.data ?? []).filter((p) => p.enabled && p.configured && p.default_secret_name);
-  return (
-    <div className="space-y-2">
-      <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '私聊配对授权')}</Label>
-      <Select
-        value={value || 'none'}
-        onValueChange={(v) => onChange(v === 'none' ? '' : (v ?? ''))}
-        items={[
-          { value: 'none', label: msg('managedAgents.channels.noPairingProvider', '无需授权') },
-          ...options.map((p) => ({ value: p.id, label: p.name })),
-        ]}
-      >
-        <SelectTrigger id={fieldId} className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="none">{msg('managedAgents.channels.noPairingProvider', '无需授权')}</SelectItem>
-          {options.map((p) => (
-            <SelectItem key={p.id} value={p.id}>
-              {p.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {query.isError && (
-        <p role="alert">
-          {msg(
-            'managedAgents.credentialVaults.credentialDialog.envOAuthProvidersLoadFailed',
-            '无法加载 OAuth 服务方。',
-          )}
-        </p>
-      )}
-    </div>
-  );
-}
-
 function ReplyMethodSelect({
   labelledBy,
   inThread,
@@ -435,7 +381,13 @@ export function StepStrategy<T extends ChannelInput>({
         <Select
           value={value.mode}
           disabled={modeLocked}
-          onValueChange={(mode) => onChange({ ...value, mode: mode === 'pairing' ? 'pairing' : 'open' })}
+          onValueChange={(mode) =>
+            onChange({
+              ...value,
+              mode: mode === 'pairing' ? 'pairing' : 'open',
+              personal_oauth_providers: mode === 'pairing' ? value.personal_oauth_providers : [],
+            })
+          }
           items={[
             { value: 'open', label: msg('managedAgents.channels.open', '开放模式') },
             { value: 'pairing', label: msg('managedAgents.channels.pairing', '配对模式') },
@@ -451,10 +403,10 @@ export function StepStrategy<T extends ChannelInput>({
         </Select>
       </div>
       {value.mode === 'pairing' && workspaceId && (
-        <PairingProviderField
+        <PersonalOAuthProvidersField
           workspaceId={workspaceId}
-          value={value.pairing_oauth_provider ?? ''}
-          onChange={(id) => onChange({ ...value, pairing_oauth_provider: id })}
+          value={value.personal_oauth_providers ?? []}
+          onChange={(providers) => onChange({ ...value, personal_oauth_providers: providers })}
         />
       )}
       <div className="space-y-2">
@@ -514,27 +466,17 @@ export function StepStrategy<T extends ChannelInput>({
 export function StepMa({
   value,
   onChange,
-  agents,
-  environments,
   agentLocked,
   workspaceId,
 }: {
   workspaceId: string;
   value: WizardValue;
   onChange: (value: WizardValue) => void;
-  agents: AgentApiResponse[];
-  environments: EnvironmentApiResponse[];
   agentLocked: boolean;
 }) {
   return (
     <div className="space-y-5">
-      <ChannelTargetFields
-        value={value}
-        onChange={onChange}
-        agents={agents}
-        environments={environments}
-        agentLocked={agentLocked}
-      />
+      <ChannelTargetFields workspaceId={workspaceId} value={value} onChange={onChange} agentLocked={agentLocked} />
       <ChannelAgentVersionField
         workspaceId={workspaceId}
         agentId={value.agentId}
@@ -548,68 +490,36 @@ export function StepMa({
 }
 
 function ChannelTargetFields({
+  workspaceId,
   value,
   onChange,
-  agents,
-  environments,
   agentLocked,
 }: {
+  workspaceId: string;
   value: WizardValue;
   onChange: (value: WizardValue) => void;
-  agents: AgentApiResponse[];
-  environments: EnvironmentApiResponse[];
   agentLocked: boolean;
 }) {
   const { msg } = useI18n();
   return (
     <>
-      <div className="space-y-2">
-        <Label>
-          <span className="text-destructive">*</span> {msg('managedAgents.channels.columnAgent', '智能体')}
-        </Label>
-        <Select
-          value={value.agentId || null}
-          disabled={agentLocked}
-          onValueChange={(next) => onChange({ ...value, agentId: next ?? '', agent_version: null })}
-          items={agents.map((agent) => ({ value: agent.id, label: `${agent.name} (${agent.id})` }))}
-        >
-          <SelectTrigger className="h-10 w-full">
-            <SelectValue placeholder={msg('managedAgents.channels.selectAgent', '选择智能体')} />
-          </SelectTrigger>
-          <SelectContent>
-            {agents.map((agent) => (
-              <SelectItem key={agent.id} value={agent.id} label={`${agent.name} (${agent.id})`}>
-                {agent.name} ({agent.id})
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
-      <div className="space-y-2">
-        <Label>
-          <span className="text-destructive">*</span>{' '}
-          {msg('managedAgents.channels.defaultEnvironment', '默认 Environment')}
-        </Label>
-        <Select
-          value={value.environmentId || null}
-          onValueChange={(next) => onChange({ ...value, environmentId: next ?? '' })}
-          items={environments.map((environment) => ({
-            value: environment.id,
-            label: environment.name || environment.id,
-          }))}
-        >
-          <SelectTrigger className="h-10 w-full">
-            <SelectValue placeholder={msg('managedAgents.quickstart.selectEnvironment', '请选择环境')} />
-          </SelectTrigger>
-          <SelectContent>
-            {environments.map((environment) => (
-              <SelectItem key={environment.id} value={environment.id} label={environment.name || environment.id}>
-                {environment.name || environment.id}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-      </div>
+      <AgentSelectField
+        workspaceId={workspaceId}
+        label={msg('managedAgents.channels.columnAgent', '智能体')}
+        placeholder={msg('managedAgents.channels.selectAgent', '选择智能体')}
+        value={value.agentId}
+        disabled={agentLocked}
+        required
+        onChange={(next) => onChange({ ...value, agentId: next, agent_version: null })}
+      />
+      <EnvironmentSelectField
+        workspaceId={workspaceId}
+        label={msg('managedAgents.channels.defaultEnvironment', '默认 Environment')}
+        placeholder={msg('managedAgents.quickstart.selectEnvironment', '请选择环境')}
+        value={value.environmentId}
+        required
+        onChange={(next) => onChange({ ...value, environmentId: next })}
+      />
     </>
   );
 }

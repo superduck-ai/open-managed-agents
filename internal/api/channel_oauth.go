@@ -54,7 +54,7 @@ func (s *Server) handleChannelOAuthStart(w http.ResponseWriter, r *http.Request)
 	var link string
 	var err error
 	if id := chi.URLParam(r, "input_id"); id != "" {
-		link, err = s.channelService.BeginPairingOAuth(r.Context(), chi.URLParam(r, "channel_id"), id, channelOAuthBrowserHash(browser))
+		link, err = s.channelService.BeginPairingOAuth(r.Context(), chi.URLParam(r, "channel_id"), id, r.URL.Query().Get("provider"), channelOAuthBrowserHash(browser))
 	} else {
 		link, err = s.channelService.BeginOAuth(r.Context(), chi.URLParam(r, "channel_id"), chi.URLParam(r, "session_id"), chi.URLParam(r, "request_id"), channelOAuthBrowserHash(browser))
 	}

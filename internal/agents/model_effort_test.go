@@ -2,6 +2,7 @@ package agents
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,22 +95,31 @@ func TestRejectUnsupportedModelEffortUsesCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	err = RejectUnsupportedModelEffort(store, "glm-5.3", "messages", "max")
+	if !errors.Is(err, errUnsupportedModelEffort) || err.Error() != "model.effort is not supported by this model (supported values: low, high)" {
+		t.Fatalf("messages max error = %v", err)
+	}
+	if err := RejectUnsupportedModelEffort(store, "gpt-6.3-astra-ptu", "responses", "turbo"); !errors.Is(err, errInvalidModelEffort) {
+		t.Fatalf("invalid enum error = %v", err)
+	}
+	if err := RejectUnsupportedModelEffort(nil, "glm-5.3", "messages", "turbo"); !errors.Is(err, errInvalidModelEffort) {
+		t.Fatalf("nil store invalid enum error = %v", err)
+	}
 	if err := RejectUnsupportedModelEffort(store, "glm-5.3", "messages", "low"); err != nil {
 		t.Fatal(err)
-	}
-	if err := RejectUnsupportedModelEffort(store, "glm-5.3", "messages", "max"); err == nil {
-		t.Fatal("messages max accepted")
 	}
 	if err := RejectUnsupportedModelEffort(store, "glm-5.3", "chat_completions", "max"); err != nil {
 		t.Fatal(err)
 	}
-	if err := RejectUnsupportedModelEffort(store, "glm-5.3", "responses", "low"); err == nil {
-		t.Fatal("responses low accepted")
-	}
-	if err := RejectUnsupportedModelEffort(store, "other", "messages", "low"); err == nil {
-		t.Fatal("unlisted model accepted")
-	}
-	if err := RejectUnsupportedModelEffort(nil, "glm-5.3", "messages", ""); err != nil {
-		t.Fatal(err)
+	for _, level := range []string{"", "low", "medium", "high", "xhigh", "max"} {
+		if err := RejectUnsupportedModelEffort(store, "glm-5.3", "responses", level); err != nil {
+			t.Fatalf("missing backend column rejected %q: %v", level, err)
+		}
+		if err := RejectUnsupportedModelEffort(store, "gpt-6.3-astra-ptu", "responses", level); err != nil {
+			t.Fatalf("uncataloged model rejected %q: %v", level, err)
+		}
+		if err := RejectUnsupportedModelEffort(nil, "glm-5.3", "messages", level); err != nil {
+			t.Fatalf("nil store rejected %q: %v", level, err)
+		}
 	}
 }

@@ -71,6 +71,25 @@ test('shows the supplied no-results state when filtering existing options', asyn
   expect(screen.queryByRole('option', { name: 'Research assistant' })).toBeNull();
 });
 
+test('filters local options by case-insensitive substring without fuzzy matches', async () => {
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search skills..."
+      emptyLabel="No skills found."
+      options={[
+        { id: 'iot-troubleshooting', label: 'IoT troubleshooting', description: 'workspace  skill-a' },
+        { id: 'ops-incident', label: 'Incident operations tracker', description: 'workspace  skill-b' },
+      ]}
+      selectedIds={[]}
+      onToggle={() => {}}
+    />,
+  );
+
+  fireEvent.change(screen.getByPlaceholderText('Search skills...'), { target: { value: 'IOT' } });
+  expect(screen.getByRole('option', { name: /IoT troubleshooting/ })).toBeTruthy();
+  expect(screen.queryByRole('option', { name: /Incident operations tracker/ })).toBeNull();
+});
+
 test('keeps a multi-select picker open after choosing an option', async () => {
   const toggle = mock();
   render(

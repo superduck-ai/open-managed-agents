@@ -106,7 +106,6 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("load model capabilities: %w", err)
 	}
-	defer modelCapabilities.Start(ctx)()
 
 	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
@@ -119,6 +118,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	prices, stopPrices := startPricing(ctx, cfg, logger)
 	defer stopPrices()
+	modelCapabilities.UseOpenRouter(prices)
+	defer modelCapabilities.Start(ctx)()
 	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)
@@ -195,19 +196,18 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithSessionPorts(sessionPortSettings)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
-		DB:              database,
-		Provider:        sandboxProvider,
-		Config:          cfg,
-		CodeSessions:    runnerCodeSessions,
-		Skills:          skillsapi.NewRuntimeResolver(database),
-		FilestoreTokens: filestoreCredentials,
-		Logger:          environmentLogger,
+		DB:                            database,
+		Provider:                      sandboxProvider,
+		Config:                        cfg,
+		CodeSessions:                  runnerCodeSessions,
+		Skills:                        skillsapi.NewRuntimeResolver(database),
+		FilestoreTokens:               filestoreCredentials,
+		Logger:                        environmentLogger,
+		UpstreamProxyCACertificatePEM: codeRuntime.upstreamProxyCAPEM,
 	})
 	if err != nil {
 		return fmt.Errorf("create environment runner: %w", err)
 	}
-	stopRunner := environmentRunner.Start(ctx)
-	defer stopRunner()
 	webhookQueue, err := webhooks.NewQueue(ctx, natsConnection, cfg.NATS.WebhookStream, cfg.Webhook)
 	if err != nil {
 		return fmt.Errorf("open webhook queue: %w", err)
@@ -233,6 +233,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
 		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
 	lifecycle.Register(workers)
+	templateGC := environments.NewTemplateGC(database, cfg, logger.With("component", "environment_template_gc"))
+	templateGC.Register(workers)
 	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {
 		return fmt.Errorf("create transcript archive service: %w", err)
@@ -249,7 +251,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("create River client: %w", err)
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
-		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox lifecycle", lifecycle}, {"environment template gc", templateGC}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
 	}); err != nil {
 		return err
 	}
@@ -298,6 +300,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		WorkerEventAcks:        workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
+	stopRunner := environmentRunner.Start(ctx)
+	defer stopRunner()
 	if err := jobClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River workers: %w", err)
 	}
@@ -348,6 +352,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		environments.PrebuildQueue:         {MaxWorkers: 4},
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
+		environments.TemplateGCQueue:       {MaxWorkers: 2},
 		transcriptretention.Queue:          {MaxWorkers: 2},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},
@@ -494,9 +499,10 @@ func shutdownHTTP(ctx context.Context, server *http.Server) error {
 }
 
 type codeRuntime struct {
-	credentials *codesessions.SessionCredentials
-	claims      codesessions.BrainClaimAuthenticator
-	web         *webtools.Client
+	credentials        *codesessions.SessionCredentials
+	claims             codesessions.BrainClaimAuthenticator
+	web                *webtools.Client
+	upstreamProxyCAPEM []byte
 }
 
 func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
@@ -513,6 +519,10 @@ func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
 	runtime.web, err = webtools.Load(cfg.WebTools)
 	if err != nil {
 		return runtime, fmt.Errorf("load web tools: %w", err)
+	}
+	runtime.upstreamProxyCAPEM, err = codesessions.UpstreamProxyMITMCACertificatePEM(cfg)
+	if err != nil {
+		return runtime, fmt.Errorf("load upstream proxy CA certificate: %w", err)
 	}
 	return runtime, nil
 }

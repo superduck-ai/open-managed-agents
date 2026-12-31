@@ -807,6 +807,27 @@ func TestEnvOAuthReauthorizationPreservesNetworkingPostgres(t *testing.T) {
 	}
 }
 
+func TestEnvOAuthMissingEventTargetPreventsSavePostgres(t *testing.T) {
+	f := newEnvOAuthFixture(t)
+	now := time.Now().UTC()
+	flow := f.createFlow(t, "https://token.test", "TOKEN", now.Add(time.Minute))
+	flow.Continuation = &db.OAuthContinuation{SessionUUID: uuid.NewV4().String(), EventUUID: uuid.NewV4().String(), ChannelUUID: uuid.NewV4().String()}
+	if claimed, err := f.database.ClaimEnvOAuthFlow(t.Context(), flow.ExternalID, now); err != nil || !claimed {
+		t.Fatalf("认领授权失败 %v", err)
+	}
+	token := vaultsapi.OAuthTokenEndpointResult{AccessToken: "synthetic-token"}
+	id, err := f.server.saveEnvOAuthCredential(t.Context(), flow, token, nil, now)
+	if id != "" || !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("失效事件仍可保存凭据 %q %v", id, err)
+	}
+	credentials, _, err := f.database.ListVaultCredentialsPage(t.Context(), db.ListVaultCredentialsPageParams{
+		WorkspaceUUID: f.workspace.UUID, VaultExternalID: f.vault.ExternalID, Limit: 1,
+	})
+	if err != nil || len(credentials) != 0 {
+		t.Fatalf("授权失败后残留凭据 %d %v", len(credentials), err)
+	}
+}
+
 func TestEnvOAuthCompletionRollsBackPostgres(t *testing.T) {
 	f := newEnvOAuthFixture(t)
 	pending := f.createFlow(t, "https://token.test", "TOKEN", time.Now().Add(time.Minute))

@@ -732,3 +732,14 @@ test('only the reserved package metadata value accepts more than 512 UTF-8 bytes
   expect(parse({ [key]: 'é'.repeat(1 << 19) })).toBe(true);
   expect(parse({ ordinary: 'a'.repeat(512) })).toBe(true);
 });
+
+test('accepts up to 500 skills and rejects 501', () => {
+  const makeSkills = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: 'custom' as const,
+      skill_id: `skill_${index}`,
+      version: 'latest',
+    }));
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(500) }).success).toBe(true);
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(501) }).success).toBe(false);
+});

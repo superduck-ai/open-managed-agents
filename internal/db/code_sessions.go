@@ -161,6 +161,7 @@ type AppendCodeSessionInternalEventInput struct {
 
 type ListCodeSessionInternalEventsPageParams struct {
 	WorkspaceUUID         string
+	CodeSessionUUID       string
 	CodeSessionExternalID string
 	Subagents             bool
 	AfterSequence         int64
@@ -798,6 +799,7 @@ func (d *DB) UpdateCodeSessionWorkerState(ctx context.Context, codeSessionExtern
 			UUID:                  current.UUID,
 			WorkerStatus:          workerStatus,
 			TurnStarted:           input.WorkerStatus != nil && *input.WorkerStatus == "running",
+			RequiresAction:        input.WorkerStatus != nil && *input.WorkerStatus == "requires_action",
 			RequiresActionDetails: requiresActionDetails,
 			ExternalMetadata:      externalMetadata,
 			Now:                   time.Now().UTC(),
@@ -890,6 +892,7 @@ func (d *DB) ListCodeSessionInternalEventsPage(ctx context.Context, params ListC
 	mapper := NewCodeSessionInternalEventMapper(d.mapperDB)
 	rows, err := mapper.ListPage(ctx, listCodeSessionInternalEventsParams{
 		WorkspaceUUID:         params.WorkspaceUUID,
+		CodeSessionUUID:       params.CodeSessionUUID,
 		CodeSessionExternalID: params.CodeSessionExternalID,
 		Subagents:             params.Subagents,
 		AfterSequence:         params.AfterSequence,

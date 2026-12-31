@@ -104,11 +104,19 @@ async function loadChannelForEdit(agentId: string, workspaceId: string, channelI
   return { channel, environmentId: settings.environment_id };
 }
 
-function buildInitialWizardValue(channel: Channel | null, initialAgentId: string, environmentId: string): WizardValue {
+export function buildInitialWizardValue(
+  channel: Channel | null,
+  initialAgentId: string,
+  environmentId: string,
+): WizardValue {
   return {
     name: channel?.name ?? '',
     mode: channel?.mode ?? 'open',
-    pairing_oauth_provider: channel?.pairing_oauth_provider ?? '',
+    personal_oauth_providers: channel?.personal_oauth_providers?.length
+      ? channel.personal_oauth_providers
+      : channel?.pairing_oauth_provider
+        ? [{ provider: channel.pairing_oauth_provider, trigger: 'pairing' }]
+        : [],
     include_thinking: channel?.include_thinking ?? true,
     include_tool_calls: channel?.include_tool_calls ?? true,
     reply_in_thread: channel?.reply_in_thread ?? true,

@@ -108,7 +108,7 @@ environment-manager 只在 remote CCRv2 proxy 开关开启时，原子写入 `/r
 
 Claude worker 与 upstream proxy 端点由长生命周期的 `codesessions.Handler.RegisterV1Routes` 注册到统一的 `/v1` chi 子路由并执行 code-session 鉴权；`/v1/messages` 由 `internal/messages` 注册在通用凭据感知中间件内。`internal/api` 只负责版本路由组装、依赖注入和鉴权入口选择。
 
-`codesessions.Handler` 持有 WebSocket、MITM CA/leaf cache 与 OTLP 文件锁等协议状态；不参与 HTTP 的 `codesessions.Service` 只持有数据库与公开事件 sink。API server 创建一个 Service，并同时注入 code-session Handler 与 sessions Handler，保证 worker 输出仍能发布到公开 session stream。environment runner 也只依赖 Service，因此不会耦合 HTTP 或 MITM 生命周期。
+`codesessions.Handler` 持有 WebSocket、MITM CA/leaf cache 与 OTLP 文件锁等协议状态；不参与 HTTP 的 `codesessions.Service` 只持有数据库与公开事件 sink。API server 创建一个 Service，并同时注入 code-session Handler 与 sessions Handler，保证 worker 输出仍能发布到公开 session stream。environment runner 也只依赖 Service，因此不会耦合 HTTP 或 MITM 生命周期；MITM 开启时它额外接收一份静态的根证书 PEM 字节（见下文“沙箱内 apt 信任”），不引用 Handler。
 
 `main.go` 是 environment runner 的组合根：它创建 sandbox provider、code-session service、runtime skill resolver 和 Filestore token issuer，再通过一个 `RunnerDependencies` 结构体注入。`NewRunner` 在启动 worker 前校验所有必需协作者，不保留只注入 database/provider 的半初始化构造路径，也不把 nil 依赖当作关闭某项运行时行为的隐式开关。
 
@@ -144,6 +144,13 @@ code_session:
 MITM 开启时，private key 必须已经存在并以只读 Secret 挂载。Handler 构造阶段立即解析 key、自签根证书，并把 certificate、PEM 和 signer 保存在进程内存；任一解析或签名错误都会在启动期拒绝启动。MITM 关闭时不会检查或读取该路径。私钥文件永远不会由 HTTP 接口返回，根证书也不会写入本地文件。
 
 使用相同 key、完全相同的 `RawSubject` DER、SKI 和 CA/`CertSign` 约束后，已运行 Claude 只信任旧根证书时仍可以验证服务重启或其他实例新签发的 leaf，但只能持续到旧根证书自身过期。SKI 只是链候选匹配辅助，不能替代 issuer/subject、签名、有效期和 CA 约束校验。服务端重新签发不会延长已下载旧根的 `NotAfter`，因此 code session 生命周期必须远小于一年，API server 需要至少每年、并在当前根到期前计划重启。本方案只处理证书有效期更新，不处理 private key 泄露、更换 key 或双根过渡。
+
+### 沙箱内 apt 信任
+
+apt 使用 GnuTLS，只认 `Acquire::https::CaInfo`，不读 `SSL_CERT_FILE` 等变量，因此 environment-manager 合并的 `/root/.ccr/ca-bundle.crt` 对它无效。MITM 开启时由 OMA 在启动 environment-manager 之前以 root 写入 apt 自己的配置，只影响 apt，不改系统 trust store：
+
+- CA 来源：`main.go` 启动时调用 `codesessions.UpstreamProxyMITMCACertificatePEM`，用同一把稳定私钥另签一张等价根证书，只把 certificate PEM 通过 `RunnerDependencies.UpstreamProxyCACertificatePEM` 交给 Runner；MITM 开启而 PEM 为空时 `NewRunner` 拒绝构造。PEM 以位置参数内嵌进启动命令，不发网络请求；私钥不离开 API 进程。
+- 写入：`/etc/apt/oma-upstream-proxy/ca-bundle.crt`（系统 CA + 代理根，目录 `0755`、文件 `0644`，降权后的 `_apt` 可读）和 `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca`（`Acquire::https::CaInfo "<bundle>";`）。详细合同、失败语义和已知限制见 [《CCRv2 MITM 证书签发设计》](./mitm-certificate-issuance.md#沙箱内-apt-信任)。
 
 ### `GET /v1/code/upstreamproxy/ws`
 
@@ -279,7 +286,7 @@ Go 官方 module proxy 对较大的 module zip（例如 `github.com/aws/aws-sdk-
 
 匹配规则：`*.example.com` 匹配任意深度子域但**不含 apex**（`example.com` 需单独列出）；无端口条目匹配该 host 的任意有效端口，显式端口条目只匹配相同端口。因 CONNECT 只接受 443，带非 443 端口的条目对 CONNECT 仍然惰性；MCP URL 则按 `http` 默认 80、`https` 默认 443 或 URL 显式端口匹配。allowlist 条目在策略解析时先校验端口范围和完整 hostname label 语义，任一非法条目使整份策略 fail-closed。合法 allowlist 条目与 target 匹配前统一归一化（小写、去尾点、IDNA→punycode）；DNS 子域与 wildcard 的字符、label 和 253 长度边界使用与 Kubernetes 同款的 RFC 1123 validator（vendored 自 `k8s.io/apimachinery` 的 `pkg/util/validation` 最小子集，位于 `internal/networkpolicy/dns1123.go`，正则与错误信息与上游逐字一致，不引入 k8s 依赖链），不在本项目维护自制正则。IDNA lookup 保留浏览器兼容映射，Unicode host 先转 punycode 再校验。IPv4/IPv6 字面量在 IDNA 前通过 `netip` 规范化，IPv4-mapped IPv6 统一为 IPv4，带 zone 的 IPv6 不接受；IP allowlist 只做精确匹配且仍须通过 SSRF/公网 IP 检查。编译后 `Policy` 使用一棵按 DNS label 倒序的 trie，节点按端口保存 exact 与 wildcard 终止规则，不在授权时逐条重复解析 allowlist。策略授权不替代既有 CONNECT 443 限制、SSRF、公网 IP、DNS rebinding 与 MITM Host/SNI 检查。
 
-`unrestricted` 允许通过地址检查的任意公网 `host:443`。管理员在 `environment_packages` 中配置 npm、pip、go、cargo、gem 的软件源 URL；其精确 registry host 连接 443 时，自动允许合规的 RFC1918、ULA 与 CGNAT 私网地址，不提供单独的 `network.private_endpoints` 或 CIDR 配置。有限网络下仍须通过 Environment host 策略；`allow_package_managers` 额外包含全部配置源的 `RegistryHosts()`，关闭时需显式 `allowed_hosts`。DNS 只解析一次，连接锁定到满足公网检查或源 host 例外的 IP；loopback、link-local 与 metadata 仍拒绝。该例外仅影响 OMA CONNECT，不扩大 MCP proxy 或其他服务的私网权限，也不创建网络路由。完整配置和安装路径见 [Environment Package 安装](../environment-package-provisioning.md)。MCP proxy 仍要求 URL 精确存在于当前 Session Agent Snapshot，并通过原有公网地址检查。
+`unrestricted` 允许通过地址检查的任意公网 `host:443`。管理员在 `environment_packages` 中配置的全部软件源 URL（npm、pip、go、cargo、gem、maven、composer、apt）；其精确 registry host 连接 443 时，自动允许合规的 RFC1918、ULA 与 CGNAT 私网地址，不提供单独的 `network.private_endpoints` 或 CIDR 配置。有限网络下仍须通过 Environment host 策略；`allow_package_managers` 额外包含全部配置源的 `RegistryHosts()`，关闭时需显式 `allowed_hosts`。DNS 只解析一次，连接锁定到满足公网检查或源 host 例外的 IP；loopback、link-local 与 metadata 仍拒绝。该例外仅影响 OMA CONNECT，不扩大 MCP proxy 或其他服务的私网权限，也不创建网络路由。完整配置和安装路径见 [Environment Package 安装](../environment-package-provisioning.md)。MCP proxy 仍要求 URL 精确存在于当前 Session Agent Snapshot，并通过原有公网地址检查。
 
 ### 拒绝语义与观测
 

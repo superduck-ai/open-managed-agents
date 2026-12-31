@@ -6,7 +6,8 @@ import type { APIBackend } from './api';
 const backends = [
   { value: 'messages', label: 'Anthropic Messages' },
   { value: 'chat_completions', label: 'OpenAI Chat Completions' },
-];
+  { value: 'responses', label: 'OpenAI Responses' },
+] satisfies { value: APIBackend; label: string }[];
 
 export function ProviderBackendField({
   value,
@@ -19,15 +20,15 @@ export function ProviderBackendField({
   return (
     <Field>
       <FieldLabel htmlFor="llm-provider-backend">{msg('llmModels.apiBackend', 'API backend')}</FieldLabel>
-      <Select
+      <Select<APIBackend>
         value={value}
         items={backends}
         onValueChange={(next) => {
-          if (next === 'messages' || next === 'chat_completions') onChange(next);
+          if (next !== null) onChange(next);
         }}
       >
         <SelectTrigger id="llm-provider-backend" className="w-full">
-          <SelectValue>{value === 'responses' ? 'OpenAI Responses' : undefined}</SelectValue>
+          <SelectValue />
         </SelectTrigger>
         <SelectContent>
           {backends.map((backend) => (

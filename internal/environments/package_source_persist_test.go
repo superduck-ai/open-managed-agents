@@ -2,6 +2,7 @@ package environments
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -41,13 +42,7 @@ func TestPackageSourcePersistScriptRewritesManagerConfigIdempotently(t *testing.
 		PIP:   config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"},
 		Cargo: config.CargoRegistryConfig{Registries: map[string]string{"example": "https://packages.example.internal/cargo/index/"}},
 	})
-	for range 2 {
-		command := exec.Command("sh", "-c", script)
-		command.Env = append(os.Environ(), "HOME="+dir, "NPM_CONFIG_USERCONFIG="+npmrc, "PIP_CONFIG_FILE="+pipConf, "CARGO_HOME="+cargoHome)
-		if output, err := command.CombinedOutput(); err != nil {
-			t.Fatalf("persist script failed: %v\n%s", err, output)
-		}
-	}
+	runPersistScriptTwice(t, script, dir, "NPM_CONFIG_USERCONFIG="+npmrc, "PIP_CONFIG_FILE="+pipConf, "CARGO_HOME="+cargoHome)
 
 	npm := readTestFile(t, npmrc)
 	if strings.Count(npm, "# >>> oma package sources >>>") != 1 || !strings.Contains(npm, "cache=/tmp/npm") ||
@@ -81,12 +76,51 @@ func TestTemplateDockerfilePersistsSourcesBeforeInitScript(t *testing.T) {
 	file := templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
 	npm := strings.Index(file, `RUN ["npm"`)
 	persist := strings.Index(file, `RUN ["sh","-c","set -eu`)
-	script := strings.Index(file, `RUN ["bash","-eo","pipefail","-c","make"]`)
+	script := strings.Index(file, `RUN ["bash","-eo","pipefail","-c","[ ! -f /etc/profile.d/zz-oma-package-sources.sh ] || . /etc/profile.d/zz-oma-package-sources.sh\nmake"]`)
 	if npm < 0 || persist < npm || script < persist {
 		t.Fatalf("unexpected Dockerfile:\n%s", file)
 	}
-	if strings.Contains(templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{}), `RUN ["sh","-c"`) {
-		t.Fatal("persist step added without configured sources")
+	plain := templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{})
+	if strings.Contains(plain, `RUN ["sh","-c"`) || strings.Contains(plain, "zz-oma-package-sources") || !strings.HasSuffix(plain, `RUN ["bash","-eo","pipefail","-c","make"]`+"\n") {
+		t.Fatalf("persist step or profile added without configured sources:\n%s", plain)
+	}
+	if bare := templateDockerfile("registry.example.com/base:1", &environmentBuildSpec{Packages: spec.Packages}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}}); strings.Contains(bare, `RUN ["bash"`) {
+		t.Fatalf("init script layer added without init_script:\n%s", bare)
+	}
+}
+
+func TestTemplateInitScriptLoadsPackageSourceProfile(t *testing.T) {
+	dir := t.TempDir()
+	profile := filepath.Join(dir, "zz-oma-package-sources.sh")
+	file := templateDockerfile("registry.example.com/base:1", &environmentBuildSpec{InitScript: `printf '%s' "$UV_DEFAULT_INDEX" > "$OUT"`}, config.EnvironmentPackageConfig{PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"}})
+	line := file[strings.LastIndex(file, `RUN ["bash"`)+len("RUN "):]
+	var argv []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &argv); err != nil {
+		t.Fatal(err)
+	}
+	argv[len(argv)-1] = strings.ReplaceAll(argv[len(argv)-1], packageSourceProfile, profile)
+	for _, tc := range []struct {
+		name    string
+		profile string
+		want    string
+	}{
+		{name: "missing profile keeps image value", want: "https://mirrors.aliyun.com/pypi/simple/"},
+		{name: "profile overrides image value", profile: "export UV_DEFAULT_INDEX='https://packages.example.internal/pypi/simple/'\n", want: "https://packages.example.internal/pypi/simple/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.profile != "" {
+				writeTestFile(t, profile, tc.profile)
+			}
+			out := filepath.Join(dir, "out")
+			command := exec.Command(argv[0], argv[1:]...)
+			command.Env = append(os.Environ(), "UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple/", "OUT="+out)
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("init script failed: %v\n%s", err, output)
+			}
+			if got := readTestFile(t, out); got != tc.want {
+				t.Fatalf("UV_DEFAULT_INDEX = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -150,8 +184,45 @@ func TestPersistPackageSourcesWritesCurrentConfiguration(t *testing.T) {
 	}
 }
 
+func runPersistScriptTwice(t *testing.T, script, dir string, env ...string) []string {
+	t.Helper()
+	script = strings.ReplaceAll(script, " /etc/", " "+dir+"/etc/")
+	var snapshots []string
+	for range 2 {
+		command := exec.Command("sh", "-c", script)
+		command.Env = append(append(os.Environ(), "HOME="+dir), env...)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("persist script failed: %v\n%s", err, output)
+		}
+		snapshots = append(snapshots, snapshotTestTree(t, dir))
+	}
+	if snapshots[0] != snapshots[1] {
+		t.Fatalf("second run changed files:\n%s\n---\n%s", snapshots[0], snapshots[1])
+	}
+	return snapshots
+}
+
+func snapshotTestTree(t *testing.T, dir string) string {
+	t.Helper()
+	var snapshot strings.Builder
+	err := filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		snapshot.WriteString(path + "\n" + readTestFile(t, path) + "\n")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot.String()
+}
+
 func writeTestFile(t *testing.T, path, content string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}

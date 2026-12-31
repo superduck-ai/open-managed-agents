@@ -25,7 +25,7 @@ Connecting a bot grants the channel permission to send and receive messages. To 
 | --- | --- |
 | Channel access (`mode`) | Choose open (`open`) or pairing (`pairing`) to decide which chats can connect. |
 | Execution identity (`identity_resolution.mode`) | Choose a fixed identity (`fixed`) so approved messages use a specified identity, or scope pairing (`pairing`) to derive the identity and agent from the direct-chat user or group inside the channel. |
-| Tool credentials | Use direct-chat personal authorization when people need access to external services as themselves. Mount a shared vault explicitly when several people share a service account. |
+| Tool credentials | Use personal authorization when people need access to external services as themselves. Mount a shared vault explicitly when several people share a service account. |
 
 You can set the identity resolution mode when creating the channel through the [channel API](/docs/en/api/channels/create-channel). When a message arrives, OMA uses the channel configuration to decide session ownership.
 
@@ -33,7 +33,13 @@ You can set the identity resolution mode when creating the channel through the [
 
 With scope pairing, the first direct-chat message that matches the access rules triggers self pairing. OMA creates or reuses a personal identity for the sender, binds that direct chat to the default agent, and then processes the original message. Later messages use the existing pairing with its agent and version.
 
-When both access and execution identity are set to `pairing`, you can also choose an existing ENV OAuth client in **Direct-chat pairing authorization**. This suits services that need personal credentials before first use. The user receives an authorization card first; after the user authorizes, OMA writes the credentials to the personal vault, activates the pairing, and continues processing the first message. After unpairing, a still-approved user can pair again and keeps the original personal identity and vault.
+When both access and execution identity are set to `pairing`, you can also choose an existing ENV OAuth client in **Personal authorization for direct and group chats**. This suits services that need personal credentials before first use. The user receives an authorization card first; after the user authorizes, OMA writes the credentials to the personal vault, activates the pairing, and continues processing the first message. After unpairing, a still-approved user can pair again and keeps the original personal identity and vault.
+
+### Automatic pairing in Feishu groups
+
+In pairing mode, a Feishu group without a fixed identity pairs automatically when someone first mentions the bot. The bot processes that message. Access that an administrator denied or revoked stays blocked.
+
+If the channel requires personal authorization, the bot checks whether the sender has already authorized the client in the same workspace and Feishu app. Direct and group chats share that person's grant. Each member who needs to authorize receives a private card, even if they have never messaged the bot directly. The group sees only a notice. After authorization the bot answers in the original group or thread without asking the sender to repeat the message. **Group members can see the answer.**
 
 ### Authorize on demand during a conversation
 
@@ -54,7 +60,13 @@ When **Waiting for authorization** appears in a direct chat, the original sender
 
 When restoring a session, OMA verifies the channel app, chat scope, execution target, version, and mounted resources. In a fixed-identity channel, after `/new` the next message creates a session from the current channel configuration. For a paired chat, `/new` only resets the session binding, and the next message still uses the agent and version from the pairing record.
 
+When a Feishu group starts using identity pairing, OMA keeps the history of older group sessions that had no execution identity. The `/resume` command cannot list or restore those sessions by ID. The next regular message starts a new session with the current pairing.
+
 ## Connect Feishu
+
+OMA uses the platform app configured under `auth.feishu` to look up names for the identity directory and channel sessions. This app also delivers login codes and invitations. Grant it the **app** permission `contact:user.basic_profile:readonly`, publish the change, and make sure the users are visible to it. The platform and channel apps must share a developer so they can use the same `union_id`. Name lookup requires no directory permission on the channel bot and no personal authorization.
+
+In direct chats and group chats with personal authorization enabled, OMA looks up missing identity names in the background so messages can proceed immediately. OMA shows the original ID until it finds a name and preserves custom display names. For older messages without a `union_id`, a new message from the user in that channel can supply the mapping. If a lookup fails, a new message after one minute can trigger a retry.
 
 ### Scan to bind
 
@@ -77,7 +89,6 @@ In **Channels → New channel**, choose **Feishu**, then scan and confirm the au
          "application:bot.menu:write",
          "cardkit:card:read",
          "cardkit:card:write",
-         "contact:contact.base:readonly",
          "docs:document.comment:create",
          "docs:document.comment:delete",
          "docs:document.comment:read",
@@ -108,7 +119,6 @@ In **Channels → New channel**, choose **Feishu**, then scan and confirm the au
          "wiki:node:read"
        ],
        "user": [
-         "contact:user.employee_id:readonly",
          "offline_access"
        ]
      }
@@ -147,7 +157,7 @@ This menu is for direct chats with the bot and behaves like `/new`. After the bo
 
 Run **Connection check** on the OMA channel detail page. Send a direct message to the bot from an account in the app availability scope and confirm that you get a reply. For group chats, optionally choose a fixed identity, add the bot to the group, and @-mention it.
 
-With **Thread replies** enabled, group chats use a separate session per thread. With **Main session replies**, the bot replies in the group's main session. Group chats use the shared vaults explicitly mounted on the current execution target.
+With **Thread replies** enabled, group chats use a separate session per thread. With **Main session replies**, the bot replies in the group's main session. With personal authorization enabled, each sender has a separate session within the group or thread. Otherwise, group chats use only the shared vaults explicitly mounted on the current execution target.
 
 Direct chats use **Main session replies** by default. You can choose **Thread replies** separately under **Identity and replies** in the channel configuration. With thread replies enabled, a new task in the direct-chat main window creates a new thread, and a message inside a thread continues that thread's session.
 
@@ -170,5 +180,6 @@ WeChat channels are not yet available in OMA.
 | The bot receives no messages | Check that the channel is enabled, bound, and connected. For Feishu, also check the app availability scope, the message event subscription, and whether the bot is @-mentioned in group chats. |
 | A message reports pending pairing or a disabled identity | Check the access rules, pairing status, and execution identity status for that chat. |
 | Saving the channel reports that the app is already bound | Another undeleted channel holds that App ID, and disabled channels still hold it. Delete the channel that holds it, or use a different Feishu app. |
+| The bot says personal authorization is unavailable | Ask an administrator to check that the channel’s OAuth client is enabled and has a secret and a default variable name. Resend your message after the administrator fixes the configuration. |
 | The authorization card cannot be completed | Use the original sender account and check the OAuth client's allowed domains and callback URL. |
 | The agent cannot find a mounted file | The channel API default file path is `/uploads/{file_id}`, read inside the sandbox from `/mnt/session/uploads/{file_id}`. Git repositories live under the mount path configured under `/workspace/`. |

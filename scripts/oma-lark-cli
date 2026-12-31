@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+TOKEN = "LARKSUITE_CLI_USER_ACCESS_TOKEN"
+LOCAL_FLAGS = {"--help", "-h", "--version", "-v"}
+
+
+def authorize():
+    try:
+        call = os.environ["OMA_TOOL_CALL_ID"]
+        tool = os.environ["OMA_TOOL_CALL_UUID"]
+    except KeyError:
+        sys.exit("Run lark-cli inside an OMA Bash tool call.")
+    if not os.environ.get("LARKSUITE_CLI_APP_ID"):
+        sys.exit("Configure LARKSUITE_CLI_APP_ID in the OMA environment.")
+    payload = {
+        "kind": "env_oauth",
+        "secret_name": TOKEN,
+        "target_host": "open.feishu.cn",
+        "reason": "missing",
+        "parent_call_id": call,
+        "invocation_id": uuid4().hex,
+    }
+    provider = os.environ.get("OMA_LARK_OAUTH_PROVIDER", "").strip()
+    if provider:
+        payload["provider"] = provider
+    request = Request(
+        "http://oma.internal/oauth",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-OMA-Tool-Call": tool, "X-OMA-OAuth-Mode": "next-turn"},
+    )
+    try:
+        with urlopen(request) as response:
+            result = json.load(response)
+    except HTTPError as exc:
+        exc.close()
+        sys.exit(f"OMA authorization failed (HTTP {exc.code}).")
+    except (OSError, ValueError):
+        sys.exit("OMA authorization unavailable.")
+    if isinstance(result, dict) and result.get("authorization_pending") is True:
+        sys.exit("飞书授权已请求，本次飞书命令尚未执行。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。")
+    if not isinstance(result, dict) or result.get("authorized") is not True or result.get("secret_name") != TOKEN:
+        sys.exit("Unexpected OMA authorization response.")
+    placeholder = result.get("placeholder")
+    if not isinstance(placeholder, str) or not placeholder.startswith("oma_ph_"):
+        sys.exit("Missing OMA credential placeholder.")
+    os.environ[TOKEN] = placeholder
+
+
+def boolean_flags(binary, command):
+    help_text = subprocess.run(
+        [binary, "help", *command], stdin=subprocess.DEVNULL, capture_output=True, text=True
+    ).stdout
+    return set(re.findall(r"^ +(?:-\w, )?(--[\w-]+)  +", help_text, re.MULTILINE))
+
+
+def command_mode(binary, args):
+    if not args or args[0] in ("help", "schema") or args[:2] in (["event", "list"], ["event", "schema"]):
+        return "local"
+    if args[:2] in (["skills", "list"], ["skills", "read"]):
+        return "local"
+    preview = False
+    identities = []
+    command = []
+    switches = None
+    options = iter(enumerate(args))
+    for i, arg in options:
+        if arg == "--":
+            break
+        if arg in LOCAL_FLAGS:
+            return "local"
+        if arg == "--dry-run" or arg.startswith("--dry-run="):
+            preview = arg.partition("=")[2].lower() in ("", "true", "1", "t")
+            continue
+        if arg == "--as":
+            identities.append(next(options, (None, None))[1])
+            continue
+        if arg.startswith("--as="):
+            identities.append(arg.removeprefix("--as="))
+            continue
+        if not arg.startswith("-"):
+            command.append(arg)
+            continue
+        if "=" in arg or i + 1 == len(args):
+            continue
+        if args[i + 1].startswith("-"):
+            if switches is None:
+                switches = boolean_flags(binary, command)
+            if arg in switches:
+                continue
+        next(options)
+    if preview:
+        return "preview"
+    if identities != ["user"]:
+        sys.exit("Specify --as user for OMA personal authorization.")
+    return "user"
+
+
+def main(args):
+    binary = str(Path(__file__).with_name("lark-cli.real"))
+    os.environ.pop(TOKEN, None)
+    mode = command_mode(binary, args)
+    if mode == "preview" and os.environ.get("LARKSUITE_CLI_APP_ID"):
+        os.environ[TOKEN] = "invalid-dry-run-token"
+    if mode == "user":
+        authorize()
+    os.execv(binary, [binary, *args])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

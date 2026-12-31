@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 )
 
 func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID string, msg *channelMessage, text string, prepared *channelPreparedInput) ([]map[string]any, map[string]struct{}, error) {
@@ -113,7 +115,7 @@ func (w *channelWorker) downloadMessageAttachments(ctx context.Context, msg *cha
 	}()
 	for _, resource := range msg.Resources {
 		if resource.Type != "file" && resource.Type != "image" {
-			return attachments, fmt.Errorf("附件 %s 的类型暂不支持，本轮未提交", attachmentName(resource))
+			return attachments, contracts.AttachmentRejection("暂不支持此类附件，请改发图片或普通文件。")
 		}
 	}
 	for _, resource := range msg.Resources {

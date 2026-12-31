@@ -147,7 +147,7 @@ func TestEnvironmentKeyAndWorkerPollMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentKeyMapperFindAndTouchByHash(yourbatis.DialectPostgres, params.KeyHash),
 			wantID:    "EnvironmentKeyMapper.FindAndTouchByHash", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"keyHash"}, wantSensitiveArgumentNames: []string{"keyHash"},
-			wantSQLFragments: []string{"UPDATE environment_keys", "JOIN workspaces", "workspace_external_id"},
+			wantSQLFragments: []string{"UPDATE environment_keys", "JOIN workspaces", "workspace_external_id", "AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds')"},
 		}},
 		{"record poll", mapperBuilderContract{
 			statement: environmentWorkerPollMapperUpsertStatement,

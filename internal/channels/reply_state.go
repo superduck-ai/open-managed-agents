@@ -2,6 +2,7 @@ package channels
 
 import (
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
@@ -22,6 +23,8 @@ type channelReplyBlock struct {
 }
 
 type channelReply struct {
+	startedAt    time.Time
+	endedAt      time.Time
 	oauthOrigin  string
 	interrupted  bool
 	thinking     bool

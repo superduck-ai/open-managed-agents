@@ -1,6 +1,7 @@
 import type { I18nContextValue } from '../../shared/i18n/context';
 import { consoleApi, type ApiError } from '../../shared/api/client';
 import { normalizeReturnTo } from '../../shared/auth/redirects';
+import type { OrganizationPickerItem } from './organizationPicker';
 
 export function invitationReturnTo(value?: string) {
   const target = normalizeReturnTo(value);
@@ -21,6 +22,78 @@ export function organizationRoleLabel(role?: string, msg?: I18nContextValue['msg
         ? 'account.role.workspace_user'
         : 'members.role.member';
   return msg?.(id, fallback) ?? fallback;
+}
+
+export function organizationAccessLabel(
+  item: Pick<OrganizationPickerItem, 'access' | 'role'>,
+  msg?: I18nContextValue['msg'],
+) {
+  if (item.access === 'platform_admin') {
+    return msg?.('organizations.platformAccess', 'Platform access') ?? '平台访问';
+  }
+  return organizationRoleLabel(item.role, msg);
+}
+
+export function isPlatformSearchDeniedError(error: unknown): boolean {
+  const apiError = error as Partial<ApiError> | null;
+  return (
+    apiError?.status === 403 &&
+    (apiError.code === 'platform_access_denied' || apiError.code === 'verified_login_required')
+  );
+}
+
+export function platformSwitchErrorMessage(error: unknown, msg?: I18nContextValue['msg']): string {
+  const text = (id: string, value: string) => msg?.(id, value) ?? value;
+  const apiError = error as Partial<ApiError> | null;
+  if (apiError?.status === 403) {
+    if (apiError.code === 'verified_login_required') {
+      return text(
+        'organizations.switchError.verifiedLogin',
+        'Sign in again with an email verification code to switch to this organization.',
+      );
+    }
+    return text(
+      'organizations.switchError.forbidden',
+      'You do not have permission to enter this organization, or your super administrator access has changed.',
+    );
+  }
+  if (apiError?.status === 404) {
+    return text('organizations.switchError.notFound', 'The target organization does not exist or is unavailable.');
+  }
+  return text('organizations.switchError.generic', 'Could not switch organization. Please try again.');
+}
+
+export function platformSearchErrorMessage(
+  error: unknown,
+  msg?: I18nContextValue['msg'],
+): { message: string; retryable: boolean } {
+  const text = (id: string, value: string) => msg?.(id, value) ?? value;
+  const apiError = error as Partial<ApiError> | null;
+  if (apiError?.status === 403 && apiError.code === 'verified_login_required') {
+    return {
+      message: text(
+        'organizations.searchError.verifiedLogin',
+        'Sign in again with an email verification code to search all organizations.',
+      ),
+      retryable: false,
+    };
+  }
+  if (apiError?.status === 403 && apiError.code === 'platform_access_denied') {
+    return {
+      message: text(
+        'organizations.searchError.denied',
+        'Super administrator access is required to search all organizations. You can still switch between your member organizations.',
+      ),
+      retryable: false,
+    };
+  }
+  return {
+    message: text(
+      'organizations.searchError.failed',
+      'Could not load all organizations. You can retry or switch between your member organizations.',
+    ),
+    retryable: true,
+  };
 }
 
 export function invitationErrorMessage(error: unknown, fallback?: string, msg?: I18nContextValue['msg']) {

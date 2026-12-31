@@ -12,6 +12,28 @@ import (
 	"uuid"
 )
 
+func TestChannelActorUnionIDsPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	ctx := t.Context()
+	scope := ChannelInputScope{OrganizationUUID: uuid.NewV4().String(), WorkspaceUUID: uuid.NewV4().String(), ChannelUUID: uuid.NewV4().String(), ChannelType: "feishu", AccountID: "app"}
+	if _, err := database.ExecContext(ctx, `INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload)
+	VALUES ($1,$2,$3,'feishu','app','msg1','chat:a','{"user_id":"ou_a","union_id":"on_a"}'),
+	($1,$2,$3,'feishu','app','msg2','chat:a','{"user_id":"ou_b"}'),
+	($1,$2,$3,'feishu','other','msg3','chat:a','{"user_id":"ou_b","union_id":"on_other"}')`, scope.OrganizationUUID, scope.WorkspaceUUID, scope.ChannelUUID); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"ou_a", "ou_b"}
+	other := scope
+	other.WorkspaceUUID = uuid.NewV4().String()
+	if got, err := store.ListChannelActorUnionIDs(ctx, other, ids); err != nil || len(got) != 0 {
+		t.Fatalf("不能跨工作区读取映射: %v %v", got, err)
+	}
+	got, err := store.ListChannelActorUnionIDs(ctx, scope, ids)
+	if err != nil || len(got) != 1 || got[0] != (ChannelActorUnionID{ActorID: "ou_a", UnionID: "on_a"}) {
+		t.Fatalf("来源用户映射错误: %v %v", got, err)
+	}
+}
+
 func TestChannelDirectChatPostgres(t *testing.T) {
 	store, database := newTranscriptArchiveTestDB(t)
 	ctx := t.Context()
@@ -83,6 +105,19 @@ func TestChannelInputsPostgres(t *testing.T) {
 			t.Fatalf("原消息未接收: %+v %v %v", row, fresh, err)
 		}
 		return row
+	}
+	rejected := receive("rejected")
+	if _, found, err := store.ClaimChannelInput(t.Context(), scope, rejected.UUID, "worker"); err != nil || !found {
+		t.Fatalf("无法认领拒绝的消息: %v %v", found, err)
+	}
+	if err := store.CompleteChannelInput(t.Context(), scope, rejected.UUID, "other"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("非租约持有者不应完成消息: %v", err)
+	}
+	if err := store.CompleteChannelInput(t.Context(), scope, rejected.UUID, "worker"); err != nil {
+		t.Fatalf("拒绝的消息无法结束: %v", err)
+	}
+	if _, found, err := store.ClaimChannelInput(t.Context(), scope, rejected.UUID, "restart"); err != nil || found {
+		t.Fatalf("拒绝的消息被重新处理: %v %v", found, err)
 	}
 	wait, fresh, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{
 		MessageID: "waiting", ScopeKey: "chat:fixture", Payload: `{"user_id":"actor","pairing_id":"pair"}`,
@@ -250,12 +285,20 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 	for _, input := range []struct{ id, chat, actor, provider string }{
 		{"one", "chat", "actor", "client"},
 		{"two", "chat", "actor", "client"},
+		{"group", "room", "actor", "client"},
+		{"group_other", "room", "another", "client"},
+		{"group_old", "room", "actor", "previous"},
 		{"late", "chat", "actor", "client"},
 		{"other_chat", "different", "actor", "client"},
 		{"other", "chat", "another", "client"},
 		{"old", "chat", "actor", "previous"},
 	} {
-		row, _, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{MessageID: input.id, ScopeKey: "thread:" + input.chat + ":" + input.id, Payload: fmt.Sprintf(`{"chat_id":%q,"user_id":%q,"pairing_id":"pair","oauth_provider":%q}`, input.chat, input.actor, input.provider)})
+		kind, key := "p2p", "thread:"+input.chat+":"+input.id
+		if input.chat == "room" {
+			kind = "group"
+			key += ":actor:" + input.actor
+		}
+		row, _, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{MessageID: input.id, ScopeKey: key, Payload: fmt.Sprintf(`{"chat_id":%q,"chat_type":%q,"user_id":%q,"pairing_id":"pair","oauth_provider":%q}`, input.chat, kind, input.actor, input.provider)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,11 +320,15 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := store.ListRecoverableChannelInputs(t.Context(), scope)
-	if err != nil || len(rows) != 2 || rows[0].MessageID != "one" || rows[1].MessageID != "two" {
+	if err != nil || len(rows) != 3 || rows[0].MessageID != "one" || rows[1].MessageID != "two" || rows[2].MessageID != "group" {
 		t.Fatalf("激活后首次恢复前退出，等待消息不匹配：%+v %v", rows, err)
 	}
 	for _, row := range rows {
-		if row.ScopeKey != "thread:chat:"+row.MessageID || row.State != "received" {
+		want := "thread:chat:" + row.MessageID
+		if row.MessageID == "group" {
+			want = "thread:room:group:actor:actor"
+		}
+		if row.ScopeKey != want || row.State != "received" {
 			t.Fatalf("等待消息恢复到了错误的作用域或状态：%+v", row)
 		}
 		if _, ok, err := store.ClaimChannelInput(t.Context(), scope, row.UUID, "restart"); err != nil || !ok {
@@ -301,5 +348,41 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 	again, err := store.ResumeOAuthWaiters(t.Context(), scope, ChannelPairingResume{ActorID: "actor", PairingID: "pair"}, "chat", "client")
 	if err != nil || len(again) != 0 {
 		t.Fatalf("重复回调恢复了已受理的消息：%+v %v", again, err)
+	}
+	if err := store.HoldPairingOAuth(t.Context(), scope, lateInput.UUID, "restart", `{"pairing_id":"pair","oauth_reconnect":true}`); err != nil {
+		t.Fatal(err)
+	}
+	held, err := store.PairingOAuthInput(t.Context(), scope, lateInput.UUID)
+	if err != nil || held.State != "pairing_wait" {
+		t.Fatalf("重新授权前不能执行：%+v %v", held, err)
+	}
+	resumed, err := store.ResumeOAuthWaiters(t.Context(), scope, ChannelPairingResume{ActorID: "actor", PairingID: "pair"}, "chat", "client")
+	if err != nil || len(resumed) != 1 || resumed[0].UUID != lateInput.UUID {
+		t.Fatalf("重新授权恢复错误：%+v %v", resumed, err)
+	}
+	if _, ok, err := store.ClaimChannelInput(t.Context(), scope, lateInput.UUID, "reconnect"); err != nil || !ok {
+		t.Fatalf("重新授权后认领失败：%v", err)
+	}
+	if err := store.HoldPairingOAuth(t.Context(), scope, lateInput.UUID, "reconnect", `{"pairing_id":"pair","oauth_reconnect":true}`); err != nil {
+		t.Fatal(err)
+	}
+	input := ChannelPairingResume{ActorID: "actor", PairingID: "pair", MessageID: lateInput.MessageID, ScopeKey: lateInput.ScopeKey}
+	var wg sync.WaitGroup
+	var callback []ChannelInput
+	var callbackErr error
+	wg.Go(func() {
+		callback, callbackErr = store.ResumeOAuthWaiters(t.Context(), scope, input, "chat", "client")
+	})
+	id, restored, checkErr := store.ResumeChannelInputAfterPairing(t.Context(), scope, input)
+	wg.Wait()
+	if checkErr != nil || callbackErr != nil {
+		t.Fatalf("并发恢复失败：%v %v", checkErr, callbackErr)
+	}
+	if restored {
+		if id != lateInput.UUID || len(callback) != 0 {
+			t.Fatalf("凭据复查与回调重复恢复：%s %+v", id, callback)
+		}
+	} else if len(callback) != 1 || callback[0].UUID != lateInput.UUID {
+		t.Fatalf("回调未恢复等待消息：%+v", callback)
 	}
 }

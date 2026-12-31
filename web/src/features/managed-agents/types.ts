@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { agentEditConfigSchema } from './agentConfig';
 import { type AgentModelDraft } from './agents/model-effort';
 
-export type { AgentModelDraft as AgentModelInput };
+export type AgentModelInput = AgentModelDraft;
 
 export type ManagedAgentSection =
   | 'quickstart'
@@ -153,11 +153,14 @@ export type AgentListFilters = {
   status: AgentStatusFilter;
 };
 
+export type SessionSortBy = 'updated_at' | 'created_at';
+
 export type ManagedEntityListFilters = {
   agentId?: string;
   created?: AgentDetailCreatedFilter;
   deploymentId?: string;
   includeArchived?: boolean;
+  sortBy?: SessionSortBy;
   status?: 'active' | 'paused' | 'all';
   statuses?: string[];
 };

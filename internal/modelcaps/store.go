@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 )
 
 const (
@@ -20,15 +21,21 @@ const (
 	reloadInterval      = 10 * time.Second
 )
 
-type snapshot struct {
+type catalogSnapshot struct {
 	models []Model
 	index  map[string]Capabilities
 }
 
+type Snapshot struct {
+	data   *catalogSnapshot
+	prices *pricing.Store
+}
+
 type Store struct {
+	prices  *pricing.Store
 	path    string
 	logger  *slog.Logger
-	current atomic.Pointer[snapshot]
+	current atomic.Pointer[catalogSnapshot]
 	mu      sync.Mutex
 	digest  [sha256.Size]byte
 }
@@ -45,25 +52,107 @@ func NewStore(path string, logger *slog.Logger) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) UseOpenRouter(prices *pricing.Store) {
+	s.prices = prices
+}
+
+func (s *Store) Snapshot() Snapshot {
+	if s == nil {
+		return Snapshot{}
+	}
+	return Snapshot{data: s.current.Load(), prices: s.prices}
+}
+
 func (s *Store) Lookup(modelID string) (Capabilities, bool) {
 	if s == nil {
 		return Capabilities{}, false
 	}
-	capabilities, ok := s.current.Load().index[modelID]
-	if !ok {
-		return Capabilities{}, false
+	return s.current.Load().lookup(modelID, s.prices.Recommendations())
+}
+
+type Missing struct {
+	Window bool
+	Output bool
+	Inputs bool
+}
+
+func (m Missing) needsCapacity(manual Capabilities) bool {
+	return m.Window && manual.ContextWindow == nil || m.Output && manual.MaxOutputTokens == nil
+}
+
+func (s *Store) ForModel(id string, missing Missing) Capabilities {
+	return s.Snapshot().ForModel(id, missing)
+}
+
+func (s Snapshot) ForModel(id string, missing Missing) Capabilities {
+	if s.data == nil {
+		return Capabilities{}
 	}
-	return capabilities.clone(), true
+	manual := s.data.index[id]
+	if missing.needsCapacity(manual) {
+		s.prices.RequestCapacity(id)
+	} else if !missing.Inputs || manual.InputModalities != nil {
+		return manual.clone()
+	}
+	c, _ := s.data.lookup(id, s.prices.Recommendations())
+	return c
+}
+
+func (s Snapshot) EffortsFor(modelID, backend string) []string {
+	if s.data == nil {
+		return nil
+	}
+	capabilities, ok := s.data.index[modelID]
+	if !ok {
+		return nil
+	}
+	return slices.Clone(capabilities.EffortsFor(backend))
+}
+
+func (s *catalogSnapshot) lookup(id string, fallback pricing.Recommendations) (Capabilities, bool) {
+	configured, ok := s.index[id]
+	c := configured.clone()
+	m, found := fallback.Lookup(id)
+	if !found {
+		return c, ok
+	}
+	if m.ContextWindow > 0 {
+		if c.ContextWindow == nil {
+			c.ContextWindow = new(m.ContextWindow)
+			c.MaxOutputTokens = new(m.MaxOutputTokens)
+		} else if c.MaxOutputTokens == nil && m.MaxOutputTokens < *c.ContextWindow {
+			c.MaxOutputTokens = new(m.MaxOutputTokens)
+		}
+	}
+	if c.InputModalities == nil {
+		if m.Text {
+			c.InputModalities = append(c.InputModalities, "text")
+		}
+		if m.Image {
+			c.InputModalities = append(c.InputModalities, "image")
+		}
+	}
+	return c, true
 }
 
 func (s *Store) Models() []Model {
 	if s == nil {
 		return []Model{}
 	}
-	current := s.current.Load().models
-	models := make([]Model, len(current))
-	for index, model := range current {
-		models[index] = Model{ID: model.ID, Capabilities: model.Capabilities.clone()}
+	current := s.current.Load()
+	fallback := s.prices.Recommendations()
+	models := make([]Model, 0, len(current.models))
+	add := func(id string) {
+		c, _ := current.lookup(id, fallback)
+		models = append(models, Model{ID: id, Capabilities: c})
+	}
+	for _, model := range current.models {
+		add(model.ID)
+	}
+	for _, id := range slices.Sorted(fallback.IDs()) {
+		if _, ok := current.index[id]; !ok {
+			add(id)
+		}
 	}
 	return models
 }
@@ -132,17 +221,16 @@ func readCatalogFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func newSnapshot(models []Model) *snapshot {
+func newSnapshot(models []Model) *catalogSnapshot {
 	index := make(map[string]Capabilities, len(models))
 	for _, model := range models {
 		index[model.ID] = model.Capabilities
 	}
-	return &snapshot{models: models, index: index}
+	return &catalogSnapshot{models: models, index: index}
 }
 
-func (s *Store) SupportsEffort(modelID, backend, level string) bool {
-	capabilities, ok := s.Lookup(modelID)
-	return ok && slices.Contains(capabilities.EffortsFor(backend), level)
+func (s *Store) EffortsFor(modelID, backend string) []string {
+	return s.Snapshot().EffortsFor(modelID, backend)
 }
 
 func (c Capabilities) clone() Capabilities {

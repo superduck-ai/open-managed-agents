@@ -203,6 +203,7 @@ func TestManagedAgentNATSTunnelE2E(t *testing.T) {
 		DB: app.db, Provider: provider, Config: cfg,
 		CodeSessions: codesessions.NewServiceWithCredentials(app.db, app.credentials, logger).WithWorkerEventBroker(workerBroker),
 		Skills:       skillsapi.NewRuntimeResolver(app.db), FilestoreTokens: app.filestoreCredentials,
+		UpstreamProxyCACertificatePEM: runnerUpstreamProxyCAPEM(t, cfg),
 	})
 	if err != nil {
 		t.Fatal(err)

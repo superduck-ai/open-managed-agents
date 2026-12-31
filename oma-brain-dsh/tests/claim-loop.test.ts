@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { HttpError } from "../src/api.ts";
+import { SessionCapacity, type CapacityMember } from "../src/capacity.ts";
 import { CapacityExhaustedError, PermanentAdmissionError, claimTasks, type ClaimClient, type ClaimedTask, type ReleaseReason } from "../src/claim.ts";
 import { ConfigurationError } from "../src/config.ts";
 import { eventually } from "./backend.ts";
@@ -155,5 +156,108 @@ test("claims rejected while running are reported once and keep retrying", async 
     expect(rejections).toHaveLength(1);
   } finally {
     errors.mockRestore();
+  }
+});
+
+test("claiming slot hands off to capacity.reserve so capacity is not double-counted during concurrent admission", async () => {
+  const claims = new FakeClaims();
+  claims.queue.push(task("s1"), task("s2"), task("s3"));
+  const abort = new AbortController();
+  const sessions = new Map<string, CapacityMember>();
+  const capacity = new SessionCapacity(2, sessions, new Map(), () => {}, 2);
+  const admitting: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const running = claimTasks(claims, abort.signal, {
+    concurrency: 3,
+    blockMs: 50,
+    capacity: () => capacity.available(),
+    slotFreed: (signal) => new Promise((resolve) => {
+      const timer = setTimeout(done, 20);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    }),
+    admit: async (value, _stage, releaseClaiming) => {
+      const id = (value as ClaimedTask).session_id;
+      const release = capacity.reserve();
+      releaseClaiming();
+      admitting.push(id);
+      try {
+        await gate.promise;
+      } finally {
+        release();
+      }
+    },
+  });
+  try {
+    await eventually(() => admitting.length === 2, 1_500);
+    expect(admitting).toEqual(["s1", "s2"]);
+    await Bun.sleep(60);
+    expect(admitting).toEqual(["s1", "s2"]);
+    expect(claims.queue).toHaveLength(1);
+  } finally {
+    abort.abort();
+    gate.resolve();
+    await running;
+  }
+});
+
+test("claiming slot stays held across async retire before capacity.reserve so concurrent loops do not over-claim", async () => {
+  const claims = new FakeClaims();
+  claims.queue.push(task("s1"), task("s2"));
+  const abort = new AbortController();
+  const sessions = new Map<string, CapacityMember>();
+  const capacity = new SessionCapacity(1, sessions, new Map(), () => {}, 1);
+  const admitting: string[] = [];
+  const retireGate = Promise.withResolvers<void>();
+  const openGate = Promise.withResolvers<void>();
+  const running = claimTasks(claims, abort.signal, {
+    concurrency: 2,
+    blockMs: 50,
+    capacity: () => capacity.available(),
+    slotFreed: (signal) => new Promise((resolve) => {
+      const timer = setTimeout(done, 15);
+      function done() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", done);
+        resolve();
+      }
+      signal.addEventListener("abort", done, { once: true });
+    }),
+    admit: async (value, _stage, releaseClaiming) => {
+      const id = (value as ClaimedTask).session_id;
+      admitting.push(id);
+      if (id === "s1") await retireGate.promise;
+      const release = capacity.reserve();
+      releaseClaiming();
+      try {
+        if (id === "s1") await openGate.promise;
+      } finally {
+        release();
+      }
+    },
+  });
+  try {
+    await eventually(() => admitting.length === 1, 1_500);
+    await Bun.sleep(60);
+    expect(admitting).toEqual(["s1"]);
+    expect(claims.queue).toHaveLength(1);
+    expect(claims.releases).toEqual([]);
+    retireGate.resolve();
+    await Bun.sleep(60);
+    expect(admitting).toEqual(["s1"]);
+    expect(claims.queue).toHaveLength(1);
+    openGate.resolve();
+    await eventually(() => admitting.length === 2, 1_500);
+    expect(admitting).toEqual(["s1", "s2"]);
+    expect(claims.releases).toEqual([]);
+  } finally {
+    abort.abort();
+    retireGate.resolve();
+    openGate.resolve();
+    await running;
   }
 });

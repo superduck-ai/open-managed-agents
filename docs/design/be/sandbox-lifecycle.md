@@ -18,7 +18,7 @@ sandbox_lifecycle:
   idle_timeout: 24h
 ```
 
-默认 dry-run 只输出候选。设为 `dry_run: false` 后执行真实删除。
+默认 dry-run 汇总新发现的空闲候选；已领取的回收任务继续入队并重试删除。设为 `dry_run: false` 后执行真实删除。
 `enabled: false` 停止领取新回收操作；已领取的删除仍会重试完成。
 修改 YAML 后重启生效，多实例应使用一致配置。新消息所需的重建沿用 Environment Runner。
 Worker 会把“是否允许新领取”作为显式条件传给事务；关闭或 dry-run 不再通过特殊时间值影响 SQL。
@@ -171,7 +171,7 @@ SQL 和事务仍经现有 `database/sql` 包装层，监听复用同一个 pgxpo
 它不再计入池的 MaxConns，因此每个运行实例通常比池上限额外占用一条连接。必须先停止 River，再关闭 DB；
 仅关闭连接池不会关闭被 hijack 的连接。部署若使用 PgBouncer，当前共享数据库地址必须支持 session pooling
 或直连 PostgreSQL，不能使用 transaction pooling 承载 LISTEN。
-正常回收输出结构化 Info 日志，dry-run 输出候选；候选在锁定后失效、目标已消失或完成状态已由其他任务推进时输出 Debug 日志。
+正常回收输出结构化 Info 日志。dry-run 每轮 sweep 翻完全部分页后只输出一条 Info 汇总 `idle sandbox reclaim candidates`，字段为 `candidate_count`、`workspace_count`、最多 10 个的 `sample_sandbox_ids` 与 `idle_timeout`；无候选时不输出，也不逐条记录候选，完整候选以数据库查询为准；候选在锁定后失效、目标已消失或完成状态已由其他任务推进时输出 Debug 日志。
 失败交给 River 重试记录，不输出消息或凭据。
 
 ## 验收
@@ -180,7 +180,7 @@ SQL 和事务仍经现有 `database/sql` 包装层，监听复用同一个 pgxpo
 - 领取后旧 worker 不能续租；Provider 删除失败保留 stopping；完成后重复执行不再删除。
 - 删除期间的新输入不会连接旧沙箱，完成后只启动一次 replacement，保留 Code Session 身份。
 - 没有输入时不会重排，stopping 或其他原因停止的沙箱不能被空 Provider ID 的恢复调用重排。
-- dry-run 不删除；heartbeat 和重复 idle 上报不延长 idle_since。
+- dry-run 不领取新的空闲候选，已领取目标继续重试删除；heartbeat 和重复 idle 上报不延长 idle_since。
 
 真实 PostgreSQL 用例位于 `tests/sandbox_lifecycle_test.go`；Mapper 测试检查 SQL 和参数绑定。
 `internal/runtime/e2bruntime/lifecycle_test.go` 验证 SDK 显式 API URL、鉴权透传、Debug 模式直接 DELETE、删除失败与 404 幂等。

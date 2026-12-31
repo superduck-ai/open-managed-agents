@@ -12,12 +12,13 @@ import (
 )
 
 type PairingWrite struct {
-	Code         string
-	PairingID    string
-	IdentityID   string
-	AgentID      string
-	AgentVersion *int
-	Revision     int64
+	Code              string
+	PairingID         string
+	IdentityID        string
+	AgentID           string
+	AgentVersion      *int
+	ClearAgentVersion bool
+	Revision          int64
 }
 
 func (s *Service) ListPairings(ctx context.Context, principal auth.Principal, channelID, status, cursor string, limit int) ([]map[string]any, string, error) {
@@ -146,7 +147,8 @@ func (s *Service) activatePairing(ctx context.Context, principal auth.Principal,
 }
 
 func (s *Service) UpdatePairing(ctx context.Context, principal auth.Principal, pairingID string, input PairingWrite) (map[string]any, error) {
-	if input.IdentityID == "" && input.AgentID == "" && input.AgentVersion == nil {
+	changeVersion := input.AgentVersion != nil || input.ClearAgentVersion
+	if input.IdentityID == "" && input.AgentID == "" && !changeVersion {
 		return nil, invalid("请至少修改执行身份、智能体或版本中的一项", nil)
 	}
 	row, err := s.store.FindScopePairing(ctx, principal.WorkspaceUUID, pairingID)
@@ -187,7 +189,7 @@ func (s *Service) UpdatePairing(ctx context.Context, principal auth.Principal, p
 		agentID = row.AgentExternalID
 	}
 	version := row.AgentVersion
-	if input.AgentVersion != nil {
+	if changeVersion {
 		version = input.AgentVersion
 	}
 	if err := s.validatePairingAgent(ctx, principal, agentID, version); err != nil {

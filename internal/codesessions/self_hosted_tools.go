@@ -3,7 +3,9 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -52,6 +54,15 @@ func (s *Service) queueControlResponseForSelfHostedToolResult(ctx context.Contex
 	}
 	request, result, err := selfHostedPendingResult(code.WorkerExternalMetadata, code.ExternalID, result)
 	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			settled, settledErr := s.hasSettledToolControlInput(ctx, code, event.ExternalID, result.ToolUseID, result.SessionThreadID)
+			if settledErr != nil {
+				return false, settledErr
+			}
+			if settled {
+				return true, nil
+			}
+		}
 		return false, selfHostedResultRoutingError("pending_call", err)
 	}
 	if request.SessionThreadID == "" {

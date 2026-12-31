@@ -122,6 +122,9 @@ func TestJetStreamBrokerDeliversOrderedInputsBeforeAckAndKeepsDurableConsumer(t 
 	if err != nil || consumerInfo.Config.MaxAckPending != server.JsDefaultMaxAckPending {
 		t.Fatalf("consumer must use the server default pending window: %+v %v", consumerInfo, err)
 	}
+	if consumerInfo.Config.MemoryStorage {
+		t.Fatalf("consumer storage = %+v, want MemoryStorage=false by default", consumerInfo.Config)
+	}
 	stream, err := js.Stream(t.Context(), StreamName)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +141,91 @@ func TestJetStreamBrokerDeliversOrderedInputsBeforeAckAndKeepsDurableConsumer(t 
 	}
 	if info.State.Consumers != 2 {
 		t.Fatalf("consumer count = %d, want durable consumer", info.State.Consumers)
+	}
+}
+
+func TestJetStreamBrokerReconcilesExistingStorageTypeAndRejectsFilterMismatch(t *testing.T) {
+	servers := runNATSCluster(t)
+	conn := connectNATS(t, servers[0].ClientURL())
+	broker, err := NewJetStream(t.Context(), conn, testStreamConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "csess_memory_compat"
+	for _, lane := range deliveryLanes {
+		filter, err := lane.subject(sessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := lane.consumerName(sessionID)
+		if _, err := broker.js.CreateOrUpdateConsumer(t.Context(), StreamName, jetstream.ConsumerConfig{
+			Name:              name,
+			Durable:           name,
+			DeliverPolicy:     jetstream.DeliverAllPolicy,
+			AckPolicy:         jetstream.AckExplicitPolicy,
+			FilterSubject:     filter,
+			MaxDeliver:        -1,
+			BackOff:           []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
+			MaxRequestBatch:   1,
+			InactiveThreshold: 2 * time.Minute,
+			MemoryStorage:     true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, err := broker.Subscribe(t.Context(), sessionID)
+	if err != nil {
+		t.Fatalf("Subscribe() with existing memory consumer failed: %v", err)
+	}
+	defer sub.Close()
+	for _, lane := range deliveryLanes {
+		consumer, err := broker.js.Consumer(t.Context(), StreamName, lane.consumerName(sessionID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := consumer.Info(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !info.Config.MemoryStorage || info.Config.InactiveThreshold != testStreamConfig.ConsumerInactiveThreshold {
+			t.Fatalf("reconciled consumer config = %+v, want MemoryStorage=true InactiveThreshold=%s", info.Config, testStreamConfig.ConsumerInactiveThreshold)
+		}
+	}
+	envelope := EventEnvelope(sessionID, "csev_compat", "", "user.message", "", []byte(`{"text":"ok"}`), time.Now().Add(time.Hour))
+	if err := broker.Publish(t.Context(), "compat-1", envelope); err != nil {
+		t.Fatal(err)
+	}
+	got := receiveWorkerDelivery(t, sub)
+	if got.Envelope.EventID != envelope.EventID {
+		t.Fatalf("got event %q, want %q", got.Envelope.EventID, envelope.EventID)
+	}
+	if err := broker.DoubleAck(t.Context(), got.AckSubject); err != nil {
+		t.Fatal(err)
+	}
+
+	badSessionID := "csess_filter_mismatch"
+	badLane := deliveryLanes[0]
+	badName := badLane.consumerName(badSessionID)
+	otherFilter, err := badLane.subject("other_session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broker.js.CreateOrUpdateConsumer(t.Context(), StreamName, jetstream.ConsumerConfig{
+		Name:              badName,
+		Durable:           badName,
+		DeliverPolicy:     jetstream.DeliverAllPolicy,
+		AckPolicy:         jetstream.AckExplicitPolicy,
+		FilterSubject:     otherFilter,
+		MaxDeliver:        -1,
+		BackOff:           []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
+		MaxRequestBatch:   1,
+		InactiveThreshold: testStreamConfig.ConsumerInactiveThreshold,
+		MemoryStorage:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := broker.Subscribe(t.Context(), badSessionID); err == nil {
+		t.Fatal("Subscribe() accepted consumer with mismatched FilterSubject")
 	}
 }
 

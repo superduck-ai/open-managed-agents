@@ -4,7 +4,7 @@ import { builderFileDeliverySystem } from './fileDelivery';
 import * as z from 'zod';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from '../../agents/create-dialog-model';
 import { quickstartBuildAgentConfigInput } from '../../agentConfig';
-import type { BuilderState, BuilderTool } from './model';
+import { loadBuilderModule, type BuilderState, type BuilderTool } from './model';
 
 const empty = z.object({}).strict();
 const question = z
@@ -112,9 +112,17 @@ export function parseDeploymentInput(tool: BuilderTool) {
   const timezone = input.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   return { ...input, timezone };
 }
+type SchedulePreviewModule = typeof import('../../resources/deployment-schedule-preview');
+let schedulePreviewLoader: () => Promise<SchedulePreviewModule> = () =>
+  import('../../resources/deployment-schedule-preview');
+
+export function setSchedulePreviewLoaderForTest(loader?: () => Promise<SchedulePreviewModule>) {
+  schedulePreviewLoader = loader ?? (() => import('../../resources/deployment-schedule-preview'));
+}
+
 export async function validatedDeployment(tool: BuilderTool) {
   const input = parseDeploymentInput(tool);
-  const { previewSchedule } = await import('../../resources/deployment-schedule-preview');
+  const { previewSchedule } = await loadBuilderModule(schedulePreviewLoader);
   if (previewSchedule(input.cron_expression, input.timezone).error)
     throw new Error('Invalid deployment schedule or timezone.');
   return input;

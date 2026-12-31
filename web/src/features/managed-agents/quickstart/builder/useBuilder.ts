@@ -14,6 +14,7 @@ import { loadBuilderCatalog, type BuilderCatalog } from './catalog';
 import { loadQuickstartEnvironmentsPage } from '../api';
 import {
   builderStorageKey,
+  loadBuilderModule,
   loadBuilderState,
   newBuilderState,
   saveBuilderState,
@@ -27,6 +28,12 @@ import {
 import type { BuilderVaultOption } from './dispatch';
 
 type BuilderInput = { accountId: string; workspaceId: string; orgUuid: string; models: string[] };
+type BuilderDispatchModule = typeof import('./dispatch');
+let dispatchModuleLoader: () => Promise<BuilderDispatchModule> = () => import('./dispatch');
+
+export function setBuilderDispatchModuleLoaderForTest(loader?: () => Promise<BuilderDispatchModule>) {
+  dispatchModuleLoader = loader ?? (() => import('./dispatch'));
+}
 
 function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
@@ -160,7 +167,7 @@ export function useBuilder(input: BuilderInput) {
     }
   }
   async function prepareTool(tool: BuilderTool, catalog: BuilderCatalog, signal?: AbortSignal) {
-    const { prepareBuilderTool } = await awaitWithAbort(import('./dispatch'), signal);
+    const { prepareBuilderTool } = await awaitWithAbort(loadBuilderModule(dispatchModuleLoader), signal);
     return awaitWithAbort(
       prepareBuilderTool({
         state: current.current,
@@ -188,6 +195,7 @@ export function useBuilder(input: BuilderInput) {
       };
     } catch (cause) {
       if ((cause as Error).name === 'AbortError' || !isActionActive(action)) return null;
+      if ((cause as Error).name === 'BuilderModuleLoadError') throw cause;
       if ((cause as Error).name === 'BuilderCredentialReadError') {
         update((value) => ({ ...value, gate: call, readError: errorMessage(cause) }));
         return null;

@@ -3,6 +3,8 @@ import { catalogs } from '../../../../shared/i18n/I18nProvider';
 import { builderActionSystem } from './capabilities';
 import { builderFileDeliverySystem } from './fileDelivery';
 import { builderStorageKey, builderTestBinding, newBuilderState } from './model';
+import { setBuilderDispatchModuleLoaderForTest } from './useBuilder';
+import { setSchedulePreviewLoaderForTest } from './tools';
 import { blankAgentTemplate, createDialogAgentConfig } from '../../agentConfig';
 import { installSessionRuntime } from '../sessionRuntime.test-utils';
 import { afterEach, expect, test } from 'bun:test';
@@ -2266,4 +2268,97 @@ test('stopping during delayed pick_environment lookup neither persists the envir
   expect(saved.environment).toBeNull();
   expect(saved.gate?.id).toBe('restore');
   expect(api.calls).toHaveLength(0);
+});
+
+test('builder tool dynamic import failure surfaces error, preserves queue without extra LLM retries, and resumes cleanly', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  const api = setup([
+    toolStream('build_agent_config', {
+      name: 'Order Extractor',
+      model: 'claude-sonnet-4-6',
+      system: 'Extract order fields as JSON.',
+    }),
+  ]);
+  let dispatchLoads = 0;
+  setBuilderDispatchModuleLoaderForTest(() => {
+    dispatchLoads += 1;
+    if (dispatchLoads === 1) return Promise.reject(new Error('Failed to fetch dynamically imported dispatch chunk'));
+    return import('./dispatch');
+  });
+  try {
+    renderManagedAgentsPage('quickstart');
+    await screen.findByRole('textbox', { name: 'Builder message' });
+    send();
+    expect(await screen.findByText('Failed to fetch dynamically imported dispatch chunk')).toBeTruthy();
+    expect(api.calls).toHaveLength(1);
+    expect(writes(api.requests)).toHaveLength(0);
+    const savedAfterFailure = JSON.parse(
+      window.sessionStorage.getItem(builderStorageKey('acct_managed_agents_test', 'default'))!,
+    ) as { queue: Array<{ name: string }>; gate: unknown; messages: Array<{ role: string }> };
+    expect(savedAfterFailure.queue.map((item) => item.name)).toEqual(['build_agent_config']);
+    expect(savedAfterFailure.gate).toBeNull();
+    expect(savedAfterFailure.messages).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByRole('button', { name: 'Create agent' })).toBeTruthy();
+    expect(api.calls).toHaveLength(1);
+    expect(writes(api.requests)).toHaveLength(0);
+  } finally {
+    setBuilderDispatchModuleLoaderForTest();
+  }
+});
+
+test('deployment schedule preview dynamic import failure preserves queue without extra LLM retries and resumes on Continue', async () => {
+  resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
+  const api = setup([
+    toolStream('create_deployment', {
+      name: 'Daily Digest',
+      cron_expression: '0 9 * * *',
+      timezone: 'UTC',
+      initial_message: 'Summarize daily orders.',
+    }),
+  ]);
+  const savedAgent = { id: 'agent_sched', name: 'Order Extractor', version: 1 };
+  const savedEnv = { id: 'env_sched', name: 'Default' };
+  const baseConfig = createDialogAgentConfig(blankAgentTemplate, 'en', undefined, 'claude-sonnet-4-6');
+  const readyState = {
+    ...newBuilderState(baseConfig),
+    initialized: true,
+    step: 'deploy' as const,
+    wantsSchedule: true,
+    testClosed: true,
+    agent: savedAgent,
+    environment: savedEnv,
+    savedConfig: baseConfig,
+    messages: [{ role: 'user' as const, content: 'Create a daily deployment at 09:00 UTC.' }],
+  };
+  window.sessionStorage.setItem(builderStorageKey('acct_managed_agents_test', 'default'), JSON.stringify(readyState));
+  let scheduleLoads = 0;
+  setSchedulePreviewLoaderForTest(() => {
+    scheduleLoads += 1;
+    if (scheduleLoads === 1) return Promise.reject(new Error('Failed to fetch schedule preview chunk'));
+    return import('../../resources/deployment-schedule-preview');
+  });
+  try {
+    renderManagedAgentsPage('quickstart');
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue previous build' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText('Failed to fetch schedule preview chunk')).toBeTruthy();
+    expect(api.calls).toHaveLength(1);
+    expect(api.requests.filter((request) => request.method === 'POST' && request.url.startsWith('/v1/'))).toHaveLength(
+      0,
+    );
+    const savedAfterFailure = JSON.parse(
+      window.sessionStorage.getItem(builderStorageKey('acct_managed_agents_test', 'default'))!,
+    ) as { queue: Array<{ name: string }>; gate: unknown };
+    expect(savedAfterFailure.queue.map((item) => item.name)).toEqual(['create_deployment']);
+    expect(savedAfterFailure.gate).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByRole('button', { name: 'Create scheduled deployment' })).toBeTruthy();
+    expect(api.calls).toHaveLength(1);
+    expect(api.requests.filter((request) => request.method === 'POST' && request.url.startsWith('/v1/'))).toHaveLength(
+      0,
+    );
+  } finally {
+    setSchedulePreviewLoaderForTest();
+  }
 });

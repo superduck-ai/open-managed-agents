@@ -185,6 +185,15 @@ function builderResultText(content: unknown, zh: boolean) {
   }
 }
 
+export function loadBuilderModule<T>(load: () => Promise<T>): Promise<T> {
+  return load().catch((cause) => {
+    if ((cause as Error)?.name === 'AbortError') throw cause;
+    const error = new Error(cause instanceof Error && cause.message ? cause.message : String(cause));
+    error.name = 'BuilderModuleLoadError';
+    throw error;
+  });
+}
+
 export function builderExportConfig(state: BuilderState) {
   const pending = Boolean(state.savedConfig && stableStringify(state.config) !== stableStringify(state.savedConfig));
   return {

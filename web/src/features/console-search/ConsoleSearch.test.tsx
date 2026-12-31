@@ -96,7 +96,7 @@ test('failed resource searches offer retry instead of an empty result', async ()
       </I18nProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: /Search console/ }));
-    fireEvent.change(screen.getByPlaceholderText(/Search console/), { target: { value: 'zzz-no-match' } });
+    fireEvent.change(await screen.findByPlaceholderText(/Search console/), { target: { value: 'zzz-no-match' } });
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('No matching results.')).toBeNull();
     const before = calls;
@@ -153,7 +153,7 @@ test('resource rows show their kind instead of the workspace name', async () => 
       </I18nProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: /Search console/ }));
-    fireEvent.change(screen.getByPlaceholderText(/Search console/), { target: { value: '测试' } });
+    fireEvent.change(await screen.findByPlaceholderText(/Search console/), { target: { value: '测试' } });
     const option = await screen.findByRole('option', { name: /测试/ });
     expect(option.textContent).toContain('Environments');
     expect(option.textContent).not.toContain('Default');

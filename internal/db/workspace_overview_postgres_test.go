@@ -88,15 +88,26 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 
 	earlier := at.Add(3 * time.Hour)
 	later := at.Add(3*time.Hour + time.Second)
+	nextDay := at.Add(23*time.Hour + 30*time.Minute)
+	archivedAgent := "98000000-0000-0000-0000-000000000005"
+	if _, err := database.ExecContext(ctx, `INSERT INTO agents VALUES($1,$2,'Archived Agent',$3,NULL)`, archivedAgent, ws, at); err != nil {
+		t.Fatal(err)
+	}
 	for _, row := range []struct {
-		id       string
-		snapshot string
-		created  time.Time
+		id        string
+		agentUUID string
+		agentID   string
+		snapshot  string
+		created   time.Time
 	}{
-		{"98000000-0000-0000-0000-000000000021", `{"name":""}`, earlier},
-		{"98000000-0000-0000-0000-000000000022", `{"name":"tracker"}`, later},
+		{"98000000-0000-0000-0000-000000000020", other, "agent_193", `{"name":""}`, earlier},
+		{"98000000-0000-0000-0000-000000000021", other, "agent_193", `{"name":"old_tracker"}`, later},
+		{"98000000-0000-0000-0000-000000000022", other, "agent_193", `{"name":"tracker"}`, nextDay},
+		{"98000000-0000-0000-0000-000000000023", other, "agent_empty_latest", `{"name":"stale"}`, earlier},
+		{"98000000-0000-0000-0000-000000000024", other, "agent_empty_latest", `{"name":""}`, later},
+		{"98000000-0000-0000-0000-000000000025", archivedAgent, "agent_archived", `{"name":"Old Snapshot"}`, later},
 	} {
-		if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES($1,$2,$3,$4,'agent_193',$5,$6,NULL)`, row.id, org, ws, other, row.snapshot, row.created); err != nil {
+		if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES($1,$2,$3,$4,$5,$6,$7,NULL)`, row.id, org, ws, row.agentUUID, row.agentID, row.snapshot, row.created); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -104,16 +115,30 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("same-day missing-agent overview error: %v", err)
 	}
-	var missingRows []WorkspaceOverviewBucket
+	if overview.AgentCount != 1 {
+		t.Fatalf("overview.AgentCount = %d, want 1 (archived excluded)", overview.AgentCount)
+	}
+	var missingRows, emptyLatestRows, archivedRows []WorkspaceOverviewBucket
 	for _, bucket := range overview.Buckets {
-		if bucket.AgentID == "agent_193" {
+		switch bucket.AgentID {
+		case "agent_193":
 			missingRows = append(missingRows, bucket)
+		case "agent_empty_latest":
+			emptyLatestRows = append(emptyLatestRows, bucket)
+		case "agent_archived":
+			archivedRows = append(archivedRows, bucket)
 		}
 	}
 	if len(missingRows) != 2 ||
-		missingRows[0].AgentName != "agent_193" || !missingRows[0].LastRunAt.Equal(earlier) ||
-		missingRows[1].AgentName != "tracker" || !missingRows[1].LastRunAt.Equal(later) {
-		t.Fatalf("same-day missing-agent bucket order = %+v, want [agent_193@%v, tracker@%v]", missingRows, earlier, later)
+		missingRows[0].Date != "2026-11-06" || missingRows[0].AgentName != "tracker" || missingRows[0].SessionCount != 2 || !missingRows[0].LastRunAt.Equal(later) ||
+		missingRows[1].Date != "2026-11-07" || missingRows[1].AgentName != "tracker" || missingRows[1].SessionCount != 1 || !missingRows[1].LastRunAt.Equal(nextDay) {
+		t.Fatalf("missing-agent buckets = %+v, want 2 daily buckets using latest name tracker", missingRows)
+	}
+	if len(emptyLatestRows) != 1 || emptyLatestRows[0].AgentName != "agent_empty_latest" || emptyLatestRows[0].SessionCount != 2 || !emptyLatestRows[0].LastRunAt.Equal(later) {
+		t.Fatalf("empty-latest buckets = %+v, want fallback to agent_empty_latest", emptyLatestRows)
+	}
+	if len(archivedRows) != 1 || archivedRows[0].AgentName != "Archived Agent" || archivedRows[0].SessionCount != 1 {
+		t.Fatalf("archived-agent buckets = %+v, want Archived Agent from agents table", archivedRows)
 	}
 
 	q.OrganizationUUID = other

@@ -1,14 +1,19 @@
 package platformapi
 
 import (
+	"compress/gzip"
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
@@ -119,6 +124,74 @@ func TestWorkspaceOverview(t *testing.T) {
 		}
 		if w.Code != 200 || report.Daily == nil || report.Agents == nil || report.SessionCount != 0 {
 			t.Fatalf("%+v", report)
+		}
+	})
+	t.Run("compresses overview response when client accepts gzip", func(t *testing.T) {
+		store := newStore()
+		at := time.Date(2026, 11, 6, 5, 0, 0, 0, time.UTC)
+		for i := range 111 {
+			store.rows = append(store.rows, db.WorkspaceOverviewBucket{
+				Date:         fmt.Sprintf("2026-10-%02d", (i%28)+1),
+				AgentID:      fmt.Sprintf("agent_01KTEST%04d", i),
+				AgentName:    fmt.Sprintf("Overview Test Agent %03d", i),
+				SessionCount: int64(20 + (i % 30)),
+				LastRunAt:    at,
+			})
+		}
+		router := chi.NewRouter()
+		router.Route("/api/organizations/{orgUuid}", func(r chi.Router) {
+			RegisterWorkspaceOverviewRoute(r, store)
+		})
+		makeReq := func(acceptEncoding string) *http.Request {
+			req := httptest.NewRequest(http.MethodGet, "/api/organizations/00000000-0000-4000-8000-000000000002/workspaces/workspace_test/overview?days=30&timezone=Asia%2FShanghai", nil)
+			if acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", acceptEncoding)
+			}
+			return req.WithContext(auth.WithPrincipal(req.Context(), auth.Principal{
+				OrganizationUUID: "00000000-0000-4000-8000-000000000002",
+				UserExternalID:   "actor",
+				WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin"},
+			}))
+		}
+
+		plainRec := httptest.NewRecorder()
+		router.ServeHTTP(plainRec, makeReq(""))
+		if plainRec.Code != http.StatusOK || plainRec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("plain status=%d encoding=%q", plainRec.Code, plainRec.Header().Get("Content-Encoding"))
+		}
+
+		gzipRec := httptest.NewRecorder()
+		router.ServeHTTP(gzipRec, makeReq("gzip, deflate, br"))
+		if gzipRec.Code != http.StatusOK || gzipRec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(gzipRec.Header().Get("Vary"), "Accept-Encoding") {
+			t.Fatalf("gzip status=%d encoding=%q vary=%q", gzipRec.Code, gzipRec.Header().Get("Content-Encoding"), gzipRec.Header().Get("Vary"))
+		}
+		if gzipRec.Body.Len() >= plainRec.Body.Len()/4 {
+			t.Fatalf("expected strong gzip compression: plain=%d gzip=%d", plainRec.Body.Len(), gzipRec.Body.Len())
+		}
+		reader, err := gzip.NewReader(gzipRec.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		decoded, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plainReport, gzipReport workspaceOverview
+		if err := json.Unmarshal(plainRec.Body.Bytes(), &plainReport); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(decoded, &gzipReport); err != nil {
+			t.Fatal(err)
+		}
+		if gzipReport.AgentCount != plainReport.AgentCount ||
+			gzipReport.SessionCount != plainReport.SessionCount ||
+			gzipReport.FailedSessionCount != plainReport.FailedSessionCount ||
+			gzipReport.ActiveAgentCount != plainReport.ActiveAgentCount ||
+			len(gzipReport.Daily) != len(plainReport.Daily) ||
+			len(gzipReport.Agents) != len(plainReport.Agents) ||
+			gzipReport.Agents[0] != plainReport.Agents[0] {
+			t.Fatalf("gunzipped overview diverged: got=%+v want=%+v", gzipReport, plainReport)
 		}
 	})
 }

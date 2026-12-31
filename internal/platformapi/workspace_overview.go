@@ -2,12 +2,14 @@ package platformapi
 
 import (
 	"cmp"
+	"compress/gzip"
 	"context"
 	"net/http"
 	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -43,7 +45,7 @@ type workspaceOverview struct {
 }
 
 func RegisterWorkspaceOverviewRoute(r chi.Router, store workspaceOverviewStore) {
-	r.Get("/workspaces/{workspaceId}/overview", handleWorkspaceOverview(store))
+	r.With(middleware.Compress(gzip.BestSpeed, "application/json")).Get("/workspaces/{workspaceId}/overview", handleWorkspaceOverview(store))
 }
 
 func handleWorkspaceOverview(store workspaceOverviewStore) http.HandlerFunc {

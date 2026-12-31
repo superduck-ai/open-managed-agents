@@ -13,52 +13,72 @@
                 OR (e.event_type = 'session.error' AND e.payload-&gt;'error'-&gt;'retry_status'-&gt;&gt;'type' IN ('exhausted', 'terminal'))
             )
         ),
-        grouped AS MATERIALIZED (
+        daily_raw AS (
             SELECT CAST(s.created_at AT TIME ZONE #{query.Timezone} AS date) AS day,
+                   s.agent_uuid,
                    s.agent_external_id AS agent_id,
-                   a.name AS live_name,
-                   CASE WHEN a.name IS NULL THEN s.uuid END AS fallback_session_uuid,
                    COUNT(*) AS session_count,
                    COUNT(fs.session_uuid) AS failed_session_count,
                    MAX(s.created_at) AS last_run_at
             FROM sessions s
-            LEFT JOIN agents a ON a.uuid = s.agent_uuid AND a.workspace_uuid = #{query.WorkspaceUUID}
             LEFT JOIN failed_sessions fs ON fs.session_uuid = s.uuid
             WHERE s.organization_uuid = #{query.OrganizationUUID}
             AND s.workspace_uuid = #{query.WorkspaceUUID}
             AND s.created_at &gt;= #{query.Start} AND s.created_at &lt; #{query.End}
             AND s.deleted_at IS NULL
-            GROUP BY 1, 2, 3, 4
+            GROUP BY 1, 2, 3
+        ),
+        daily_joined AS MATERIALIZED (
+            SELECT d.day,
+                   d.agent_uuid,
+                   d.agent_id,
+                   a.name AS live_name,
+                   d.session_count,
+                   d.failed_session_count,
+                   d.last_run_at
+            FROM daily_raw d
+            LEFT JOIN agents a
+              ON a.uuid = d.agent_uuid
+             AND a.workspace_uuid = #{query.WorkspaceUUID}
+        ),
+        missing_agents AS (
+            SELECT d.agent_uuid,
+                   d.agent_id,
+                   MAX(d.last_run_at) AS latest_created_at
+            FROM daily_joined d
+            WHERE d.live_name IS NULL
+            GROUP BY 1, 2
+        ),
+        missing_names AS (
+            SELECT m.agent_uuid,
+                   m.agent_id,
+                   s2.snapshot_name
+            FROM missing_agents m
+            LEFT JOIN LATERAL (
+                SELECT NULLIF(s.agent_snapshot-&gt;&gt;'name', '') AS snapshot_name
+                FROM sessions s
+                WHERE s.workspace_uuid = #{query.WorkspaceUUID}
+                  AND s.organization_uuid = #{query.OrganizationUUID}
+                  AND s.created_at = m.latest_created_at
+                  AND s.deleted_at IS NULL
+                  AND s.agent_external_id = m.agent_id
+                  AND s.agent_uuid IS NOT DISTINCT FROM m.agent_uuid
+                ORDER BY s.uuid DESC
+                LIMIT 1
+            ) s2 ON TRUE
         ),
         buckets AS (
-            SELECT day,
-                   agent_id,
-                   agent_name,
-                   CAST(SUM(session_count) AS bigint) AS session_count,
-                   CAST(SUM(failed_session_count) AS bigint) AS failed_session_count,
-                   MAX(last_run_at) AS last_run_at
-            FROM (
-                SELECT g.day,
-                       g.agent_id,
-                       g.live_name AS agent_name,
-                       g.session_count,
-                       g.failed_session_count,
-                       g.last_run_at
-                FROM grouped g
-                WHERE g.live_name IS NOT NULL
-                UNION ALL
-                SELECT g.day,
-                       g.agent_id,
-                       COALESCE(NULLIF(s2.agent_snapshot-&gt;&gt;'name', ''), g.agent_id) AS agent_name,
-                       g.session_count,
-                       g.failed_session_count,
-                       g.last_run_at
-                FROM grouped g
-                LEFT JOIN sessions s2
-                  ON s2.uuid = g.fallback_session_uuid
-                 AND s2.workspace_uuid = #{query.WorkspaceUUID}
-                WHERE g.live_name IS NULL
-            ) named
+            SELECT d.day,
+                   d.agent_id,
+                   COALESCE(d.live_name, mn.snapshot_name, d.agent_id) AS agent_name,
+                   CAST(SUM(d.session_count) AS bigint) AS session_count,
+                   CAST(SUM(d.failed_session_count) AS bigint) AS failed_session_count,
+                   MAX(d.last_run_at) AS last_run_at
+            FROM daily_joined d
+            LEFT JOIN missing_names mn
+              ON d.live_name IS NULL
+             AND mn.agent_id = d.agent_id
+             AND mn.agent_uuid IS NOT DISTINCT FROM d.agent_uuid
             GROUP BY 1, 2, 3
         ),
         agent_total AS (

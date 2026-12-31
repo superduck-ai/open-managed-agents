@@ -20,6 +20,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/open-managed-agents/internal/platformapi"
+	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
 	"github.com/superduck-ai/open-managed-agents/internal/workbench"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
@@ -104,15 +105,19 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		}
 	})
 
+	adminSession := platformsession.Session{
+		OrganizationUUID: orgUUID,
+		VerifiedEmail:    "admin@example.org",
+	}
+
 	resolveConsoleScope := func(t *testing.T, ref, header string) (platformapi.ConsoleWorkspaceRequestScope, bool, int) {
 		t.Helper()
-		principal := auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"}
-		server := Server{logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
+		server := Server{db: database, logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
 		req := httptest.NewRequest(http.MethodGet, "/api/console/organizations/"+orgUUID+"/workspaces/"+ref+"/api_keys", nil)
 		req.Header.Set("X-Workspace-ID", header)
-		resolvedPrincipal, apiErr := server.resolvePlatformWorkspaceScope(req, principal)
+		resolvedPrincipal, apiErr := server.resolvePlatformSessionPrincipal(req, adminSession, "")
 		if apiErr != nil {
-			t.Fatalf("resolvePlatformWorkspaceScope(header=%q) error = %+v", header, apiErr)
+			t.Fatalf("resolvePlatformSessionPrincipal(header=%q) error = %+v", header, apiErr)
 		}
 		routeCtx := chi.NewRouteContext()
 		routeCtx.URLParams.Add("orgUuid", orgUUID)
@@ -122,6 +127,26 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		scope, ok := platformapi.ResolveConsoleWorkspaceRequest(rec, req, database)
 		return scope, ok, rec.Code
 	}
+
+	t.Run("platform session auth fails closed on ambiguous header and resolves exact UUID on unambiguous headers", func(t *testing.T) {
+		server := Server{db: database, logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
+		ambiguousReq := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+		ambiguousReq.Header.Set("X-Workspace-ID", workspaceAUUID)
+		if _, apiErr := server.resolvePlatformSessionPrincipal(ambiguousReq, adminSession, ""); apiErr == nil || apiErr.Status != http.StatusInternalServerError {
+			t.Fatalf("resolvePlatformSessionPrincipal(header=A uuid) error = %+v, want 500", apiErr)
+		}
+		for header, wantUUID := range map[string]string{
+			workspaceBUUID: workspaceBUUID,
+			"wrkspc_A":     workspaceAUUID,
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/v1/sessions", nil)
+			req.Header.Set("X-Workspace-ID", header)
+			resolved, apiErr := server.resolvePlatformSessionPrincipal(req, adminSession, "")
+			if apiErr != nil || resolved.WorkspaceUUID != wantUUID {
+				t.Fatalf("resolvePlatformSessionPrincipal(header=%q) = (%+v, %+v), want WorkspaceUUID %s", header, resolved, apiErr, wantUUID)
+			}
+		}
+	})
 
 	t.Run("console path with colliding A uuid fails closed across all X-Workspace-ID headers including wrkspc_A", func(t *testing.T) {
 		for _, header := range []string{workspaceCUUID, workspaceBUUID, "wrkspc_A"} {
@@ -176,12 +201,12 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		if _, err := database.ArchiveAdminWorkspace(ctx, cleanOrgUUID, "wrkspc_clean_default"); err != nil {
 			t.Fatal(err)
 		}
-		server := Server{logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
+		server := Server{db: database, logger: slog.Default(), workspaceAccess: workspaceaccess.New(database)}
 		req := httptest.NewRequest(http.MethodGet, "/api/console/organizations/"+cleanOrgUUID+"/workspaces/default/api_keys", nil)
 		req.Header.Set("X-Workspace-ID", cleanActiveUUID)
-		resolvedPrincipal, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: cleanOrgUUID, UserExternalID: "user_clean_admin"})
+		resolvedPrincipal, apiErr := server.resolvePlatformSessionPrincipal(req, platformsession.Session{OrganizationUUID: cleanOrgUUID, VerifiedEmail: "clean@example.org"}, "")
 		if apiErr != nil {
-			t.Fatalf("resolvePlatformWorkspaceScope error = %+v", apiErr)
+			t.Fatalf("resolvePlatformSessionPrincipal error = %+v", apiErr)
 		}
 		routeCtx := chi.NewRouteContext()
 		routeCtx.URLParams.Add("orgUuid", cleanOrgUUID)
@@ -410,9 +435,9 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 		resolveHeaderB := func(t *testing.T, req *http.Request) auth.Principal {
 			t.Helper()
 			req.Header.Set("X-Workspace-ID", workspaceBUUID)
-			resolved, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+			resolved, apiErr := server.resolvePlatformSessionPrincipal(req, adminSession, "")
 			if apiErr != nil || resolved.WorkspaceUUID != workspaceBUUID {
-				t.Fatalf("resolvePlatformWorkspaceScope(header=B) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceBUUID)
+				t.Fatalf("resolvePlatformSessionPrincipal(header=B) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceBUUID)
 			}
 			return resolved
 		}
@@ -520,9 +545,9 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 			})
 			scopeReq := httptest.NewRequest(http.MethodGet, "/api/console/organizations/"+orgUUID+"/workspaces/wrkspc_A/check", nil)
 			scopeReq.Header.Set("X-Workspace-ID", workspaceBUUID)
-			headerBPrincipal, apiErr := server.resolvePlatformWorkspaceScope(scopeReq, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+			headerBPrincipal, apiErr := server.resolvePlatformSessionPrincipal(scopeReq, adminSession, "")
 			if apiErr != nil {
-				t.Fatalf("resolvePlatformWorkspaceScope(header=B) error = %+v", apiErr)
+				t.Fatalf("resolvePlatformSessionPrincipal(header=B) error = %+v", apiErr)
 			}
 			scopeRec := httptest.NewRecorder()
 			scopeRouter.ServeHTTP(scopeRec, scopeReq.WithContext(auth.WithPrincipal(ctx, headerBPrincipal)))
@@ -533,9 +558,9 @@ func TestWorkspaceIdentifierCollisionSafetyPostgres(t *testing.T) {
 			resolveHeaderA := func(t *testing.T, req *http.Request) auth.Principal {
 				t.Helper()
 				req.Header.Set("X-Workspace-ID", "wrkspc_A")
-				resolved, apiErr := server.resolvePlatformWorkspaceScope(req, auth.Principal{OrganizationUUID: orgUUID, UserExternalID: "user_admin"})
+				resolved, apiErr := server.resolvePlatformSessionPrincipal(req, adminSession, "")
 				if apiErr != nil || resolved.WorkspaceUUID != workspaceAUUID {
-					t.Fatalf("resolvePlatformWorkspaceScope(header=wrkspc_A) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceAUUID)
+					t.Fatalf("resolvePlatformSessionPrincipal(header=wrkspc_A) = (%+v, %+v), want WorkspaceUUID %s", resolved, apiErr, workspaceAUUID)
 				}
 				return resolved
 			}

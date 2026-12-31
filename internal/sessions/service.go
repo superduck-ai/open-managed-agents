@@ -260,13 +260,12 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list sessions: %w", err))
 	}
-	sessionUUIDs := make([]string, 0, len(records))
-	for _, record := range records {
-		if record.HasPublicResources {
-			sessionUUIDs = append(sessionUUIDs, record.UUID)
-		}
-	}
-	resourcesBySession, err := h.db.ListSessionResourcesBySessionUUIDs(r.Context(), principal.WorkspaceUUID, sessionUUIDs)
+	resourcesBySession, err := loadSessionListResources(
+		r.Context(),
+		principal.WorkspaceUUID,
+		records,
+		h.db.ListSessionResourcesBySessionUUIDs,
+	)
 	if err != nil {
 		return internalError("Could not list sessions", fmt.Errorf("list session resources: %w", err))
 	}
@@ -290,6 +289,29 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request, principal
 	}
 	httpapi.WriteJSON(w, http.StatusOK, pageResponse[sessionResponse]{Data: data, NextPage: nextPage})
 	return nil
+}
+
+func loadSessionListResources(
+	ctx context.Context,
+	workspaceUUID string,
+	records []db.Session,
+	fetch func(context.Context, string, []string) (map[string][]db.SessionResource, error),
+) (map[string][]db.SessionResource, error) {
+	hasAny := false
+	for _, record := range records {
+		if record.HasPublicResources {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return nil, nil
+	}
+	sessionUUIDs := make([]string, len(records))
+	for i, record := range records {
+		sessionUUIDs[i] = record.UUID
+	}
+	return fetch(ctx, workspaceUUID, sessionUUIDs)
 }
 
 func parseListSessionsRequest(r *http.Request, workspaceUUID string, consoleMode bool) (db.ListSessionsPageParams, error) {

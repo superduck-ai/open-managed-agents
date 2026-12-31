@@ -31,22 +31,34 @@
             GROUP BY 1, 2, 3, 4
         ),
         buckets AS (
-            SELECT g.day,
-                   g.agent_id,
-                   COALESCE(
-                       g.live_name,
-                       NULLIF((
-                           SELECT s2.agent_snapshot-&gt;&gt;'name'
-                           FROM sessions s2
-                           WHERE s2.uuid = g.fallback_session_uuid
-                           AND s2.workspace_uuid = #{query.WorkspaceUUID}
-                       ), ''),
-                       g.agent_id
-                   ) AS agent_name,
-                   CAST(SUM(g.session_count) AS bigint) AS session_count,
-                   CAST(SUM(g.failed_session_count) AS bigint) AS failed_session_count,
-                   MAX(g.last_run_at) AS last_run_at
-            FROM grouped g
+            SELECT day,
+                   agent_id,
+                   agent_name,
+                   CAST(SUM(session_count) AS bigint) AS session_count,
+                   CAST(SUM(failed_session_count) AS bigint) AS failed_session_count,
+                   MAX(last_run_at) AS last_run_at
+            FROM (
+                SELECT g.day,
+                       g.agent_id,
+                       g.live_name AS agent_name,
+                       g.session_count,
+                       g.failed_session_count,
+                       g.last_run_at
+                FROM grouped g
+                WHERE g.live_name IS NOT NULL
+                UNION ALL
+                SELECT g.day,
+                       g.agent_id,
+                       COALESCE(NULLIF(s2.agent_snapshot-&gt;&gt;'name', ''), g.agent_id) AS agent_name,
+                       g.session_count,
+                       g.failed_session_count,
+                       g.last_run_at
+                FROM grouped g
+                LEFT JOIN sessions s2
+                  ON s2.uuid = g.fallback_session_uuid
+                 AND s2.workspace_uuid = #{query.WorkspaceUUID}
+                WHERE g.live_name IS NULL
+            ) named
             GROUP BY 1, 2, 3
         ),
         agent_total AS (

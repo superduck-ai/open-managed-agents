@@ -706,18 +706,6 @@ func (s *Server) authenticatePlatformSession(r *http.Request) (auth.Principal, *
 	return s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
 }
 
-func (s *Server) resolvePlatformWorkspaceScope(r *http.Request, principal auth.Principal) (auth.Principal, *httpapi.Error) {
-	return s.resolvePlatformWorkspace(r, principal, platformRequestWorkspaceID(r))
-}
-
-func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Principal, workspaceID string) (auth.Principal, *httpapi.Error) {
-	if workspaceID == "" {
-		workspaceID = "default"
-	}
-	workspace, access, err := s.workspaceAccess.ResolvePrincipal(r.Context(), principal, workspaceID)
-	return s.applyResolvedPlatformWorkspace(r, principal, workspace, access, err)
-}
-
 func (s *Server) resolvePlatformWorkspaceByUUID(r *http.Request, principal auth.Principal, workspaceUUID string) (auth.Principal, *httpapi.Error) {
 	workspace, access, err := s.workspaceAccess.ResolvePrincipalByUUID(r.Context(), principal, workspaceUUID)
 	return s.applyResolvedPlatformWorkspace(r, principal, workspace, access, err)

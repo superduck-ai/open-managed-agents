@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 
@@ -36,13 +35,6 @@ func (s *Server) channelPrincipal(ctx context.Context, apiKey string) (auth.Prin
 	}
 	if !found {
 		return auth.Principal{}, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid API key")
-	}
-	workspace, err := s.db.GetAdminWorkspaceByUUID(ctx, principal.OrganizationUUID, principal.WorkspaceUUID)
-	if errors.Is(err, db.ErrNotFound) || workspace.ArchivedAt != nil {
-		return auth.Principal{}, httpapi.NewError(http.StatusForbidden, "permission_error", "Workspace not allowed")
-	}
-	if err != nil {
-		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 	}
 	return principal, nil
 }

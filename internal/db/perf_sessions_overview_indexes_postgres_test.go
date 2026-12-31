@@ -29,7 +29,7 @@ func TestPerfSessionsOverviewAndListIndexesMigrationPostgres(t *testing.T) {
 		agentUUID = "92000000-0000-0000-0000-000000000004"
 		keyUUID   = "92000000-0000-0000-0000-000000000005"
 	)
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	execMapperFixtureSQL(t, ctx, store, `
 		INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, created_at)
@@ -131,7 +131,7 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 		agentUUID = "93000000-0000-0000-0000-000000000004"
 		keyUUID   = "93000000-0000-0000-0000-000000000005"
 	)
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 	execMapperFixtureSQL(t, ctx, store, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Perf 193 Org')`, orgUUID)
 	execMapperFixtureSQL(t, ctx, store, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name, is_default) VALUES ($1, 'wrkspc_193', $2, 'default', true)`, wsUUID, orgUUID)
@@ -266,6 +266,39 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 			if string(sessionsPage[0].Stats) != string(single.Stats) || string(sessionsPage[0].Usage) != string(single.Usage) {
 				t.Fatalf("ListPage activity diverged from GetSession: list=(%s, %s) get=(%s, %s)", sessionsPage[0].Stats, sessionsPage[0].Usage, single.Stats, single.Usage)
 			}
+
+			execMapperFixtureSQL(t, ctx, store, `
+				DELETE FROM session_resources WHERE workspace_uuid = $1 AND external_id IN ('sesrsc_193_201', 'sesrsc_193_202')`, wsUUID)
+			execMapperFixtureSQL(t, ctx, store, `
+				INSERT INTO session_resources (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, resource_type, github_repository_url, mount_path, created_at, updated_at)
+				VALUES (md5('p193-r-202')::uuid, 'sesrsc_193_202', $1, $2, md5('p193-s-202')::uuid, 'sesn_193_202', 'github_repository', 'https://github.com/example/repo', '/workspace/repo', $3, $3)`, orgUUID, wsUUID, now)
+
+			interleavedPage, _, err := dbHandle.ListSessionsPage(ctx, ListSessionsPageParams{
+				WorkspaceUUID: wsUUID,
+				Limit:         2,
+				Order:         "desc",
+				SortBy:        SessionSortByUpdatedAt,
+			})
+			if err != nil || len(interleavedPage) != 2 || interleavedPage[0].HasPublicResources || !interleavedPage[1].HasPublicResources {
+				t.Fatalf("interleaved initial page = (%+v, %v), want [false, true]", interleavedPage, err)
+			}
+
+			execMapperFixtureSQL(t, ctx, store, `
+				INSERT INTO session_resources (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, resource_type, github_repository_url, mount_path, created_at, updated_at)
+				VALUES (md5('p193-r-201-new')::uuid, 'sesrsc_193_201_new', $1, $2, md5('p193-s-201')::uuid, 'sesn_193_201', 'github_repository', 'https://github.com/example/repo-a', '/workspace/repo-a', $3, $3)`, orgUUID, wsUUID, now)
+			execMapperFixtureSQL(t, ctx, store, `
+				UPDATE session_resources SET deleted_at = $2 WHERE workspace_uuid = $1 AND external_id = 'sesrsc_193_202'`, wsUUID, now)
+
+			fullPageUUIDs := []string{interleavedPage[0].UUID, interleavedPage[1].UUID}
+			interleavedResources, err := dbHandle.ListSessionResourcesBySessionUUIDs(ctx, wsUUID, fullPageUUIDs)
+			if err != nil {
+				t.Fatalf("ListSessionResourcesBySessionUUIDs(fullPageUUIDs) error = %v", err)
+			}
+			if len(interleavedResources[interleavedPage[0].UUID]) != 1 || len(interleavedResources[interleavedPage[1].UUID]) != 0 {
+				t.Fatalf("interleaved batch resources = (%d, %d), want (1, 0)", len(interleavedResources[interleavedPage[0].UUID]), len(interleavedResources[interleavedPage[1].UUID]))
+			}
+			execMapperFixtureSQL(t, ctx, store, `
+				DELETE FROM session_resources WHERE workspace_uuid = $1 AND external_id IN ('sesrsc_193_201_new', 'sesrsc_193_202')`, wsUUID)
 
 			if results, err := provider.UpTo(ctx, 193); err != nil || len(results) != 0 {
 				t.Fatalf("re-applying migration 193 should be a no-op: results=%d err=%v", len(results), err)

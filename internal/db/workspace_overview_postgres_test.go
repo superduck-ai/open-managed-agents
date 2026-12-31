@@ -114,6 +114,12 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES('98000000-0000-0000-0000-000000000028',$1,$2,NULL,'agent_null_uuid','{"name":"Null UUID Agent"}',$3,NULL)`, org, ws, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO session_events VALUES($1,$2,'98000000-0000-0000-0000-000000000028','session.error','{"error":{"retry_status":{"type":"terminal"}}}',$3,NULL)`, org, ws, later); err != nil {
+		t.Fatal(err)
+	}
 	overview, err = store.LoadWorkspaceOverview(ctx, q)
 	if err != nil {
 		t.Fatalf("same-day missing-agent overview error: %v", err)
@@ -121,7 +127,7 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 	if overview.AgentCount != 1 {
 		t.Fatalf("overview.AgentCount = %d, want 1 (archived excluded)", overview.AgentCount)
 	}
-	var missingRows, emptyLatestRows, archivedRows, tieAlphaRows []WorkspaceOverviewBucket
+	var missingRows, emptyLatestRows, archivedRows, tieAlphaRows, nullUUIDRows []WorkspaceOverviewBucket
 	for _, bucket := range overview.Buckets {
 		switch bucket.AgentID {
 		case "agent_193":
@@ -132,7 +138,12 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 			archivedRows = append(archivedRows, bucket)
 		case "agent_tie_alpha":
 			tieAlphaRows = append(tieAlphaRows, bucket)
+		case "agent_null_uuid":
+			nullUUIDRows = append(nullUUIDRows, bucket)
 		}
+	}
+	if len(nullUUIDRows) != 1 || nullUUIDRows[0].AgentName != "Null UUID Agent" || nullUUIDRows[0].SessionCount != 1 || nullUUIDRows[0].FailedSessionCount != 1 {
+		t.Fatalf("null-agent-uuid buckets = %+v, want 1 failed session named Null UUID Agent", nullUUIDRows)
 	}
 	if len(missingRows) != 2 ||
 		missingRows[0].Date != "2026-11-06" || missingRows[0].AgentName != "tracker" || missingRows[0].SessionCount != 2 || !missingRows[0].LastRunAt.Equal(later) ||

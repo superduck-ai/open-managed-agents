@@ -193,9 +193,40 @@ func TestPerfMigration193OverviewAndActiveSessionIndexesPostgres(t *testing.T) {
 			if err := database.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+overviewBound.SQL, overviewBound.Values()...).Scan(&overviewPlan); err != nil {
 				t.Fatal(err)
 			}
-			for _, wantIdx := range []string{"sessions_workspace_overview_v1_idx", "session_events_workspace_failures_window_v1_idx"} {
+			for _, wantIdx := range []string{"sessions_workspace_overview_v1_idx", "session_events_workspace_failures_window_v1_idx", "sessions_uuid_key"} {
 				if !strings.Contains(overviewPlan, `"Index Name": "`+wantIdx+`"`) {
 					t.Fatalf("LoadOverview did not use %s: %s", wantIdx, overviewPlan)
+				}
+			}
+
+			conn, err := database.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, `SET plan_cache_mode = force_generic_plan`); err != nil {
+				_ = conn.Close()
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, `PREPARE overview_generic_check (uuid, uuid, timestamptz, timestamptz, text, uuid, uuid, timestamptz, timestamptz, text, uuid, uuid, timestamptz, timestamptz, uuid, uuid, uuid, uuid, uuid) AS `+overviewBound.SQL); err != nil {
+				_ = conn.Close()
+				t.Fatal(err)
+			}
+			var genericPlan string
+			genericExec := `EXPLAIN (FORMAT JSON) EXECUTE overview_generic_check('` +
+				query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
+				query.Timezone + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
+				query.Timezone + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.Start.Format(time.RFC3339) + `','` + query.End.Format(time.RFC3339) + `','` +
+				query.WorkspaceUUID + `','` + query.WorkspaceUUID + `','` + query.OrganizationUUID + `','` + query.WorkspaceUUID + `','` + query.OrganizationUUID + `')`
+			if err := conn.QueryRowContext(ctx, genericExec).Scan(&genericPlan); err != nil {
+				_ = conn.Close()
+				t.Fatal(err)
+			}
+			_, _ = conn.ExecContext(ctx, `DEALLOCATE overview_generic_check`)
+			_, _ = conn.ExecContext(ctx, `RESET plan_cache_mode`)
+			_ = conn.Close()
+			for _, wantIdx := range []string{"sessions_workspace_overview_v1_idx", "session_events_workspace_failures_window_v1_idx", "sessions_uuid_key"} {
+				if !strings.Contains(genericPlan, `"Index Name": "`+wantIdx+`"`) {
+					t.Fatalf("LoadOverview generic plan did not use %s: %s", wantIdx, genericPlan)
 				}
 			}
 

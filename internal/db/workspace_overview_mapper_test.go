@@ -49,7 +49,7 @@ func TestWorkspaceOverviewMapper(t *testing.T) {
 			"a.archived_at IS NULL",
 			"w.organization_uuid = $13",
 			"LEFT JOIN buckets b ON TRUE",
-			"ORDER BY b.day, b.agent_id",
+			"ORDER BY b.day, b.agent_id, b.last_run_at, b.agent_name",
 		)
 	})
 	t.Run("handles empty workspace row with null bucket fields", func(t *testing.T) {

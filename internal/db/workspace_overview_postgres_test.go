@@ -86,6 +86,36 @@ func TestWorkspaceOverviewPostgres(t *testing.T) {
 		t.Fatalf("snapshot name missing: %+v %v", overview, err)
 	}
 
+	earlier := at.Add(3 * time.Hour)
+	later := at.Add(3*time.Hour + time.Second)
+	for _, row := range []struct {
+		id       string
+		snapshot string
+		created  time.Time
+	}{
+		{"98000000-0000-0000-0000-000000000021", `{"name":""}`, earlier},
+		{"98000000-0000-0000-0000-000000000022", `{"name":"tracker"}`, later},
+	} {
+		if _, err := database.ExecContext(ctx, `INSERT INTO sessions VALUES($1,$2,$3,$4,'agent_193',$5,$6,NULL)`, row.id, org, ws, other, row.snapshot, row.created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	overview, err = store.LoadWorkspaceOverview(ctx, q)
+	if err != nil {
+		t.Fatalf("same-day missing-agent overview error: %v", err)
+	}
+	var missingRows []WorkspaceOverviewBucket
+	for _, bucket := range overview.Buckets {
+		if bucket.AgentID == "agent_193" {
+			missingRows = append(missingRows, bucket)
+		}
+	}
+	if len(missingRows) != 2 ||
+		missingRows[0].AgentName != "agent_193" || !missingRows[0].LastRunAt.Equal(earlier) ||
+		missingRows[1].AgentName != "tracker" || !missingRows[1].LastRunAt.Equal(later) {
+		t.Fatalf("same-day missing-agent bucket order = %+v, want [agent_193@%v, tracker@%v]", missingRows, earlier, later)
+	}
+
 	q.OrganizationUUID = other
 	overview, err = store.LoadWorkspaceOverview(ctx, q)
 	if err != nil || len(overview.Buckets) != 0 || overview.AgentCount != 0 {

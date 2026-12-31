@@ -92,6 +92,24 @@ func TestWorkspaceOverview(t *testing.T) {
 			t.Fatal("scope or cache header missing")
 		}
 	})
+	t.Run("uses latest snapshot name and run time for same-day missing agent buckets", func(t *testing.T) {
+		store := newStore()
+		earlier := time.Date(2026, 12, 30, 21, 59, 58, 0, time.UTC)
+		later := time.Date(2026, 12, 30, 21, 59, 59, 0, time.UTC)
+		store.rows = []db.WorkspaceOverviewBucket{
+			{Date: "2026-12-30", AgentID: "agent_193", AgentName: "agent_193", SessionCount: 1, FailedSessionCount: 1, LastRunAt: earlier},
+			{Date: "2026-12-30", AgentID: "agent_193", AgentName: "tracker", SessionCount: 1, FailedSessionCount: 1, LastRunAt: later},
+		}
+		w := httptest.NewRecorder()
+		handleWorkspaceOverview(store).ServeHTTP(w, consoleWorkspaceAPIKeyTestRequest("workspace_test"))
+		var report workspaceOverview
+		if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != http.StatusOK || len(report.Agents) != 1 || report.Agents[0].Name != "tracker" || !report.Agents[0].LastRunAt.Equal(later) || report.Agents[0].SessionCount != 2 {
+			t.Fatalf("status=%d report=%+v", w.Code, report)
+		}
+	})
 	t.Run("empty results use arrays", func(t *testing.T) {
 		w := httptest.NewRecorder()
 		handleWorkspaceOverview(newStore()).ServeHTTP(w, consoleWorkspaceAPIKeyTestRequest("workspace_test"))

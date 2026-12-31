@@ -2698,26 +2698,25 @@ export function registerManagedAgentsResourceTests() {
     const createSessionButton = within(dialog).getByRole('button', { name: 'Create session' });
     const fileIdInput = within(dialog).getByRole('combobox', { name: 'File ID' });
     const mountPathInput = within(dialog).getByLabelText('Mount path (optional)');
-    expect(fileIdInput.hasAttribute('required')).toBe(true);
+    expect(fileIdInput.getAttribute('aria-required')).toBe('true');
     expect(mountPathInput.hasAttribute('required')).toBe(false);
     expect(within(dialog).getByText('/mnt/session/uploads/').classList.contains('text-foreground')).toBe(true);
     expect(createSessionButton.hasAttribute('disabled')).toBe(true);
+    expect(api.requests.some((request) => request.url.startsWith('/v1/files'))).toBe(false);
 
+    fireEvent.click(fileIdInput);
     await waitFor(() =>
-      expect(api.requests.some((request) => request.url === '/v1/files?beta=true&limit=1000')).toBe(true),
+      expect(api.requests.some((request) => request.url === '/v1/files?beta=true&limit=20')).toBe(true),
     );
-    fireEvent.keyDown(fileIdInput, { key: 'ArrowDown' });
     expect(await screen.findByRole('option', { name: 'input.txt (108 B)' })).toBeTruthy();
     expect(screen.getByRole('option', { name: 'image.png (251 KB)' })).toBeTruthy();
     expect(screen.getByRole('option', { name: 'NL2SQL report.md (30 KB)' })).toBeTruthy();
-    expect(fileIdInput.classList.contains('pl-3')).toBe(true);
     expect(fileIdInput.closest('[data-slot="card"]')?.classList.contains('mx-px')).toBe(true);
-    expect(fileIdInput.closest('[data-slot="input-group"]')?.hasAttribute('data-popup-open')).toBe(true);
-    expect(document.querySelector('[data-slot="combobox-empty"]')?.classList.contains('empty:p-0')).toBe(true);
-    fireEvent.change(fileIdInput, { target: { value: 'file_image' } });
-    expect(screen.getByRole('option', { name: 'image.png (251 KB)' })).toBeTruthy();
+    const fileSearchInput = screen.getByRole('combobox', { name: 'Search options...' });
+    fireEvent.change(fileSearchInput, { target: { value: 'file_image' } });
+    expect(await screen.findByRole('option', { name: 'image.png (251 KB)' })).toBeTruthy();
     expect(screen.queryByRole('option', { name: 'input.txt (108 B)' })).toBeNull();
-    fireEvent.change(fileIdInput, { target: { value: 'input' } });
+    fireEvent.change(fileSearchInput, { target: { value: 'input' } });
     fireEvent.click(await screen.findByRole('option', { name: 'input.txt (108 B)' }));
     expect(mountPathInput.getAttribute('placeholder')).toBe('input.txt');
     await waitFor(() =>

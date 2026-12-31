@@ -889,9 +889,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                   onError={setMutationError}
                   onResourcesChanged={() => {
                     void queryClient.invalidateQueries({ queryKey: ['files', activeWorkspaceId] });
-                    void queryClient.invalidateQueries({
-                      queryKey: ['managed-agents', 'session-file-options', activeWorkspaceId],
-                    });
+                    void queryClient.invalidateQueries({ queryKey: ['file-picker'] });
                     void refreshSessionResources();
                   }}
                   onEventsChanged={() => setEventRefreshKey((value) => value + 1)}

@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export type AsyncResourcePage<TItem> = {
@@ -19,6 +19,37 @@ export const RESOURCE_ID_PATTERNS = {
 
 const SECRET_KEY_PATTERN = /^(?:Bearer\s+)?sk-(?:ant-[0-9a-zA-Z_-]{20,}|[0-9a-zA-Z_-]{24,})$/i;
 const MAX_LOCAL_SEARCH_AUTO_PAGES = 5;
+const MAX_SELECTED_HYDRATION_CONCURRENCY = 4;
+
+function createConcurrencyQueue(limit: number) {
+  let active = 0;
+  const pending: Array<() => void> = [];
+  return async function run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    if (active >= limit) {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const index = pending.indexOf(wake);
+          if (index >= 0) pending.splice(index, 1);
+          reject(new DOMException('Aborted', 'AbortError'));
+        };
+        const wake = () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        pending.push(wake);
+      });
+    }
+    active += 1;
+    try {
+      return await task();
+    } finally {
+      active -= 1;
+      pending.shift()?.();
+    }
+  };
+}
 
 export function looksLikeSecretKey(query: string): boolean {
   return SECRET_KEY_PATTERN.test(query.trim());
@@ -75,7 +106,7 @@ function filterItemsLocally<TItem>(
   );
 }
 
-function resolvePickerEmptyState(args: {
+export function resolvePickerEmptyState(args: {
   refused: boolean;
   itemCount: number;
   isLoading: boolean;
@@ -138,6 +169,7 @@ function useSelectedResourceMap<TItem>({
   selectedIds,
   knownMap,
   retrieveById,
+  hydrateSelected,
   getId,
 }: {
   scopeKey: string;
@@ -145,8 +177,12 @@ function useSelectedResourceMap<TItem>({
   selectedIds: readonly string[];
   knownMap: ReadonlyMap<string, TItem>;
   retrieveById?: (id: string) => Promise<TItem>;
+  hydrateSelected: boolean;
   getId: (item: TItem) => string;
-}): ReadonlyMap<string, TItem> {
+}): { resolvedSelectedMap: ReadonlyMap<string, TItem>; unavailableSelectedIds: ReadonlySet<string> } {
+  const queueRef = useRef<ReturnType<typeof createConcurrencyQueue> | null>(null);
+  queueRef.current ??= createConcurrencyQueue(MAX_SELECTED_HYDRATION_CONCURRENCY);
+
   const missingSelectedIds = useMemo(() => {
     if (!scopeKey || !retrieveById) return [] as string[];
     const seen = new Set<string>();
@@ -162,20 +198,28 @@ function useSelectedResourceMap<TItem>({
   const selectedQueries = useQueries({
     queries: missingSelectedIds.map((id) => ({
       queryKey: [...queryKeyPrefix, 'selected', scopeKey, id],
-      queryFn: () => retrieveById!(id),
-      enabled: Boolean(scopeKey && id && retrieveById),
+      queryFn: ({ signal }) => queueRef.current!(() => retrieveById!(id), signal),
+      enabled: hydrateSelected && Boolean(scopeKey && id && retrieveById),
       staleTime: 60_000,
       retry: false,
     })),
   });
 
   return useMemo(() => {
-    const map = new Map<string, TItem>(knownMap);
+    const resolvedSelectedMap = new Map<string, TItem>(knownMap);
+    const unavailableSelectedIds = new Set<string>();
     for (let index = 0; index < missingSelectedIds.length; index += 1) {
-      const data = selectedQueries[index]?.data;
-      if (data) map.set(getId(data), data);
+      const query = selectedQueries[index];
+      if (query?.isError && isNotFoundError(query.error)) {
+        unavailableSelectedIds.add(missingSelectedIds[index]!);
+        continue;
+      }
+      const data = query?.data;
+      if (data) {
+        resolvedSelectedMap.set(getId(data), data);
+      }
     }
-    return map;
+    return { resolvedSelectedMap, unavailableSelectedIds };
   }, [knownMap, missingSelectedIds, selectedQueries, getId]);
 }
 
@@ -303,13 +347,11 @@ type StreamFlags = {
 function resolveActiveFlags(args: {
   refused: boolean;
   isExactMode: boolean;
-  fallbackToLocal: boolean;
   exact: StreamFlags;
   infinite: StreamFlags;
 }): StreamFlags {
   if (args.refused) return { isError: false, isFetching: false, isPending: false };
   if (args.isExactMode) return args.exact;
-  if (args.fallbackToLocal) return { ...args.infinite, isError: false };
   return args.infinite;
 }
 
@@ -351,6 +393,7 @@ export type UseAsyncResourcePickerConfig<TItem> = {
   listPage: (page: string | null) => Promise<AsyncResourcePage<TItem>>;
   searchPage?: (search: string, page: string | null) => Promise<AsyncResourcePage<TItem>>;
   retrieveById?: (id: string) => Promise<TItem>;
+  hydrateSelected?: boolean;
   exactIdPattern?: RegExp;
   getId: (item: TItem) => string;
   getLabel: (item: TItem) => string;
@@ -365,6 +408,8 @@ export type UseAsyncResourcePickerResult<TItem> = {
   items: TItem[];
   listItems: TItem[];
   resolvedSelectedMap: ReadonlyMap<string, TItem>;
+  unavailableSelectedIds: ReadonlySet<string>;
+  seedSelected?: (id: string) => void;
   search: string;
   debouncedSearch: string;
   setSearch: (value: string) => void;
@@ -387,9 +432,10 @@ function deriveStreamDecision(args: {
   hasSearchPage: boolean;
   searchIsError: boolean;
   hasSearchData: boolean;
-  listCount: number;
+  localMatchCount: number;
 }) {
-  const fallbackToLocal = args.mode.useRemoteSearch && args.searchIsError && !args.hasSearchData && args.listCount > 0;
+  const fallbackToLocal =
+    args.mode.useRemoteSearch && args.searchIsError && !args.hasSearchData && args.localMatchCount > 0;
   const remoteSearchActive = args.mode.useRemoteSearch && !fallbackToLocal;
   const localSearchActive =
     !args.hasSearchPage && Boolean(args.mode.trimmedSearch) && !args.mode.refused && !args.mode.isExactMode;
@@ -409,6 +455,7 @@ export function useAsyncResourcePicker<TItem>({
   listPage,
   searchPage,
   retrieveById,
+  hydrateSelected = true,
   exactIdPattern,
   getId,
   getLabel,
@@ -418,6 +465,7 @@ export function useAsyncResourcePicker<TItem>({
   refetchOnWindowFocus = false,
   staleTime,
 }: UseAsyncResourcePickerConfig<TItem>): UseAsyncResourcePickerResult<TItem> {
+  const queryClient = useQueryClient();
   const { search, debouncedSearch, setSearch, reset } = useDebouncedSearch(scopeKey, debounceMs);
   const mode = derivePickerMode({
     search,
@@ -455,7 +503,7 @@ export function useAsyncResourcePicker<TItem>({
     hasSearchPage: Boolean(searchPage),
     searchIsError: searchQuery.isError,
     hasSearchData: searchQuery.data !== undefined,
-    listCount: listItems.length,
+    localMatchCount: localFilteredItems.length,
   });
 
   const items = selectVisibleItems({
@@ -471,20 +519,31 @@ export function useAsyncResourcePicker<TItem>({
     () => buildKnownMap([listItems, remoteSearchItems, exactItems], getId),
     [listItems, remoteSearchItems, exactItems, getId],
   );
-  const resolvedSelectedMap = useSelectedResourceMap({
+  const { resolvedSelectedMap, unavailableSelectedIds } = useSelectedResourceMap({
     scopeKey,
     queryKeyPrefix,
     selectedIds,
     knownMap,
     retrieveById,
+    hydrateSelected,
     getId,
   });
 
-  const activeInfinite = decision.remoteSearchActive ? searchQuery : listQuery;
+  const seedSelected = useCallback(
+    (id: string) => {
+      if (!scopeKey || !id) return;
+      const item = knownMap.get(id);
+      if (item) {
+        queryClient.setQueryData([...queryKeyPrefix, 'selected', scopeKey, id], item);
+      }
+    },
+    [queryClient, queryKeyPrefix, scopeKey, knownMap],
+  );
+
+  const activeInfinite = mode.useRemoteSearch ? searchQuery : listQuery;
   const flags = resolveActiveFlags({
     refused: mode.refused,
     isExactMode: mode.isExactMode,
-    fallbackToLocal: decision.fallbackToLocal,
     exact: exactIdQuery,
     infinite: activeInfinite,
   });
@@ -522,6 +581,8 @@ export function useAsyncResourcePicker<TItem>({
     items,
     listItems,
     resolvedSelectedMap,
+    unavailableSelectedIds,
+    seedSelected,
     search,
     debouncedSearch,
     setSearch,

@@ -225,6 +225,10 @@ func (h *Handler) listVaults(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return h.writeVaultPage(w, r, h.db, principal.WorkspaceUUID, "")
+}
+
+func (h *Handler) writeVaultPage(w http.ResponseWriter, r *http.Request, store consoleVaultLister, workspaceUUID string, search string) error {
 	limit, err := parseLimit(r)
 	if err != nil {
 		return invalidRequest(err)
@@ -237,8 +241,9 @@ func (h *Handler) listVaults(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return invalidRequest(err)
 	}
-	records, hasMore, err := h.db.ListVaultsPage(r.Context(), db.ListVaultsPageParams{
-		WorkspaceUUID:   principal.WorkspaceUUID,
+	records, hasMore, err := store.ListVaultsPage(r.Context(), db.ListVaultsPageParams{
+		WorkspaceUUID:   workspaceUUID,
+		Search:          search,
 		Limit:           limit,
 		Cursor:          cursor,
 		IncludeArchived: includeArchived,

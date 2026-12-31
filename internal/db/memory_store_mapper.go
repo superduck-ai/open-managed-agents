@@ -45,6 +45,7 @@ type updateMemoryStoreParams struct {
 
 type listMemoryStoresParams struct {
 	WorkspaceUUID   string
+	SearchPattern   string
 	Limit           int
 	IncludeArchived bool
 	HasCreatedAtGTE bool

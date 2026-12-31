@@ -37,6 +37,7 @@ type VaultPageCursor struct {
 
 type ListVaultsPageParams struct {
 	WorkspaceUUID   string
+	Search          string
 	Limit           int
 	Cursor          *VaultPageCursor
 	IncludeArchived bool
@@ -186,6 +187,7 @@ func (d *DB) ListVaultsPage(ctx context.Context, params ListVaultsPageParams) ([
 	mapper := NewVaultMapper(d.mapperDB)
 	rows, err := mapper.ListPage(ctx, listVaultsMapperParams{
 		WorkspaceUUID:   params.WorkspaceUUID,
+		SearchPattern:   likeContainsPattern(params.Search),
 		Limit:           params.Limit + 1,
 		Cursor:          params.Cursor,
 		IncludeArchived: params.IncludeArchived,

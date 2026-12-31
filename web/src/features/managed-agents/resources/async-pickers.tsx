@@ -3,13 +3,20 @@ import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 
 import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import {
+  consolePickerScopeKey,
+  resolveConsoleOrganizationUuid,
+  searchConsoleResourcePage,
+} from '../../../shared/api/console-selector-search';
+import {
   type AsyncResourcePage,
   RESOURCE_ID_PATTERNS,
+  resolvePickerEmptyState,
   useAsyncResourcePicker,
 } from '../../../shared/hooks/use-async-resource-picker';
 import { useI18n } from '../../../shared/i18n';
 import { AsyncResourceSelect } from '../../../shared/ui/async-resource-select';
 import { Label } from '../../../shared/ui/label';
+import { useWorkspace } from '../../../shared/workspaces/context';
 import { listAgents, retrieveAgent, searchAgentsByNamePage } from '../api';
 import { DeploymentFieldHeader } from '../components/common';
 import type { AgentApiResponse, EnvironmentApiResponse, MemoryStoreApiResponse, PageResponse } from '../types';
@@ -194,12 +201,24 @@ export function MemoryStoreSelectField({
   searchPage?: (search: string, page: string | null) => Promise<AsyncResourcePage<MemoryStoreApiResponse>>;
 }) {
   const { msg } = useI18n();
+  const { orgUuid: workspaceOrgUuid } = useWorkspace();
+  const orgUuid = resolveConsoleOrganizationUuid(undefined, workspaceOrgUuid);
   const generatedId = useId();
   const id = providedId ?? generatedId;
   const [open, setOpen] = useState(false);
   const selectedIds = useMemo(() => (value ? [value] : []), [value]);
 
   const listPage = useCallback((page: string | null) => listMemoryStoresPickerPage(workspaceId, page), [workspaceId]);
+  const defaultSearchPage = useMemo(() => {
+    if (!orgUuid) return undefined;
+    return (search: string, page: string | null) =>
+      searchConsoleResourcePage<MemoryStoreApiResponse>(orgUuid, workspaceId, 'memory_stores', {
+        search,
+        page,
+        limit: PICKER_PAGE_LIMIT,
+        includeArchived: false,
+      });
+  }, [orgUuid, workspaceId]);
   const retrieveById = useCallback(
     (memoryStoreId: string) =>
       anthropicBetaApi.memoryStores.retrieve<MemoryStoreApiResponse>(memoryStoreId, workspaceId),
@@ -207,14 +226,13 @@ export function MemoryStoreSelectField({
   );
 
   const rawPicker = useAsyncResourcePicker({
-    scopeKey: workspaceId,
+    scopeKey: consolePickerScopeKey(orgUuid, workspaceId),
     queryKeyPrefix: ['memory-store-picker'],
     enabled: open,
     selectedIds,
     listPage,
-    searchPage,
+    searchPage: searchPage ?? defaultSearchPage,
     retrieveById,
-    exactIdPattern: RESOURCE_ID_PATTERNS.memoryStore,
     getId: getMemoryStoreId,
     getLabel: getMemoryStoreLabel,
     isArchived: isMemoryStoreArchived,
@@ -224,7 +242,17 @@ export function MemoryStoreSelectField({
   const picker = useMemo(() => {
     if (!excludedSet.size) return rawPicker;
     const filteredItems = rawPicker.items.filter((item) => item.id === value || !excludedSet.has(item.id));
-    return { ...rawPicker, items: filteredItems };
+    const emptyState =
+      filteredItems.length > 0 || rawPicker.hasNextPage
+        ? rawPicker.emptyState
+        : resolvePickerEmptyState({
+            refused: rawPicker.refused,
+            itemCount: filteredItems.length,
+            isLoading: rawPicker.isLoading || rawPicker.isFetching,
+            isError: rawPicker.isError,
+            trimmedSearch: rawPicker.search.trim(),
+          });
+    return { ...rawPicker, items: filteredItems, emptyState };
   }, [rawPicker, excludedSet, value]);
 
   return (

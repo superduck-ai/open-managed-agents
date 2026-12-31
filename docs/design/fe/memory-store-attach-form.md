@@ -26,7 +26,7 @@ Create Session 与 Create Deployment 可以选 Memory Store、Access 和 Instruc
 
 ## 表单
 
-Create Session 的 Resources 与官方控制台一致：`+ Resource` 菜单里选 Memory store，生成一张卡片（选择 store、Access 下拉、可选 Instructions）。Access 为 `read_write` / `read_only`，文案为 Read & write / Read only。Instructions 标签旁标 (optional)，输入框占位为 “Tell the agent what this store contains and when to use it.”。Instructions 按 Unicode 码点计数，上限 4096；超过时禁用提交，不截断。服务端 `mount_path` 仅在编辑已有挂载时只读展示。Store 选择器通过 `GET /v1/memory_stores?beta=true&limit=100&include_archived=false` 加载当前 Workspace 的活动 store；响应存在 `next_page` 时继续请求，直至完整列表。选择器只在已加载选项上按名称或 ID 过滤，不另做服务端搜索。
+Create Session 的 Resources 与官方控制台一致：`+ Resource` 菜单里选 Memory store，生成一张卡片（选择 store、Access 下拉、可选 Instructions）。Access 为 `read_write` / `read_only`，文案为 Read & write / Read only。Instructions 标签旁标 (optional)，输入框占位为 “Tell the agent what this store contains and when to use it.”。Instructions 按 Unicode 码点计数，上限 4096；超过时禁用提交，不截断。服务端 `mount_path` 仅在编辑已有挂载时只读展示。Store 选择器在展开时按页（每页 20 条）通过 `GET /v1/memory_stores?beta=true&limit=20&include_archived=false` 懒加载当前 Workspace 的活动 store，输入搜索词时走控制台接口 `GET /api/console/organizations/{orgUuid}/workspaces/{workspaceId}/memory_stores?search=...&limit=20&include_archived=false`（按名称、描述与 external ID 做转义 `ILIKE` 服务端游标分页搜索），保持公开 `/v1/memory_stores` 与 CMA 契约一致。
 
 ## Store 详情
 

@@ -9,15 +9,36 @@ type ModelsResponse = {
   data?: Array<{ id?: string; display_name?: string; api_backend?: string; oma_effort?: unknown }>;
 };
 
-type SkillsResponse = {
-  data?: Array<{
-    id?: string;
-    display_title?: string;
-    latest_version?: string;
-    source?: string;
-  }>;
+export type RawSkillItem = {
+  id?: string;
+  display_title?: string;
+  latest_version?: string;
+  source?: string;
+};
+
+export type RawSkillsPage = {
+  data?: RawSkillItem[];
   next_page?: string | null;
 };
+
+export function toAgentSkillOption(skill: RawSkillItem): AgentSkillOption | null {
+  if (!skill.id) {
+    return null;
+  }
+  return {
+    id: skill.id,
+    displayTitle: skill.display_title || skill.id,
+    latestVersion: skill.latest_version || 'latest',
+    source: skill.source === 'anthropic' ? 'anthropic' : 'custom',
+  };
+}
+
+export function mapAgentSkillOptions(items: readonly RawSkillItem[] | undefined): AgentSkillOption[] {
+  return (items ?? []).flatMap((item) => {
+    const option = toAgentSkillOption(item);
+    return option ? [option] : [];
+  });
+}
 
 export async function listCreateAgentModels(workspaceId: string): Promise<AgentModelOption[]> {
   const response = (await anthropicApi.models.list({ limit: 1000 }, workspaceId)) as ModelsResponse;
@@ -36,27 +57,39 @@ export async function listCreateAgentModels(workspaceId: string): Promise<AgentM
   });
 }
 
-export async function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+export async function listAgentSkillsPage(
+  workspaceId: string,
+  page: string | null,
+  limit = 100,
+): Promise<{ data: AgentSkillOption[]; next_page: string | null }> {
+  const response = (await anthropicBetaApi.skills.list(
+    { limit, ...(page ? { page } : {}) },
+    workspaceId,
+  )) as RawSkillsPage;
+  return {
+    data: mapAgentSkillOptions(response.data),
+    next_page: response.next_page ?? null,
+  };
+}
+
+export async function walkAgentSkillsCatalog(
+  workspaceId: string,
+  options?: {
+    fetchPage?: (page: string | null) => Promise<{ data: AgentSkillOption[]; next_page: string | null }>;
+    onPage?: (items: AgentSkillOption[]) => boolean | void;
+  },
+): Promise<AgentSkillOption[]> {
   const rows: AgentSkillOption[] = [];
-  let page: string | undefined;
+  const fetchPage = options?.fetchPage ?? ((cursor: string | null) => listAgentSkillsPage(workspaceId, cursor, 100));
+  let page: string | null = null;
   const seenPages = new Set<string>();
   while (true) {
-    const response = (await anthropicBetaApi.skills.list(
-      { limit: 100, ...(page ? { page } : {}) },
-      workspaceId,
-    )) as SkillsResponse;
-    for (const skill of response.data ?? []) {
-      if (!skill.id) {
-        continue;
-      }
-      rows.push({
-        id: skill.id,
-        displayTitle: skill.display_title || skill.id,
-        latestVersion: skill.latest_version || 'latest',
-        source: skill.source === 'anthropic' ? 'anthropic' : 'custom',
-      });
+    const response = await fetchPage(page);
+    rows.push(...response.data);
+    if (options?.onPage?.(response.data)) {
+      break;
     }
-    const nextPage = response.next_page || undefined;
+    const nextPage = response.next_page || null;
     if (!nextPage) {
       break;
     }
@@ -67,6 +100,10 @@ export async function listCreateAgentSkills(workspaceId: string): Promise<AgentS
     page = nextPage;
   }
   return rows;
+}
+
+export function listCreateAgentSkills(workspaceId: string): Promise<AgentSkillOption[]> {
+  return walkAgentSkillsCatalog(workspaceId);
 }
 
 export async function searchCreateAgentSubagents(workspaceId: string, query: string): Promise<AgentApiResponse[]> {

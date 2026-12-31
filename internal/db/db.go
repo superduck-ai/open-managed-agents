@@ -58,6 +58,10 @@ type DB struct {
 	runtimeUSDPerHour *big.Rat
 }
 
+func NewForTestWithSQLDB(database *sql.DB) *DB {
+	return &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
+}
+
 type APIKey struct {
 	UUID                uuid.UUID
 	ExternalID          string

@@ -34,6 +34,7 @@ export type AsyncResourceSelectProps<TItem> = {
   onClear?: () => void;
   clearable?: boolean;
   disabled?: boolean;
+  required?: boolean;
   placeholder: string;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -42,6 +43,7 @@ export type AsyncResourceSelectProps<TItem> = {
   allOption?: { value: string; label: string };
   renderTrigger?: (args: { open: boolean; placeholder: string; selectedItems: TItem[] }) => ReactNode;
   renderOption?: (item: TItem, selected: boolean) => ReactNode;
+  isOptionDisabled?: (item: TItem) => boolean;
   messages?: AsyncResourceSelectMessages;
   footer?: ReactNode;
 };
@@ -147,6 +149,7 @@ function PickerOptionsList<TItem>({
   selectedIds,
   allOption,
   renderOption,
+  isOptionDisabled,
   messages,
   onChoose,
 }: {
@@ -156,6 +159,7 @@ function PickerOptionsList<TItem>({
   selectedIds: readonly string[];
   allOption?: { value: string; label: string };
   renderOption?: (item: TItem, selected: boolean) => ReactNode;
+  isOptionDisabled?: (item: TItem) => boolean;
   messages: ResolvedMessages;
   onChoose: (id: string) => void;
 }) {
@@ -180,7 +184,13 @@ function PickerOptionsList<TItem>({
         const itemLabel = getLabel(item);
         const selected = selectedIds.includes(itemId);
         return (
-          <CommandItem key={itemId} value={itemId} aria-label={itemLabel} onSelect={() => onChoose(itemId)}>
+          <CommandItem
+            key={itemId}
+            value={itemId}
+            aria-label={itemLabel}
+            disabled={isOptionDisabled?.(item)}
+            onSelect={() => onChoose(itemId)}
+          >
             {renderOption ? (
               renderOption(item, selected)
             ) : (
@@ -209,6 +219,7 @@ export function AsyncResourceSelect<TItem>({
   onClear,
   clearable = false,
   disabled = false,
+  required = false,
   placeholder,
   open,
   onOpenChange,
@@ -217,6 +228,7 @@ export function AsyncResourceSelect<TItem>({
   allOption,
   renderTrigger,
   renderOption,
+  isOptionDisabled,
   messages,
   footer,
 }: AsyncResourceSelectProps<TItem>) {
@@ -238,6 +250,7 @@ export function AsyncResourceSelect<TItem>({
   const triggerText = defaultTriggerLabel(selectedIds, picker.resolvedSelectedMap, getLabel, placeholder);
 
   const handleChoose = (itemId: string) => {
+    picker.seedSelected?.(itemId);
     onSelect(itemId);
     if (mode === 'single') changeOpen(false);
   };
@@ -254,7 +267,14 @@ export function AsyncResourceSelect<TItem>({
               role="combobox"
               aria-expanded={isOpen}
               aria-label={ariaLabel}
+              aria-required={required || undefined}
               disabled={disabled}
+              onKeyDown={(event) => {
+                if (event.key === 'ArrowDown' && !isOpen && !disabled) {
+                  event.preventDefault();
+                  changeOpen(true);
+                }
+              }}
               className={cn(
                 'h-10 w-full justify-between gap-2 font-normal',
                 showClear && 'pr-9',
@@ -274,6 +294,7 @@ export function AsyncResourceSelect<TItem>({
           )}
         </PopoverTrigger>
         <PopoverContent
+          role="presentation"
           align="start"
           className={cn(
             'w-(--anchor-width) min-w-48 max-h-(--available-height) gap-0 overflow-hidden p-0',
@@ -299,6 +320,7 @@ export function AsyncResourceSelect<TItem>({
               selectedIds={selectedIds}
               allOption={allOption}
               renderOption={renderOption}
+              isOptionDisabled={isOptionDisabled}
               messages={resolvedMessages}
               onChoose={handleChoose}
             />

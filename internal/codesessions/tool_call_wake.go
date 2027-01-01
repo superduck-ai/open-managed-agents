@@ -2,6 +2,7 @@ package codesessions
 
 import (
 	"context"
+	"math/rand/v2"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -9,8 +10,10 @@ import (
 )
 
 const (
-	toolCallWakeFlushTimeout = 2 * time.Second
-	toolCallWakeFallbackPoll = 200 * time.Millisecond
+	toolCallWakeFlushTimeout     = 2 * time.Second
+	toolCallWakeFallbackPoll     = 200 * time.Millisecond
+	toolCallPreparingRecheckBase = 200 * time.Millisecond
+	toolCallPreparingRecheckMax  = 500 * time.Millisecond
 )
 
 type toolCallWakeOptions struct {
@@ -34,6 +37,22 @@ func (h *Handler) toolCallFallbackPollInterval() time.Duration {
 	return toolCallWakeFallbackPoll
 }
 
+func (h *Handler) toolCallPreparingRecheckDelay(attempt int) time.Duration {
+	base := toolCallPreparingRecheckBase
+	maxDelay := toolCallPreparingRecheckMax
+	if h.toolCallFallbackPoll > 0 {
+		base = h.toolCallFallbackPoll
+		maxDelay = max(base*3, base)
+	}
+	delay := min(base<<min(attempt, 2), maxDelay)
+	jitterSpan := delay / 5
+	if jitterSpan <= 0 {
+		return delay
+	}
+	offset := time.Duration(rand.Int64N(int64(jitterSpan*2+1))) - jitterSpan
+	return max(delay+offset, time.Millisecond)
+}
+
 func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() bool, func()) {
 	next, closeWait, _ := h.toolCallWakeWithOptions(ctx, toolCallWakeOptions{
 		wakeSubjects: subjects,
@@ -41,7 +60,7 @@ func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time
 		fallbackPoll: h.toolCallFallbackPollInterval(),
 	})
 	return func() bool {
-		woke, _ := next()
+		woke, _ := next(0)
 		return woke
 	}, closeWait
 }
@@ -92,7 +111,7 @@ func (h *Handler) subscribeToolCallWakeSubjects(ctx context.Context, opts toolCa
 	return nil, false
 }
 
-func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWakeOptions) (func() (bool, bool), func(), bool) {
+func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWakeOptions) (func(time.Duration) (bool, bool), func(), bool) {
 	wake := make(chan struct{}, 1)
 	abort := make(chan struct{}, 1)
 	subscriptions, subscribed := h.subscribeToolCallWakeSubjects(ctx, opts, wake, abort)
@@ -113,7 +132,7 @@ func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWake
 		pollTicker = time.NewTicker(opts.fallbackPoll)
 		pollCh = pollTicker.C
 	}
-	next := func() (bool, bool) {
+	next := func(recheck time.Duration) (bool, bool) {
 		select {
 		case <-abort:
 			return false, true
@@ -121,6 +140,13 @@ func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWake
 		}
 		if ctx.Err() != nil || opts.wait <= 0 || !time.Now().Before(deadline) {
 			return false, false
+		}
+		var recheckTimer *time.Timer
+		var recheckCh <-chan time.Time
+		if subscribed && recheck > 0 {
+			recheckTimer = time.NewTimer(recheck)
+			defer recheckTimer.Stop()
+			recheckCh = recheckTimer.C
 		}
 		select {
 		case <-ctx.Done():
@@ -137,6 +163,8 @@ func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWake
 			return true, false
 		case <-initialCh:
 			initialCh = nil
+			return true, false
+		case <-recheckCh:
 			return true, false
 		case <-pollCh:
 			return true, false

@@ -146,9 +146,9 @@ func TestToolCallWakeAbortsImmediatelyOnSandboxPause(t *testing.T) {
 	if err := publisher.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	woke, aborted := next()
+	woke, aborted := next(0)
 	if woke || !aborted {
-		t.Fatalf("next() = (woke=%t, aborted=%t), want (false, true)", woke, aborted)
+		t.Fatalf("next(0) = (woke=%t, aborted=%t), want (false, true)", woke, aborted)
 	}
 }
 
@@ -170,7 +170,7 @@ func TestToolCallWakeFlushesSubscriptionBeforeOnSubscribed(t *testing.T) {
 				}
 			},
 		})
-		woke, aborted := next()
+		woke, aborted := next(0)
 		closeWait()
 		if !subscribed || !sawSubscribed || !woke || aborted {
 			t.Fatalf("subscribed=%t sawSubscribed=%t next=(woke=%t, aborted=%t), want all ready", subscribed, sawSubscribed, woke, aborted)
@@ -277,5 +277,93 @@ func TestToolCallClaimsFallBackToBoundedRechecksOnDisconnectedListener(t *testin
 	}
 	if len(payload.Calls) != 1 || payload.Calls[0].CallID != "call_1" {
 		t.Fatalf("claims = %+v, want call_1", payload.Calls)
+	}
+}
+
+func TestToolCallClaimsPreparingRecheckAndCallsWakeup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		notifyCalls bool
+	}{
+		{name: "wakes_immediately_on_calls_notification", notifyCalls: true},
+		{name: "bounded_jittered_recheck_without_calls_notification", notifyCalls: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler, publisher := newTestToolCallWakePair(t)
+			handler.toolCallFallbackPoll = 15 * time.Millisecond
+			handler.errorAdapter = httpapi.NewErrorAdapter(slog.New(slog.DiscardHandler))
+			handler.service = &Service{}
+			firstPreparing := make(chan struct{})
+			var claimCalls atomic.Int32
+			var readyToClaim atomic.Bool
+			handler.authenticateSandboxClaimFunc = func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
+				return SessionCredentialClaims{
+					OrganizationUUID: "org-1",
+					WorkspaceUUID:    "ws-1",
+					SessionID:        "cse_1",
+					SandboxUUID:      "sbx-1",
+				}, db.SandboxClaimAuthResult{
+					CodeSessionUUID: "cs-prep-1",
+					SandboxState:    "creating",
+				}, nil
+			}
+			handler.touchSandboxToolCallReadyFunc = func(context.Context, db.SandboxToolCallScope) error { return nil }
+			handler.claimSandboxToolCallsFunc = func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error) {
+				n := claimCalls.Add(1)
+				if n == 1 {
+					close(firstPreparing)
+					return nil, db.ErrToolCallSandboxPreparing
+				}
+				if !readyToClaim.Load() {
+					return nil, db.ErrToolCallSandboxPreparing
+				}
+				return []db.SandboxToolCall{{
+					UUID:       "call-uuid-prep",
+					ExternalID: "call_prep",
+					Attempt:    1,
+					ToolName:   "bash",
+					Input:      []byte(`{"command":"echo ok"}`),
+					State:      "dispatched",
+					DeadlineAt: time.Now().UTC().Add(time.Minute),
+				}}, nil
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/code/sandbox/tool-calls/claims?block_ms=25000&max=1", nil)
+			req.Header.Set("X-Api-Key", "sandbox-token")
+			recorder := httptest.NewRecorder()
+			done := make(chan struct{})
+			started := time.Now()
+			go func() {
+				defer close(done)
+				handler.handleToolCallClaims(recorder, req)
+			}()
+
+			select {
+			case <-firstPreparing:
+			case <-time.After(time.Second):
+				t.Fatal("initial claim check did not run")
+			}
+			readyToClaim.Store(true)
+			if tc.notifyCalls {
+				if err := publisher.Publish("oma.cs.cs-prep-1.calls", nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := publisher.Flush(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("claim handler stalled on 25s long-poll window after preparing")
+			}
+			if elapsed := time.Since(started); elapsed >= 2*time.Second {
+				t.Fatalf("claim took %s, want fast wakeup", elapsed)
+			}
+			if recorder.Code != http.StatusOK || !bytes.Contains(recorder.Body.Bytes(), []byte(`"call_prep"`)) {
+				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+		})
 	}
 }

@@ -512,15 +512,56 @@ func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID st
 	})
 }
 
-func (d *DB) MarkBrainSandboxRunning(ctx context.Context, workspaceUUID, externalID, providerSandboxID string) error {
+func (d *DB) MarkBrainSandboxRunning(ctx context.Context, workspaceUUID, sandboxUUID, externalID, providerSandboxID string) error {
 	now := time.Now().UTC()
-	return d.updateEnvironmentSandboxState(ctx, environmentSandboxStateParams{
-		WorkspaceUUID:     workspaceUUID,
-		ExternalID:        externalID,
-		State:             "running",
-		ProviderSandboxID: &providerSandboxID,
-		ToolCallReadyAt:   &now,
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		rowsAffected, err := mapper.MarkBrainRunning(ctx, environmentSandboxMarkRunningParams{
+			WorkspaceUUID:     workspaceUUID,
+			SandboxUUID:       sandboxUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			ToolCallReadyAt:   now,
+		})
+		if err != nil {
+			return err
+		}
+		if rowsAffected != 1 {
+			return ErrInvalidState
+		}
+		return nil
 	})
+}
+
+func (d *DB) RetireCreatingEnvironmentSandbox(ctx context.Context, workspaceUUID, sandboxUUID, externalID, providerSandboxID, lastError string) (bool, error) {
+	var retired bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		rowsAffected, err := mapper.RetireCreating(ctx, environmentSandboxRetireCreatingParams{
+			WorkspaceUUID:     workspaceUUID,
+			SandboxUUID:       sandboxUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			LastError:         lastError,
+		})
+		if err != nil {
+			return err
+		}
+		retired = rowsAffected == 1
+		return nil
+	})
+	return retired, err
+}
+
+func (d *DB) GetEnvironmentSandboxStopStatus(ctx context.Context, workspaceUUID, externalID string) (string, bool, error) {
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindStopStatus(ctx, workspaceUUID, externalID)
+	return row.State, found, err
 }
 
 func (d *DB) updateEnvironmentSandboxState(ctx context.Context, params environmentSandboxStateParams) error {

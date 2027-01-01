@@ -327,18 +327,24 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	defer closeWait()
 	skipInitialClaim := wantSkipInitialClaim && subscribed
 	expired := false
+	preparingAttempt := 0
 	for {
 		if skipInitialClaim {
 			skipInitialClaim = false
-			woke, _ := next()
+			woke, _ := next(0)
 			expired = !woke
 			if r.Context().Err() != nil {
 				return
 			}
 		}
 		calls, err := h.claimSandboxToolCalls(r.Context(), scope, maxCalls)
+		var recheck time.Duration
 		if errors.Is(err, db.ErrToolCallSandboxPreparing) {
 			err = nil
+			recheck = h.toolCallPreparingRecheckDelay(preparingAttempt)
+			preparingAttempt++
+		} else {
+			preparingAttempt = 0
 		}
 		if err != nil {
 			h.errorAdapter.Write(w, r, toolCallOperationError(err))
@@ -356,7 +362,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			writeToolCallJSON(w, http.StatusOK, reply)
 			return
 		}
-		woke, _ := next()
+		woke, _ := next(recheck)
 		expired = !woke
 		if r.Context().Err() != nil {
 			return

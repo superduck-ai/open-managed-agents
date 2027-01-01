@@ -28,6 +28,7 @@ type ManagedAgentCreateInput struct {
 // ManagedAgentCreateResult 只在创建链路内短暂携带两份明文凭证，调用方应立即交给
 // environment-manager 的文件描述符合同，不能写入数据库或 session metadata。
 type ManagedAgentCreateResult struct {
+	CodeSessionUUID     string
 	CodeSessionID       string
 	PublicSessionID     string
 	SDKURLPath          string
@@ -169,6 +170,7 @@ func (s *Service) managedAgentCreateResult(
 		return ManagedAgentCreateResult{}, err
 	}
 	return ManagedAgentCreateResult{
+		CodeSessionUUID:     credentialContext.CodeSessionUUID,
 		CodeSessionID:       credentialContext.CodeSessionExternalID,
 		PublicSessionID:     credentialContext.PublicSessionExternalID,
 		SDKURLPath:          "/v1/code/sessions/" + credentialContext.CodeSessionExternalID,

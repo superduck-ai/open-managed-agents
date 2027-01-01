@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -247,7 +248,7 @@ func TestMarkBrainSandboxRunningPreservesDurableToolCallReadyWhenDelayedTouchHel
 		return ready
 	}
 
-	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
+	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, sandbox, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
 		t.Fatalf("MarkBrainSandboxRunning: %v", err)
 	}
 	firstReady := readyAt()
@@ -265,11 +266,113 @@ func TestMarkBrainSandboxRunningPreservesDurableToolCallReadyWhenDelayedTouchHel
 	}
 	earlier := firstReady.Add(-time.Minute).UTC()
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='creating', tool_call_ready_at=$2 WHERE uuid=$1`, sandbox, earlier)
-	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
+	if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, sandbox, "sandbox_fast_wake", "provider-fast-wake"); err != nil {
 		t.Fatalf("MarkBrainSandboxRunning preserving existing ready timestamp: %v", err)
 	}
 	if preserved := readyAt(); preserved == nil || !preserved.Equal(earlier) {
 		t.Fatalf("MarkBrainSandboxRunning overwrote existing tool_call_ready_at: got=%v want=%v", preserved, earlier)
+	}
+}
+
+func TestMarkBrainSandboxRunningAndRetireGuardForceStopConflicts(t *testing.T) {
+	cases := []struct {
+		name              string
+		setupSQL          string
+		sandboxArg        string
+		providerArg       string
+		wantStateAfter    string
+		wantRetired       bool
+		wantStateOnRetire string
+	}{
+		{
+			name:              "confirmed force stop without session_archived",
+			setupSQL:          `UPDATE environment_sandboxes SET state='stopped', stop_reason=NULL, stopped_at=NOW() WHERE uuid=$1`,
+			wantStateAfter:    "stopped",
+			wantRetired:       false,
+			wantStateOnRetire: "stopped",
+		},
+		{
+			name:              "in-flight force stop stopping claim",
+			setupSQL:          `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`,
+			wantStateAfter:    "stopping",
+			wantRetired:       false,
+			wantStateOnRetire: "stopping",
+		},
+		{
+			name:              "inactive stopped work",
+			setupSQL:          `UPDATE environment_work SET state='stopped' WHERE uuid=$2`,
+			wantStateAfter:    "creating",
+			wantRetired:       true,
+			wantStateOnRetire: "failed",
+		},
+		{
+			name:              "mismatched attempt uuid",
+			sandboxArg:        uuid.NewString(),
+			wantStateAfter:    "creating",
+			wantRetired:       false,
+			wantStateOnRetire: "creating",
+		},
+		{
+			name:              "mismatched provider sandbox id",
+			providerArg:       "provider-other",
+			wantStateAfter:    "creating",
+			wantRetired:       false,
+			wantStateOnRetire: "creating",
+		},
+		{
+			name:              "archived owner session",
+			setupSQL:          `UPDATE sessions SET archived_at=NOW() WHERE uuid=(SELECT session_uuid FROM environment_work WHERE uuid=$2)`,
+			wantStateAfter:    "creating",
+			wantRetired:       true,
+			wantStateOnRetire: "failed",
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, database, store := newCodeSessionClaimTestStore(t)
+			codeID := seedClaimCodeSession(t, ctx, database, 120+i, "claim", "idle")
+			work, sandbox := uuid.NewString(), uuid.NewString()
+			workExt, sbxExt := "work_guard_"+strconv.Itoa(i), "sbx_guard_"+strconv.Itoa(i)
+			execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$3`, work, workExt, codeID)
+			execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$3,$4,'e2b','test','provider-guard','creating' FROM code_sessions WHERE external_id=$5`, sandbox, sbxExt, work, workExt, codeID)
+			if tc.setupSQL != "" {
+				if strings.Contains(tc.setupSQL, "$2") && strings.Contains(tc.setupSQL, "$1") {
+					execClaimTest(t, ctx, database, tc.setupSQL, sandbox, work)
+				} else if strings.Contains(tc.setupSQL, "$2") {
+					execClaimTest(t, ctx, database, strings.ReplaceAll(tc.setupSQL, "$2", "$1"), work)
+				} else {
+					execClaimTest(t, ctx, database, tc.setupSQL, sandbox)
+				}
+			}
+			sandboxArg := tc.sandboxArg
+			if sandboxArg == "" {
+				sandboxArg = sandbox
+			}
+			providerArg := tc.providerArg
+			if providerArg == "" {
+				providerArg = "provider-guard"
+			}
+			readState := func() string {
+				var state string
+				if err := database.QueryRowContext(ctx, `SELECT state FROM environment_sandboxes WHERE uuid=$1`, sandbox).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				return state
+			}
+			if err := store.MarkBrainSandboxRunning(ctx, claimTestWorkspace, sandboxArg, sbxExt, providerArg); !errors.Is(err, ErrInvalidState) {
+				t.Fatalf("MarkBrainSandboxRunning() err = %v, want ErrInvalidState", err)
+			}
+			if got := readState(); got != tc.wantStateAfter {
+				t.Fatalf("state after rejected MarkBrainSandboxRunning = %q, want %q", got, tc.wantStateAfter)
+			}
+			retired, err := store.RetireCreatingEnvironmentSandbox(ctx, claimTestWorkspace, sandboxArg, sbxExt, providerArg, "conflict")
+			if err != nil || retired != tc.wantRetired {
+				t.Fatalf("RetireCreatingEnvironmentSandbox() = (%t, %v), want (%t, nil)", retired, err, tc.wantRetired)
+			}
+			if got := readState(); got != tc.wantStateOnRetire {
+				t.Fatalf("state after RetireCreatingEnvironmentSandbox = %q, want %q", got, tc.wantStateOnRetire)
+			}
+		})
 	}
 }
 

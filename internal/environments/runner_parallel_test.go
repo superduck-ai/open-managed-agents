@@ -21,7 +21,6 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry/telemetrytest"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -95,40 +94,24 @@ func TestRunnerParallelStagesCancelSiblingsAndReportFailedStage(t *testing.T) {
 }
 
 type fastPathRecordingProvider struct {
+	rcloneTestProvider
 	mu               sync.Mutex
 	writePaths       []string
 	managerCommands  []string
 	managerStdins    [][]byte
 	kills            []string
-	rcloneLaunches   int
 	failRcloneConfig error
-	onManagerStart   func()
 	onManagerCmd     func(context.Context) error
 	onRcloneCmd      func(context.Context) error
 }
 
-func (*fastPathRecordingProvider) SetTimeout(context.Context, string, time.Duration) error {
-	return nil
-}
-func (*fastPathRecordingProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
-	panic("unexpected Create call")
-}
 func (p *fastPathRecordingProvider) Kill(_ context.Context, sandboxID string) error {
 	p.mu.Lock()
 	p.kills = append(p.kills, sandboxID)
 	p.mu.Unlock()
 	return nil
 }
-func (*fastPathRecordingProvider) Resolve(db.Environment, *db.EnvironmentWork) (e2bruntime.Resolution, error) {
-	panic("unexpected Resolve call")
-}
-func (p *fastPathRecordingProvider) WriteFileFrom(ctx context.Context, sandboxID, path string, reader io.Reader) error {
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return err
-	}
-	return p.WriteFile(ctx, sandboxID, path, data)
-}
+
 func (p *fastPathRecordingProvider) WriteFile(_ context.Context, _ string, path string, _ []byte) error {
 	p.mu.Lock()
 	p.writePaths = append(p.writePaths, path)
@@ -139,16 +122,10 @@ func (p *fastPathRecordingProvider) WriteFile(_ context.Context, _ string, path 
 	}
 	return nil
 }
-func (*fastPathRecordingProvider) FileExists(context.Context, string, string) (bool, error) {
-	return false, nil
-}
-func (*fastPathRecordingProvider) RunCommand(context.Context, string, e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
-	return e2bruntime.CommandResult{}, nil
-}
+
 func (p *fastPathRecordingProvider) StartBackgroundCommand(ctx context.Context, _ string, command string, stdin []byte) error {
 	p.mu.Lock()
 	if strings.Contains(command, rcloneFilestorePath) {
-		p.rcloneLaunches++
 		onRclone := p.onRcloneCmd
 		p.mu.Unlock()
 		if onRclone != nil {
@@ -158,16 +135,10 @@ func (p *fastPathRecordingProvider) StartBackgroundCommand(ctx context.Context, 
 	}
 	p.managerCommands = append(p.managerCommands, command)
 	p.managerStdins = append(p.managerStdins, append([]byte(nil), stdin...))
-	onStart := p.onManagerStart
 	onManager := p.onManagerCmd
 	p.mu.Unlock()
 	if onManager != nil {
-		if err := onManager(ctx); err != nil {
-			return err
-		}
-	}
-	if onStart != nil {
-		onStart()
+		return onManager(ctx)
 	}
 	return nil
 }
@@ -204,48 +175,56 @@ func startRunnerTestNATS(t *testing.T) (*natsserver.Server, *nats.Conn, uint32) 
 	return server, conn, server.NumSubscriptions()
 }
 
-func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
-	server, conn, baseSubs := startRunnerTestNATS(t)
+type brainParallelFixture struct {
+	runner   *Runner
+	record   db.EnvironmentSandbox
+	work     db.EnvironmentWork
+	prep     *managedAgentLaunchPreparation
+	existing *managedAgentRuntimeLaunch
+	prebuilt prebuiltSandboxInputs
+}
+
+func newBrainParallelFixture(t *testing.T, id string, provider *fastPathRecordingProvider, conn *nats.Conn, database *db.DB) brainParallelFixture {
+	t.Helper()
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	record := db.EnvironmentSandbox{UUID: "sbx-fast-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_fast_1"}
-	provider := &fastPathRecordingProvider{}
-	runner := &Runner{
-		provider:      provider,
-		cfg:           cfg,
-		notifications: conn,
-		logger:        slog.New(slog.DiscardHandler),
-	}
-	provider.onManagerStart = func() {
-		runner.NotifySandboxToolCallReady(record.UUID)
-	}
-
-	managerCmd, err := brainSandboxManagerCommand("cse_fast", "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil)
+	managerCmd, err := brainSandboxManagerCommand("cse_"+id, "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	readySub := runner.beginSandboxToolCallReadyWait(t.Context(), record.UUID)
-	defer readySub.close()
+	runner := &Runner{db: database, provider: provider, cfg: cfg, notifications: conn, logger: slog.New(slog.DiscardHandler)}
+	existing := &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-" + id, CodeSessionID: "cse_" + id, Recovered: true}
+	return brainParallelFixture{
+		runner:   runner,
+		record:   db.EnvironmentSandbox{UUID: "sbx-" + id, OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_" + id},
+		work:     db.EnvironmentWork{UUID: "work-" + id, OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", SessionExternalID: "ses_" + id, ExternalID: "work_" + id},
+		prep:     &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_" + id}, WorkDir: "/home/user"},
+		existing: existing,
+		prebuilt: prebuiltSandboxInputs{
+			rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
+			managerLaunch: &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-" + id, CodeSessionID: "cse_" + id, Recovered: true, Manager: managerCmd},
+		},
+	}
+}
+
+func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
+	server, conn, baseSubs := startRunnerTestNATS(t)
+	provider := &fastPathRecordingProvider{}
+	fx := newBrainParallelFixture(t, "fast", provider, conn, nil)
+	provider.onManagerCmd = func(context.Context) error {
+		return conn.Publish("oma.sbx."+fx.record.UUID+".ready", nil)
+	}
+	fx.prebuilt.readySub = fx.runner.beginSandboxToolCallReadyWait(t.Context(), fx.record.UUID)
+	defer fx.prebuilt.readySub.close()
 	if got := server.NumSubscriptions() - baseSubs; got != 1 {
 		t.Fatalf("subscriptions after prebuild = %d, want 1", got)
 	}
 
-	prebuilt := prebuiltSandboxInputs{
-		rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-		managerLaunch: &managedAgentRuntimeLaunch{CodeSessionID: "cse_fast", Recovered: true, Manager: managerCmd},
-		readySub:      &readySub,
-	}
-	preparation := &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_fast"}, WorkDir: "/home/user"}
-	existing := &managedAgentRuntimeLaunch{CodeSessionID: "cse_fast", Recovered: true}
-
-	ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_fast"}, runnerTriggerLazyMCP)
-	prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-1", false, preparation, existing, prebuilt)
+	ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+	prestarted, managerReady, err := fx.runner.runSandboxPreparationStages(ctx, ctx, run, fx.record, "provider-1", false, fx.prep, fx.existing, fx.prebuilt)
 	run.end(ctx, err)
-	if err != nil {
-		t.Fatalf("runSandboxPreparationStages() error = %v", err)
-	}
-	if prestarted == nil || !managerReady {
-		t.Fatalf("prestarted=%v managerReady=%t, want non-nil and true", prestarted, managerReady)
+	if err != nil || prestarted == nil || !managerReady {
+		t.Fatalf("runSandboxPreparationStages() = (%v, %t, %v), want ready", prestarted, managerReady, err)
 	}
 	if len(provider.managerCommands) != 1 || len(provider.managerStdins) != 1 {
 		t.Fatalf("manager launches = %d, want 1", len(provider.managerCommands))
@@ -262,10 +241,10 @@ func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
 	}
 	for _, writtenPath := range provider.writePaths {
 		if writtenPath != rcloneConfigPath {
-			t.Fatalf("unexpected WriteFile path %q on fast path; startup JSON must never be written to disk", writtenPath)
+			t.Fatalf("unexpected WriteFile path %q on fast path", writtenPath)
 		}
 	}
-	readySub.close()
+	fx.prebuilt.readySub.close()
 	if err := conn.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -277,51 +256,31 @@ func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
 func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T) {
 	t.Run("serial package install skips prebuild and launches and subscribes once", func(t *testing.T) {
 		server, conn, baseSubs := startRunnerTestNATS(t)
-		cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
-		cfg.EnvironmentRunner.AgentMode = "brain"
 		runtime := &countingTokenCodeSessionRuntime{}
 		provider := &fastPathRecordingProvider{}
-		runner := &Runner{
-			provider:      provider,
-			cfg:           cfg,
-			codeSessions:  runtime,
-			notifications: conn,
-			logger:        slog.New(slog.DiscardHandler),
+		fx := newBrainParallelFixture(t, "pkg", provider, conn, nil)
+		fx.runner.codeSessions = runtime
+		provider.onManagerCmd = func(context.Context) error {
+			return conn.Publish("oma.sbx."+fx.record.UUID+".ready", nil)
 		}
-		record := db.EnvironmentSandbox{UUID: "sbx-pkg-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_pkg_1"}
-		provider.onManagerStart = func() {
-			runner.NotifySandboxToolCallReady(record.UUID)
-		}
-		work := db.EnvironmentWork{SessionExternalID: "ses_pkg"}
-		preparation := &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_pkg"}, WorkDir: "/home/user"}
-		existing := &managedAgentRuntimeLaunch{CodeSessionID: "cse_pkg", Recovered: true}
 
-		ctx, run := startSandboxRun(t.Context(), work, runnerTriggerLazyMCP)
-		prebuilt, err := runner.prebuildBrainSandboxInputs(ctx, run, db.Environment{}, work, record.UUID, true, preparation, existing)
-		if err != nil {
-			t.Fatalf("prebuildBrainSandboxInputs() error = %v", err)
-		}
-		if prebuilt.managerLaunch != nil || prebuilt.readySub != nil || prebuilt.rcloneLaunch != nil {
-			t.Fatalf("serial package branch unexpectedly prebuilt inputs: %+v", prebuilt)
+		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+		prebuilt, err := fx.runner.prebuildBrainSandboxInputs(ctx, run, db.Environment{}, fx.work, fx.record.UUID, true, fx.prep, fx.existing)
+		if err != nil || prebuilt.managerLaunch != nil || prebuilt.readySub.readyCh != nil || prebuilt.rcloneLaunch != nil {
+			t.Fatalf("serial package branch prebuild = (%+v, %v), want empty", prebuilt, err)
 		}
 		if runtime.tokenCalls.Load() != 0 || server.NumSubscriptions()-baseSubs != 0 {
-			t.Fatalf("tokenCalls=%d subs=%d before package install, want 0 and 0", runtime.tokenCalls.Load(), server.NumSubscriptions()-baseSubs)
+			t.Fatalf("tokenCalls=%d subs=%d before package install, want 0/0", runtime.tokenCalls.Load(), server.NumSubscriptions()-baseSubs)
 		}
 
-		prestarted, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-pkg", true, preparation, existing, prebuilt)
-		if err != nil || prestarted != nil || managerReady {
-			t.Fatalf("parallel stage on package branch = (%v, %t, %v), want (nil, false, nil)", prestarted, managerReady, err)
-		}
-		if len(provider.managerCommands) != 0 {
-			t.Fatalf("manager started before package installation: %d", len(provider.managerCommands))
+		prestarted, managerReady, err := fx.runner.runSandboxPreparationStages(ctx, ctx, run, fx.record, "provider-pkg", true, fx.prep, fx.existing, prebuilt)
+		if err != nil || prestarted != nil || managerReady || len(provider.managerCommands) != 0 {
+			t.Fatalf("parallel stage on package branch = (%v, %t, %v, launches=%d)", prestarted, managerReady, err, len(provider.managerCommands))
 		}
 
-		launch, serialSub, err := runner.ensureStartedManagedAgentLaunch(ctx, ctx, run, db.Environment{}, record, &work, "provider-pkg", preparation, existing, prestarted)
-		if err != nil {
-			t.Fatalf("ensureStartedManagedAgentLaunch() error = %v", err)
-		}
-		if serialSub == nil {
-			t.Fatal("serial Brain launch did not open ready subscription")
+		launch, serialSub, err := fx.runner.ensureStartedManagedAgentLaunch(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "provider-pkg", fx.prep, fx.existing, prestarted)
+		if err != nil || serialSub.readyCh == nil {
+			t.Fatalf("ensureStartedManagedAgentLaunch() = (%+v, sub=%v, %v)", launch, serialSub.readyCh != nil, err)
 		}
 		if runtime.tokenCalls.Load() != 1 || len(provider.managerCommands) != 1 || server.NumSubscriptions()-baseSubs != 1 {
 			t.Fatalf("tokenCalls=%d managerLaunches=%d liveSubs=%d, want 1/1/1", runtime.tokenCalls.Load(), len(provider.managerCommands), server.NumSubscriptions()-baseSubs)
@@ -329,7 +288,7 @@ func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T
 		if !strings.Contains(string(provider.managerStdins[0]), "live-sandbox-ingress-token-secret") || launch.CodeSessionID != "cse_pkg" {
 			t.Fatalf("serial Brain launch did not pass signed payload via stdin")
 		}
-		if err := runner.awaitSandboxToolCallReady(ctx, record, serialSub, false); err != nil {
+		if err := fx.runner.awaitSandboxToolCallReady(ctx, fx.record, serialSub, false); err != nil {
 			t.Fatalf("awaitSandboxToolCallReady() error = %v", err)
 		}
 		serialSub.close()
@@ -344,44 +303,19 @@ func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T
 
 	t.Run("failed parallel mount bounds launches and closes live subscription", func(t *testing.T) {
 		server, conn, baseSubs := startRunnerTestNATS(t)
-		cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
-		cfg.EnvironmentRunner.AgentMode = "brain"
 		provider := &fastPathRecordingProvider{failRcloneConfig: errors.New("mount write failed")}
-		runner := &Runner{
-			provider:      provider,
-			cfg:           cfg,
-			notifications: conn,
-			logger:        slog.New(slog.DiscardHandler),
-		}
-		record := db.EnvironmentSandbox{UUID: "sbx-fail-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_fail_1"}
-		managerCmd, err := brainSandboxManagerCommand("cse_fail", "/home/user", cfg, nil, nil, "token", nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		readySub := runner.beginSandboxToolCallReadyWait(t.Context(), record.UUID)
+		fx := newBrainParallelFixture(t, "fail", provider, conn, nil)
+		fx.prebuilt.readySub = fx.runner.beginSandboxToolCallReadyWait(t.Context(), fx.record.UUID)
 		if got := server.NumSubscriptions() - baseSubs; got != 1 {
 			t.Fatalf("live subscriptions before parallel stage = %d, want 1", got)
 		}
-		prebuilt := prebuiltSandboxInputs{
-			rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-			managerLaunch: &managedAgentRuntimeLaunch{CodeSessionID: "cse_fail", Recovered: true, Manager: managerCmd},
-			readySub:      &readySub,
-		}
-		preparation := &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_fail"}, WorkDir: "/home/user"}
-		existing := &managedAgentRuntimeLaunch{CodeSessionID: "cse_fail", Recovered: true}
 
-		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_fail"}, runnerTriggerLazyMCP)
-		_, managerReady, err := runner.runSandboxPreparationStages(ctx, ctx, run, record, "provider-fail", false, preparation, existing, prebuilt)
-		readySub.close()
+		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+		_, managerReady, err := fx.runner.runSandboxPreparationStages(ctx, ctx, run, fx.record, "provider-fail", false, fx.prep, fx.existing, fx.prebuilt)
+		fx.prebuilt.readySub.close()
 		run.end(ctx, err)
-		if err == nil {
-			t.Fatal("expected parallel mount failure")
-		}
-		if managerReady {
-			t.Fatal("managerReady = true after failed parallel mount")
-		}
-		if len(provider.managerCommands) > 1 {
-			t.Fatalf("manager launches = %d, want <= 1", len(provider.managerCommands))
+		if err == nil || managerReady || len(provider.managerCommands) > 1 {
+			t.Fatalf("err=%v managerReady=%t launches=%d", err, managerReady, len(provider.managerCommands))
 		}
 		if err := conn.Flush(); err != nil {
 			t.Fatal(err)
@@ -400,12 +334,18 @@ type runnerStubDB struct {
 	pendingUUID       string
 	pendingProviderID string
 	genericWrites     int
-	markRunningWrites int
 	retireWrites      int
 	readyPollCount    int
 	readyPollTimes    []time.Duration
 	startedAt         time.Time
 	readyCheck        func(poll int, elapsed time.Duration) bool
+}
+
+func newStubRunnerDB(t *testing.T, stub *runnerStubDB) *db.DB {
+	t.Helper()
+	database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
+	t.Cleanup(database.Close)
+	return database
 }
 
 func (s *runnerStubDB) Connect(context.Context) (driver.Conn, error) { return s, nil }
@@ -445,7 +385,6 @@ func (s *runnerStubDB) ExecContext(_ context.Context, query string, _ []driver.N
 	defer s.mu.Unlock()
 	switch {
 	case strings.Contains(query, "SET state = 'running'") && strings.Contains(query, "FOR UPDATE OF work, sandbox"):
-		s.markRunningWrites++
 		if s.sandboxState == "creating" && s.workState == "active" {
 			s.sandboxState = "running"
 			return driver.RowsAffected(1), nil
@@ -476,10 +415,7 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 		s.readyPollCount++
 		elapsed := time.Since(s.startedAt)
 		s.readyPollTimes = append(s.readyPollTimes, elapsed)
-		ready := false
-		if s.readyCheck != nil {
-			ready = s.readyCheck(s.readyPollCount, elapsed)
-		}
+		ready := s.readyCheck != nil && s.readyCheck(s.readyPollCount, elapsed)
 		return &runnerStubRows{cols: []string{"ready"}, rows: [][]driver.Value{{ready}}}, nil
 	case strings.Contains(query, "FROM environment_sandboxes") && strings.Contains(query, "state IN ('creating', 'running', 'stopping')"):
 		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
@@ -499,29 +435,19 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 	t.Run("conflict leaves confirmed stopped untouched and retires only losing attempt", func(t *testing.T) {
 		stub := &runnerStubDB{sandboxState: "stopped", workState: "stopped", providerID: "prov-old", pendingUUID: "sbx-new", pendingProviderID: "prov-new"}
-		database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
-		t.Cleanup(database.Close)
 		provider := &fastPathRecordingProvider{}
-		cfg := config.Config{}
-		cfg.EnvironmentRunner.AgentMode = "brain"
-		runner := &Runner{db: database, provider: provider, cfg: cfg, logger: slog.New(slog.DiscardHandler)}
-		record := db.EnvironmentSandbox{UUID: "sbx-old", WorkspaceUUID: "ws-1", ExternalID: "envsbx_old"}
-		work := db.EnvironmentWork{UUID: "work-1", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "work_1"}
-		if err := runner.markSandboxRunningAfterFilesystem(t.Context(), record, "prov-old", true); err != nil {
+		fx := newBrainParallelFixture(t, "old", provider, nil, newStubRunnerDB(t, stub))
+		if err := fx.runner.markSandboxRunningAfterFilesystem(t.Context(), fx.record, "prov-old", true); err != nil {
 			t.Fatalf("markSandboxRunningAfterFilesystem() = %v", err)
 		}
 		if stub.genericWrites != 0 {
 			t.Fatalf("genericWrites = %d, want 0 for managed brain sandbox", stub.genericWrites)
 		}
-		ctx, run := startSandboxRun(t.Context(), work, runnerTriggerLazyMCP)
-		prestarted := &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-uuid-1", CodeSessionID: "cse_1", Recovered: true}
-		_, err := runner.finalizeManagedAgentSandboxLaunch(ctx, ctx, run, db.Environment{}, record, &work, "prov-old", &managedAgentLaunchPreparation{}, prestarted, prestarted, true)
+		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+		_, err := fx.runner.finalizeManagedAgentSandboxLaunch(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "prov-old", fx.prep, fx.existing, fx.existing, true)
 		run.end(ctx, err)
-		if !errors.Is(err, db.ErrInvalidState) {
-			t.Fatalf("finalize error = %v, want ErrInvalidState", err)
-		}
-		if stub.sandboxState != "stopped" || stub.retireWrites != 1 || !slices.Equal(provider.kills, []string{"prov-old"}) {
-			t.Fatalf("state=%q retireWrites=%d kills=%v", stub.sandboxState, stub.retireWrites, provider.kills)
+		if !errors.Is(err, db.ErrInvalidState) || stub.sandboxState != "stopped" || stub.retireWrites != 1 || !slices.Equal(provider.kills, []string{"prov-old"}) {
+			t.Fatalf("err=%v state=%q retireWrites=%d kills=%v", err, stub.sandboxState, stub.retireWrites, provider.kills)
 		}
 	})
 
@@ -537,14 +463,9 @@ func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 			t.Fatal(err)
 		}
 		stub := &runnerStubDB{sandboxState: "creating", workState: "active", providerID: "prov-ok"}
-		database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
-		t.Cleanup(database.Close)
-		cfg := config.Config{}
-		cfg.EnvironmentRunner.AgentMode = "brain"
-		runner := &Runner{db: database, cfg: cfg, notifications: conn, logger: slog.New(slog.DiscardHandler)}
-		record := db.EnvironmentSandbox{UUID: "sbx-ok", WorkspaceUUID: "ws-1", ExternalID: "envsbx_ok"}
-		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{}, runnerTriggerLazyMCP)
-		err = runner.markBrainSandboxRunning(ctx, run, record, "prov-ok", "cs-wake-1", true, nil)
+		fx := newBrainParallelFixture(t, "ok", &fastPathRecordingProvider{}, conn, newStubRunnerDB(t, stub))
+		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+		err = fx.runner.markBrainSandboxRunning(ctx, run, fx.record, "prov-ok", "cs-wake-1", true, sandboxToolCallReadySubscription{})
 		run.end(ctx, err)
 		if err != nil {
 			t.Fatalf("markBrainSandboxRunning() = %v", err)
@@ -561,16 +482,12 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 	t.Run("catches late readiness in final 1s tail window", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			stub := &runnerStubDB{
-				startedAt: time.Now(),
-				readyCheck: func(_ int, elapsed time.Duration) bool {
-					return elapsed >= 29*time.Second+800*time.Millisecond
-				},
+				startedAt:  time.Now(),
+				readyCheck: func(_ int, elapsed time.Duration) bool { return elapsed >= 29*time.Second+800*time.Millisecond },
 			}
-			database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
-			defer database.Close()
-			runner := &Runner{db: database, logger: slog.New(slog.DiscardHandler)}
+			runner := &Runner{db: newStubRunnerDB(t, stub), logger: slog.New(slog.DiscardHandler)}
 			record := db.EnvironmentSandbox{UUID: "sbx-tail", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1"}
-			if err := runner.awaitSandboxToolCallReady(t.Context(), record, nil, false); err != nil {
+			if err := runner.awaitSandboxToolCallReady(t.Context(), record, sandboxToolCallReadySubscription{}, false); err != nil {
 				t.Fatalf("awaitSandboxToolCallReady() = %v, want nil for 29.8s readiness", err)
 			}
 		})
@@ -579,12 +496,9 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 	t.Run("executes bounded final read before 30s timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			stub := &runnerStubDB{startedAt: time.Now()}
-			database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
-			defer database.Close()
-			runner := &Runner{db: database, logger: slog.New(slog.DiscardHandler)}
+			runner := &Runner{db: newStubRunnerDB(t, stub), logger: slog.New(slog.DiscardHandler)}
 			record := db.EnvironmentSandbox{UUID: "sbx-timeout", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1"}
-			err := runner.awaitSandboxToolCallReady(t.Context(), record, nil, false)
-			if !errors.Is(err, context.DeadlineExceeded) {
+			if err := runner.awaitSandboxToolCallReady(t.Context(), record, sandboxToolCallReadySubscription{}, false); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("err = %v, want DeadlineExceeded", err)
 			}
 			stub.mu.Lock()
@@ -620,86 +534,54 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 }
 
 func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
-	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
-	cfg.EnvironmentRunner.AgentMode = "brain"
-	managerCmd, err := brainSandboxManagerCommand("cse_cancel", "/home/user", cfg, nil, nil, "token", nil)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name     string
+		provider func() *fastPathRecordingProvider
+		wantErr  error
+	}{
+		{
+			name: "mount failure cancels in-flight manager background start",
+			provider: func() *fastPathRecordingProvider {
+				return &fastPathRecordingProvider{
+					failRcloneConfig: errors.New("mount failed"),
+					onManagerCmd:     func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
+				}
+			},
+			wantErr: errRcloneConfigWrite,
+		},
+		{
+			name: "manager failure cancels in-flight rclone background start",
+			provider: func() *fastPathRecordingProvider {
+				rcloneEntered := make(chan struct{})
+				return &fastPathRecordingProvider{
+					onRcloneCmd:  func(ctx context.Context) error { close(rcloneEntered); <-ctx.Done(); return ctx.Err() },
+					onManagerCmd: func(context.Context) error { <-rcloneEntered; return errors.New("manager start failed") },
+				}
+			},
+			wantErr: errEnvironmentManagerStart,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newBrainParallelFixture(t, "cancel", tc.provider(), nil, nil)
+			ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+			parentRuntimeCtx, cancelRuntime := context.WithCancel(t.Context())
+			defer cancelRuntime()
+			done := make(chan error, 1)
+			go func() {
+				_, _, err := fx.runner.runSandboxPreparationStages(ctx, parentRuntimeCtx, run, fx.record, "prov-c", false, fx.prep, fx.existing, fx.prebuilt)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s stalled instead of canceling sibling", tc.name)
+			}
+			run.end(ctx, nil)
+		})
 	}
-	prep := &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_cancel"}, WorkDir: "/home/user"}
-	existing := &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-cancel", CodeSessionID: "cse_cancel", Recovered: true}
-	record := db.EnvironmentSandbox{UUID: "sbx-cancel", WorkspaceUUID: "ws-1", ExternalID: "envsbx_cancel"}
-
-	t.Run("mount failure cancels in-flight manager background start", func(t *testing.T) {
-		entered := make(chan struct{})
-		provider := &fastPathRecordingProvider{
-			failRcloneConfig: errors.New("mount failed"),
-			onManagerCmd: func(ctx context.Context) error {
-				close(entered)
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		}
-		runner := &Runner{provider: provider, cfg: cfg, logger: slog.New(slog.DiscardHandler)}
-		prebuilt := prebuiltSandboxInputs{
-			rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-			managerLaunch: &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-cancel", CodeSessionID: "cse_cancel", Recovered: true, Manager: managerCmd},
-		}
-		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_cancel"}, runnerTriggerLazyMCP)
-		parentRuntimeCtx, cancelRuntime := context.WithCancel(t.Context())
-		defer cancelRuntime()
-		done := make(chan error, 1)
-		go func() {
-			_, _, err := runner.runSandboxPreparationStages(ctx, parentRuntimeCtx, run, record, "prov-c1", false, prep, existing, prebuilt)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if !errors.Is(err, errRcloneConfigWrite) {
-				t.Fatalf("err = %v, want errRcloneConfigWrite", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("mount failure did not cancel in-flight manager StartBackgroundCommand")
-		}
-		run.end(ctx, nil)
-	})
-
-	t.Run("manager failure cancels in-flight rclone background start", func(t *testing.T) {
-		rcloneEntered := make(chan struct{})
-		provider := &fastPathRecordingProvider{
-			onRcloneCmd: func(ctx context.Context) error {
-				close(rcloneEntered)
-				<-ctx.Done()
-				return ctx.Err()
-			},
-			onManagerCmd: func(context.Context) error {
-				<-rcloneEntered
-				return errors.New("manager start failed")
-			},
-		}
-		runner := &Runner{provider: provider, cfg: cfg, logger: slog.New(slog.DiscardHandler)}
-		prebuilt := prebuiltSandboxInputs{
-			rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-			managerLaunch: &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-cancel", CodeSessionID: "cse_cancel", Recovered: true, Manager: managerCmd},
-		}
-		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_cancel"}, runnerTriggerLazyMCP)
-		parentRuntimeCtx, cancelRuntime := context.WithCancel(t.Context())
-		defer cancelRuntime()
-		done := make(chan error, 1)
-		go func() {
-			_, _, err := runner.runSandboxPreparationStages(ctx, parentRuntimeCtx, run, record, "prov-c2", false, prep, existing, prebuilt)
-			done <- err
-		}()
-		select {
-		case err := <-done:
-			if !errors.Is(err, errEnvironmentManagerStart) {
-				t.Fatalf("err = %v, want errEnvironmentManagerStart", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("manager failure did not cancel in-flight rclone StartBackgroundCommand")
-		}
-		run.end(ctx, nil)
-	})
 
 	t.Run("successful handoff detaches stage cancellation from background runtime context", func(t *testing.T) {
 		var managerBgCtx, rcloneBgCtx context.Context
@@ -709,16 +591,12 @@ func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 			onManagerCmd: func(ctx context.Context) error { managerBgCtx = ctx; return nil },
 			onRcloneCmd:  func(ctx context.Context) error { rcloneBgCtx = ctx; return nil },
 		}
-		runner := &Runner{provider: provider, cfg: cfg, logger: slog.New(slog.DiscardHandler)}
-		prebuilt := prebuiltSandboxInputs{
-			rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-			managerLaunch: &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-cancel", CodeSessionID: "cse_cancel", Recovered: true, Manager: managerCmd},
-			readySub:      &sandboxToolCallReadySubscription{readyCh: readyCh},
-		}
-		ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{SessionExternalID: "ses_cancel"}, runnerTriggerLazyMCP)
+		fx := newBrainParallelFixture(t, "detach", provider, nil, nil)
+		fx.prebuilt.readySub = sandboxToolCallReadySubscription{readyCh: readyCh}
+		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
 		parentRuntimeCtx, cancelRuntime := context.WithCancel(t.Context())
 		defer cancelRuntime()
-		_, managerReady, err := runner.runSandboxPreparationStages(ctx, parentRuntimeCtx, run, record, "prov-c3", false, prep, existing, prebuilt)
+		_, managerReady, err := fx.runner.runSandboxPreparationStages(ctx, parentRuntimeCtx, run, fx.record, "prov-c3", false, fx.prep, fx.existing, fx.prebuilt)
 		run.end(ctx, err)
 		if err != nil || !managerReady {
 			t.Fatalf("err=%v managerReady=%t", err, managerReady)
@@ -733,33 +611,14 @@ func TestParallelReadinessTimeoutEmitsSandboxToolCallsReadySpan(t *testing.T) {
 	recorder := telemetrytest.SpanRecorder(t)
 	start := len(recorder.Ended())
 	stub := &runnerStubDB{startedAt: time.Now()}
-	database := db.NewWithSQLDB(sql.OpenDB(stub), nil)
-	t.Cleanup(database.Close)
-	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
-	cfg.EnvironmentRunner.AgentMode = "brain"
-	managerCmd, err := brainSandboxManagerCommand("cse_span", "/home/user", cfg, nil, nil, "token", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := &Runner{db: database, provider: &fastPathRecordingProvider{}, cfg: cfg, logger: slog.New(slog.DiscardHandler)}
-	record := db.EnvironmentSandbox{UUID: "sbx-span", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_span"}
-	prebuilt := prebuiltSandboxInputs{
-		rcloneLaunch:  &rcloneFilestoreLaunch{ConfigPayload: []byte(`{"mounts":[]}`)},
-		managerLaunch: &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-span", CodeSessionID: "cse_span", Recovered: true, Manager: managerCmd},
-		readySub:      &sandboxToolCallReadySubscription{},
-	}
-	prep := &managedAgentLaunchPreparation{Session: db.Session{ExternalID: "ses_span"}, WorkDir: "/home/user"}
-	existing := &managedAgentRuntimeLaunch{CodeSessionUUID: "cs-span", CodeSessionID: "cse_span", Recovered: true}
+	fx := newBrainParallelFixture(t, "span", &fastPathRecordingProvider{}, nil, newStubRunnerDB(t, stub))
 	timeoutCtx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
 	defer cancel()
-	ctx, run := startSandboxRun(timeoutCtx, db.EnvironmentWork{SessionExternalID: "ses_span"}, runnerTriggerLazyMCP)
-	_, managerReady, err := runner.runSandboxPreparationStages(ctx, t.Context(), run, record, "prov-span", false, prep, existing, prebuilt)
+	ctx, run := startSandboxRun(timeoutCtx, fx.work, runnerTriggerLazyMCP)
+	_, managerReady, err := fx.runner.runSandboxPreparationStages(ctx, t.Context(), run, fx.record, "prov-span", false, fx.prep, fx.existing, fx.prebuilt)
 	run.end(ctx, err)
-	if !errors.Is(err, context.DeadlineExceeded) || managerReady {
-		t.Fatalf("err=%v managerReady=%t, want DeadlineExceeded and false", err, managerReady)
-	}
-	if run.stage != "sandbox_tool_calls_ready" {
-		t.Fatalf("run.stage = %q, want sandbox_tool_calls_ready", run.stage)
+	if !errors.Is(err, context.DeadlineExceeded) || managerReady || run.stage != "sandbox_tool_calls_ready" {
+		t.Fatalf("err=%v managerReady=%t stage=%q", err, managerReady, run.stage)
 	}
 	var foundReady, foundManagerErr bool
 	for _, span := range recorder.Ended()[start:] {

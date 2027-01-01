@@ -123,7 +123,7 @@ flowchart TD
 | --- | --- | --- |
 | `/tmp/rclone-mount-config.json` | Runner/rclone | E2B Files API 写入，启动命令设为 `0600`，ready 后由就地命令删除（失败回退最多重试三次） |
 | `/tmp/rclone-mounts/ready` | rclone-filestore | 配置中的全部 mount（五个固定盘 + N 个 memory）ready 后创建 |
-| `/tmp/rclone-mounts/rc.sock` | rclone-filestore | 位于 `0700` 目录下的本地 Unix Domain Socket（`--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth`），供 Brain 模式外部 Manager 经 `RCLONE_RC_SOCKET` 刷盘 |
+| `/tmp/rclone-mounts/rc.sock` | rclone-filestore | 位于 `0700` 目录下的本地 Unix Domain Socket（`--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth`），Brain 模式向 Manager 导出 `RCLONE_RC_SOCKET` |
 | `/tmp/rclone-mounts/cache` | rclone-filestore | `RCLONE_CACHE_DIR` 本地 VFS 缓存目录，配合 `RCLONE_VFS_WRITE_BACK=200ms` |
 | `/mnt/memory` | Runner | 有 memory store 时 `mkdir -p` 出的本地盘；不是 Filestore mount |
 | `/mnt/memory/MEMORY.md` | Runner | rclone ready 后由 E2B Files API 写入；只在本 Session 有效 |
@@ -131,7 +131,7 @@ flowchart TD
 | `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` | Manager 启动命令 | 与 bundle 成对：先写 bundle 后写 conf，先删 conf 后删 bundle |
 | `/tmp/claude-code-sessions/<session>/apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
 
-Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 以 `RCLONE_CACHE_DIR=/tmp/rclone-mounts/cache`、`RCLONE_VFS_WRITE_BACK=200ms` 及 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 通过单条 shell 命令（`rcloneWaitAndCleanupCommand`，外层超时 `20s + 5s` 宽限）轮询 `/tmp/rclone-mounts/ready` 并在就绪后就地删除配置文件，不探测 rclone PID；仅在就地删除失败（退出码 `125`）时回退到最多三次删除重试与 Files API 校验。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。Brain 模式下 Manager 启动命令导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`，真实部署镜像的写后即停持久性与 RC socket 不可用处理须在 FAT（`SUP-110`）验证。
+Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 以 `RCLONE_CACHE_DIR=/tmp/rclone-mounts/cache`、`RCLONE_VFS_WRITE_BACK=200ms` 及 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 通过单条 shell 命令（`rcloneWaitAndCleanupCommand`，外层超时 `20s + 5s` 宽限）轮询 `/tmp/rclone-mounts/ready` 并在就绪后就地删除配置文件，不探测 rclone PID；仅在就地删除失败（退出码 `125`）时回退到最多三次删除重试与 Files API 校验。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。Brain 模式下 Manager 启动命令导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`；FAT 实测确认当前 `rclone-filestore v1.75.0-DEV` 在 `rc.sock` 暴露 `/core/version`，而 `POST /vfs/flush` 返回 `404`（当前 `RCLONE_VFS_WRITE_BACK=200ms` 已保障写后即时可见，外部 Manager RC flush 对齐归属 `environment-manager-rs` PR #20）。
 
 ## 固定文件系统视图
 

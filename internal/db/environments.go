@@ -506,9 +506,15 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 }
 
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
-	return d.updateEnvironmentSandboxState(ctx, environmentSandboxStateParams{
-		WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
-		ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		return mapper.UpdateState(ctx, environmentSandboxStateParams{
+			WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
+			ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
+		})
 	})
 }
 
@@ -562,16 +568,6 @@ func (d *DB) RetireCreatingEnvironmentSandbox(ctx context.Context, workspaceUUID
 func (d *DB) GetEnvironmentSandboxStopStatus(ctx context.Context, workspaceUUID, externalID string) (string, bool, error) {
 	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindStopStatus(ctx, workspaceUUID, externalID)
 	return row.State, found, err
-}
-
-func (d *DB) updateEnvironmentSandboxState(ctx context.Context, params environmentSandboxStateParams) error {
-	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockOwnerSession(ctx, params.WorkspaceUUID, params.ExternalID); err != nil {
-			return err
-		}
-		return mapper.UpdateState(ctx, params)
-	})
 }
 
 type EnvironmentSandboxForceStopClaim string

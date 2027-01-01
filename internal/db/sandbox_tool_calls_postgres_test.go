@@ -4,10 +4,10 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -163,12 +163,18 @@ func TestSandboxToolCallsPostgres(t *testing.T) {
 	}
 }
 
+func seedClaimWorkSandbox(t *testing.T, ctx context.Context, database *sql.DB, codeID, workExt, sbxExt, providerID string) (string, string) {
+	t.Helper()
+	work, sandbox := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$3`, work, workExt, codeID)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$3,$4,'e2b','test',$5,'creating' FROM code_sessions WHERE external_id=$6`, sandbox, sbxExt, work, workExt, providerID, codeID)
+	return work, sandbox
+}
+
 func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeID := seedClaimCodeSession(t, ctx, database, 92, "claim", "idle")
-	work, sandbox := uuid.NewString(), uuid.NewString()
-	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_tool_ready',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, work, codeID)
-	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,'sandbox_tool_ready',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_tool_ready','e2b','test','provider-tool-ready','creating' FROM code_sessions WHERE external_id=$3`, sandbox, work, codeID)
+	work, sandbox := seedClaimWorkSandbox(t, ctx, database, codeID, "work_tool_ready", "sandbox_tool_ready", "provider-tool-ready")
 	scope := SandboxToolCallScope{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, CodeSessionID: codeID, SandboxUUID: sandbox}
 	readyAt := func() *time.Time {
 		var ready *time.Time
@@ -236,9 +242,7 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 func TestMarkBrainSandboxRunningPreservesDurableToolCallReadyWhenDelayedTouchHeldBack(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeID := seedClaimCodeSession(t, ctx, database, 94, "claim", "idle")
-	work, sandbox := uuid.NewString(), uuid.NewString()
-	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_wake',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, work, codeID)
-	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,'sandbox_fast_wake',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_wake','e2b','test','provider-fast-wake','creating' FROM code_sessions WHERE external_id=$3`, sandbox, work, codeID)
+	_, sandbox := seedClaimWorkSandbox(t, ctx, database, codeID, "work_fast_wake", "sandbox_fast_wake", "provider-fast-wake")
 	scope := SandboxToolCallScope{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, CodeSessionID: codeID, SandboxUUID: sandbox}
 	readyAt := func() *time.Time {
 		var ready *time.Time
@@ -276,81 +280,35 @@ func TestMarkBrainSandboxRunningPreservesDurableToolCallReadyWhenDelayedTouchHel
 
 func TestMarkBrainSandboxRunningAndRetireGuardForceStopConflicts(t *testing.T) {
 	cases := []struct {
-		name              string
-		setupSQL          string
-		sandboxArg        string
-		providerArg       string
-		wantStateAfter    string
-		wantRetired       bool
-		wantStateOnRetire string
+		name, setupSQL, sandboxArg, providerArg, wantStateAfter, wantStateOnRetire string
+		useWorkArg, wantRetired                                                    bool
 	}{
-		{
-			name:              "confirmed force stop without session_archived",
-			setupSQL:          `UPDATE environment_sandboxes SET state='stopped', stop_reason=NULL, stopped_at=NOW() WHERE uuid=$1`,
-			wantStateAfter:    "stopped",
-			wantRetired:       false,
-			wantStateOnRetire: "stopped",
-		},
-		{
-			name:              "in-flight force stop stopping claim",
-			setupSQL:          `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`,
-			wantStateAfter:    "stopping",
-			wantRetired:       false,
-			wantStateOnRetire: "stopping",
-		},
-		{
-			name:              "inactive stopped work",
-			setupSQL:          `UPDATE environment_work SET state='stopped' WHERE uuid=$2`,
-			wantStateAfter:    "creating",
-			wantRetired:       true,
-			wantStateOnRetire: "failed",
-		},
-		{
-			name:              "mismatched attempt uuid",
-			sandboxArg:        uuid.NewString(),
-			wantStateAfter:    "creating",
-			wantRetired:       false,
-			wantStateOnRetire: "creating",
-		},
-		{
-			name:              "mismatched provider sandbox id",
-			providerArg:       "provider-other",
-			wantStateAfter:    "creating",
-			wantRetired:       false,
-			wantStateOnRetire: "creating",
-		},
-		{
-			name:              "archived owner session",
-			setupSQL:          `UPDATE sessions SET archived_at=NOW() WHERE uuid=(SELECT session_uuid FROM environment_work WHERE uuid=$2)`,
-			wantStateAfter:    "creating",
-			wantRetired:       true,
-			wantStateOnRetire: "failed",
-		},
+		{name: "confirmed force stop without session_archived", setupSQL: `UPDATE environment_sandboxes SET state='stopped', stop_reason=NULL, stopped_at=NOW() WHERE uuid=$1`, wantStateAfter: "stopped", wantStateOnRetire: "stopped"},
+		{name: "in-flight force stop stopping claim", setupSQL: `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`, wantStateAfter: "stopping", wantStateOnRetire: "stopping"},
+		{name: "inactive stopped work", setupSQL: `UPDATE environment_work SET state='stopped' WHERE uuid=$1`, useWorkArg: true, wantStateAfter: "creating", wantRetired: true, wantStateOnRetire: "failed"},
+		{name: "mismatched attempt uuid", sandboxArg: uuid.NewString(), wantStateAfter: "creating", wantStateOnRetire: "creating"},
+		{name: "mismatched provider sandbox id", providerArg: "provider-other", wantStateAfter: "creating", wantStateOnRetire: "creating"},
+		{name: "archived owner session", setupSQL: `UPDATE sessions SET archived_at=NOW() WHERE uuid=(SELECT session_uuid FROM environment_work WHERE uuid=$1)`, useWorkArg: true, wantStateAfter: "creating", wantRetired: true, wantStateOnRetire: "failed"},
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, database, store := newCodeSessionClaimTestStore(t)
 			codeID := seedClaimCodeSession(t, ctx, database, 120+i, "claim", "idle")
-			work, sandbox := uuid.NewString(), uuid.NewString()
 			workExt, sbxExt := "work_guard_"+strconv.Itoa(i), "sbx_guard_"+strconv.Itoa(i)
-			execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$3`, work, workExt, codeID)
-			execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state) SELECT $1,$2,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$3,$4,'e2b','test','provider-guard','creating' FROM code_sessions WHERE external_id=$5`, sandbox, sbxExt, work, workExt, codeID)
+			work, sandbox := seedClaimWorkSandbox(t, ctx, database, codeID, workExt, sbxExt, "provider-guard")
 			if tc.setupSQL != "" {
-				if strings.Contains(tc.setupSQL, "$2") && strings.Contains(tc.setupSQL, "$1") {
-					execClaimTest(t, ctx, database, tc.setupSQL, sandbox, work)
-				} else if strings.Contains(tc.setupSQL, "$2") {
-					execClaimTest(t, ctx, database, strings.ReplaceAll(tc.setupSQL, "$2", "$1"), work)
-				} else {
-					execClaimTest(t, ctx, database, tc.setupSQL, sandbox)
+				arg := sandbox
+				if tc.useWorkArg {
+					arg = work
 				}
+				execClaimTest(t, ctx, database, tc.setupSQL, arg)
 			}
-			sandboxArg := tc.sandboxArg
-			if sandboxArg == "" {
-				sandboxArg = sandbox
+			sandboxArg, providerArg := sandbox, "provider-guard"
+			if tc.sandboxArg != "" {
+				sandboxArg = tc.sandboxArg
 			}
-			providerArg := tc.providerArg
-			if providerArg == "" {
-				providerArg = "provider-guard"
+			if tc.providerArg != "" {
+				providerArg = tc.providerArg
 			}
 			readState := func() string {
 				var state string

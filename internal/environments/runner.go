@@ -344,9 +344,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 		r.failCreatedSandbox(ctx, record, work, "", err)
 		return true, err
 	}
-	if prebuilt.readySub != nil {
-		defer prebuilt.readySub.close()
-	}
+	defer prebuilt.readySub.close()
 
 	ctx = run.begin(ctx, "e2b_create")
 	sandbox, err := r.provider.Create(ctx, env, work, resolution)
@@ -431,9 +429,7 @@ func (r *Runner) finalizeManagedAgentSandboxLaunch(
 	if err != nil {
 		return managedAgentRuntimeLaunch{}, err
 	}
-	if serialReadySub != nil {
-		defer serialReadySub.close()
-	}
+	defer serialReadySub.close()
 	if err := r.markBrainSandboxRunning(ctx, run, record, providerSandboxID, launch.CodeSessionUUID, managerReady, serialReadySub); err != nil {
 		if errors.Is(err, db.ErrInvalidState) {
 			r.retireConflictedBrainSandbox(ctx, record, work, providerSandboxID, preparation.Session, launch, err)
@@ -454,7 +450,7 @@ func (r *Runner) finalizeManagedAgentSandboxLaunch(
 type prebuiltSandboxInputs struct {
 	rcloneLaunch  *rcloneFilestoreLaunch
 	managerLaunch *managedAgentRuntimeLaunch
-	readySub      *sandboxToolCallReadySubscription
+	readySub      sandboxToolCallReadySubscription
 }
 
 func (r *Runner) prebuildBrainSandboxInputs(
@@ -472,8 +468,11 @@ func (r *Runner) prebuildBrainSandboxInputs(
 	if err != nil {
 		return prebuiltSandboxInputs{}, fmt.Errorf("create managed-agent runtime launch: %w", err)
 	}
-	readySub := r.beginSandboxToolCallReadyWait(ctx, sandboxUUID)
-	return prebuiltSandboxInputs{rcloneLaunch: &rcloneLaunch, managerLaunch: &managerLaunch, readySub: &readySub}, nil
+	return prebuiltSandboxInputs{
+		rcloneLaunch:  &rcloneLaunch,
+		managerLaunch: &managerLaunch,
+		readySub:      r.beginSandboxToolCallReadyWait(ctx, sandboxUUID),
+	}, nil
 }
 
 func (r *Runner) startEnvironmentManager(stageCtx, runtimeCtx context.Context, providerSandboxID string, launch managedAgentRuntimeLaunch, skipGitConfig bool) error {
@@ -489,67 +488,27 @@ func (r *Runner) ensureStartedManagedAgentLaunch(
 	ctx, runtimeCtx context.Context, run *runnerRun, env db.Environment, record db.EnvironmentSandbox,
 	work *db.EnvironmentWork, providerSandboxID string, preparation *managedAgentLaunchPreparation,
 	existingLaunch, prestartedLaunch *managedAgentRuntimeLaunch,
-) (managedAgentRuntimeLaunch, *sandboxToolCallReadySubscription, error) {
+) (managedAgentRuntimeLaunch, sandboxToolCallReadySubscription, error) {
 	if prestartedLaunch != nil {
-		return *prestartedLaunch, nil, nil
+		return *prestartedLaunch, sandboxToolCallReadySubscription{}, nil
 	}
 	launch, err := r.prepareSandboxRuntimeLaunch(ctx, run, env, *work, *preparation, existingLaunch, record.UUID)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
-		return managedAgentRuntimeLaunch{}, nil, fmt.Errorf("create managed-agent runtime launch: %w", err)
+		return managedAgentRuntimeLaunch{}, sandboxToolCallReadySubscription{}, fmt.Errorf("create managed-agent runtime launch: %w", err)
 	}
-	var readySub *sandboxToolCallReadySubscription
+	var readySub sandboxToolCallReadySubscription
 	if r.cfg.EnvironmentRunner.AgentMode == "brain" {
-		sub := r.beginSandboxToolCallReadyWait(ctx, record.UUID)
-		readySub = &sub
+		readySub = r.beginSandboxToolCallReadyWait(ctx, record.UUID)
 	}
 	ctx = run.begin(ctx, "manager_start")
 	skipGitConfig := r.cfg.EnvironmentRunner.AgentMode == "brain" && len(preparation.RuntimeSources) == 0
 	if err := r.startEnvironmentManager(ctx, runtimeCtx, providerSandboxID, launch, skipGitConfig); err != nil {
-		if readySub != nil {
-			readySub.close()
-		}
+		readySub.close()
 		r.failManagedAgentRuntime(ctx, record, work, providerSandboxID, preparation.Session, launch, err)
-		return managedAgentRuntimeLaunch{}, nil, err
+		return managedAgentRuntimeLaunch{}, sandboxToolCallReadySubscription{}, err
 	}
 	return launch, readySub, nil
-}
-
-func (r *Runner) buildSandboxPreparationStages(
-	providerSandboxID string,
-	provisionPackages bool,
-	preparation *managedAgentLaunchPreparation,
-	startManager, mountFilesystem func(context.Context) error,
-) []runnerStage {
-	stages := []runnerStage{{name: "packages", run: func(ctx context.Context) error {
-		r.persistPackageSources(ctx, providerSandboxID)
-		return nil
-	}}}
-	needInstall := r.managerArtifacts != nil && (preparation != nil || provisionPackages)
-	if needInstall || (!provisionPackages && startManager != nil) {
-		stageName := "manager_install"
-		if !needInstall && startManager != nil {
-			stageName = "manager_start"
-		}
-		stages = append(stages, runnerStage{name: stageName, run: func(stageCtx context.Context) error {
-			if needInstall {
-				if err := r.installEnvironmentManager(stageCtx, providerSandboxID); err != nil {
-					return err
-				}
-				if provisionPackages {
-					return nil
-				}
-			}
-			if startManager == nil {
-				return nil
-			}
-			return startManager(stageCtx)
-		}})
-	}
-	if !provisionPackages {
-		stages = append(stages, runnerStage{name: "filestore", run: mountFilesystem})
-	}
-	return stages
 }
 
 func (r *Runner) runSandboxPreparationStages(
@@ -588,22 +547,45 @@ func (r *Runner) runSandboxPreparationStages(
 			return nil
 		}
 	}
-	mountFilesystem := func(stageCtx context.Context) error {
-		if preparation == nil {
-			return nil
-		}
-		return r.prepareSessionFilesystem(stageCtx, stageRuntimeCtx, record, providerSandboxID, preparation, prebuilt.rcloneLaunch)
-	}
-	stages := r.buildSandboxPreparationStages(providerSandboxID, provisionPackages, preparation, startManager, mountFilesystem)
-	for i := range stages {
-		stageRun := stages[i].run
-		stages[i].run = func(stageCtx context.Context) error {
-			err := stageRun(stageCtx)
+	var stages []runnerStage
+	addStage := func(name string, fn func(context.Context) error) {
+		stages = append(stages, runnerStage{name: name, run: func(stageCtx context.Context) error {
+			err := fn(stageCtx)
 			if err != nil {
 				cancelStages(err)
 			}
 			return err
+		}})
+	}
+	addStage("packages", func(stageCtx context.Context) error {
+		r.persistPackageSources(stageCtx, providerSandboxID)
+		return nil
+	})
+	needInstall := r.managerArtifacts != nil && (preparation != nil || provisionPackages)
+	if needInstall || startManager != nil {
+		stageName := "manager_install"
+		if !needInstall {
+			stageName = "manager_start"
 		}
+		addStage(stageName, func(stageCtx context.Context) error {
+			if needInstall {
+				if err := r.installEnvironmentManager(stageCtx, providerSandboxID); err != nil {
+					return err
+				}
+			}
+			if startManager != nil {
+				return startManager(stageCtx)
+			}
+			return nil
+		})
+	}
+	if !provisionPackages {
+		addStage("filestore", func(stageCtx context.Context) error {
+			if preparation == nil {
+				return nil
+			}
+			return r.prepareSessionFilesystem(stageCtx, stageRuntimeCtx, record, providerSandboxID, preparation, prebuilt.rcloneLaunch)
+		})
 	}
 	err := run.parallel(stageParentCtx, stages)
 	if err == nil {
@@ -693,31 +675,13 @@ func (s sandboxToolCallReadySubscription) close() {
 	}
 }
 
-func (r *Runner) publishNotification(subject string, payload []byte, warnMsg, idField, idVal string) bool {
-	if r == nil || r.notifications == nil {
-		return false
+func (r *Runner) notifyCodeSessionToolCalls(codeSessionUUID string) {
+	if r == nil || r.notifications == nil || codeSessionUUID == "" {
+		return
 	}
-	if err := r.notifications.Publish(subject, payload); err != nil {
-		if r.logger != nil {
-			r.logger.Warn(warnMsg, idField, idVal, "error", err)
-		}
-		return false
+	if err := r.notifications.Publish("oma.cs."+codeSessionUUID+".calls", nil); err != nil && r.logger != nil {
+		r.logger.Warn("sandbox tool calls wake notification failed", "code_session_uuid", codeSessionUUID, "error", err)
 	}
-	return true
-}
-
-func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) bool {
-	if r == nil || sandboxUUID == "" {
-		return false
-	}
-	return r.publishNotification("oma.sbx."+sandboxUUID+".ready", nil, "sandbox tool call ready notification failed", "sandbox_id", sandboxUUID)
-}
-
-func (r *Runner) notifyCodeSessionToolCalls(codeSessionUUID string) bool {
-	if r == nil || codeSessionUUID == "" {
-		return false
-	}
-	return r.publishNotification("oma.cs."+codeSessionUUID+".calls", nil, "sandbox tool calls wake notification failed", "code_session_uuid", codeSessionUUID)
 }
 
 func (r *Runner) beginSandboxToolCallReadyWait(ctx context.Context, sandboxUUID string) sandboxToolCallReadySubscription {
@@ -772,17 +736,13 @@ func nextSandboxReadyPollDelay(now, startedAt, deadline time.Time) (time.Duratio
 	return interval, true
 }
 
-func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, preSub *sandboxToolCallReadySubscription, checkInitial bool) error {
+func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, preSub sandboxToolCallReadySubscription, checkInitial bool) error {
 	readyCtx, cancel := context.WithTimeout(ctx, sandboxToolCallReadyTimeout)
 	defer cancel()
 	if checkInitial {
 		if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {
 			return err
 		}
-	}
-	var readyCh <-chan struct{}
-	if preSub != nil {
-		readyCh = preSub.readyCh
 	}
 	startedAt := time.Now()
 	deadline, _ := readyCtx.Deadline()
@@ -803,7 +763,7 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 		select {
 		case <-readyCtx.Done():
 			return readyCtx.Err()
-		case <-readyCh:
+		case <-preSub.readyCh:
 			return nil
 		case <-timerCh:
 			if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {
@@ -820,7 +780,7 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 
 func (r *Runner) markBrainSandboxRunning(
 	ctx context.Context, run *runnerRun, record db.EnvironmentSandbox,
-	providerSandboxID, codeSessionUUID string, managerReady bool, readySub *sandboxToolCallReadySubscription,
+	providerSandboxID, codeSessionUUID string, managerReady bool, readySub sandboxToolCallReadySubscription,
 ) error {
 	if r.cfg.EnvironmentRunner.AgentMode != "brain" {
 		return nil
@@ -838,6 +798,15 @@ func (r *Runner) markBrainSandboxRunning(
 	return nil
 }
 
+func (r *Runner) killProviderSandbox(providerSandboxID string) {
+	if strings.TrimSpace(providerSandboxID) == "" {
+		return
+	}
+	killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_ = r.provider.Kill(killCtx, providerSandboxID)
+}
+
 func (r *Runner) retireConflictedBrainSandbox(
 	ctx context.Context,
 	record db.EnvironmentSandbox,
@@ -853,15 +822,10 @@ func (r *Runner) retireConflictedBrainSandbox(
 	if _, err := r.db.RetireCreatingEnvironmentSandbox(cleanupCtx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error()); err != nil {
 		r.logger.ErrorContext(cleanupCtx, "retire conflicted brain sandbox", "sandbox_id", record.ExternalID, "error", err)
 	}
-	if providerSandboxID == "" {
-		return
-	}
 	if pending, found, err := r.db.GetPendingEnvironmentSandboxForWork(cleanupCtx, *work); err == nil && found && pending.UUID != record.UUID && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID {
 		return
 	}
-	killCtx, killCancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer killCancel()
-	_ = r.provider.Kill(killCtx, providerSandboxID)
+	r.killProviderSandbox(providerSandboxID)
 }
 
 func (r *Runner) provisionCreatedSandboxPackages(
@@ -992,7 +956,7 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 			return true
 		}
 		if providerSandboxID != "" && (pending.ProviderSandboxID == nil || *pending.ProviderSandboxID != providerSandboxID) {
-			_ = r.provider.Kill(ctx, providerSandboxID)
+			r.killProviderSandbox(providerSandboxID)
 		}
 		return true
 	}
@@ -1014,23 +978,14 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 		*work = currentWork
 	}
 	if r.requeueFailedRecoverySandbox(ctx, record, *work, providerSandboxID, cause) {
-		if strings.TrimSpace(providerSandboxID) != "" {
-			killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			_ = r.provider.Kill(killCtx, providerSandboxID)
-		}
+		r.killProviderSandbox(providerSandboxID)
 		return false
 	}
 	now := time.Now().UTC()
 	message := cause.Error()
 	_ = r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "failed", &providerSandboxID, &message, &now)
 	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
-	if strings.TrimSpace(providerSandboxID) == "" {
-		return false
-	}
-	killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	_ = r.provider.Kill(killCtx, providerSandboxID)
+	r.killProviderSandbox(providerSandboxID)
 	return false
 }
 
@@ -1038,12 +993,7 @@ func (r *Runner) stopCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 	now := time.Now().UTC()
 	_ = r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "stopped", &providerSandboxID, nil, &now)
 	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
-	if strings.TrimSpace(providerSandboxID) == "" {
-		return
-	}
-	killCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	_ = r.provider.Kill(killCtx, providerSandboxID)
+	r.killProviderSandbox(providerSandboxID)
 }
 
 func (r *Runner) prepareManagedAgentLaunch(
@@ -1376,20 +1326,40 @@ func (r *Runner) waitForRcloneReadyAndCleanup(ctx context.Context, sandboxID str
 
 func (r *Runner) removeRcloneConfig(ctx context.Context, sandboxID string) {
 	for attempt := 1; attempt <= rcloneConfigCleanupTries; attempt++ {
-		cleanupErr := r.runSandboxCommand(ctx, sandboxID, rcloneConfigCleanupCommand(), rcloneCommandGraceTimeout)
+		cleanupErr := r.runSandboxCommand(
+			ctx,
+			sandboxID,
+			rcloneConfigCleanupCommand(),
+			rcloneCommandGraceTimeout,
+		)
 		if cleanupErr == nil {
 			return
 		}
-		r.logger.WarnContext(ctx, "rclone filestore config cleanup", "attempt", attempt, "error", cleanupErr)
+		r.logger.WarnContext(
+			ctx,
+			"rclone filestore config cleanup",
+			"attempt", attempt,
+			"error", cleanupErr,
+		)
 		exists, probeErr := r.provider.FileExists(ctx, sandboxID, rcloneConfigPath)
 		if probeErr == nil && !exists {
 			return
 		}
 		if probeErr != nil {
-			r.logger.WarnContext(ctx, "rclone filestore config cleanup probe", "attempt", attempt, "error", probeErr)
+			r.logger.WarnContext(
+				ctx,
+				"rclone filestore config cleanup probe",
+				"attempt", attempt,
+				"error", probeErr,
+			)
 		}
 	}
-	r.logger.ErrorContext(ctx, "rclone filestore config cleanup exhausted", "attempts", rcloneConfigCleanupTries, "config_may_remain", true)
+	r.logger.ErrorContext(
+		ctx,
+		"rclone filestore config cleanup exhausted",
+		"attempts", rcloneConfigCleanupTries,
+		"config_may_remain", true,
+	)
 }
 
 func (r *Runner) runSandboxCommand(ctx context.Context, sandboxID, command string, timeout time.Duration) error {

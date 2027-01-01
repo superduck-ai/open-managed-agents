@@ -37,36 +37,29 @@ func TestToolCallErrorsPreserveTransportClassification(t *testing.T) {
 }
 
 func TestToolCallClaimsHTTPStatusForAuthAndRetiredErrors(t *testing.T) {
-	unavailableErr := fmt.Errorf("%w: %w", errRuntimeCredentialUnavailable, errors.New("database unreachable"))
-	invalidSigErr := errors.New("invalid token signature")
-
 	for _, tc := range []struct {
 		name       string
 		authErr    error
 		claimErr   error
 		wantStatus int
 	}{
-		{name: "storage unavailable returns 503", authErr: unavailableErr, wantStatus: http.StatusServiceUnavailable},
-		{name: "invalid signature returns 401", authErr: invalidSigErr, wantStatus: http.StatusUnauthorized},
-		{name: "retired sandbox returns 410", claimErr: db.ErrToolCallSandboxRetired, wantStatus: http.StatusGone},
+		{"storage unavailable returns 503", fmt.Errorf("%w: %w", errRuntimeCredentialUnavailable, errors.New("database unreachable")), nil, http.StatusServiceUnavailable},
+		{"invalid signature returns 401", errors.New("invalid token signature"), nil, http.StatusUnauthorized},
+		{"retired sandbox returns 410", nil, db.ErrToolCallSandboxRetired, http.StatusGone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := &Handler{
 				logger:       slog.New(slog.DiscardHandler),
 				errorAdapter: httpapi.NewErrorAdapter(slog.New(slog.DiscardHandler)),
 				service:      &Service{},
-				authenticateSandboxClaimFunc: func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
+				authSandboxClaim: func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
 					if tc.authErr != nil {
 						return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, tc.authErr
 					}
-					return SessionCredentialClaims{
-						OrganizationUUID: "org-1",
-						WorkspaceUUID:    "ws-1",
-						SessionID:        "cse_1",
-						SandboxUUID:      "sbx-1",
-					}, db.SandboxClaimAuthResult{CodeSessionUUID: "cs-1", SandboxState: "running"}, nil
+					return SessionCredentialClaims{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", SessionID: "cse_1", SandboxUUID: "sbx-1"},
+						db.SandboxClaimAuthResult{CodeSessionUUID: "cs-1", SandboxState: "running"}, nil
 				},
-				claimSandboxToolCallsFunc: func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error) {
+				claimToolCalls: func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error) {
 					return nil, tc.claimErr
 				},
 			}

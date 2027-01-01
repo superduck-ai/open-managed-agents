@@ -222,7 +222,10 @@ func (h *Handler) handleToolCallWait(w http.ResponseWriter, r *http.Request) {
 	}
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
-	next, closeWait := h.toolCallWake(streamCtx, []string{"oma.tc." + call.UUID + ".done"}, toolCallWait(r, "wait_ms"))
+	next, closeWait, _ := h.toolCallWake(streamCtx, toolCallWakeOptions{
+		subject: "oma.tc." + call.UUID + ".done",
+		wait:    toolCallWait(r, "wait_ms"),
+	})
 	defer closeWait()
 	for {
 		call, err = h.db.GetSandboxToolCall(r.Context(), scope)
@@ -230,7 +233,7 @@ func (h *Handler) handleToolCallWait(w http.ResponseWriter, r *http.Request) {
 			h.finishToolCall(w, r, call, err)
 			return
 		}
-		if !next() {
+		if !next(0) {
 			if r.Context().Err() != nil {
 				return
 			}
@@ -254,22 +257,22 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) authenticateSandboxClaim(ctx context.Context, token string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
-	if h.authenticateSandboxClaimFunc != nil {
-		return h.authenticateSandboxClaimFunc(ctx, token)
+	if h.authSandboxClaim != nil {
+		return h.authSandboxClaim(ctx, token)
 	}
 	return h.service.authenticateSandboxClaim(ctx, token)
 }
 
 func (h *Handler) claimSandboxToolCalls(ctx context.Context, scope db.SandboxToolCallScope, maxCalls int) ([]db.SandboxToolCall, error) {
-	if h.claimSandboxToolCallsFunc != nil {
-		return h.claimSandboxToolCallsFunc(ctx, scope, maxCalls)
+	if h.claimToolCalls != nil {
+		return h.claimToolCalls(ctx, scope, maxCalls)
 	}
 	return h.db.ClaimSandboxToolCalls(ctx, scope, maxCalls)
 }
 
 func (h *Handler) touchSandboxToolCallReady(ctx context.Context, scope db.SandboxToolCallScope) error {
-	if h.touchSandboxToolCallReadyFunc != nil {
-		return h.touchSandboxToolCallReadyFunc(ctx, scope)
+	if h.touchToolCallReady != nil {
+		return h.touchToolCallReady(ctx, scope)
 	}
 	if h.db == nil {
 		return nil
@@ -312,16 +315,12 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_ = h.touchSandboxToolCallReady(r.Context(), scope)
-			if !subscribed {
-				h.notifySandboxToolCallReady(scope.SandboxUUID)
-			}
 		}
 	}
-	next, closeWait, subscribed := h.toolCallWakeWithOptions(streamCtx, toolCallWakeOptions{
-		wakeSubjects: []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"},
+	next, closeWait, subscribed := h.toolCallWake(streamCtx, toolCallWakeOptions{
+		subject:      "oma.cs." + authResult.CodeSessionUUID + ".calls",
 		wait:         wait,
 		initialCheck: initialCheck,
-		fallbackPoll: h.toolCallFallbackPollInterval(),
 		onSubscribed: onSubscribed,
 	})
 	defer closeWait()
@@ -331,8 +330,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	for {
 		if skipInitialClaim {
 			skipInitialClaim = false
-			woke, _ := next(0)
-			expired = !woke
+			expired = !next(0)
 			if r.Context().Err() != nil {
 				return
 			}
@@ -362,8 +360,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			writeToolCallJSON(w, http.StatusOK, reply)
 			return
 		}
-		woke, _ := next(recheck)
-		expired = !woke
+		expired = !next(recheck)
 		if r.Context().Err() != nil {
 			return
 		}

@@ -335,6 +335,9 @@ type runnerStubDB struct {
 	pendingProviderID string
 	genericWrites     int
 	retireWrites      int
+	stopWorkWrites    int
+	lockAttempts      int
+	lockOwnerErr      func(attempt int) error
 	readyPollCount    int
 	readyPollTimes    []time.Duration
 	startedAt         time.Time
@@ -397,6 +400,21 @@ func (s *runnerStubDB) ExecContext(_ context.Context, query string, _ []driver.N
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
+	case strings.Contains(query, "SET state = 'failed'") && strings.Contains(query, "state IN ('creating', 'running')"):
+		if s.sandboxState == "creating" || s.sandboxState == "running" {
+			s.sandboxState = "failed"
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.Contains(query, "UPDATE environment_work") && strings.Contains(query, "state = 'queued'"):
+		if s.workState == "active" {
+			s.workState = "queued"
+			return driver.RowsAffected(1), nil
+		}
+		return driver.RowsAffected(0), nil
+	case strings.Contains(query, "UPDATE environment_work"):
+		s.stopWorkWrites++
+		return driver.RowsAffected(1), nil
 	case strings.Contains(query, "UPDATE environment_sandboxes"):
 		s.genericWrites++
 		return driver.RowsAffected(1), nil
@@ -410,6 +428,12 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 	defer s.mu.Unlock()
 	switch {
 	case strings.Contains(query, "FOR UPDATE OF s"):
+		s.lockAttempts++
+		if s.lockOwnerErr != nil {
+			if err := s.lockOwnerErr(s.lockAttempts); err != nil {
+				return nil, err
+			}
+		}
 		return &runnerStubRows{cols: []string{"uuid"}, rows: [][]driver.Value{{"ses-uuid"}}}, nil
 	case strings.Contains(query, "tool_call_ready_at IS NOT NULL"):
 		s.readyPollCount++
@@ -426,6 +450,13 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 		return &runnerStubRows{cols: cols, rows: [][]driver.Value{{
 			s.pendingUUID, "envsbx_pending", "org-1", "ws-1", "env-1", "env_1", "work-1", "work_1",
 			"e2b", "tpl", s.pendingProviderID, "creating", []byte(`{}`), nil, now, now, nil,
+		}}}, nil
+	case strings.Contains(query, "FROM environment_work"):
+		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,state,data,metadata,trace_parent,queued_at,started_at,latest_heartbeat_at,lease_expires_at,retry_after,completed_at,created_at,updated_at", ",")
+		now := time.Now().UTC()
+		return &runnerStubRows{cols: cols, rows: [][]driver.Value{{
+			"work-1", "work_1", "org-1", "ws-1", "env-1", "env_1", "ses-uuid", "ses_1",
+			s.workState, []byte(`{}`), []byte(`{}`), nil, nil, nil, nil, nil, nil, nil, now, now,
 		}}}, nil
 	default:
 		return nil, errors.New("unexpected query: " + query)
@@ -719,5 +750,58 @@ func TestParallelReadinessTimeoutEmitsSandboxToolCallsReadySpan(t *testing.T) {
 	}
 	if !foundReady || foundManagerErr {
 		t.Fatalf("foundReady=%t foundManagerErr=%t, want true and false", foundReady, foundManagerErr)
+	}
+}
+
+func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		lockErr          func(attempt int) error
+		wantLockAttempts int
+		wantSandboxState string
+		wantWorkState    string
+		wantKills        []string
+	}{
+		{
+			name: "transient deadline retries and commits",
+			lockErr: func(attempt int) error {
+				if attempt == 1 {
+					return context.DeadlineExceeded
+				}
+				return nil
+			},
+			wantLockAttempts: 2,
+			wantSandboxState: "failed",
+			wantWorkState:    "queued",
+			wantKills:        []string{"prov-tx"},
+		},
+		{
+			name:             "persistent transaction error skips work stop and provider kill",
+			lockErr:          func(int) error { return context.DeadlineExceeded },
+			wantLockAttempts: sandboxFailCleanupAttempts,
+			wantSandboxState: "creating",
+			wantWorkState:    "active",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &runnerStubDB{
+				sandboxState:      "creating",
+				workState:         "active",
+				providerID:        "prov-tx",
+				pendingUUID:       "sbx-tx",
+				pendingProviderID: "prov-tx",
+				lockOwnerErr:      tc.lockErr,
+			}
+			provider := &fastPathRecordingProvider{}
+			runner := &Runner{db: newStubRunnerDB(t, stub), provider: provider, logger: slog.New(slog.DiscardHandler), failCleanupBudget: 50 * time.Millisecond}
+			record := db.EnvironmentSandbox{UUID: "sbx-tx", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_tx"}
+			work := db.EnvironmentWork{UUID: "work-1", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", EnvironmentExternalID: "env_1", ExternalID: "work_1", State: "active"}
+			if stopped := runner.failCreatedSandbox(t.Context(), record, &work, "prov-tx", errors.New("mount failed")); stopped {
+				t.Fatal("failCreatedSandbox() = true, want false")
+			}
+			if stub.lockAttempts != tc.wantLockAttempts || stub.sandboxState != tc.wantSandboxState || stub.workState != tc.wantWorkState || stub.stopWorkWrites != 0 || stub.genericWrites != 0 || !slices.Equal(provider.kills, tc.wantKills) {
+				t.Fatalf("attempts=%d sandbox=%q work=%q stopWork=%d generic=%d kills=%v", stub.lockAttempts, stub.sandboxState, stub.workState, stub.stopWorkWrites, stub.genericWrites, provider.kills)
+			}
+		})
 	}
 }

@@ -434,3 +434,47 @@ func TestSandboxPreparationForceStopClaimBeatsFailureCleanup(t *testing.T) {
 		t.Fatalf("sandbox=%s work=%s RecordStoppingError=%v kills=%v", state, currentWork.State, updated, provider.kills)
 	}
 }
+
+func TestSandboxPreparationOwnerLockTimeoutRetriesAndCleansUp(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	record := preparationTestSandbox(t, database, work)
+	ctx := t.Context()
+	if _, err := database.SQLDB().ExecContext(ctx, `INSERT INTO code_sessions(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,environment_uuid,environment_external_id,metadata,current_worker_epoch) SELECT 'cse_owner_wait',organization_uuid,workspace_uuid,uuid,external_id,environment_uuid,environment_external_id,'{"config":{"worker_transport":"claim"}}',1 FROM sessions WHERE uuid=$1`, work.SessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	scope := "organization"
+	if _, err := database.CreateEnvironment(ctx, db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, CreatedByAPIKeyUUID: uuid.NewV4().String(), Name: "owner-wait", Config: []byte(`{"type":"cloud","networking":{"type":"unrestricted"}}`), Metadata: []byte(`{}`), Scope: &scope, Provider: "e2b", ResolvedTemplate: "fixture", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	provider := &preparationTestProvider{}
+	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 200 * time.Millisecond}
+	runner.cfg.EnvironmentRunner.AgentMode = "brain"
+	tx, err := database.SQLDB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT uuid FROM sessions WHERE uuid=$1 FOR UPDATE`, work.SessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(350*time.Millisecond, func() { released <- tx.Commit() })
+	runner.failCreatedSandbox(ctx, record, &work, *record.ProviderSandboxID, errors.New("mount failed"))
+	if err := <-released; err != nil {
+		t.Fatal(err)
+	}
+	var state, workState string
+	if err := database.SQLDB().QueryRowContext(ctx, `SELECT s.state,w.state FROM environment_sandboxes s JOIN environment_work w ON w.uuid=s.work_uuid WHERE s.uuid=$1`, record.UUID).Scan(&state, &workState); err != nil {
+		t.Fatal(err)
+	}
+	if state != "failed" || workState != "queued" || !slices.Equal(provider.kills, []string{*record.ProviderSandboxID}) {
+		t.Fatalf("sandbox=%s work=%s kills=%v, want failed/queued/[%s]", state, workState, provider.kills, *record.ProviderSandboxID)
+	}
+	nextCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+	defer cancel()
+	_, _, err = runner.EnsureSessionSandbox(nextCtx, db.CodeSession{ExternalID: "cse_owner_wait", OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentExternalID: work.EnvironmentExternalID, SessionUUID: work.SessionUUID})
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("follow-up EnsureSessionSandbox joined dead sandbox: %v", err)
+	}
+}

@@ -93,6 +93,7 @@ type Runner struct {
 	logger             *slog.Logger
 	upstreamProxyCAPEM []byte
 	pendingEnvOAuth    PendingEnvOAuthResolver
+	failCleanupBudget  time.Duration
 }
 
 func (r *Runner) WithPendingEnvOAuth(resolver PendingEnvOAuthResolver) *Runner {
@@ -947,24 +948,47 @@ func (r *Runner) failWorkBeforeSandbox(ctx context.Context, work db.EnvironmentW
 	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
 }
 
-func (r *Runner) requeueFailedRecoverySandbox(
-	ctx context.Context,
+const (
+	sandboxFailCleanupTimeout  = 10 * time.Second
+	sandboxFailCleanupAttempts = 3
+)
+
+func (r *Runner) failCleanupTimeout() time.Duration {
+	if r != nil && r.failCleanupBudget > 0 {
+		return r.failCleanupBudget
+	}
+	return sandboxFailCleanupTimeout
+}
+
+func (r *Runner) failOwnedSandboxWithRetry(
+	baseCtx context.Context,
 	record db.EnvironmentSandbox,
 	work db.EnvironmentWork,
 	providerSandboxID string,
 	cause error,
 ) (db.EnvironmentSandboxFailResult, error) {
-	result, err := r.db.FailEnvironmentSandboxAndRequeueRecovery(
-		ctx,
-		record,
-		work,
-		providerSandboxID,
-		cause,
-		time.Now().UTC().Add(managedAgentRecoveryRetryDelay),
-	)
-	if err != nil {
+	timeout := r.failCleanupTimeout()
+	var result db.EnvironmentSandboxFailResult
+	var err error
+	for attempt := 1; attempt <= sandboxFailCleanupAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(baseCtx, timeout)
+		result, err = r.db.FailEnvironmentSandboxAndRequeueRecovery(
+			attemptCtx,
+			record,
+			work,
+			providerSandboxID,
+			cause,
+			time.Now().UTC().Add(managedAgentRecoveryRetryDelay),
+		)
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil || !timedOut {
+			break
+		}
+	}
+	if err != nil && r.logger != nil {
 		r.logger.ErrorContext(
-			ctx,
+			baseCtx,
 			"requeue failed managed agent sandbox recovery",
 			"session_id", work.SessionExternalID,
 			"work_id", work.ExternalID,
@@ -976,7 +1000,8 @@ func (r *Runner) requeueFailedRecoverySandbox(
 
 func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error) bool {
 	cause = errors.Join(cause, context.Cause(ctx))
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	baseCtx := context.WithoutCancel(ctx)
+	cleanupCtx, cancel := context.WithTimeout(baseCtx, r.failCleanupTimeout())
 	defer cancel()
 	ctx = cleanupCtx
 	pending, found, pendingErr := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
@@ -1007,17 +1032,18 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 	if err == nil {
 		*work = currentWork
 	}
-	failResult, failErr := r.requeueFailedRecoverySandbox(ctx, record, *work, providerSandboxID, cause)
-	if failErr == nil {
-		if !failResult.Failed {
-			return true
-		}
-		if failResult.Requeued {
-			r.killProviderSandbox(providerSandboxID)
-			return false
-		}
+	failResult, failErr := r.failOwnedSandboxWithRetry(baseCtx, record, *work, providerSandboxID, cause)
+	if failErr != nil {
+		return false
 	}
-	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+	if !failResult.Failed {
+		return true
+	}
+	if !failResult.Requeued {
+		stopCtx, stopCancel := context.WithTimeout(baseCtx, r.failCleanupTimeout())
+		_, _ = r.db.StopEnvironmentWork(stopCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+		stopCancel()
+	}
 	r.killProviderSandbox(providerSandboxID)
 	return false
 }

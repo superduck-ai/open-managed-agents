@@ -867,20 +867,14 @@ func (r *Runner) retireConflictedBrainSandbox(
 	r.terminateFailedManagedAgentRuntime(*work, session, launch, cause)
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.failCleanupTimeout())
 	defer cancel()
-	retired, err := r.db.RetireCreatingEnvironmentSandbox(cleanupCtx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error())
+	retired, sharedProvider, err := r.db.RetireCreatingEnvironmentSandbox(
+		cleanupCtx, record.OrganizationUUID, record.WorkspaceUUID, work.UUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error(),
+	)
 	if err != nil {
 		r.logger.ErrorContext(cleanupCtx, "retire conflicted brain sandbox", "sandbox_id", record.ExternalID, "error", err)
 		return
 	}
-	if !retired {
-		return
-	}
-	pending, found, err := r.db.GetPendingEnvironmentSandboxForWork(cleanupCtx, *work)
-	if err != nil {
-		r.logger.ErrorContext(cleanupCtx, "check pending sandbox before killing retired attempt", "sandbox_id", record.ExternalID, "error", err)
-		return
-	}
-	if found && sharesProviderSandboxID(pending, record.UUID, providerSandboxID) {
+	if !retired || sharedProvider {
 		return
 	}
 	r.killProviderSandbox(providerSandboxID)
@@ -1044,16 +1038,21 @@ func sharesProviderSandboxID(pending db.EnvironmentSandbox, recordUUID, provider
 func (r *Runner) retireReplacedSandboxPreparation(
 	ctx context.Context,
 	record, pending db.EnvironmentSandbox,
-	providerSandboxID string,
+	workUUID, providerSandboxID string,
 	cause error,
 ) (bool, bool) {
 	killVetoed := sharesProviderSandboxID(pending, record.UUID, providerSandboxID)
-	retired, err := r.db.RetireCreatingEnvironmentSandbox(ctx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error())
+	retired, sharedProvider, err := r.db.RetireCreatingEnvironmentSandbox(
+		ctx, record.OrganizationUUID, record.WorkspaceUUID, workUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error(),
+	)
 	if err != nil {
 		r.logger.ErrorContext(ctx, "retire replaced sandbox preparation", "sandbox_id", record.ExternalID, "error", err)
+		if pending.ProviderSandboxID == nil {
+			killVetoed = true
+		}
 		return false, killVetoed
 	}
-	return retired, killVetoed
+	return retired, killVetoed || sharedProvider
 }
 
 func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error, bindState sandboxBindState) bool {
@@ -1078,7 +1077,7 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 	ctx = cleanupCtx
 	pending, found, pendingErr := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
 	if pendingErr == nil && found && pending.UUID != record.UUID {
-		retired, vetoed := r.retireReplacedSandboxPreparation(ctx, record, pending, providerSandboxID, cause)
+		retired, vetoed := r.retireReplacedSandboxPreparation(ctx, record, pending, work.UUID, providerSandboxID, cause)
 		killVetoed = vetoed
 		if !retired {
 			return false

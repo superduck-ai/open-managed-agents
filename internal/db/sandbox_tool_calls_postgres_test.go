@@ -323,7 +323,7 @@ func TestMarkBrainSandboxRunningAndRetireGuardForceStopConflicts(t *testing.T) {
 			if got := readState(); got != tc.wantStateAfter {
 				t.Fatalf("state after rejected MarkBrainSandboxRunning = %q, want %q", got, tc.wantStateAfter)
 			}
-			retired, err := store.RetireCreatingEnvironmentSandbox(ctx, claimTestWorkspace, sandboxArg, sbxExt, providerArg, "conflict")
+			retired, _, err := store.RetireCreatingEnvironmentSandbox(ctx, claimTestOrganization, claimTestWorkspace, work, sandboxArg, sbxExt, providerArg, "conflict")
 			if err != nil || retired != tc.wantRetired {
 				t.Fatalf("RetireCreatingEnvironmentSandbox() = (%t, %v), want (%t, nil)", retired, err, tc.wantRetired)
 			}

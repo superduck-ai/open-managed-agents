@@ -571,8 +571,11 @@ func (d *DB) MarkBrainSandboxRunning(ctx context.Context, workspaceUUID, sandbox
 	})
 }
 
-func (d *DB) RetireCreatingEnvironmentSandbox(ctx context.Context, workspaceUUID, sandboxUUID, externalID, providerSandboxID, lastError string) (bool, error) {
-	var retired bool
+func (d *DB) RetireCreatingEnvironmentSandbox(
+	ctx context.Context,
+	organizationUUID, workspaceUUID, workUUID, sandboxUUID, externalID, providerSandboxID, lastError string,
+) (bool, bool, error) {
+	var retired, sharedProvider bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
 		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
@@ -589,9 +592,20 @@ func (d *DB) RetireCreatingEnvironmentSandbox(ctx context.Context, workspaceUUID
 			return err
 		}
 		retired = rowsAffected == 1
+		if providerSandboxID == "" || organizationUUID == "" || workUUID == "" {
+			return nil
+		}
+		pending, found, err := mapper.FindPendingForWork(ctx, organizationUUID, workspaceUUID, workUUID)
+		if err != nil {
+			return err
+		}
+		sharedProvider = found && pending.UUID != sandboxUUID && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID
 		return nil
 	})
-	return retired, err
+	if err != nil {
+		return false, false, err
+	}
+	return retired, sharedProvider, nil
 }
 
 func (d *DB) GetEnvironmentSandboxStopStatus(ctx context.Context, workspaceUUID, externalID string) (string, bool, error) {

@@ -417,8 +417,27 @@ func (d *DB) RequeueEnvironmentWorkIfRecoverable(ctx context.Context, work Envir
 }
 
 type EnvironmentSandboxFailResult struct {
-	Failed   bool
-	Requeued bool
+	Failed         bool
+	Requeued       bool
+	SharedProvider bool
+	Replaced       bool
+}
+
+func pendingReplacementState(
+	ctx context.Context,
+	mapper EnvironmentSandboxMapper,
+	organizationUUID, workspaceUUID, workUUID, sandboxUUID, providerSandboxID string,
+) (bool, bool, error) {
+	if organizationUUID == "" || workUUID == "" {
+		return false, false, nil
+	}
+	pending, found, err := mapper.FindPendingForWork(ctx, organizationUUID, workspaceUUID, workUUID)
+	if err != nil {
+		return false, false, err
+	}
+	replaced := found && pending.UUID != sandboxUUID
+	sharedProvider := replaced && providerSandboxID != "" && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID
+	return replaced, sharedProvider, nil
 }
 
 func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
@@ -436,6 +455,12 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 		if _, _, err := sandboxMapper.LockOwnerSession(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID); err != nil {
 			return err
 		}
+		replaced, sharedProvider, err := pendingReplacementState(ctx, sandboxMapper, work.OrganizationUUID, sandbox.WorkspaceUUID, work.UUID, sandbox.UUID, providerSandboxID)
+		if err != nil {
+			return err
+		}
+		result.Replaced = replaced
+		result.SharedProvider = sharedProvider
 		failedRows, err := sandboxMapper.FailOwned(ctx, environmentSandboxFailParams{
 			WorkspaceUUID:     sandbox.WorkspaceUUID,
 			SandboxUUID:       sandbox.UUID,
@@ -451,6 +476,9 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 			return nil
 		}
 		result.Failed = true
+		if replaced {
+			return nil
+		}
 		rowsAffected, err := workMapper.RequeueIfRecoverable(ctx, environmentWorkRecoveryRetryParams{
 			OrganizationUUID: work.OrganizationUUID,
 			WorkspaceUUID:    work.WorkspaceUUID,
@@ -592,15 +620,11 @@ func (d *DB) RetireCreatingEnvironmentSandbox(
 			return err
 		}
 		retired = rowsAffected == 1
-		if providerSandboxID == "" || organizationUUID == "" || workUUID == "" {
+		if providerSandboxID == "" {
 			return nil
 		}
-		pending, found, err := mapper.FindPendingForWork(ctx, organizationUUID, workspaceUUID, workUUID)
-		if err != nil {
-			return err
-		}
-		sharedProvider = found && pending.UUID != sandboxUUID && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID
-		return nil
+		_, sharedProvider, err = pendingReplacementState(ctx, mapper, organizationUUID, workspaceUUID, workUUID, sandboxUUID, providerSandboxID)
+		return err
 	})
 	if err != nil {
 		return false, false, err

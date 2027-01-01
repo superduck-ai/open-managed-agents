@@ -761,3 +761,81 @@ func TestSandboxPreparationSharedBindDuringRetireSkipsKill(t *testing.T) {
 		t.Fatalf("kills = %v, want [] (shared replacement bound during retire wait)", kills)
 	}
 }
+
+func TestSandboxPreparationSharedAfterLookupTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		replacementID      string
+		releaseOnWaitDelta int64
+		wantKills          []string
+	}{
+		{name: "shared_after_lookup_timeout", replacementID: "preparation-fixture", releaseOnWaitDelta: 2},
+		{name: "shared_control_initial_lookup", replacementID: "preparation-fixture", releaseOnWaitDelta: 1},
+		{name: "distinct_after_lookup_timeout", replacementID: "other-live-sandbox", releaseOnWaitDelta: 2, wantKills: []string{"preparation-fixture"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			ctx := t.Context()
+			work := preparationTestWork(t, database)
+			parent, cancel := context.WithCancel(ctx)
+			defer cancel()
+			provider := &preparationTestProvider{ttl: time.Minute}
+			runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 250 * time.Millisecond}
+			var next db.EnvironmentSandbox
+			released := make(chan error, 1)
+			provider.onCreate = func() {
+				old, ok, err := database.GetPendingEnvironmentSandboxForWork(ctx, work)
+				if err != nil || !ok || old.ProviderSandboxID != nil {
+					t.Fatalf("old: %v", err)
+				}
+				if err := database.UpdateEnvironmentSandboxState(ctx, work.WorkspaceUUID, old.ExternalID, "failed", nil, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				next = old
+				next.UUID = uuid.NewV4().String()
+				next.ExternalID = "envsbx_" + next.UUID
+				next.CreatedAt = time.Now().UTC()
+				if got, err := database.CreateEnvironmentSandbox(ctx, next); err != nil || got.UUID != next.UUID {
+					t.Fatalf("replacement: %v", err)
+				}
+				if _, err := database.BindEnvironmentSandboxProvider(ctx, work.WorkspaceUUID, next.ExternalID, tc.replacementID); err != nil {
+					t.Fatal(err)
+				}
+				pool := database.SQLDB()
+				pool.SetMaxOpenConns(1)
+				held, err := pool.Conn(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waits := pool.Stats().WaitCount
+				go func() {
+					until := time.Now().Add(3 * time.Second)
+					for pool.Stats().WaitCount < waits+tc.releaseOnWaitDelta && time.Now().Before(until) {
+						time.Sleep(time.Millisecond)
+					}
+					released <- held.Close()
+				}()
+				cancel()
+			}
+			runCtx, run := startRunnerRun(parent, work)
+			_, err := runner.createEnvironmentSandbox(runCtx, run, db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{}`)}, &work, nil)
+			run.end(runCtx, err)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("create err = %v, want Canceled", err)
+			}
+			if err := <-released; err != nil {
+				t.Fatal(err)
+			}
+			live, found, err := database.GetPendingEnvironmentSandboxForWork(ctx, work)
+			if err != nil || !found || live.UUID != next.UUID || live.ProviderSandboxID == nil || *live.ProviderSandboxID != tc.replacementID {
+				t.Fatalf("live replacement = (%t, %+v, %v)", found, live, err)
+			}
+			provider.mu.Lock()
+			kills := append([]string(nil), provider.kills...)
+			provider.mu.Unlock()
+			if !slices.Equal(kills, tc.wantKills) {
+				t.Fatalf("%s: kills = %v, want %v", tc.name, kills, tc.wantKills)
+			}
+		})
+	}
+}

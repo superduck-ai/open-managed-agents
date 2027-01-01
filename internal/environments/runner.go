@@ -1055,6 +1055,11 @@ func (r *Runner) retireReplacedSandboxPreparation(
 	return retired, killVetoed || sharedProvider
 }
 
+func (r *Runner) isSandboxConfirmedStopped(ctx context.Context, record db.EnvironmentSandbox) bool {
+	state, found, err := r.db.GetEnvironmentSandboxStopStatus(ctx, record.WorkspaceUUID, record.ExternalID)
+	return err == nil && found && state == "stopped"
+}
+
 func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error, bindState sandboxBindState) bool {
 	killed := false
 	killVetoed := false
@@ -1076,23 +1081,24 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 	defer cancel()
 	ctx = cleanupCtx
 	pending, found, pendingErr := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
-	if pendingErr == nil && found && pending.UUID != record.UUID {
-		retired, vetoed := r.retireReplacedSandboxPreparation(ctx, record, pending, work.UUID, providerSandboxID, cause)
-		killVetoed = vetoed
-		if !retired {
-			return false
+	if pendingErr == nil {
+		if found && pending.UUID != record.UUID {
+			retired, vetoed := r.retireReplacedSandboxPreparation(ctx, record, pending, work.UUID, providerSandboxID, cause)
+			killVetoed = vetoed
+			if !retired {
+				return false
+			}
+			killOnce()
+			return true
 		}
-		killOnce()
-		return true
-	}
-	if bindState == sandboxBindUnknown && pendingErr == nil && found && pending.UUID == record.UUID && pending.ProviderSandboxID == nil {
-		confirmedUnbound = true
-	}
-	if pendingErr == nil && found && pending.UUID == record.UUID && pending.State == "stopping" {
-		return true
-	}
-	if pendingErr == nil && !found {
-		if state, stateFound, stateErr := r.db.GetEnvironmentSandboxStopStatus(ctx, record.WorkspaceUUID, record.ExternalID); stateErr == nil && stateFound && state == "stopped" {
+		if found && pending.UUID == record.UUID {
+			if bindState == sandboxBindUnknown && pending.ProviderSandboxID == nil {
+				confirmedUnbound = true
+			}
+			if pending.State == "stopping" {
+				return true
+			}
+		} else if !found && r.isSandboxConfirmedStopped(ctx, record) {
 			return true
 		}
 	}
@@ -1110,7 +1116,14 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 	if failErr != nil {
 		return false
 	}
+	if failResult.SharedProvider {
+		killVetoed = true
+	}
 	if !failResult.Failed {
+		return true
+	}
+	if failResult.Replaced {
+		killOnce()
 		return true
 	}
 	if !failResult.Requeued {

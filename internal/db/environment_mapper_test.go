@@ -390,6 +390,40 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 				"UPDATE environment_sandboxes", "SET state = 'failed'", "uuid = $3", "provider_sandbox_id = $5", "state = 'creating'",
 			},
 		}},
+		{"fail owned with provider", mapperBuilderContract{
+			statement: environmentSandboxMapperFailOwnedStatement,
+			bound: buildEnvironmentSandboxMapperFailOwned(yourbatis.DialectPostgres, environmentSandboxFailParams{
+				WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+				ProviderSandboxID: params.ProviderSandboxID, LastError: "mount failed", StoppedAt: now,
+			}),
+			wantID: "EnvironmentSandboxMapper.FailOwned", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID", "params.ProviderSandboxID",
+			},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "SET state = 'failed'", "state IN ('creating', 'running')",
+				"provider_sandbox_id IS NULL OR provider_sandbox_id = $7",
+			},
+		}},
+		{"fail owned unbound", mapperBuilderContract{
+			statement: environmentSandboxMapperFailOwnedStatement,
+			bound: buildEnvironmentSandboxMapperFailOwned(yourbatis.DialectPostgres, environmentSandboxFailParams{
+				WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+				LastError: "create failed", StoppedAt: now,
+			}),
+			wantID: "EnvironmentSandboxMapper.FailOwned", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID",
+			},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "SET state = 'failed'", "state IN ('creating', 'running')",
+				"provider_sandbox_id IS NULL",
+			},
+		}},
 		{"claim stopping", mapperBuilderContract{
 			statement: environmentSandboxMapperClaimStoppingStatement,
 			bound: buildEnvironmentSandboxMapperClaimStopping(yourbatis.DialectPostgres, environmentSandboxForceStopParams{

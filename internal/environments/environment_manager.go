@@ -235,11 +235,7 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.CodeSession.SandboxAPIBaseURL), "/")
 }
 
-func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte) string {
-	return environmentManagerShellCommandWithOptions(codeSessionID, cfg, upstreamProxyCAPEM, false)
-}
-
-func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte, skipGitConfig bool) string {
+func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte, skipGitConfig bool) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")

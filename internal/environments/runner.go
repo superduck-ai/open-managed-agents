@@ -477,7 +477,7 @@ func (r *Runner) prebuildBrainSandboxInputs(
 
 func (r *Runner) startEnvironmentManager(stageCtx, runtimeCtx context.Context, providerSandboxID string, launch managedAgentRuntimeLaunch, skipGitConfig bool) error {
 	managerCtx := trace.ContextWithSpan(runtimeCtx, trace.SpanFromContext(stageCtx))
-	managerCommand := environmentManagerShellCommandWithOptions(launch.CodeSessionID, r.cfg, r.upstreamProxyCAPEM, skipGitConfig)
+	managerCommand := environmentManagerShellCommand(launch.CodeSessionID, r.cfg, r.upstreamProxyCAPEM, skipGitConfig)
 	if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, launch.Manager.Payload); err != nil {
 		return r.logManagedAgentRuntimeStageFailure(stageCtx, "environment_manager_start", errEnvironmentManagerStart, err)
 	}
@@ -547,12 +547,21 @@ func (r *Runner) runSandboxPreparationStages(
 			return nil
 		}
 	}
+	var firstErrOnce sync.Once
+	var firstErr runnerStageError
 	var stages []runnerStage
 	addStage := func(name string, fn func(context.Context) error) {
 		stages = append(stages, runnerStage{name: name, run: func(stageCtx context.Context) error {
 			err := fn(stageCtx)
 			if err != nil {
-				cancelStages(err)
+				var stageErr runnerStageError
+				if !errors.As(err, &stageErr) {
+					stageErr = runnerStageError{stage: name, err: err}
+				}
+				firstErrOnce.Do(func() {
+					firstErr = stageErr
+				})
+				cancelStages(stageErr.err)
 			}
 			return err
 		}})
@@ -588,6 +597,10 @@ func (r *Runner) runSandboxPreparationStages(
 		})
 	}
 	err := run.parallel(stageParentCtx, stages)
+	if firstErr.err != nil {
+		run.stage = firstErr.stage
+		err = firstErr.err
+	}
 	if err == nil {
 		err = finishStageRuntime(true)
 	} else {
@@ -739,16 +752,26 @@ func nextSandboxReadyPollDelay(now, startedAt, deadline time.Time) (time.Duratio
 func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, preSub sandboxToolCallReadySubscription, checkInitial bool) error {
 	readyCtx, cancel := context.WithTimeout(ctx, sandboxToolCallReadyTimeout)
 	defer cancel()
-	if checkInitial {
-		if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {
-			return err
-		}
-	}
 	startedAt := time.Now()
 	deadline, _ := readyCtx.Deadline()
-	delay, hasNext := nextSandboxReadyPollDelay(startedAt, startedAt, deadline)
-	if !hasNext && !checkInitial && deadline.After(startedAt) {
-		if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {
+	reserveDeadline := deadline.Add(-sandboxToolCallReadyFinalReadReserve)
+	checkReady := func() (bool, time.Time, error) {
+		readStarted := time.Now()
+		ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+		return ready, readStarted, err
+	}
+	var lastReadStarted time.Time
+	if checkInitial {
+		ready, readStarted, err := checkReady()
+		if err != nil || ready {
+			return err
+		}
+		lastReadStarted = readStarted
+	}
+	now := time.Now()
+	delay, hasNext := nextSandboxReadyPollDelay(now, startedAt, deadline)
+	if !hasNext && now.Before(deadline) && (!checkInitial || lastReadStarted.Before(reserveDeadline)) {
+		if ready, _, err := checkReady(); err != nil || ready {
 			return err
 		}
 	}
@@ -766,13 +789,20 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 		case <-preSub.readyCh:
 			return nil
 		case <-timerCh:
-			if ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID); err != nil || ready {
+			ready, readStarted, err := checkReady()
+			if err != nil || ready {
 				return err
 			}
-			if nextDelay, ok := nextSandboxReadyPollDelay(time.Now(), startedAt, deadline); ok {
+			now = time.Now()
+			if nextDelay, ok := nextSandboxReadyPollDelay(now, startedAt, deadline); ok {
 				timer.Reset(nextDelay)
-			} else {
-				timerCh = nil
+				continue
+			}
+			timerCh = nil
+			if readStarted.Before(reserveDeadline) && now.Before(deadline) {
+				if ready, _, err := checkReady(); err != nil || ready {
+					return err
+				}
 			}
 		}
 	}
@@ -923,8 +953,8 @@ func (r *Runner) requeueFailedRecoverySandbox(
 	work db.EnvironmentWork,
 	providerSandboxID string,
 	cause error,
-) bool {
-	requeued, err := r.db.FailEnvironmentSandboxAndRequeueRecovery(
+) (db.EnvironmentSandboxFailResult, error) {
+	result, err := r.db.FailEnvironmentSandboxAndRequeueRecovery(
 		ctx,
 		record,
 		work,
@@ -941,7 +971,7 @@ func (r *Runner) requeueFailedRecoverySandbox(
 			"error", err,
 		)
 	}
-	return err == nil && requeued
+	return result, err
 }
 
 func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error) bool {
@@ -977,13 +1007,16 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 	if err == nil {
 		*work = currentWork
 	}
-	if r.requeueFailedRecoverySandbox(ctx, record, *work, providerSandboxID, cause) {
-		r.killProviderSandbox(providerSandboxID)
-		return false
+	failResult, failErr := r.requeueFailedRecoverySandbox(ctx, record, *work, providerSandboxID, cause)
+	if failErr == nil {
+		if !failResult.Failed {
+			return true
+		}
+		if failResult.Requeued {
+			r.killProviderSandbox(providerSandboxID)
+			return false
+		}
 	}
-	now := time.Now().UTC()
-	message := cause.Error()
-	_ = r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "failed", &providerSandboxID, &message, &now)
 	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
 	r.killProviderSandbox(providerSandboxID)
 	return false

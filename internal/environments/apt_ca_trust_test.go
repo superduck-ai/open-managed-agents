@@ -274,7 +274,7 @@ func TestEnvironmentManagerShellCommandRunsAptStepBeforeManager(t *testing.T) {
 	for name, pem := range map[string][]byte{"disabled": nil, "enabled": []byte(aptTrustTestPEM)} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			command := environmentManagerShellCommand("cse_apt", config.Config{}, pem)
+			command := environmentManagerShellCommand("cse_apt", config.Config{}, pem, false)
 			aptStep := aptCATrustCommand(pem, productionAptCATrustPaths("/tmp/claude-code-sessions/cse_apt"))
 			aptIndex := strings.Index(command, aptStep)
 			execIndex := strings.Index(command, "\nexec ")

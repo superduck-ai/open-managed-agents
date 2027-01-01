@@ -364,3 +364,73 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 		})
 	}
 }
+
+func TestSandboxPreparationForceStopClaimBeatsFailureCleanup(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	record := preparationTestSandbox(t, database, work)
+	if _, err := database.SQLDB().ExecContext(t.Context(), `INSERT INTO code_sessions(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,environment_uuid,environment_external_id,metadata,current_worker_epoch) SELECT 'cse_force_stop',organization_uuid,workspace_uuid,uuid,external_id,environment_uuid,environment_external_id,'{"config":{"worker_transport":"claim"}}',1 FROM sessions WHERE uuid=$1`, work.SessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	provider := &preparationTestProvider{}
+	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	tx, err := database.SQLDB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT 1 FROM environment_sandboxes WHERE uuid=$1 FOR UPDATE`, record.UUID); err != nil {
+		t.Fatal(err)
+	}
+	waitLocked := func(n int) {
+		t.Helper()
+		for {
+			var count int
+			if err := database.SQLDB().QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock' AND query ILIKE '%environment_sandboxes%'`).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			if count >= n {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	claimErr := make(chan error, 1)
+	go func() {
+		claim, err := database.ClaimEnvironmentSandboxStopping(ctx, record.WorkspaceUUID, record.ExternalID, *record.ProviderSandboxID)
+		if err == nil && claim != db.EnvironmentSandboxForceStopClaimed {
+			err = errors.New(string(claim))
+		}
+		claimErr <- err
+	}()
+	waitLocked(1)
+	done := make(chan bool, 1)
+	go func() {
+		done <- runner.failCreatedSandbox(ctx, record, &work, *record.ProviderSandboxID, errors.New("mount failed"))
+	}()
+	waitLocked(2)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-claimErr; err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	updated, err := database.RecordEnvironmentSandboxStoppingError(ctx, record.WorkspaceUUID, record.ExternalID, *record.ProviderSandboxID, "kill timed out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, _, err := database.GetEnvironmentSandboxStopStatus(ctx, record.WorkspaceUUID, record.ExternalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentWork, err := database.GetEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != "stopping" || currentWork.State != "active" || !updated || len(provider.kills) != 0 {
+		t.Fatalf("sandbox=%s work=%s RecordStoppingError=%v kills=%v", state, currentWork.State, updated, provider.kills)
+	}
+}

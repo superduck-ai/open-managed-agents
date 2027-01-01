@@ -510,6 +510,72 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 		})
 	})
 
+	t.Run("slow negative read crossing into reserve issues one final read", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			readyAt     time.Duration
+			wantErr     error
+			wantReserve int
+		}{
+			{name: "catches readiness committed during slow read", readyAt: 29800 * time.Millisecond, wantReserve: 1},
+			{name: "does not busy spin when still not ready", readyAt: time.Hour, wantErr: context.DeadlineExceeded, wantReserve: 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					stub := &runnerStubDB{
+						startedAt: time.Now(),
+						readyCheck: func(_ int, elapsed time.Duration) bool {
+							if elapsed == 29700*time.Millisecond {
+								time.Sleep(277 * time.Millisecond)
+							}
+							return elapsed >= tc.readyAt
+						},
+					}
+					runner := &Runner{db: newStubRunnerDB(t, stub), logger: slog.New(slog.DiscardHandler)}
+					err := runner.awaitSandboxToolCallReady(t.Context(), db.EnvironmentSandbox{UUID: "sbx-slow-tail"}, sandboxToolCallReadySubscription{}, false)
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					stub.mu.Lock()
+					var reserveReads int
+					for _, elapsed := range stub.readyPollTimes {
+						if elapsed >= sandboxToolCallReadyTimeout-sandboxToolCallReadyFinalReadReserve {
+							reserveReads++
+						}
+					}
+					stub.mu.Unlock()
+					if reserveReads != tc.wantReserve {
+						t.Fatalf("reserve reads = %d, want %d", reserveReads, tc.wantReserve)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("slow initial read crossing into reserve issues one final read", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			stub := &runnerStubDB{
+				startedAt: time.Now(),
+				readyCheck: func(poll int, elapsed time.Duration) bool {
+					if poll == 1 {
+						time.Sleep(180 * time.Millisecond)
+						return false
+					}
+					return elapsed >= 180*time.Millisecond
+				},
+			}
+			runner := &Runner{db: newStubRunnerDB(t, stub), logger: slog.New(slog.DiscardHandler)}
+			if err := runner.awaitSandboxToolCallReady(ctx, db.EnvironmentSandbox{UUID: "sbx-slow-init"}, sandboxToolCallReadySubscription{}, true); err != nil {
+				t.Fatalf("awaitSandboxToolCallReady() = %v, want nil", err)
+			}
+			if stub.readyPollCount != 2 {
+				t.Fatalf("readyPollCount = %d, want 2", stub.readyPollCount)
+			}
+		})
+	})
+
 	t.Run("logs and falls back when NATS subscribe or flush fails", func(t *testing.T) {
 		_, conn, _ := startRunnerTestNATS(t)
 		conn.Close()
@@ -535,19 +601,40 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 
 func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		provider func() *fastPathRecordingProvider
-		wantErr  error
+		name      string
+		provider  func() *fastPathRecordingProvider
+		wantErr   error
+		wantStage string
 	}{
 		{
 			name: "mount failure cancels in-flight manager background start",
+			provider: func() *fastPathRecordingProvider {
+				managerEntered := make(chan struct{})
+				return &fastPathRecordingProvider{
+					onRcloneCmd: func(context.Context) error {
+						<-managerEntered
+						return errors.New("mount failed")
+					},
+					onManagerCmd: func(ctx context.Context) error {
+						close(managerEntered)
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				}
+			},
+			wantErr:   errRcloneProcessStart,
+			wantStage: "filestore",
+		},
+		{
+			name: "mount config failure beats blocked manager stage attribution",
 			provider: func() *fastPathRecordingProvider {
 				return &fastPathRecordingProvider{
 					failRcloneConfig: errors.New("mount failed"),
 					onManagerCmd:     func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() },
 				}
 			},
-			wantErr: errRcloneConfigWrite,
+			wantErr:   errRcloneConfigWrite,
+			wantStage: "filestore",
 		},
 		{
 			name: "manager failure cancels in-flight rclone background start",
@@ -558,7 +645,8 @@ func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 					onManagerCmd: func(context.Context) error { <-rcloneEntered; return errors.New("manager start failed") },
 				}
 			},
-			wantErr: errEnvironmentManagerStart,
+			wantErr:   errEnvironmentManagerStart,
+			wantStage: "manager_start",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -573,8 +661,8 @@ func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 			}()
 			select {
 			case err := <-done:
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				if !errors.Is(err, tc.wantErr) || run.stage != tc.wantStage {
+					t.Fatalf("err = %v stage = %q, want %v and %q", err, run.stage, tc.wantErr, tc.wantStage)
 				}
 			case <-time.After(time.Second):
 				t.Fatalf("%s stalled instead of canceling sibling", tc.name)

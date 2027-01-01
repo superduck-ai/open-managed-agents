@@ -115,7 +115,7 @@ func TestNewRunnerKeepsUpstreamProxyCAOnlyWithMITM(t *testing.T) {
 		if got := string(runner.upstreamProxyCAPEM); (mitm && got != "TEST-CA-MARKER") || (!mitm && got != "") {
 			t.Fatalf("NewRunner(mitm=%v) CA = %q", mitm, got)
 		}
-		command := environmentManagerShellCommand("cse_runner", runner.cfg, runner.upstreamProxyCAPEM)
+		command := environmentManagerShellCommand("cse_runner", runner.cfg, runner.upstreamProxyCAPEM, false)
 		if strings.Contains(command, "TEST-CA-MARKER") != mitm {
 			t.Fatalf("NewRunner(mitm=%v) command CA presence mismatch:\n%s", mitm, command)
 		}

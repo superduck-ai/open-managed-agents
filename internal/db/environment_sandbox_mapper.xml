@@ -141,6 +141,26 @@
           AND stop_reason IS DISTINCT FROM 'session_archived'
     </update>
 
+    <update id="FailOwned" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'failed',
+            provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, provider_sandbox_id),
+            last_error = #{params.LastError,sensitive=true},
+            stopped_at = COALESCE(stopped_at, #{params.StoppedAt}),
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND uuid = #{params.SandboxUUID}
+          AND external_id = #{params.ExternalID}
+          AND state IN ('creating', 'running')
+          AND stop_reason IS DISTINCT FROM 'session_archived'
+          <if test="params.ProviderSandboxID != nil">
+              AND (provider_sandbox_id IS NULL OR provider_sandbox_id = #{params.ProviderSandboxID})
+          </if>
+          <if test="params.ProviderSandboxID == nil">
+              AND provider_sandbox_id IS NULL
+          </if>
+    </update>
+
     <update id="ClaimStopping" result="rows">
         UPDATE environment_sandboxes
         SET state = 'stopping',

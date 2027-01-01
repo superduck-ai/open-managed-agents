@@ -416,6 +416,11 @@ func (d *DB) RequeueEnvironmentWorkIfRecoverable(ctx context.Context, work Envir
 	return rowsAffected == 1, err
 }
 
+type EnvironmentSandboxFailResult struct {
+	Failed   bool
+	Requeued bool
+}
+
 func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 	ctx context.Context,
 	sandbox EnvironmentSandbox,
@@ -423,23 +428,29 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 	providerSandboxID string,
 	cause error,
 	retryAt time.Time,
-) (bool, error) {
-	requeued := false
+) (EnvironmentSandboxFailResult, error) {
+	var result EnvironmentSandboxFailResult
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sandboxMapper := NewEnvironmentSandboxMapper(executor)
 		workMapper := NewEnvironmentWorkMapper(executor)
-		now := time.Now().UTC()
-		message := cause.Error()
-		if err := sandboxMapper.UpdateState(ctx, environmentSandboxStateParams{
-			WorkspaceUUID:     sandbox.WorkspaceUUID,
-			ExternalID:        sandbox.ExternalID,
-			State:             "failed",
-			ProviderSandboxID: optionalEnvironmentString(providerSandboxID),
-			LastError:         &message,
-			StoppedAt:         &now,
-		}); err != nil {
+		if _, _, err := sandboxMapper.LockOwnerSession(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID); err != nil {
 			return err
 		}
+		failedRows, err := sandboxMapper.FailOwned(ctx, environmentSandboxFailParams{
+			WorkspaceUUID:     sandbox.WorkspaceUUID,
+			SandboxUUID:       sandbox.UUID,
+			ExternalID:        sandbox.ExternalID,
+			ProviderSandboxID: optionalEnvironmentString(providerSandboxID),
+			LastError:         cause.Error(),
+			StoppedAt:         time.Now().UTC(),
+		})
+		if err != nil {
+			return err
+		}
+		if failedRows != 1 {
+			return nil
+		}
+		result.Failed = true
 		rowsAffected, err := workMapper.RequeueIfRecoverable(ctx, environmentWorkRecoveryRetryParams{
 			OrganizationUUID: work.OrganizationUUID,
 			WorkspaceUUID:    work.WorkspaceUUID,
@@ -450,10 +461,10 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 		if err != nil {
 			return err
 		}
-		requeued = rowsAffected == 1
+		result.Requeued = rowsAffected == 1
 		return nil
 	})
-	return requeued, err
+	return result, err
 }
 
 func (d *DB) EnvironmentWorkStats(ctx context.Context, workspaceUUID string, environmentExternalID string) (EnvironmentWorkStats, error) {

@@ -1042,9 +1042,13 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 	ctx = cleanupCtx
 	pending, found, pendingErr := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
 	if pendingErr == nil && found && pending.UUID != record.UUID {
-		if _, err := r.db.RetireCreatingEnvironmentSandbox(ctx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error()); err != nil {
+		retired, err := r.db.RetireCreatingEnvironmentSandbox(ctx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error())
+		if err != nil {
 			r.logger.ErrorContext(ctx, "retire replaced sandbox preparation", "sandbox_id", record.ExternalID, "error", err)
-			return true
+			return false
+		}
+		if !retired {
+			return false
 		}
 		if providerSandboxID != "" && (pending.ProviderSandboxID == nil || *pending.ProviderSandboxID != providerSandboxID) {
 			killOnce()

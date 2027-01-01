@@ -518,3 +518,33 @@ func TestSandboxPreparationUnboundCanceledCreateKillsOrphanOnLockTimeout(t *test
 		t.Fatalf("state=%q boundID=%v kills=%v, want creating/nil/[orphan-unbound-sbx]", state, boundID, provider.kills)
 	}
 }
+
+func TestSandboxPreparationStoppedThenReplacedSkipsDuplicateKill(t *testing.T) {
+	ctx := t.Context()
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	old := preparationTestSandbox(t, database, work)
+	provider := &preparationTestProvider{}
+	handler := &Handler{db: database, sandboxKiller: provider}
+	if err := handler.killSingleSandboxForForceStop(ctx, work.WorkspaceUUID, old); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.UUID = uuid.NewV4().String()
+	next.ExternalID = "envsbx_" + next.UUID
+	next.ProviderSandboxID = nil
+	next.CreatedAt = time.Now().UTC()
+	if got, err := database.CreateEnvironmentSandbox(ctx, next); err != nil || got.UUID != next.UUID {
+		t.Fatalf("CreateEnvironmentSandbox() = (%s, %v)", got.UUID, err)
+	}
+	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
+	runner.failCreatedSandbox(ctx, old, &work, *old.ProviderSandboxID, db.ErrInvalidState)
+	var oldState string
+	if err := database.SQLDB().QueryRowContext(ctx, `SELECT state FROM environment_sandboxes WHERE uuid=$1`, old.UUID).Scan(&oldState); err != nil {
+		t.Fatal(err)
+	}
+	pending, found, err := database.GetPendingEnvironmentSandboxForWork(ctx, work)
+	if err != nil || !found || pending.UUID != next.UUID || pending.State != "creating" || oldState != "stopped" || !slices.Equal(provider.kills, []string{*old.ProviderSandboxID}) {
+		t.Fatalf("old=%q pending=(%t,%s,%q) kills=%v err=%v", oldState, found, pending.UUID, pending.State, provider.kills, err)
+	}
+}

@@ -339,6 +339,7 @@ type runnerStubDB struct {
 	workState         string
 	pendingUUID       string
 	pendingProviderID string
+	pendingErr        error
 	genericWrites     int
 	retireWrites      int
 	stopWorkWrites    int
@@ -445,6 +446,9 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 		ready := s.readyCheck != nil && s.readyCheck(s.readyPollCount, elapsed)
 		return &runnerStubRows{cols: []string{"ready"}, rows: [][]driver.Value{{ready}}}, nil
 	case strings.Contains(query, "FROM environment_sandboxes") && strings.Contains(query, "state IN ('creating', 'running', 'stopping')"):
+		if s.pendingErr != nil {
+			return nil, s.pendingErr
+		}
 		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
 		if s.pendingUUID == "" {
 			return &runnerStubRows{cols: cols}, nil
@@ -477,13 +481,15 @@ func (s *runnerStubDB) workRow() *runnerStubRows {
 func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 	for _, tc := range []struct {
 		name, initState, wantState string
+		pendingErr                 error
 		wantKills                  []string
 	}{
-		{"confirmed stopped skips redundant kill", "stopped", "stopped", nil},
-		{"creating attempt with stopped work retires and kills", "creating", "failed", []string{"prov-old"}},
+		{"confirmed stopped skips redundant kill", "stopped", "stopped", nil, nil},
+		{"creating attempt with stopped work retires and kills", "creating", "failed", nil, []string{"prov-old"}},
+		{"pending lookup error fails closed without kill", "creating", "failed", errors.New("db unavailable"), nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stub := &runnerStubDB{sandboxState: tc.initState, workState: "stopped", pendingUUID: "sbx-new", pendingProviderID: "prov-new"}
+			stub := &runnerStubDB{sandboxState: tc.initState, workState: "stopped", pendingUUID: "sbx-new", pendingProviderID: "prov-new", pendingErr: tc.pendingErr}
 			provider := &fastPathRecordingProvider{}
 			fx := newBrainParallelFixture(t, "old", provider, nil, newStubRunnerDB(t, stub))
 			if err := fx.runner.markSandboxRunningAfterFilesystem(t.Context(), fx.record, "prov-old", true); err != nil {
@@ -791,7 +797,7 @@ func TestParallelReadinessTimeoutEmitsSandboxToolCallsReadySpan(t *testing.T) {
 func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
-		confirmedUnbound bool
+		bindState        sandboxBindState
 		lockErr          func(attempt int) error
 		wantLockAttempts int
 		wantSandboxState string
@@ -815,7 +821,7 @@ func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
 		},
 		{
 			name:             "confirmed unbound persistent error kills orphan without touching db",
-			confirmedUnbound: true,
+			bindState:        sandboxBindConfirmedUnbound,
 			lockErr:          func(int) error { return context.DeadlineExceeded },
 			wantLockAttempts: sandboxFailCleanupAttempts, wantSandboxState: "creating", wantWorkState: "active", wantKills: []string{"prov-tx"},
 		},
@@ -829,7 +835,7 @@ func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
 			runner := &Runner{db: newStubRunnerDB(t, stub), provider: provider, logger: slog.New(slog.DiscardHandler), failCleanupBudget: 50 * time.Millisecond}
 			record := db.EnvironmentSandbox{UUID: "sbx-tx", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_tx"}
 			work := db.EnvironmentWork{UUID: "work-1", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", EnvironmentExternalID: "env_1", ExternalID: "work_1", State: "active"}
-			if stopped := runner.failCreatedSandboxAttempt(t.Context(), record, &work, "prov-tx", errors.New("mount failed"), tc.confirmedUnbound); stopped {
+			if stopped := runner.failCreatedSandboxAttempt(t.Context(), record, &work, "prov-tx", errors.New("mount failed"), tc.bindState); stopped {
 				t.Fatal("failCreatedSandboxAttempt() = true, want false")
 			}
 			if stub.lockAttempts != tc.wantLockAttempts || stub.sandboxState != tc.wantSandboxState || stub.workState != tc.wantWorkState || stub.stopWorkWrites != 0 || stub.genericWrites != 0 || !slices.Equal(provider.kills, tc.wantKills) {

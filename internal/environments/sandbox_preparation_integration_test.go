@@ -51,6 +51,7 @@ type preparationTestProvider struct {
 	expired    bool
 	renewals   int
 	kills      []string
+	onCreate   func()
 }
 
 func (p *preparationTestProvider) Resolve(db.Environment, *db.EnvironmentWork) (e2bruntime.Resolution, error) {
@@ -58,6 +59,9 @@ func (p *preparationTestProvider) Resolve(db.Environment, *db.EnvironmentWork) (
 }
 func (p *preparationTestProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
 	p.expires = time.Now().Add(p.ttl)
+	if p.onCreate != nil {
+		p.onCreate()
+	}
 	return e2bruntime.Sandbox{ID: "preparation-fixture"}, nil
 }
 func (p *preparationTestProvider) RunCommand(ctx context.Context, _ string, _ e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
@@ -351,7 +355,7 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
 			record := preparationTestSandbox(t, database, work)
 			record.CreatedAt = time.Now().Add(-tc.age)
-			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
+			_, stop, _, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -505,7 +509,7 @@ func TestSandboxPreparationUnboundCanceledCreateKillsOrphanOnLockTimeout(t *test
 	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 80 * time.Millisecond}
 	canceledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	runner.failCreatedSandboxAttempt(canceledCtx, record, &work, "orphan-unbound-sbx", context.Canceled, true)
+	runner.failCreatedSandboxAttempt(canceledCtx, record, &work, "orphan-unbound-sbx", context.Canceled, sandboxBindConfirmedUnbound)
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
@@ -546,5 +550,127 @@ func TestSandboxPreparationStoppedThenReplacedSkipsDuplicateKill(t *testing.T) {
 	pending, found, err := database.GetPendingEnvironmentSandboxForWork(ctx, work)
 	if err != nil || !found || pending.UUID != next.UUID || pending.State != "creating" || oldState != "stopped" || !slices.Equal(provider.kills, []string{*old.ProviderSandboxID}) {
 		t.Fatalf("old=%q pending=(%t,%s,%q) kills=%v err=%v", oldState, found, pending.UUID, pending.State, provider.kills, err)
+	}
+}
+
+func TestSandboxPreparationCreateEnvironmentSandboxBindAndReplacementGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		wantKills []string
+		setup     func(t *testing.T, database *db.DB, work db.EnvironmentWork, cancel context.CancelFunc) func()
+	}{
+		{
+			name:      "beforeBind",
+			wantKills: []string{"preparation-fixture"},
+			setup: func(t *testing.T, database *db.DB, work db.EnvironmentWork, cancel context.CancelFunc) func() {
+				tx, err := database.SQLDB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), `SELECT uuid FROM sessions WHERE uuid=$1 FOR UPDATE`, work.SessionUUID); err != nil {
+					t.Fatal(err)
+				}
+				cancel()
+				return func() { _ = tx.Rollback() }
+			},
+		},
+		{
+			name:      "duringLock",
+			wantKills: []string{"preparation-fixture"},
+			setup: func(t *testing.T, database *db.DB, work db.EnvironmentWork, cancel context.CancelFunc) func() {
+				tx, err := database.SQLDB().BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tx.ExecContext(t.Context(), `SELECT uuid FROM sessions WHERE uuid=$1 FOR UPDATE`, work.SessionUUID); err != nil {
+					t.Fatal(err)
+				}
+				timer := time.AfterFunc(40*time.Millisecond, cancel)
+				return func() { timer.Stop(); _ = tx.Rollback() }
+			},
+		},
+		{
+			name:      "dbError",
+			wantKills: []string{"preparation-fixture"},
+			setup: func(t *testing.T, database *db.DB, _ db.EnvironmentWork, _ context.CancelFunc) func() {
+				_, err := database.SQLDB().ExecContext(t.Context(), `
+CREATE FUNCTION reject_sandbox_update() RETURNS trigger AS $$
+BEGIN
+	RAISE EXCEPTION 'bind rejected';
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER trg_reject_sandbox_update BEFORE UPDATE ON environment_sandboxes FOR EACH ROW EXECUTE FUNCTION reject_sandbox_update();`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return func() {}
+			},
+		},
+		{
+			name: "sharedReplacement",
+			setup: func(t *testing.T, database *db.DB, work db.EnvironmentWork, cancel context.CancelFunc) func() {
+				replacementUUID := uuid.NewV4().String()
+				_, err := database.SQLDB().ExecContext(t.Context(), `INSERT INTO environment_sandboxes (
+	uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
+	work_uuid, work_external_id, provider, template, provider_sandbox_id, state, metadata, created_at, updated_at)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'e2b', 'fixture', 'preparation-fixture', 'creating', '{}', NOW() + interval '1 second', NOW())`,
+					replacementUUID, "envsbx_"+replacementUUID, work.OrganizationUUID, work.WorkspaceUUID,
+					work.EnvironmentUUID, work.EnvironmentExternalID, work.UUID, work.ExternalID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cancel()
+				return func() {}
+			},
+		},
+		{
+			name:      "distinctReplacement",
+			wantKills: []string{"preparation-fixture"},
+			setup: func(t *testing.T, database *db.DB, work db.EnvironmentWork, cancel context.CancelFunc) func() {
+				replacementUUID := uuid.NewV4().String()
+				_, err := database.SQLDB().ExecContext(t.Context(), `INSERT INTO environment_sandboxes (
+	uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
+	work_uuid, work_external_id, provider, template, provider_sandbox_id, state, metadata, created_at, updated_at)
+	VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'e2b', 'fixture', 'other-live-sandbox', 'creating', '{}', NOW() + interval '1 second', NOW())`,
+					replacementUUID, "envsbx_"+replacementUUID, work.OrganizationUUID, work.WorkspaceUUID,
+					work.EnvironmentUUID, work.EnvironmentExternalID, work.UUID, work.ExternalID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cancel()
+				return func() {}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			work := preparationTestWork(t, database)
+			runCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var release func()
+			provider := &preparationTestProvider{
+				ttl: time.Minute,
+				onCreate: func() {
+					release = tc.setup(t, database, work, cancel)
+				},
+			}
+			runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 80 * time.Millisecond}
+			env := db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{}`)}
+			ctx, run := startRunnerRun(runCtx, work)
+			_, err := runner.createEnvironmentSandbox(ctx, run, env, &work, nil)
+			run.end(ctx, err)
+			if release != nil {
+				release()
+			}
+			if err == nil {
+				t.Fatalf("%s: createEnvironmentSandbox() error = nil, want non-nil", tc.name)
+			}
+			provider.mu.Lock()
+			kills := append([]string(nil), provider.kills...)
+			provider.mu.Unlock()
+			if !slices.Equal(kills, tc.wantKills) {
+				t.Fatalf("%s: kills = %v, want %v", tc.name, kills, tc.wantKills)
+			}
+		})
 	}
 }

@@ -149,8 +149,7 @@ func (d *DB) RuntimeUSDPerHour() *big.Rat {
 	return new(big.Rat).Set(d.runtimeUSDPerHour)
 }
 
-func newDB(pool *pgxpool.Pool, logger *slog.Logger) *DB {
-	sqlDB := newStandardDB(pool)
+func NewWithSQLDB(sqlDB *sql.DB, logger *slog.Logger) *DB {
 	mapperDB := yourbatis.NewDB(
 		sqlDB,
 		yourbatis.DialectPostgres,
@@ -158,9 +157,14 @@ func newDB(pool *pgxpool.Pool, logger *slog.Logger) *DB {
 		yourbatis.WithLogger(newStatementLogger(logging.LoggerOrDefault(logger))),
 	)
 	return &DB{
-		pool:     pool,
 		mapperDB: mapperDB,
 	}
+}
+
+func newDB(pool *pgxpool.Pool, logger *slog.Logger) *DB {
+	database := NewWithSQLDB(newStandardDB(pool), logger)
+	database.pool = pool
+	return database
 }
 
 func newStandardDB(pool *pgxpool.Pool) *sql.DB {

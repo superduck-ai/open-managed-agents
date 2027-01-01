@@ -29,12 +29,22 @@ import (
 
 const maxEnvironmentBodySize = 4 << 20
 
+type SandboxKiller interface {
+	Kill(ctx context.Context, sandboxID string) error
+}
+
 type Handler struct {
-	prebuilds *Prebuilds
-	cfg       config.Config
-	db        *db.DB
-	webhooks  webhookEnqueuer
-	router    chi.Router
+	prebuilds     *Prebuilds
+	cfg           config.Config
+	db            *db.DB
+	webhooks      webhookEnqueuer
+	sandboxKiller SandboxKiller
+	router        chi.Router
+}
+
+func (h *Handler) WithSandboxKiller(killer SandboxKiller) *Handler {
+	h.sandboxKiller = killer
+	return h
 }
 
 type environmentResponse struct {
@@ -612,28 +622,64 @@ func decodeEnvironmentWorkStopForce(w http.ResponseWriter, r *http.Request) (boo
 	return force, nil
 }
 
+const maxForceStopPasses = 4
+
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
-	sandbox, err := h.db.GetActiveEnvironmentSandboxForWork(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
+	processed := make(map[string]struct{})
+	for pass := 0; ; pass++ {
+		sandboxes, err := h.db.ListEnvironmentSandboxesForForceStop(ctx, env.WorkspaceUUID, work.UUID)
+		if err != nil {
+			return err
+		}
+		before := len(processed)
+		for _, sandbox := range sandboxes {
+			if sandbox.ProviderSandboxID == nil || strings.TrimSpace(*sandbox.ProviderSandboxID) == "" {
+				continue
+			}
+			if pass == maxForceStopPasses {
+				return fmt.Errorf("work %q still has unconfirmed sandboxes after force-stop", work.ExternalID)
+			}
+			if _, seen := processed[sandbox.ExternalID]; seen {
+				return fmt.Errorf("sandbox %q remained unconfirmed after force-stop cleanup", sandbox.ExternalID)
+			}
+			if err := h.killSingleSandboxForForceStop(ctx, env.WorkspaceUUID, sandbox); err != nil {
+				return err
+			}
+			processed[sandbox.ExternalID] = struct{}{}
+		}
+		if len(processed) == before {
 			return nil
 		}
-		return err
 	}
-	if sandbox.ProviderSandboxID == nil || strings.TrimSpace(*sandbox.ProviderSandboxID) == "" {
-		return nil
-	}
+}
+
+func (h *Handler) killSingleSandboxForForceStop(ctx context.Context, workspaceUUID string, sandbox db.EnvironmentSandbox) error {
 	providerSandboxID := *sandbox.ProviderSandboxID
-	if err := h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopping", &providerSandboxID, nil, nil); err != nil {
+	claim, err := h.db.ClaimEnvironmentSandboxStopping(ctx, workspaceUUID, sandbox.ExternalID, providerSandboxID)
+	if err != nil {
 		return err
 	}
-	if err := e2bruntime.NewProvider(h.cfg.E2B).Kill(ctx, providerSandboxID); err != nil {
-		message := err.Error()
-		_ = h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "failed", &providerSandboxID, &message, nil)
+	switch claim {
+	case db.EnvironmentSandboxForceStopAlreadyStopped:
+		return nil
+	case db.EnvironmentSandboxForceStopClaimed:
+	default:
+		return fmt.Errorf("sandbox %q state changed before force-stop confirmation", sandbox.ExternalID)
+	}
+	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
+		_, _ = h.db.RecordEnvironmentSandboxStoppingError(ctx, workspaceUUID, sandbox.ExternalID, providerSandboxID, err.Error())
 		return err
 	}
 	stoppedAt := time.Now().UTC()
-	return h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopped", &providerSandboxID, nil, &stoppedAt)
+	return h.db.UpdateEnvironmentSandboxState(ctx, workspaceUUID, sandbox.ExternalID, "stopped", &providerSandboxID, nil, &stoppedAt)
+}
+
+func (h *Handler) killProviderSandbox(ctx context.Context, providerSandboxID string) error {
+	killer := h.sandboxKiller
+	if killer == nil {
+		killer = e2bruntime.NewProvider(h.cfg.E2B)
+	}
+	return killer.Kill(ctx, providerSandboxID)
 }
 
 func (h *Handler) authorizeWork(r *http.Request) (db.Environment, error) {

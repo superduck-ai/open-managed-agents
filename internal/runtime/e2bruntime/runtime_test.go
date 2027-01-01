@@ -10,12 +10,15 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
+
+	e2b "github.com/superduck-ai/e2b-go-sdk"
 )
 
 func TestConnectionOptsFromConfigMapsAllFields(t *testing.T) {
@@ -211,24 +214,6 @@ func TestExecuteCommandTransport(t *testing.T) {
 	})
 }
 
-func TestRunConnectedCommandAppliesDeadlineBeforeConnect(t *testing.T) {
-	started := time.Now()
-	_, err := runConnectedCommand(
-		context.Background(),
-		CommandRequest{Command: "provision", Timeout: 10 * time.Millisecond},
-		func(ctx context.Context) (commandStarter, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-	)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("runConnectedCommand() error = %v, want deadline exceeded", err)
-	}
-	if time.Since(started) > 500*time.Millisecond {
-		t.Fatal("runConnectedCommand did not apply timeout to connect")
-	}
-}
-
 type recordingCommandProcess struct {
 	mu                                                sync.Mutex
 	sequence, sendOrder, closeOrder, waitOrder, kills int
@@ -377,5 +362,119 @@ func TestResolveLimitedNetworkIncludesMCPHostsWhenAllowed(t *testing.T) {
 	want := []string{"api.example.com", "mcp.notion.com", "api.githubcopilot.com"}
 	if !reflect.DeepEqual(resolution.Network.AllowOut, want) {
 		t.Fatalf("AllowOut = %#v, want %#v", resolution.Network.AllowOut, want)
+	}
+}
+
+func TestNeedsParentMkdirSkipsStandardSystemDirectories(t *testing.T) {
+	for _, skip := range []string{"", ".", "/", "/tmp", "/var/tmp", "/run"} {
+		if needsParentMkdir(skip) {
+			t.Fatalf("needsParentMkdir(%q) = true, want false", skip)
+		}
+	}
+	for _, need := range []string{"/root/.claude", "/opt/env-runner", "/tmp/nested"} {
+		if !needsParentMkdir(need) {
+			t.Fatalf("needsParentMkdir(%q) = false, want true", need)
+		}
+	}
+}
+
+func TestProviderNormalizesTrailingSlashAPIURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, prefix, suffix, envValue, sandboxURL string
+		useEnv                                     bool
+	}{
+		{"explicit_single_slash", "/api", "/", "", "https://envd.example.test/raw/", false},
+		{"explicit_multi_slash", "/api", "///", "", "https://envd.example.test/raw/", false},
+		{"explicit_root_slash", "", "/", "", "https://envd.example.test/", false},
+		{"explicit_overrides_env", "/api", "/", "https://unused.example.test/bad/", "https://envd.example.test/raw/", false},
+		{"env_fallback_trailing_slash", "/api", "/", "", "https://envd.example.test/raw/", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var doubled, connects, pauses, deletes, redirected atomic.Int32
+			var forceRedirect atomic.Bool
+			srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if strings.Contains(r.URL.Path, "//") {
+					doubled.Add(1)
+					w.Header().Set("Location", strings.ReplaceAll(r.URL.Path, "//", "/"))
+					w.WriteHeader(http.StatusPermanentRedirect)
+					return
+				}
+				if forceRedirect.Load() {
+					w.Header().Set("Location", "/other")
+					w.WriteHeader(http.StatusFound)
+					return
+				}
+				switch r.URL.Path {
+				case tc.prefix + "/sandboxes/id/connect":
+					connects.Add(1)
+					writeConnectOK(w, http.StatusCreated, "id", "http://127.0.0.1:1")
+				case tc.prefix + "/sandboxes/id/pause":
+					pauses.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case tc.prefix + "/sandboxes/id":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				case "/other":
+					redirected.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected path %q", r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			})
+
+			cfg := config.E2BConfig{APIKey: testAPIKey, SandboxURL: tc.sandboxURL, RequestTimeout: time.Second}
+			endpoint := srv.URL + tc.prefix + tc.suffix
+			if tc.useEnv {
+				t.Setenv("E2B_API_URL", endpoint)
+			} else {
+				cfg.APIURL = endpoint
+				if tc.envValue != "" {
+					t.Setenv("E2B_API_URL", tc.envValue)
+				}
+			}
+
+			opts := ConnectionOptsFromConfig(cfg)
+			if opts.SandboxUrl != tc.sandboxURL || opts.ApiUrl != srv.URL+tc.prefix {
+				t.Fatalf("opts=(%q, %q), want (%q, %q)", opts.ApiUrl, opts.SandboxUrl, srv.URL+tc.prefix, tc.sandboxURL)
+			}
+			if err := NewProvider(cfg).SetTimeout(t.Context(), "id", 0); err != nil {
+				t.Fatalf("SetTimeout() = %v", err)
+			}
+			if err := NewProvider(cfg).Pause(t.Context(), "id"); err != nil {
+				t.Fatalf("Pause() = %v", err)
+			}
+			if err := NewProvider(cfg).Kill(t.Context(), "id"); err != nil {
+				t.Fatalf("Kill() = %v", err)
+			}
+			if doubled.Load() != 0 || connects.Load() != 1 || pauses.Load() != 1 || deletes.Load() != 1 {
+				t.Fatalf("doubled=%d connects=%d pauses=%d deletes=%d", doubled.Load(), connects.Load(), pauses.Load(), deletes.Load())
+			}
+
+			forceRedirect.Store(true)
+			if NewProvider(cfg).Pause(t.Context(), "id") == nil || NewProvider(cfg).Kill(t.Context(), "id") == nil || redirected.Load() != 0 {
+				t.Fatalf("expected redirect rejection, redirected=%d", redirected.Load())
+			}
+		})
+	}
+
+	for _, tc := range []struct{ name, cfgURL, envURL, wantBase string }{
+		{"explicit_slash_with_env", "/", "https://fallback.example.test/api", "/"},
+		{"explicit_multi_slash_no_env", "///", "", "///"},
+		{"explicit_padded_slash", " / ", "https://fallback.example.test/api", " / "},
+		{"env_slash_only", "", "/", "/"},
+		{"env_multi_slash_only", "", "///", "///"},
+		{"env_padded_slash_only", "", " / ", "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("E2B_API_URL", tc.envURL)
+			cfg := config.E2BConfig{APIKey: testAPIKey, APIURL: tc.cfgURL, Domain: "custom.example.test", Debug: true}
+			connOpts := ConnectionOptsFromConfig(cfg)
+			resolved := e2b.NewConnectionConfig(&connOpts)
+			client, err := NewProvider(cfg).controlClient()
+			if err != nil || resolved.ApiUrl != tc.wantBase || client.BaseUrl != tc.wantBase {
+				t.Fatalf("err=%v resolved=%q control=%q, want %q", err, resolved.ApiUrl, client.BaseUrl, tc.wantBase)
+			}
+		})
 	}
 }

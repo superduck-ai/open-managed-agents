@@ -94,6 +94,34 @@
             AND (sandbox.state &lt;&gt; 'stopped' OR sandbox.stop_reason IS DISTINCT FROM 'session_archived')
     </update>
 
+    <update id="ClaimStopping" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'stopping',
+            last_error = NULL,
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND external_id = #{params.ExternalID}
+          AND provider_sandbox_id = #{params.ProviderSandboxID}
+          AND state IN ('creating', 'running', 'stopping', 'failed')
+    </update>
+
+    <select id="FindStopStatus" result="optional" resultType="environmentSandboxStopStatusRow">
+        SELECT state, provider_sandbox_id
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND external_id = #{externalID}
+    </select>
+
+    <update id="RecordStoppingError" result="rows">
+        UPDATE environment_sandboxes
+        SET last_error = #{params.LastError,sensitive=true},
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND external_id = #{params.ExternalID}
+          AND provider_sandbox_id = #{params.ProviderSandboxID}
+          AND state = 'stopping'
+    </update>
+
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">
         SELECT
         <include refid="columns"/>
@@ -105,6 +133,20 @@
         AND state IN ('creating', 'running', 'stopping')
         ORDER BY created_at DESC, uuid DESC
         LIMIT 1
+    </select>
+
+    <select id="ListForForceStop" resultType="environmentSandboxMapperRow">
+        SELECT
+        <include refid="columns"/>
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND work_uuid = #{workUUID}
+        AND provider_sandbox_id IS NOT NULL
+        AND btrim(provider_sandbox_id) &lt;&gt; ''
+        AND state IN ('creating', 'running', 'stopping', 'failed')
+        ORDER BY CASE WHEN state IN ('creating', 'running', 'stopping') THEN 0 ELSE 1 END,
+            created_at DESC,
+            uuid DESC
     </select>
 
     <select id="FindActiveByCodeSessionExternalIDAndWorkerStatuses" resultType="environmentSandboxMapperRow">

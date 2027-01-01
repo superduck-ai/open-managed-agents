@@ -478,3 +478,43 @@ func TestSandboxPreparationOwnerLockTimeoutRetriesAndCleansUp(t *testing.T) {
 		t.Fatalf("follow-up EnsureSessionSandbox joined dead sandbox: %v", err)
 	}
 }
+
+func TestSandboxPreparationUnboundCanceledCreateKillsOrphanOnLockTimeout(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	ctx := t.Context()
+	record, err := database.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+		UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(),
+		OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+		EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID,
+		WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID,
+		Provider: "e2b", Template: "fixture", State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := database.SQLDB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT uuid FROM sessions WHERE uuid=$1 FOR UPDATE`, work.SessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	provider := &preparationTestProvider{}
+	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 80 * time.Millisecond}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	runner.failCreatedSandboxAttempt(canceledCtx, record, &work, "orphan-unbound-sbx", context.Canceled, true)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var boundID *string
+	if err := database.SQLDB().QueryRowContext(ctx, `SELECT state, provider_sandbox_id FROM environment_sandboxes WHERE uuid=$1`, record.UUID).Scan(&state, &boundID); err != nil {
+		t.Fatal(err)
+	}
+	if state != "creating" || boundID != nil || !slices.Equal(provider.kills, []string{"orphan-unbound-sbx"}) {
+		t.Fatalf("state=%q boundID=%v kills=%v, want creating/nil/[orphan-unbound-sbx]", state, boundID, provider.kills)
+	}
+}

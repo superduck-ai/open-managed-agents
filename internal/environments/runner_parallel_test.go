@@ -21,6 +21,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry/telemetrytest"
 	"go.opentelemetry.io/otel/codes"
 )
@@ -110,6 +111,12 @@ func (p *fastPathRecordingProvider) Kill(_ context.Context, sandboxID string) er
 	p.kills = append(p.kills, sandboxID)
 	p.mu.Unlock()
 	return nil
+}
+
+func (p *fastPathRecordingProvider) RunCommand(ctx context.Context, sandboxID string, req e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rcloneTestProvider.RunCommand(ctx, sandboxID, req)
 }
 
 func (p *fastPathRecordingProvider) WriteFile(_ context.Context, _ string, path string, _ []byte) error {
@@ -330,7 +337,6 @@ type runnerStubDB struct {
 	mu                sync.Mutex
 	sandboxState      string
 	workState         string
-	providerID        string
 	pendingUUID       string
 	pendingProviderID string
 	genericWrites     int
@@ -412,9 +418,6 @@ func (s *runnerStubDB) ExecContext(_ context.Context, query string, _ []driver.N
 			return driver.RowsAffected(1), nil
 		}
 		return driver.RowsAffected(0), nil
-	case strings.Contains(query, "UPDATE environment_work"):
-		s.stopWorkWrites++
-		return driver.RowsAffected(1), nil
 	case strings.Contains(query, "UPDATE environment_sandboxes"):
 		s.genericWrites++
 		return driver.RowsAffected(1), nil
@@ -451,36 +454,52 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 			s.pendingUUID, "envsbx_pending", "org-1", "ws-1", "env-1", "env_1", "work-1", "work_1",
 			"e2b", "tpl", s.pendingProviderID, "creating", []byte(`{}`), nil, now, now, nil,
 		}}}, nil
+	case strings.Contains(query, "UPDATE environment_work") && strings.Contains(query, "RETURNING"):
+		s.stopWorkWrites++
+		s.workState = "stopped"
+		return s.workRow(), nil
 	case strings.Contains(query, "FROM environment_work"):
-		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,state,data,metadata,trace_parent,queued_at,started_at,latest_heartbeat_at,lease_expires_at,retry_after,completed_at,created_at,updated_at", ",")
-		now := time.Now().UTC()
-		return &runnerStubRows{cols: cols, rows: [][]driver.Value{{
-			"work-1", "work_1", "org-1", "ws-1", "env-1", "env_1", "ses-uuid", "ses_1",
-			s.workState, []byte(`{}`), []byte(`{}`), nil, nil, nil, nil, nil, nil, nil, now, now,
-		}}}, nil
+		return s.workRow(), nil
 	default:
 		return nil, errors.New("unexpected query: " + query)
 	}
 }
 
+func (s *runnerStubDB) workRow() *runnerStubRows {
+	cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,metadata,secret,state,claimed_by_worker_id,claim_expires_at,acknowledged_at,started_at,latest_heartbeat_at,heartbeat_ttl_seconds,stop_requested_at,stopped_at,created_at,updated_at,deleted_at,queued_at,trace_parent", ",")
+	now := time.Now().UTC()
+	return &runnerStubRows{cols: cols, rows: [][]driver.Value{{
+		"work-1", "work_1", "org-1", "ws-1", "env-1", "env_1", "ses-uuid", "ses_1",
+		[]byte(`{}`), "sec", s.workState, nil, nil, nil, nil, nil, nil, nil, nil, now, now, nil, nil, nil,
+	}}}
+}
+
 func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
-	t.Run("conflict leaves confirmed stopped untouched and retires only losing attempt", func(t *testing.T) {
-		stub := &runnerStubDB{sandboxState: "stopped", workState: "stopped", providerID: "prov-old", pendingUUID: "sbx-new", pendingProviderID: "prov-new"}
-		provider := &fastPathRecordingProvider{}
-		fx := newBrainParallelFixture(t, "old", provider, nil, newStubRunnerDB(t, stub))
-		if err := fx.runner.markSandboxRunningAfterFilesystem(t.Context(), fx.record, "prov-old", true); err != nil {
-			t.Fatalf("markSandboxRunningAfterFilesystem() = %v", err)
-		}
-		if stub.genericWrites != 0 {
-			t.Fatalf("genericWrites = %d, want 0 for managed brain sandbox", stub.genericWrites)
-		}
-		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
-		_, err := fx.runner.finalizeManagedAgentSandboxLaunch(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "prov-old", fx.prep, fx.existing, fx.existing, true)
-		run.end(ctx, err)
-		if !errors.Is(err, db.ErrInvalidState) || stub.sandboxState != "stopped" || stub.retireWrites != 1 || !slices.Equal(provider.kills, []string{"prov-old"}) {
-			t.Fatalf("err=%v state=%q retireWrites=%d kills=%v", err, stub.sandboxState, stub.retireWrites, provider.kills)
-		}
-	})
+	for _, tc := range []struct {
+		name, initState, wantState string
+		wantKills                  []string
+	}{
+		{"confirmed stopped skips redundant kill", "stopped", "stopped", nil},
+		{"creating attempt with stopped work retires and kills", "creating", "failed", []string{"prov-old"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &runnerStubDB{sandboxState: tc.initState, workState: "stopped", pendingUUID: "sbx-new", pendingProviderID: "prov-new"}
+			provider := &fastPathRecordingProvider{}
+			fx := newBrainParallelFixture(t, "old", provider, nil, newStubRunnerDB(t, stub))
+			if err := fx.runner.markSandboxRunningAfterFilesystem(t.Context(), fx.record, "prov-old", true); err != nil {
+				t.Fatalf("markSandboxRunningAfterFilesystem() = %v", err)
+			}
+			if stub.genericWrites != 0 {
+				t.Fatalf("genericWrites = %d, want 0", stub.genericWrites)
+			}
+			ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
+			_, err := fx.runner.finalizeManagedAgentSandboxLaunch(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "prov-old", fx.prep, fx.existing, fx.existing, true)
+			run.end(ctx, err)
+			if !errors.Is(err, db.ErrInvalidState) || stub.sandboxState != tc.wantState || stub.retireWrites != 1 || !slices.Equal(provider.kills, tc.wantKills) {
+				t.Fatalf("err=%v state=%q retireWrites=%d kills=%v", err, stub.sandboxState, stub.retireWrites, provider.kills)
+			}
+		})
+	}
 
 	t.Run("successful running commit wakes code session calls subject", func(t *testing.T) {
 		_, conn, _ := startRunnerTestNATS(t)
@@ -493,7 +512,7 @@ func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 		if err := conn.Flush(); err != nil {
 			t.Fatal(err)
 		}
-		stub := &runnerStubDB{sandboxState: "creating", workState: "active", providerID: "prov-ok"}
+		stub := &runnerStubDB{sandboxState: "creating", workState: "active"}
 		fx := newBrainParallelFixture(t, "ok", &fastPathRecordingProvider{}, conn, newStubRunnerDB(t, stub))
 		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
 		err = fx.runner.markBrainSandboxRunning(ctx, run, fx.record, "prov-ok", "cs-wake-1", true, sandboxToolCallReadySubscription{})
@@ -632,10 +651,11 @@ func TestAwaitSandboxToolCallReadyTailWindowAndFlushFallback(t *testing.T) {
 
 func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		provider  func() *fastPathRecordingProvider
-		wantErr   error
-		wantStage string
+		name          string
+		provider      func() *fastPathRecordingProvider
+		withArtifacts bool
+		wantErr       error
+		wantStage     string
 	}{
 		{
 			name: "mount failure cancels in-flight manager background start",
@@ -679,9 +699,24 @@ func TestParallelPreparationSiblingBackgroundCancelAndDetach(t *testing.T) {
 			wantErr:   errEnvironmentManagerStart,
 			wantStage: "manager_start",
 		},
+		{
+			name: "manager start failure after artifact check attributes to manager_start",
+			provider: func() *fastPathRecordingProvider {
+				return &fastPathRecordingProvider{
+					rcloneTestProvider: rcloneTestProvider{runResult: e2bruntime.CommandResult{Stdout: []byte("environment-manager 1.0.0\n")}},
+					onManagerCmd:       func(context.Context) error { return errors.New("manager start failed") },
+				}
+			},
+			withArtifacts: true,
+			wantErr:       errEnvironmentManagerStart,
+			wantStage:     "manager_start",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := newBrainParallelFixture(t, "cancel", tc.provider(), nil, nil)
+			if tc.withArtifacts {
+				fx.runner.managerArtifacts = &managerArtifactSource{cfg: config.EnvironmentManagerArtifactConfig{Version: "1.0.0"}}
+			}
 			ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
 			parentRuntimeCtx, cancelRuntime := context.WithCancel(t.Context())
 			defer cancelRuntime()
@@ -756,6 +791,7 @@ func TestParallelReadinessTimeoutEmitsSandboxToolCallsReadySpan(t *testing.T) {
 func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
+		confirmedUnbound bool
 		lockErr          func(attempt int) error
 		wantLockAttempts int
 		wantSandboxState string
@@ -770,34 +806,31 @@ func TestFailCreatedSandboxTransactionErrorHandling(t *testing.T) {
 				}
 				return nil
 			},
-			wantLockAttempts: 2,
-			wantSandboxState: "failed",
-			wantWorkState:    "queued",
-			wantKills:        []string{"prov-tx"},
+			wantLockAttempts: 2, wantSandboxState: "failed", wantWorkState: "queued", wantKills: []string{"prov-tx"},
 		},
 		{
 			name:             "persistent transaction error skips work stop and provider kill",
 			lockErr:          func(int) error { return context.DeadlineExceeded },
-			wantLockAttempts: sandboxFailCleanupAttempts,
-			wantSandboxState: "creating",
-			wantWorkState:    "active",
+			wantLockAttempts: sandboxFailCleanupAttempts, wantSandboxState: "creating", wantWorkState: "active",
+		},
+		{
+			name:             "confirmed unbound persistent error kills orphan without touching db",
+			confirmedUnbound: true,
+			lockErr:          func(int) error { return context.DeadlineExceeded },
+			wantLockAttempts: sandboxFailCleanupAttempts, wantSandboxState: "creating", wantWorkState: "active", wantKills: []string{"prov-tx"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stub := &runnerStubDB{
-				sandboxState:      "creating",
-				workState:         "active",
-				providerID:        "prov-tx",
-				pendingUUID:       "sbx-tx",
-				pendingProviderID: "prov-tx",
-				lockOwnerErr:      tc.lockErr,
+				sandboxState: "creating", workState: "active",
+				pendingUUID: "sbx-tx", pendingProviderID: "prov-tx", lockOwnerErr: tc.lockErr,
 			}
 			provider := &fastPathRecordingProvider{}
 			runner := &Runner{db: newStubRunnerDB(t, stub), provider: provider, logger: slog.New(slog.DiscardHandler), failCleanupBudget: 50 * time.Millisecond}
 			record := db.EnvironmentSandbox{UUID: "sbx-tx", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_tx"}
 			work := db.EnvironmentWork{UUID: "work-1", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", EnvironmentExternalID: "env_1", ExternalID: "work_1", State: "active"}
-			if stopped := runner.failCreatedSandbox(t.Context(), record, &work, "prov-tx", errors.New("mount failed")); stopped {
-				t.Fatal("failCreatedSandbox() = true, want false")
+			if stopped := runner.failCreatedSandboxAttempt(t.Context(), record, &work, "prov-tx", errors.New("mount failed"), tc.confirmedUnbound); stopped {
+				t.Fatal("failCreatedSandboxAttempt() = true, want false")
 			}
 			if stub.lockAttempts != tc.wantLockAttempts || stub.sandboxState != tc.wantSandboxState || stub.workState != tc.wantWorkState || stub.stopWorkWrites != 0 || stub.genericWrites != 0 || !slices.Equal(provider.kills, tc.wantKills) {
 				t.Fatalf("attempts=%d sandbox=%q work=%q stopWork=%d generic=%d kills=%v", stub.lockAttempts, stub.sandboxState, stub.workState, stub.stopWorkWrites, stub.genericWrites, provider.kills)

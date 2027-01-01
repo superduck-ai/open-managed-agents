@@ -464,7 +464,10 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 		result.Requeued = rowsAffected == 1
 		return nil
 	})
-	return result, err
+	if err != nil {
+		return EnvironmentSandboxFailResult{}, err
+	}
+	return result, nil
 }
 
 func (d *DB) EnvironmentWorkStats(ctx context.Context, workspaceUUID string, environmentExternalID string) (EnvironmentWorkStats, error) {

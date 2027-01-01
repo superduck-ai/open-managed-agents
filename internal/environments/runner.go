@@ -356,6 +356,10 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 	providerSandboxID := sandbox.ID
 
 	parentCtx := ctx
+	if err := ctx.Err(); err != nil {
+		r.failCreatedSandboxAttempt(ctx, record, work, providerSandboxID, err, true)
+		return true, err
+	}
 	preparationCtx, stopLease, err := r.startSandboxPreparation(ctx, record, *work, providerSandboxID)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
@@ -526,17 +530,24 @@ func (r *Runner) runSandboxPreparationStages(
 	defer cancelStages(nil)
 	stageRuntimeCtx, finishStageRuntime := sandboxPreparationBackgroundContext(runtimeCtx, stageParentCtx)
 	var prestartLaunch *managedAgentRuntimeLaunch
-	var startManager func(context.Context) error
+	var startManager func(context.Context, bool) error
 	managerReady := false
 	if preparation != nil && !provisionPackages && existingLaunch != nil && r.cfg.EnvironmentRunner.AgentMode == "brain" {
 		skipGitConfig := len(preparation.RuntimeSources) == 0
-		startManager = func(stageCtx context.Context) error {
+		startManager = func(stageCtx context.Context, nestedStartStage bool) error {
 			if err := stageCtx.Err(); err != nil {
 				return err
 			}
 			launchCopy := *prebuilt.managerLaunch
 			prestartLaunch = &launchCopy
-			if err := r.startEnvironmentManager(stageCtx, stageRuntimeCtx, providerSandboxID, launchCopy, skipGitConfig); err != nil {
+			startFn := func(callCtx context.Context) error {
+				return r.startEnvironmentManager(callCtx, stageRuntimeCtx, providerSandboxID, launchCopy, skipGitConfig)
+			}
+			if nestedStartStage {
+				if err := run.runStage(stageCtx, "manager_start", startFn); err != nil {
+					return err
+				}
+			} else if err := startFn(stageCtx); err != nil {
 				return err
 			}
 			if err := run.runStage(stageCtx, "sandbox_tool_calls_ready", func(readyCtx context.Context) error {
@@ -584,7 +595,7 @@ func (r *Runner) runSandboxPreparationStages(
 				}
 			}
 			if startManager != nil {
-				return startManager(stageCtx)
+				return startManager(stageCtx, needInstall)
 			}
 			return nil
 		})
@@ -761,20 +772,28 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 		ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
 		return ready, readStarted, err
 	}
-	var lastReadStarted time.Time
+	nextOrFinal := func(allowFinal bool) (time.Duration, bool, bool, error) {
+		now := time.Now()
+		if delay, ok := nextSandboxReadyPollDelay(now, startedAt, deadline); ok {
+			return delay, true, false, nil
+		}
+		if allowFinal && now.Before(deadline) {
+			ready, _, err := checkReady()
+			return 0, false, ready, err
+		}
+		return 0, false, false, nil
+	}
+	allowInitialFinal := !checkInitial
 	if checkInitial {
 		ready, readStarted, err := checkReady()
 		if err != nil || ready {
 			return err
 		}
-		lastReadStarted = readStarted
+		allowInitialFinal = readStarted.Before(reserveDeadline)
 	}
-	now := time.Now()
-	delay, hasNext := nextSandboxReadyPollDelay(now, startedAt, deadline)
-	if !hasNext && now.Before(deadline) && (!checkInitial || lastReadStarted.Before(reserveDeadline)) {
-		if ready, _, err := checkReady(); err != nil || ready {
-			return err
-		}
+	delay, hasNext, ready, err := nextOrFinal(allowInitialFinal)
+	if err != nil || ready {
+		return err
 	}
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -794,16 +813,14 @@ func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.Enviro
 			if err != nil || ready {
 				return err
 			}
-			now = time.Now()
-			if nextDelay, ok := nextSandboxReadyPollDelay(now, startedAt, deadline); ok {
-				timer.Reset(nextDelay)
-				continue
+			nextDelay, ok, finalReady, finalErr := nextOrFinal(readStarted.Before(reserveDeadline))
+			if finalErr != nil || finalReady {
+				return finalErr
 			}
-			timerCh = nil
-			if readStarted.Before(reserveDeadline) && now.Before(deadline) {
-				if ready, _, err := checkReady(); err != nil || ready {
-					return err
-				}
+			if ok {
+				timer.Reset(nextDelay)
+			} else {
+				timerCh = nil
 			}
 		}
 	}
@@ -848,10 +865,15 @@ func (r *Runner) retireConflictedBrainSandbox(
 	cause error,
 ) {
 	r.terminateFailedManagedAgentRuntime(*work, session, launch, cause)
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.failCleanupTimeout())
 	defer cancel()
-	if _, err := r.db.RetireCreatingEnvironmentSandbox(cleanupCtx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error()); err != nil {
+	retired, err := r.db.RetireCreatingEnvironmentSandbox(cleanupCtx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, cause.Error())
+	if err != nil {
 		r.logger.ErrorContext(cleanupCtx, "retire conflicted brain sandbox", "sandbox_id", record.ExternalID, "error", err)
+		return
+	}
+	if !retired {
+		return
 	}
 	if pending, found, err := r.db.GetPendingEnvironmentSandboxForWork(cleanupCtx, *work); err == nil && found && pending.UUID != record.UUID && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID {
 		return
@@ -999,6 +1021,20 @@ func (r *Runner) failOwnedSandboxWithRetry(
 }
 
 func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error) bool {
+	return r.failCreatedSandboxAttempt(ctx, record, work, providerSandboxID, cause, false)
+}
+
+func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error, confirmedUnbound bool) bool {
+	killed := false
+	killOnce := func() {
+		if !killed {
+			killed = true
+			r.killProviderSandbox(providerSandboxID)
+		}
+	}
+	if confirmedUnbound {
+		defer killOnce()
+	}
 	cause = errors.Join(cause, context.Cause(ctx))
 	baseCtx := context.WithoutCancel(ctx)
 	cleanupCtx, cancel := context.WithTimeout(baseCtx, r.failCleanupTimeout())
@@ -1011,7 +1047,7 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 			return true
 		}
 		if providerSandboxID != "" && (pending.ProviderSandboxID == nil || *pending.ProviderSandboxID != providerSandboxID) {
-			r.killProviderSandbox(providerSandboxID)
+			killOnce()
 		}
 		return true
 	}
@@ -1027,6 +1063,7 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 	if err == nil && (currentWork.State == "stopping" || currentWork.State == "stopped") {
 		*work = currentWork
 		r.stopCreatedSandbox(ctx, record, work, providerSandboxID)
+		killed = true
 		return true
 	}
 	if err == nil {
@@ -1044,7 +1081,7 @@ func (r *Runner) failCreatedSandbox(ctx context.Context, record db.EnvironmentSa
 		_, _ = r.db.StopEnvironmentWork(stopCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
 		stopCancel()
 	}
-	r.killProviderSandbox(providerSandboxID)
+	killOnce()
 	return false
 }
 

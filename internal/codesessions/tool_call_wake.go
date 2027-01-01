@@ -28,25 +28,9 @@ func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
 	return h
 }
 
-func (h *Handler) toolCallFallbackPollInterval() time.Duration {
-	if h.toolCallFallbackPoll > 0 {
-		return h.toolCallFallbackPoll
-	}
-	return toolCallWakeFallbackPoll
-}
-
 func (h *Handler) toolCallPreparingRecheckDelay(attempt int) time.Duration {
-	base := toolCallPreparingRecheckBase
-	maxDelay := toolCallPreparingRecheckMax
-	if h.toolCallFallbackPoll > 0 {
-		base = h.toolCallFallbackPoll
-		maxDelay = max(base*3, base)
-	}
-	delay := min(base<<min(attempt, 2), maxDelay)
+	delay := min(toolCallPreparingRecheckBase<<min(attempt, 2), toolCallPreparingRecheckMax)
 	jitterSpan := delay / 5
-	if jitterSpan <= 0 {
-		return delay
-	}
 	offset := time.Duration(rand.Int64N(int64(jitterSpan*2+1))) - jitterSpan
 	return max(delay+offset, time.Millisecond)
 }
@@ -96,9 +80,8 @@ func (h *Handler) toolCallWake(ctx context.Context, opts toolCallWakeOptions) (f
 	}
 	var pollTicker *time.Ticker
 	var pollCh <-chan time.Time
-	fallbackPoll := h.toolCallFallbackPollInterval()
-	if !subscribed && fallbackPoll > 0 && fallbackPoll < opts.wait {
-		pollTicker = time.NewTicker(fallbackPoll)
+	if !subscribed && toolCallWakeFallbackPoll < opts.wait {
+		pollTicker = time.NewTicker(toolCallWakeFallbackPoll)
 		pollCh = pollTicker.C
 	}
 	next := func(recheck time.Duration) bool {

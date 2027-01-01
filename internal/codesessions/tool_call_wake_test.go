@@ -189,7 +189,6 @@ func TestToolCallClaimsFallbackAndPreparingRecheck(t *testing.T) {
 			firstCheckDone := make(chan struct{})
 			var readyToClaim atomic.Bool
 			var claimCalls, touchCalls atomic.Int32
-			handler.toolCallFallbackPoll = 15 * time.Millisecond
 			handler.errorAdapter = httpapi.NewErrorAdapter(slog.New(slog.DiscardHandler))
 			handler.service = &Service{}
 			handler.authSandboxClaim = func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {

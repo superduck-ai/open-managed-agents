@@ -287,3 +287,45 @@ func TestListDeleteAndTest(t *testing.T) {
 	_, err = service.Delete(context.Background(), "org", id)
 	requireKind(t, err, apperr.NotFound, id)
 }
+
+func TestUpdateAutoPurgesStoredHeadersOnEndpointChange(t *testing.T) {
+	store, sealer := newMemoryStore(), &recordingSealer{}
+	service := NewService(store, sealer, &fixedTester{}, false)
+
+	created, err := service.Create(context.Background(), "org", request(t, `{"endpoint_url":"https://a.example.com/otlp","headers":{"Authorization":"Bearer old-secret"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unchanged, err := service.Update(context.Background(), "org", created.ID, request(t, `{"display_name":"Renamed","endpoint_url":"HTTPS://A.EXAMPLE.COM:443/otlp/"}`))
+	if err != nil {
+		t.Fatalf("equivalent endpoint update failed: %v", err)
+	}
+	if len(unchanged.HeaderNames) != 1 || store.destinations[created.ID].Headers == nil {
+		t.Fatalf("equivalent endpoint unexpectedly cleared headers: %+v", unchanged)
+	}
+
+	purgedByBase, err := service.Update(context.Background(), "org", created.ID, request(t, `{"endpoint_url":"https://b.example.com/otlp"}`))
+	if err != nil {
+		t.Fatalf("endpoint_url change without headers failed: %v", err)
+	}
+	if len(purgedByBase.HeaderNames) != 0 || store.destinations[created.ID].Headers != nil {
+		t.Fatalf("endpoint_url change kept old headers: names=%v stored=%v", purgedByBase.HeaderNames, store.destinations[created.ID].Headers)
+	}
+
+	replaced, err := service.Update(context.Background(), "org", created.ID, request(t, `{"endpoint_url":"https://c.example.com/otlp","headers":{"X-Api-Key":"new-secret"}}`))
+	if err != nil {
+		t.Fatalf("endpoint_url change with new headers failed: %v", err)
+	}
+	if len(replaced.HeaderNames) != 1 || replaced.HeaderNames[0] != "X-Api-Key" || store.destinations[created.ID].Headers == nil {
+		t.Fatalf("new headers were not persisted: %+v", replaced)
+	}
+
+	purgedByTraces, err := service.Update(context.Background(), "org", created.ID, request(t, `{"traces":{"endpoint_url":"https://c.example.com/custom/traces"}}`))
+	if err != nil {
+		t.Fatalf("traces.endpoint_url change without headers failed: %v", err)
+	}
+	if len(purgedByTraces.HeaderNames) != 0 || store.destinations[created.ID].Headers != nil {
+		t.Fatalf("traces.endpoint_url change kept old headers: names=%v stored=%v", purgedByTraces.HeaderNames, store.destinations[created.ID].Headers)
+	}
+}

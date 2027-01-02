@@ -702,3 +702,47 @@ test.each([false, true])('自定义服务方只保留草稿，客户端配置随
   fireEvent.click(within(dialog).getByRole('combobox', { name: 'OAuth provider' }));
   expect(screen.queryByRole('option', { name: 'Draft OAuth' })).toBeNull();
 });
+
+test('editing persisted custom inline env_oauth credential locks authorize and token endpoints', async () => {
+  const credential: VaultCredentialRecord = {
+    id: 'vcrd_inline_1',
+    vault_id: 'vlt_1',
+    display_name: 'Inline OAuth',
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-01T00:00:00Z',
+    auth: {
+      type: 'env_oauth',
+      provider: 'custom:inline',
+      secret_name: 'INLINE_TOKEN',
+      networking: { type: 'limited', allowed_hosts: ['api.example.test'] },
+      injection_location: { header: true, body: false },
+      has_client_secret: true,
+      custom_provider: {
+        name: 'Inline OAuth',
+        authorize_endpoint: 'https://auth.example.test/authorize',
+        token_endpoint: 'https://api.example.test/token',
+        scope: 'read',
+        client_id: 'client-1',
+      },
+    },
+  };
+  render(
+    <AuthHarness>
+      <CredentialDialog
+        open
+        vaultId="vlt_1"
+        credential={credential}
+        onOpenChange={() => {}}
+        onSubmit={mock(async () => {})}
+      />
+    </AuthHarness>,
+  );
+  const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Edit' }));
+  const editor = await screen.findByRole('form', { name: 'Edit OAuth provider' });
+  expect((within(editor).getByLabelText('Authorize endpoint') as HTMLInputElement).disabled).toBe(true);
+  expect((within(editor).getByLabelText('Token endpoint') as HTMLInputElement).disabled).toBe(true);
+  expect((within(editor).getByLabelText('Name') as HTMLInputElement).disabled).toBe(false);
+  expect((within(editor).getByLabelText(/Scope/) as HTMLInputElement).disabled).toBe(false);
+  expect(within(editor).getByText('Authorize and token endpoints cannot be changed after creation.')).toBeTruthy();
+});

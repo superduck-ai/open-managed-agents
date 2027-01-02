@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 
 	"github.com/go-chi/chi/v5"
@@ -202,7 +203,11 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, c
 			writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeSlugImmutable, "slug cannot be changed after the provider is created")
 			return
 		}
-		current.APIBackend = llmProviderBackend(body.APIBackend, current.APIBackend)
+		nextBackend := llmProviderBackend(body.APIBackend, current.APIBackend)
+		if !requireAPIKeyForEndpointChange(w, current, baseURL, nextBackend, body.APIKey) {
+			return
+		}
+		current.APIBackend = nextBackend
 		current.Name = name
 		current.BaseURL = baseURL
 		if body.Models == nil {
@@ -368,6 +373,17 @@ func newLLMProviderSlug(
 		taken = append(taken, provider.Slug)
 	}
 	return llmproviders.NextDefaultSlug(taken), true
+}
+
+func requireAPIKeyForEndpointChange(w http.ResponseWriter, current db.LLMProvider, nextBaseURL, nextBackend string, apiKey *string) bool {
+	if networkpolicy.SameBaseURL(current.BaseURL, nextBaseURL) && current.APIBackend == nextBackend {
+		return true
+	}
+	if apiKey != nil && strings.TrimSpace(*apiKey) != "" {
+		return true
+	}
+	writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeAPIKeyRequired, "api_key is required when changing base_url or api_backend")
+	return false
 }
 
 func sealLLMProviderAPIKey(w http.ResponseWriter, r *http.Request, secretService *secrets.Service, provider *db.LLMProvider, apiKey string) bool {

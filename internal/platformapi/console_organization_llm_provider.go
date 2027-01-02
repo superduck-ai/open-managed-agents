@@ -134,7 +134,11 @@ func updateConsoleOrganizationLLMProvider(
 	models db.LLMModels,
 	capabilities *modelcaps.Store,
 ) {
-	current.APIBackend = llmProviderBackend(body.APIBackend, current.APIBackend)
+	nextBackend := llmProviderBackend(body.APIBackend, current.APIBackend)
+	if !requireAPIKeyForEndpointChange(w, current, baseURL, nextBackend, body.APIKey) {
+		return
+	}
+	current.APIBackend = nextBackend
 	current.Name = name
 	current.BaseURL = baseURL
 	if body.Models == nil {

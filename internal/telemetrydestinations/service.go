@@ -11,6 +11,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"uuid"
 )
@@ -101,11 +102,19 @@ func (s *Service) Update(ctx context.Context, organizationUUID, id string, reque
 	if err := s.apply(ctx, &next, request); err != nil {
 		return destinationResponse{}, err
 	}
+	if len(request.Headers) == 0 && telemetryEndpointsChanged(current, next) {
+		next.HeaderNames, next.Headers = []string{}, nil
+	}
 	updated, err := s.store.UpdateTelemetryDestination(ctx, next, current.UpdatedAt)
 	if err != nil {
 		return destinationResponse{}, mapStoreError(id, err)
 	}
 	return s.response(ctx, updated)
+}
+
+func telemetryEndpointsChanged(current, next db.TelemetryDestination) bool {
+	return !networkpolicy.SameBaseURL(current.EndpointURL, next.EndpointURL) ||
+		!networkpolicy.SameTargetURL(current.TracesEndpointURL, next.TracesEndpointURL)
 }
 
 func (s *Service) Delete(ctx context.Context, organizationUUID, id string) (deletedResponse, error) {

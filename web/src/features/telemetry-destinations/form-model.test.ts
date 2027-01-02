@@ -1,6 +1,13 @@
 import { expect, test } from 'bun:test';
 import type { TelemetryDestination } from './api';
-import { emptyForm, formErrors, formFromDestination, hasErrors, inputFromForm } from './form-model';
+import {
+  destinationEndpointsChanged,
+  emptyForm,
+  formErrors,
+  formFromDestination,
+  hasErrors,
+  inputFromForm,
+} from './form-model';
 
 const destination: TelemetryDestination = {
   id: 'tdst_1',
@@ -68,4 +75,19 @@ test('creating sends headers and defaults while editing keeps stored headers unl
     traces: { ...destination.traces, endpoint_url: 'https://otlp.example.com/custom' },
   });
   expect(custom.tracesUrl).toBe('https://otlp.example.com/custom');
+});
+
+test('destinationEndpointsChanged detects canonical base and traces URL changes without false positives', () => {
+  const initial = formFromDestination(destination);
+  expect(destinationEndpointsChanged(initial, initial)).toBe(false);
+  expect(destinationEndpointsChanged(initial, { ...initial, endpointUrl: 'HTTPS://OTLP.EXAMPLE.COM:443' })).toBe(false);
+  expect(destinationEndpointsChanged(initial, { ...initial, endpointUrl: 'https://other.example.com' })).toBe(true);
+  expect(destinationEndpointsChanged(initial, { ...initial, tracesUrl: 'https://otlp.example.com/custom' })).toBe(true);
+
+  const customInitial = formFromDestination({
+    ...destination,
+    traces: { ...destination.traces, endpoint_url: 'https://otlp.example.com/custom' },
+  });
+  expect(destinationEndpointsChanged(customInitial, customInitial)).toBe(false);
+  expect(destinationEndpointsChanged(customInitial, { ...customInitial, tracesUrl: '' })).toBe(true);
 });

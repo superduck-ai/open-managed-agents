@@ -23,6 +23,7 @@ import type { ContentMode, DestinationInput, WorkspaceScope } from './api';
 import { requestErrorMessage } from './errors';
 import {
   DEFAULT_MAX_CONTENT_MB,
+  destinationEndpointsChanged,
   formErrors,
   hasErrors,
   inputFromForm,
@@ -174,7 +175,8 @@ function HeaderFields({
   disabled,
   editing,
   storedHeaderNames,
-}: FieldsProps & { editing: boolean; storedHeaderNames: string[] }) {
+  headersWillClear,
+}: FieldsProps & { editing: boolean; storedHeaderNames: string[]; headersWillClear: boolean }) {
   const { msg } = useI18n();
   return (
     <Field>
@@ -202,6 +204,14 @@ function HeaderFields({
               })
             : msg('telemetry.replaceHeaders', 'Replace stored headers')}
         </label>
+      ) : null}
+      {headersWillClear ? (
+        <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
+          {msg(
+            'telemetry.headersWillClearOnEndpointChange',
+            'Saving with a new endpoint URL without replacing headers will clear the stored request headers.',
+          )}
+        </p>
       ) : null}
       {form.replaceHeaders ? (
         <HeaderRows rows={form.headers} disabled={disabled} onChange={(headers) => onChange({ ...form, headers })} />
@@ -401,7 +411,14 @@ export function DestinationFormDialog({
     }
   };
   const fields = { form, onChange: setForm, disabled: isSubmitting };
-  const endpointInvalid = Boolean(form.endpointUrl.trim()) && formErrors(form).endpointUrl;
+  const errors = formErrors(form);
+  const endpointInvalid = Boolean(form.endpointUrl.trim()) && errors.endpointUrl;
+  const headersWillClear =
+    editing &&
+    storedHeaderNames.length > 0 &&
+    !form.replaceHeaders &&
+    !errors.endpointUrl &&
+    destinationEndpointsChanged(initial, form);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !isSubmitting && onClose()}>
       <DialogContent className="grid-rows-[auto_minmax(0,1fr)] max-h-[min(820px,calc(100vh-48px))] gap-0 overflow-hidden p-0 sm:max-w-[640px]">
@@ -449,7 +466,12 @@ export function DestinationFormDialog({
                   </FieldError>
                 ) : null}
               </Field>
-              <HeaderFields {...fields} editing={editing} storedHeaderNames={storedHeaderNames} />
+              <HeaderFields
+                {...fields}
+                editing={editing}
+                storedHeaderNames={storedHeaderNames}
+                headersWillClear={headersWillClear}
+              />
               <ContentModeField {...fields} />
               <WorkspaceField {...fields} />
               <AdvancedFields {...fields} />

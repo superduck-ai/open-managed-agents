@@ -17,6 +17,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/platformoauth"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
@@ -241,6 +242,11 @@ func (s *OAuthProviderService) Update(ctx context.Context, actor Actor, external
 			return OAuthProviderView{}, err
 		}
 	}
+	previous := oauthClientPreviousState{
+		clientID:          clientID,
+		authorizeEndpoint: current.AuthorizeEndpoint,
+		tokenEndpoint:     current.TokenEndpoint,
+	}
 	if err := applyOAuthProviderFields(&current, input); err != nil {
 		return OAuthProviderView{}, err
 	}
@@ -248,7 +254,7 @@ func (s *OAuthProviderService) Update(ctx context.Context, actor Actor, external
 	if input.ClientID != nil {
 		nextClientID = strings.TrimSpace(*input.ClientID)
 	}
-	if err := s.updateClient(ctx, &current, clientID, nextClientID, input); err != nil {
+	if err := s.updateClient(ctx, &current, previous, nextClientID, input); err != nil {
 		return OAuthProviderView{}, err
 	}
 	current.UpdatedAt = time.Now().UTC()
@@ -306,7 +312,13 @@ func (s *OAuthProviderService) sealClient(ctx context.Context, provider *db.Plat
 	return nil
 }
 
-func (s *OAuthProviderService) updateClient(ctx context.Context, provider *db.PlatformOAuthProvider, oldID, clientID string, input OAuthProviderUpdateInput) error {
+type oauthClientPreviousState struct {
+	clientID          string
+	authorizeEndpoint string
+	tokenEndpoint     string
+}
+
+func (s *OAuthProviderService) updateClient(ctx context.Context, provider *db.PlatformOAuthProvider, previous oauthClientPreviousState, clientID string, input OAuthProviderUpdateInput) error {
 	if err := validateOAuthProviderFields(provider.Name, provider.AuthorizeEndpoint, provider.TokenEndpoint, s.environment); err != nil {
 		return err
 	}
@@ -315,12 +327,17 @@ func (s *OAuthProviderService) updateClient(ctx context.Context, provider *db.Pl
 		secret = strings.TrimSpace(*input.ClientSecret)
 	}
 	if clientID == "" {
-		if oldID == "" && secret == "" {
+		if previous.clientID == "" && secret == "" {
 			return nil
 		}
 		return invalidOAuthProviderClients()
 	}
-	if (clientID != oldID || provider.ClientSecretEnvelope == nil) && input.ClientSecret == nil {
+	endpointsChanged := !networkpolicy.SameTargetURL(previous.tokenEndpoint, provider.TokenEndpoint) ||
+		!networkpolicy.SameTargetURL(previous.authorizeEndpoint, provider.AuthorizeEndpoint)
+	if endpointsChanged && provider.ClientSecretEnvelope != nil && input.ClientSecret == nil {
+		return invalid("更换 OAuth 端点时必须同时重新填写 client_secret")
+	}
+	if (clientID != previous.clientID || provider.ClientSecretEnvelope == nil) && input.ClientSecret == nil {
 		return invalid("更换或首次配置 client_id 时必须同时填写 client_secret")
 	}
 	if input.ClientSecret == nil {
@@ -329,7 +346,7 @@ func (s *OAuthProviderService) updateClient(ctx context.Context, provider *db.Pl
 	if secret == "" {
 		return invalid("client_secret 不能为空")
 	}
-	if clientID != oldID || provider.ClientIDEnvelope == nil {
+	if clientID != previous.clientID || provider.ClientIDEnvelope == nil {
 		return s.sealClient(ctx, provider, clientID, secret)
 	}
 	envelope, err := platformoauth.SealClientField(ctx, s.secretSvc, platformoauth.ProviderSecretBinding(provider.ExternalID), secret)

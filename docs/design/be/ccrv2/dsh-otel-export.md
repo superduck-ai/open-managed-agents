@@ -54,7 +54,7 @@ sequenceDiagram
 实现约定：
 
 - 修改基础地址时，只有仍为默认值的 traces 地址跟随变化。`telemetry_export.allow_insecure` 仅供开发与验证环境放开 http、私网和端口。
-- header 值以组织级信封加密保存（`VaultExternalID=telemetry_destination`，绑定目标 ID）；更新时传 `headers` 整体替换，`null` 清空。
+- header 值以组织级信封加密保存（`VaultExternalID=telemetry_destination`，绑定目标 ID）；更新时传 `headers` 整体替换，`null` 清空。若更新改变了规范化后的 `endpoint_url`（忽略大小写、默认端口与末尾 `/`）或 `traces.endpoint_url` 且请求省略 `headers`，服务端自动清空既有加密 `headers` 与 `header_names`（Auto-Purge，返回 `200`），防止旧认证头经 `/test` 或导出链路发往新目标；前端在有历史标头且改址未开启替换时明确提示保存后将清空标头。
 - 更新以服务端读取时的 `updated_at` 做乐观并发，被并发修改返回 409；投递 worker 自动禁用时同样推进 `updated_at`，避免禁用前读取的编辑把目标写回启用。重新启用清除失败窗口。
 - 删除为软删除并清空 header 密文。测试同步发送一个 `oma.test` span，不重试、不改变投递健康，两次至少间隔 10 秒（429）。
 - 数据保存在 `telemetry_destinations` 与 `telemetry_destination_workspaces`（无外键，按 UUID 引用），失败窗口字段与 webhook 相同。

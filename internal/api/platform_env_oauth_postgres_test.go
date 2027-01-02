@@ -41,7 +41,11 @@ type envOAuthFixture struct {
 	workspace    db.AdminWorkspace
 	vault        db.Vault
 	apiKey       string
+	userUUID     string
 	userID       string
+	sessionKey   string
+	nonceMu      *sync.Mutex
+	flowNonces   map[string]string
 }
 
 func newEnvOAuthFixture(t *testing.T) envOAuthFixture {
@@ -112,6 +116,16 @@ func newEnvOAuthFixtureWithFeishu(t *testing.T, clientID, clientSecret string) e
 		t.Fatal(err)
 	}
 	store := platformsession.NewMemoryStore()
+	sessionKey := "env-oauth-session-" + user
+	if err := store.Save(t.Context(), sessionKey, platformsession.Session{
+		ExternalID:       "psess_" + user,
+		OrganizationUUID: organization,
+		UserUUID:         user,
+		UserExternalID:   "user_" + user,
+		VerifiedEmail:    user + "@example.com",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	server := NewServer(ServerDeps{
 		DB:                     database,
 		VaultSecrets:           secretSvc,
@@ -122,8 +136,30 @@ func newEnvOAuthFixtureWithFeishu(t *testing.T, clientID, clientSecret string) e
 	})
 	return envOAuthFixture{
 		server: server, database: database, secretSvc: secretSvc,
-		organization: organization, workspace: workspace, vault: vault, apiKey: apiKey, userID: "user_" + user,
+		organization: organization, workspace: workspace, vault: vault, apiKey: apiKey,
+		userUUID: user, userID: "user_" + user, sessionKey: sessionKey,
+		nonceMu: &sync.Mutex{}, flowNonces: map[string]string{},
 	}
+}
+
+func (f envOAuthFixture) recordFlowNonce(flowID, nonce string) {
+	f.nonceMu.Lock()
+	defer f.nonceMu.Unlock()
+	f.flowNonces[flowID] = nonce
+}
+
+func (f envOAuthFixture) recordStartCookies(flowID string, recorder *httptest.ResponseRecorder) {
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == consoleOAuthNonceCookie {
+			f.recordFlowNonce(flowID, cookie.Value)
+		}
+	}
+}
+
+func (f envOAuthFixture) flowNonce(flowID string) string {
+	f.nonceMu.Lock()
+	defer f.nonceMu.Unlock()
+	return f.flowNonces[flowID]
 }
 
 func (f envOAuthFixture) createFlow(t *testing.T, tokenEndpoint, secretName string, expiresAt time.Time, credentialIDs ...string) db.EnvOAuthFlow {
@@ -137,8 +173,15 @@ func (f envOAuthFixture) createFlow(t *testing.T, tokenEndpoint, secretName stri
 	if err != nil {
 		t.Fatal(err)
 	}
+	flowID := uuid.NewV4().String()
+	nonce, continuation := newConsoleOAuthBinding(auth.Principal{
+		AccountUUID: f.userUUID, UserUUID: f.userUUID, UserExternalID: f.userID,
+		OrganizationUUID: f.organization, WorkspaceUUID: f.workspace.UUID,
+	}, flowID, f.organization, f.workspace.UUID)
+	f.recordFlowNonce(flowID, nonce)
 	flow, err := f.database.CreateEnvOAuthFlow(t.Context(), db.EnvOAuthFlow{
-		UUID: uuid.NewV4().String(), ExternalID: uuid.NewV4().String(),
+		Continuation: continuation,
+		UUID:         uuid.NewV4().String(), ExternalID: flowID,
 		OrganizationUUID: f.organization, WorkspaceUUID: f.workspace.UUID,
 		VaultUUID: f.vault.UUID, VaultExternalID: f.vault.ExternalID,
 		ProviderVersion: provider.Version, ProviderKey: vaultsapi.EnvOAuthProviderBuiltinFeishu, SecretName: secretName,
@@ -163,7 +206,14 @@ func (f envOAuthFixture) callback(t *testing.T, state, code string) *httptest.Re
 	if code != "" {
 		target += "&code=" + url.QueryEscape(code)
 	}
-	f.server.handleEnvOAuthVaultAuthCallback(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	if f.sessionKey != "" {
+		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: f.sessionKey})
+	}
+	if nonce := f.flowNonce(state); nonce != "" {
+		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: nonce})
+	}
+	f.server.handleEnvOAuthVaultAuthCallback(recorder, req)
 	return recorder
 }
 
@@ -540,6 +590,12 @@ func TestEnvOAuthCallbackRejectsDifferentProviderPostgres(t *testing.T) {
 	first := f.createFlow(t, upstream.URL, "TOKEN", time.Now().Add(time.Minute))
 	second := first
 	second.UUID, second.ExternalID, second.ProviderKey = uuid.NewV4().String(), uuid.NewV4().String(), "custom:"+provider.ID
+	secondNonce, secondBinding := newConsoleOAuthBinding(auth.Principal{
+		AccountUUID: f.userUUID, UserUUID: f.userUUID, UserExternalID: f.userID,
+		OrganizationUUID: f.organization, WorkspaceUUID: f.workspace.UUID,
+	}, second.ExternalID, f.organization, f.workspace.UUID)
+	f.recordFlowNonce(second.ExternalID, secondNonce)
+	second.Continuation = secondBinding
 	second.ClientIDEnvelope, err = platformoauth.SealClientField(t.Context(), f.secretSvc, platformoauth.FlowClientIDBinding(second), "client")
 	if err != nil {
 		t.Fatal(err)
@@ -711,6 +767,7 @@ func TestEnvOAuthCustomEncryptedSnapshotPostgres(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &started); err != nil {
 			t.Fatal(err)
 		}
+		f.recordStartCookies(started.OAuthFlowID, recorder)
 		return started
 	}
 	started := start()
@@ -912,6 +969,7 @@ func TestInlineEnvOAuthCredentialPostgres(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 			t.Fatal(err)
 		}
+		f.recordStartCookies(response.OAuthFlowID, recorder)
 		return response
 	}
 	flow := start("", custom)

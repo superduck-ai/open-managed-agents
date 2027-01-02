@@ -189,7 +189,9 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 		return
 	}
 
-	result, code, err := s.createMCPVaultOAuth(r.Context(), principal, vault, *req, mcpServerURL, redirectURL, nil)
+	flowID := uuid.NewV4().String()
+	nonce, continuation := newConsoleOAuthBinding(principal, flowID, principal.OrganizationUUID, workspace.UUID)
+	result, code, err := s.createMCPVaultOAuth(r.Context(), principal, vault, *req, mcpServerURL, redirectURL, flowID, continuation)
 	if err != nil {
 		status := http.StatusBadRequest
 		if code == platformMCPVaultAuthVerificationRequestFailed {
@@ -198,6 +200,7 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 		writePlatformMCPVaultAuthError(w, status, code, result.OAuthFlowID)
 		return
 	}
+	s.setConsoleOAuthNonceCookie(w, r, nonce)
 	httpapi.WriteJSON(w, http.StatusOK, result)
 }
 
@@ -223,8 +226,8 @@ func (s *Server) handlePlatformMCPVaultAuthCallback(w http.ResponseWriter, r *ht
 		})
 		return
 	}
-	if !validChannelOAuthBrowser(r, flow.Continuation) {
-		writePlatformMCPVaultAuthCallback(w, platformMCPVaultAuthCallbackPayload{Type: "vault_oauth_complete", ErrorCode: platformMCPVaultAuthVerificationRequestFailed})
+	if status, ok := s.authorizeVaultOAuthCallback(r, flow.ExternalID, flow.OrganizationUUID, flow.WorkspaceUUID, flow.Continuation); !ok {
+		writePlatformMCPVaultAuthCallbackStatus(w, status, platformMCPVaultAuthCallbackPayload{Type: "vault_oauth_complete", ErrorCode: platformMCPVaultAuthVerificationRequestFailed})
 		return
 	}
 	if flow.Status == "completed" {
@@ -940,11 +943,15 @@ func writePlatformMCPVaultAuthError(w http.ResponseWriter, status int, errorCode
 }
 
 func writePlatformMCPVaultAuthCallback(w http.ResponseWriter, payload platformMCPVaultAuthCallbackPayload) {
+	writePlatformMCPVaultAuthCallbackStatus(w, http.StatusOK, payload)
+}
+
+func writePlatformMCPVaultAuthCallbackStatus(w http.ResponseWriter, status int, payload platformMCPVaultAuthCallbackPayload) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		payloadJSON = []byte(`{"type":"vault_oauth_complete","error_code":"verification_request_failed"}`)
 	}
-	writeVaultOAuthCallback(w, "vault-oauth", payloadJSON, payload.ErrorCode != "")
+	writeVaultOAuthCallbackStatus(w, status, "vault-oauth", payloadJSON, payload.ErrorCode != "")
 }
 
 func normalizeStringSet(values []string) map[string]bool {
@@ -990,8 +997,10 @@ func copyJSONRaw(raw []byte) json.RawMessage {
 	return copied
 }
 
-func (s *Server) createMCPVaultOAuth(ctx context.Context, principal auth.Principal, vault db.Vault, req platformMCPVaultAuthStartRequest, mcpServerURL, redirectURL string, continuation *db.OAuthContinuation) (platformMCPVaultAuthStartResponse, string, error) {
-	flowID := uuid.NewV4().String()
+func (s *Server) createMCPVaultOAuth(ctx context.Context, principal auth.Principal, vault db.Vault, req platformMCPVaultAuthStartRequest, mcpServerURL, redirectURL, flowID string, continuation *db.OAuthContinuation) (platformMCPVaultAuthStartResponse, string, error) {
+	if flowID == "" {
+		flowID = uuid.NewV4().String()
+	}
 	discovery, err := s.discoverPlatformMCPOAuth(ctx, platformMCPVaultAuthHTTPClient, mcpServerURL)
 	if err != nil {
 		s.logger.ErrorContext(ctx, "discover mcp oauth", "mcp_server_host", platformMCPLogHost(mcpServerURL), "error", err)

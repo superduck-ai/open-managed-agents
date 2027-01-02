@@ -215,16 +215,50 @@ func (d *DB) UpsertWorkbenchRevision(ctx context.Context, record platform.Workbe
 	return workbenchUpsertResult(rowsAffected, err)
 }
 
-func (d *DB) ListWorkbenchEvaluationRevisionIDs(ctx context.Context, orgUUID string) ([]string, error) {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" {
+func (d *DB) GetWorkbenchRevisionWorkspaceUUID(ctx context.Context, orgUUID string, revisionUUID string) (string, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(revisionUUID) == "" {
+		return "", platform.ErrNotFound
+	}
+	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
+	if err != nil {
+		return "", platform.ErrNotFound
+	}
+	workspaceUUID, err := NewWorkbenchPromptRevisionMapper(d.mapperDB).FindWorkspaceUUIDByRevision(ctx, typedOrgUUID.String(), revisionUUID)
+	if err != nil {
+		return "", mapNoRows(err)
+	}
+	return workspaceUUID, nil
+}
+
+func (d *DB) GetWorkbenchEvaluationWorkspaceUUID(ctx context.Context, orgUUID string, evaluationUUID string) (string, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(evaluationUUID) == "" {
+		return "", platform.ErrNotFound
+	}
+	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
+	if err != nil {
+		return "", platform.ErrNotFound
+	}
+	workspaceUUID, err := NewWorkbenchEvaluationMapper(d.mapperDB).FindWorkspaceUUIDByEvaluation(ctx, typedOrgUUID.String(), evaluationUUID)
+	if err != nil {
+		return "", mapNoRows(err)
+	}
+	return workspaceUUID, nil
+}
+
+func (d *DB) ListWorkbenchEvaluationRevisionIDs(ctx context.Context, orgUUID string, workspaceUUID string, promptUUID string) ([]string, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(workspaceUUID) == "" {
 		return nil, nil
 	}
 	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
 	if err != nil {
 		return nil, nil
 	}
+	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
+	if err != nil {
+		return nil, nil
+	}
 	mapper := NewWorkbenchEvaluationMapper(d.mapperDB)
-	rows, err := mapper.ListRevisionIDs(ctx, typedOrgUUID.String())
+	rows, err := mapper.ListRevisionIDs(ctx, typedOrgUUID.String(), typedWorkspaceUUID.String(), strings.TrimSpace(promptUUID))
 	if err != nil {
 		return nil, err
 	}
@@ -289,16 +323,20 @@ func (d *DB) DeleteWorkbenchKV(ctx context.Context, orgUUID string, promptUUID s
 	return mapper.Delete(ctx, typedOrgUUID.String(), promptUUID, key)
 }
 
-func (d *DB) ListWorkbenchEvaluations(ctx context.Context, orgUUID string, revisionUUID string) ([]platform.WorkbenchEvaluationRecord, error) {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(revisionUUID) == "" {
+func (d *DB) ListWorkbenchEvaluations(ctx context.Context, orgUUID string, workspaceUUID string, revisionUUID string) ([]platform.WorkbenchEvaluationRecord, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(workspaceUUID) == "" || strings.TrimSpace(revisionUUID) == "" {
 		return nil, nil
 	}
 	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
 	if err != nil {
 		return nil, nil
 	}
+	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
+	if err != nil {
+		return nil, nil
+	}
 	mapper := NewWorkbenchEvaluationMapper(d.mapperDB)
-	rows, err := mapper.ListByRevision(ctx, typedOrgUUID.String(), revisionUUID)
+	rows, err := mapper.ListByRevision(ctx, typedOrgUUID.String(), typedWorkspaceUUID.String(), revisionUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -309,16 +347,20 @@ func (d *DB) ListWorkbenchEvaluations(ctx context.Context, orgUUID string, revis
 	return records, nil
 }
 
-func (d *DB) GetWorkbenchEvaluation(ctx context.Context, orgUUID string, evaluationUUID string) (*platform.WorkbenchEvaluationRecord, error) {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(evaluationUUID) == "" {
+func (d *DB) GetWorkbenchEvaluation(ctx context.Context, orgUUID string, workspaceUUID string, evaluationUUID string) (*platform.WorkbenchEvaluationRecord, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(workspaceUUID) == "" || strings.TrimSpace(evaluationUUID) == "" {
 		return nil, platform.ErrNotFound
 	}
 	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
 	if err != nil {
 		return nil, platform.ErrNotFound
 	}
+	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
+	if err != nil {
+		return nil, platform.ErrNotFound
+	}
 	mapper := NewWorkbenchEvaluationMapper(d.mapperDB)
-	row, err := mapper.Find(ctx, typedOrgUUID.String(), evaluationUUID)
+	row, err := mapper.Find(ctx, typedOrgUUID.String(), typedWorkspaceUUID.String(), evaluationUUID)
 	if err != nil {
 		return nil, mapNoRows(err)
 	}
@@ -326,8 +368,8 @@ func (d *DB) GetWorkbenchEvaluation(ctx context.Context, orgUUID string, evaluat
 	return &record, nil
 }
 
-func (d *DB) UpsertWorkbenchEvaluation(ctx context.Context, record platform.WorkbenchEvaluationRecord) error {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(record.OrgUUID) == "" || strings.TrimSpace(record.RevisionUUID) == "" || strings.TrimSpace(record.EvaluationUUID) == "" {
+func (d *DB) UpsertWorkbenchEvaluation(ctx context.Context, workspaceUUID string, record platform.WorkbenchEvaluationRecord) error {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(record.OrgUUID) == "" || strings.TrimSpace(workspaceUUID) == "" || strings.TrimSpace(record.RevisionUUID) == "" || strings.TrimSpace(record.EvaluationUUID) == "" {
 		return nil
 	}
 	payloadJSON, err := marshalWorkbenchJSON(record.Payload, map[string]any{})
@@ -338,9 +380,14 @@ func (d *DB) UpsertWorkbenchEvaluation(ctx context.Context, record platform.Work
 	if err != nil {
 		return platform.ErrNotFound
 	}
+	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
+	if err != nil {
+		return platform.ErrNotFound
+	}
 	mapper := NewWorkbenchEvaluationMapper(d.mapperDB)
 	rowsAffected, err := mapper.Upsert(ctx, upsertWorkbenchEvaluationParams{
 		OrganizationUUID: organizationUUID.String(),
+		WorkspaceUUID:    typedWorkspaceUUID.String(),
 		RevisionUUID:     strings.TrimSpace(record.RevisionUUID),
 		EvaluationUUID:   strings.TrimSpace(record.EvaluationUUID),
 		PayloadJSON:      payloadJSON,
@@ -348,16 +395,20 @@ func (d *DB) UpsertWorkbenchEvaluation(ctx context.Context, record platform.Work
 	return workbenchUpsertResult(rowsAffected, err)
 }
 
-func (d *DB) DeleteWorkbenchEvaluation(ctx context.Context, orgUUID string, evaluationUUID string) (*platform.WorkbenchEvaluationRecord, error) {
-	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(evaluationUUID) == "" {
+func (d *DB) DeleteWorkbenchEvaluation(ctx context.Context, orgUUID string, workspaceUUID string, evaluationUUID string) (*platform.WorkbenchEvaluationRecord, error) {
+	if d == nil || d.mapperDB == nil || strings.TrimSpace(orgUUID) == "" || strings.TrimSpace(workspaceUUID) == "" || strings.TrimSpace(evaluationUUID) == "" {
 		return nil, platform.ErrNotFound
 	}
 	typedOrgUUID, err := parseDBUUID("organization_uuid", orgUUID)
 	if err != nil {
 		return nil, platform.ErrNotFound
 	}
+	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
+	if err != nil {
+		return nil, platform.ErrNotFound
+	}
 	mapper := NewWorkbenchEvaluationMapper(d.mapperDB)
-	row, err := mapper.Delete(ctx, typedOrgUUID.String(), evaluationUUID)
+	row, err := mapper.Delete(ctx, typedOrgUUID.String(), typedWorkspaceUUID.String(), evaluationUUID)
 	if err != nil {
 		return nil, mapNoRows(err)
 	}

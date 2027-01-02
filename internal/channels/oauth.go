@@ -82,7 +82,7 @@ func (s *Service) oauthTarget(ctx context.Context, scope OAuthContext, event db.
 	if !slices.Contains(scope.Session.VaultIDs, id) {
 		return OAuthTarget{}, errors.New("当前会话未挂载个人连接保险库，请新建私聊会话")
 	}
-	vault, err := s.store.GetVault(ctx, scope.Session.WorkspaceUUID, id)
+	vault, err := s.store.GetPersonalChannelVault(ctx, scope.Session.WorkspaceUUID, id)
 	if err != nil {
 		return OAuthTarget{}, err
 	}
@@ -129,7 +129,7 @@ func channelIdentityProvider(scope OAuthContext) vaults.EnvOAuthProviderSnapshot
 }
 
 func (s *Service) OAuthContinuationTarget(ctx context.Context, workspaceUUID string, continuation *db.OAuthContinuation) (OAuthTarget, error) {
-	if continuation == nil {
+	if !continuation.IsChannel() {
 		return OAuthTarget{}, db.ErrNotFound
 	}
 	if continuation.InputUUID != "" {

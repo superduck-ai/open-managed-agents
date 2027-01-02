@@ -9,6 +9,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -25,15 +26,17 @@ type workbenchPersistenceStore interface {
 		workspaceDisplayID string,
 	) error
 	GetWorkbenchRevision(ctx context.Context, orgUUID string, promptUUID string, revisionUUID string) (*WorkbenchRevisionRecord, error)
+	GetWorkbenchRevisionWorkspaceUUID(ctx context.Context, orgUUID string, revisionUUID string) (string, error)
 	UpsertWorkbenchRevision(ctx context.Context, record WorkbenchRevisionRecord) error
-	ListWorkbenchEvaluationRevisionIDs(ctx context.Context, orgUUID string) ([]string, error)
+	ListWorkbenchEvaluationRevisionIDs(ctx context.Context, orgUUID string, workspaceUUID string, promptUUID string) ([]string, error)
 	GetWorkbenchKV(ctx context.Context, orgUUID string, promptUUID string, key string) (*WorkbenchKVRecord, error)
 	UpsertWorkbenchKV(ctx context.Context, record WorkbenchKVRecord) error
 	DeleteWorkbenchKV(ctx context.Context, orgUUID string, promptUUID string, key string) error
-	ListWorkbenchEvaluations(ctx context.Context, orgUUID string, revisionUUID string) ([]WorkbenchEvaluationRecord, error)
-	GetWorkbenchEvaluation(ctx context.Context, orgUUID string, evaluationUUID string) (*WorkbenchEvaluationRecord, error)
-	UpsertWorkbenchEvaluation(ctx context.Context, record WorkbenchEvaluationRecord) error
-	DeleteWorkbenchEvaluation(ctx context.Context, orgUUID string, evaluationUUID string) (*WorkbenchEvaluationRecord, error)
+	GetWorkbenchEvaluationWorkspaceUUID(ctx context.Context, orgUUID string, evaluationUUID string) (string, error)
+	ListWorkbenchEvaluations(ctx context.Context, orgUUID string, workspaceUUID string, revisionUUID string) ([]WorkbenchEvaluationRecord, error)
+	GetWorkbenchEvaluation(ctx context.Context, orgUUID string, workspaceUUID string, evaluationUUID string) (*WorkbenchEvaluationRecord, error)
+	UpsertWorkbenchEvaluation(ctx context.Context, workspaceUUID string, record WorkbenchEvaluationRecord) error
+	DeleteWorkbenchEvaluation(ctx context.Context, orgUUID string, workspaceUUID string, evaluationUUID string) (*WorkbenchEvaluationRecord, error)
 	AppendWorkbenchGeneratedTestCase(ctx context.Context, orgUUID string, values map[string]any) error
 	TakeWorkbenchGeneratedTestCase(ctx context.Context, orgUUID string, requested map[string]any) (map[string]any, bool, error)
 }
@@ -45,6 +48,7 @@ type workbenchWorkspaceLister interface {
 type workbenchHandler struct {
 	store      workbenchPersistenceStore
 	workspaces workbenchWorkspaceLister
+	access     workspaceaccess.Store
 	database   *db.DB
 	secrets    *secrets.Service
 	client     *http.Client
@@ -53,9 +57,11 @@ type workbenchHandler struct {
 
 func newWorkbenchHandler(store OrganizationStore, secretService *secrets.Service, logger *slog.Logger) *workbenchHandler {
 	database, _ := store.(*db.DB)
+	accessStore, _ := store.(workspaceaccess.Store)
 	return &workbenchHandler{
 		store:      workbenchPersistenceFromStore(store),
 		workspaces: workbenchWorkspaceListerFromStore(store),
+		access:     accessStore,
 		database:   database,
 		secrets:    secretService,
 		client:     llmproviders.NewHTTPClient(0),

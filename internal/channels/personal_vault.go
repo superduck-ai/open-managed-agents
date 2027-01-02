@@ -47,7 +47,7 @@ func (s *Service) lookupPersonalVault(ctx context.Context, record db.ChannelReco
 	if err != nil {
 		return "", false, err
 	}
-	current, err := s.store.GetVault(ctx, record.WorkspaceUUID, id)
+	current, err := s.store.GetPersonalChannelVault(ctx, record.WorkspaceUUID, id)
 	if errors.Is(err, db.ErrNotFound) || current.ArchivedAt != nil || current.DeletedAt != nil {
 		return id, false, nil
 	}
@@ -80,7 +80,7 @@ func (s *Service) ensurePersonalVault(ctx context.Context, record db.ChannelReco
 	if err != nil {
 		return "", err
 	}
-	current, err := s.store.GetVault(ctx, record.WorkspaceUUID, id)
+	current, err := s.store.GetPersonalChannelVault(ctx, record.WorkspaceUUID, id)
 	if err != nil {
 		return "", err
 	}

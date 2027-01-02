@@ -107,7 +107,7 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 	if err != nil {
 		return db.Session{}, invalidRequest(err)
 	}
-	vaultIDs, err := h.normalizeVaultIDs(r, principal, rawOrDefault(body.VaultIDs, `[]`))
+	vaultIDs, err := h.normalizeVaultIDs(r, principal, rawOrDefault(body.VaultIDs, `[]`), allowedPersonalVaultID(body.identityBinding))
 	if err != nil {
 		return db.Session{}, mapVaultBindingError(err)
 	}

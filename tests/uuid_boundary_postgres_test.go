@@ -245,7 +245,7 @@ func TestStringUUIDAdminConsoleWorkbenchPostgres(t *testing.T) {
 	}
 
 	evaluationID := "evaluation_typed_uuid_" + uuid.NewV4().String()
-	if err := app.db.UpsertWorkbenchEvaluation(ctx, platform.WorkbenchEvaluationRecord{
+	if err := app.db.UpsertWorkbenchEvaluation(ctx, ids.WorkspaceUUID, platform.WorkbenchEvaluationRecord{
 		OrgUUID:        ids.OrganizationUUID,
 		RevisionUUID:   revisionID,
 		EvaluationUUID: evaluationID,
@@ -253,22 +253,22 @@ func TestStringUUIDAdminConsoleWorkbenchPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("upsert Workbench evaluation: %v", err)
 	}
-	revisionIDs, err := app.db.ListWorkbenchEvaluationRevisionIDs(ctx, ids.OrganizationUUID)
+	revisionIDs, err := app.db.ListWorkbenchEvaluationRevisionIDs(ctx, ids.OrganizationUUID, ids.WorkspaceUUID, promptID)
 	if err != nil || !slices.Contains(revisionIDs, revisionID) {
 		t.Fatalf("list Workbench evaluation revision IDs = (%+v, %v)", revisionIDs, err)
 	}
-	evaluations, err := app.db.ListWorkbenchEvaluations(ctx, ids.OrganizationUUID, revisionID)
+	evaluations, err := app.db.ListWorkbenchEvaluations(ctx, ids.OrganizationUUID, ids.WorkspaceUUID, revisionID)
 	if err != nil || len(evaluations) != 1 || evaluations[0].EvaluationUUID != evaluationID {
 		t.Fatalf("list Workbench evaluations = (%+v, %v)", evaluations, err)
 	}
-	evaluation, err := app.db.GetWorkbenchEvaluation(ctx, ids.OrganizationUUID, evaluationID)
+	evaluation, err := app.db.GetWorkbenchEvaluation(ctx, ids.OrganizationUUID, ids.WorkspaceUUID, evaluationID)
 	if err != nil {
 		t.Fatalf("get Workbench evaluation = (%+v, %v)", evaluation, err)
 	}
 	if evaluation.Payload["score"] != float64(1) {
 		t.Fatalf("get Workbench evaluation = (%+v, %v)", evaluation, err)
 	}
-	deletedEvaluation, err := app.db.DeleteWorkbenchEvaluation(ctx, ids.OrganizationUUID, evaluationID)
+	deletedEvaluation, err := app.db.DeleteWorkbenchEvaluation(ctx, ids.OrganizationUUID, ids.WorkspaceUUID, evaluationID)
 	if err != nil {
 		t.Fatalf("delete Workbench evaluation = (%+v, %v)", deletedEvaluation, err)
 	}

@@ -82,8 +82,8 @@ Provider 与 flow 均不建外键；引用以 UUID/外部 ID 表达。
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/organizations/{orgUuid}/env-oauth/providers` | 仅从数据库逐行列出 provider 与 configured；不解密或返回客户端字段 |
-| POST | `/api/organizations/{orgUuid}/env-oauth/vault-auth/start` | 校验并创建 flow，返回 `{oauth_flow_id, authorize_url}` |
-| GET | `/oauth/vault/env-success?code&state` | 公共回调；换票、落库、完成 flow，返回 postMessage HTML |
+| POST | `/api/organizations/{orgUuid}/env-oauth/vault-auth/start` | 校验并创建 flow，签发 `HttpOnly; SameSite=Lax` 浏览器绑定 nonce cookie（`oma_oauth_nonce`），返回 `{oauth_flow_id, authorize_url}` |
+| GET | `/oauth/vault/env-success?code&state` | 控制台发起的 flow 必须同时通过已登录会话与发起人/组织/工作区匹配及恒定时间 nonce cookie 校验（未登录返回 401，跨租户/错用户/错 cookie 返回 403），完成后清除 nonce cookie；渠道 continuation flow 继续校验 `oma_channel_oauth` 浏览器绑定 |
 
 `start` 校验：org 与 principal 一致，按 body 目标工作区重新解析成员权限并要求资源使用权限（保留组织管理员和平台管理员授权语义），workspace/vault 存在且未归档、provider 可用、secret_name 合法、
 display_name 最多 255 个字符，limited 必须有 allowed_hosts；unrestricted 省略主机时持久化空数组。新增请求遇到同 vault 同名活动凭证时返回 409 `credential_key_conflict`。重新授权必须显式携带匹配的 `credential_id`，目标须为同 vault、同变量名、同 provider 的活动 `env_oauth` 凭证，否则返回同一冲突错误。

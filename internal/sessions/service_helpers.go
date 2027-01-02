@@ -98,13 +98,25 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	return agent, snapshot, nil
 }
 
-func (h *Handler) normalizeVaultIDs(r *http.Request, principal auth.Principal, raw json.RawMessage) ([]string, error) {
+func allowedPersonalVaultID(binding *db.InsertSessionIdentityParams) string {
+	if binding == nil {
+		return ""
+	}
+	return binding.PersonalVaultID
+}
+
+func (h *Handler) normalizeVaultIDs(r *http.Request, principal auth.Principal, raw json.RawMessage, allowedPersonalVaultID string) ([]string, error) {
 	ids, err := parseSessionVaultIDs(raw)
 	if err != nil {
 		return nil, err
 	}
 	for _, id := range ids {
-		vault, err := h.db.GetVault(r.Context(), principal.WorkspaceUUID, id)
+		var vault db.Vault
+		if allowedPersonalVaultID != "" && id == allowedPersonalVaultID {
+			vault, err = h.db.GetPersonalChannelVault(r.Context(), principal.WorkspaceUUID, id)
+		} else {
+			vault, err = h.db.GetVault(r.Context(), principal.WorkspaceUUID, id)
+		}
 		if err != nil {
 			if errors.Is(err, db.ErrNotFound) {
 				return nil, vaultNotFound(id, err)

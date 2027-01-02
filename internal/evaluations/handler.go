@@ -44,6 +44,7 @@ type Store interface {
 	SumEvaluationTaskUsage(context.Context, string, string, string) (db.EvaluationTaskUsage, error)
 	GetAgent(context.Context, string, string) (db.Agent, error)
 	GetEnvironment(context.Context, string, string) (db.Environment, error)
+	GetVault(context.Context, string, string) (db.Vault, error)
 	GetAgentVersion(context.Context, string, string, int) (db.Agent, error)
 	GetSession(context.Context, string, string) (db.Session, bool, error)
 	ListSessionEventsPage(context.Context, db.ListSessionEventsPageParams) ([]db.SessionEvent, bool, error)

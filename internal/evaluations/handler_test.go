@@ -190,6 +190,10 @@ func (evaluationFixture) GetEnvironment(context.Context, string, string) (db.Env
 	return db.Environment{}, nil
 }
 
+func (evaluationFixture) GetVault(context.Context, string, string) (db.Vault, error) {
+	return db.Vault{}, nil
+}
+
 func (evaluationFixture) GetAgent(context.Context, string, string) (db.Agent, error) {
 	return db.Agent{}, nil
 }

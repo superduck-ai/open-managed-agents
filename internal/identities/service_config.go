@@ -144,19 +144,19 @@ func (s *Service) visibleAgent(ctx context.Context, workspaceUUID, agentID strin
 
 func (s *Service) authorizeVaults(ctx context.Context, workspaceUUID string, vaultIDs []string) error {
 	for _, id := range vaultIDs {
-		vault, err := s.store.GetVault(ctx, workspaceUUID, id)
-		if errors.Is(err, db.ErrNotFound) || vault.ArchivedAt != nil || vault.DeletedAt != nil {
-			return invalid("共享保险库不存在或已停用", err)
-		}
-		if err != nil {
-			return unavailable(err)
-		}
 		personal, err := s.store.IsPersonalChannelVault(ctx, workspaceUUID, id)
 		if err != nil {
 			return unavailable(err)
 		}
 		if personal {
 			return conflict("不能把其他操作者的个人保险库挂成共享凭据", nil)
+		}
+		vault, err := s.store.GetVault(ctx, workspaceUUID, id)
+		if errors.Is(err, db.ErrNotFound) || vault.ArchivedAt != nil || vault.DeletedAt != nil {
+			return invalid("共享保险库不存在或已停用", err)
+		}
+		if err != nil {
+			return unavailable(err)
 		}
 	}
 	return nil

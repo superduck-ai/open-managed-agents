@@ -97,6 +97,15 @@ func (d *DB) GetVault(ctx context.Context, workspaceUUID, externalID string) (Va
 	return row.vault(), nil
 }
 
+func (d *DB) GetPersonalChannelVault(ctx context.Context, workspaceUUID, externalID string) (Vault, error) {
+	mapper := NewVaultMapper(d.mapperDB)
+	row, err := mapper.FindPersonalChannelByExternalID(ctx, workspaceUUID, externalID)
+	if err != nil {
+		return Vault{}, mapNoRows(err)
+	}
+	return row.vault(), nil
+}
+
 func (d *DB) GetVaultByExternalIDOrUUID(ctx context.Context, workspaceUUID, identifier string) (Vault, error) {
 	mapper := NewVaultMapper(d.mapperDB)
 	row, err := mapper.FindByIdentifier(ctx, workspaceUUID, identifier, tryParseDBUUIDIdentifierString(identifier))

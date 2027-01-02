@@ -172,7 +172,7 @@ func (s *Service) oauthTurnTarget(ctx context.Context, record db.ChannelRecord, 
 	if !active || json.Unmarshal(scope.Session.Metadata, &metadata) != nil || metadata.VaultID != id || !slices.Contains(scope.Session.VaultIDs, id) {
 		return OAuthTarget{}, db.ErrInvalidState
 	}
-	vault, err := s.store.GetVault(ctx, record.WorkspaceUUID, id)
+	vault, err := s.store.GetPersonalChannelVault(ctx, record.WorkspaceUUID, id)
 	if err != nil {
 		return OAuthTarget{}, err
 	}

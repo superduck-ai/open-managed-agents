@@ -522,6 +522,9 @@ func (h *Handler) updateCredentialRoute(w http.ResponseWriter, r *http.Request) 
 	}
 	vaultID := chi.URLParam(r, "vault_id")
 	credentialID := chi.URLParam(r, "credential_id")
+	if err := h.requireWorkspaceVaultForCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID, "Could not update credential"); err != nil {
+		return err
+	}
 	current, err := h.db.GetVaultCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -587,6 +590,9 @@ func (h *Handler) archiveCredentialRoute(w http.ResponseWriter, r *http.Request)
 	}
 	vaultID := chi.URLParam(r, "vault_id")
 	credentialID := chi.URLParam(r, "credential_id")
+	if err := h.requireWorkspaceVaultForCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID, "Could not archive credential"); err != nil {
+		return err
+	}
 	record, changed, err := h.db.ArchiveVaultCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -608,6 +614,9 @@ func (h *Handler) deleteCredentialRoute(w http.ResponseWriter, r *http.Request) 
 	}
 	vaultID := chi.URLParam(r, "vault_id")
 	credentialID := chi.URLParam(r, "credential_id")
+	if err := h.requireWorkspaceVaultForCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID, "Could not delete credential"); err != nil {
+		return err
+	}
 	if err := h.db.DeleteVaultCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return credentialNotFound(credentialID, err)
@@ -665,6 +674,9 @@ func (h *Handler) authorizeCredential(r *http.Request) (db.VaultCredential, erro
 	}
 	vaultID := chi.URLParam(r, "vault_id")
 	credentialID := chi.URLParam(r, "credential_id")
+	if err := h.requireWorkspaceVaultForCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID, "Could not retrieve credential"); err != nil {
+		return db.VaultCredential{}, err
+	}
 	credential, err := h.db.GetVaultCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -673,6 +685,16 @@ func (h *Handler) authorizeCredential(r *http.Request) (db.VaultCredential, erro
 		return db.VaultCredential{}, internalError("Could not retrieve credential", fmt.Errorf("retrieve credential %q: %w", credentialID, err))
 	}
 	return credential, nil
+}
+
+func (h *Handler) requireWorkspaceVaultForCredential(ctx context.Context, workspaceUUID, vaultID, credentialID, failureMessage string) error {
+	if _, err := h.db.GetVault(ctx, workspaceUUID, vaultID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return credentialNotFound(credentialID, err)
+		}
+		return internalError(failureMessage, fmt.Errorf("load vault %q for credential %q: %w", vaultID, credentialID, err))
+	}
+	return nil
 }
 
 func requireAPIKey(r *http.Request) (auth.Principal, error) {

@@ -93,7 +93,7 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	if r.notifications != nil {
 		if pubErr := r.notifications.Publish("oma.sbx."+sandbox.UUID+".paused", nil); pubErr != nil {
 			if r.logger != nil {
-				r.logger.Warn("sandbox pause notification failed", "sandbox_id", sandbox.UUID, "error", pubErr)
+				r.logger.WarnContext(ctx, "sandbox pause notification failed", "sandbox_id", sandbox.UUID, "error", pubErr)
 			}
 		} else {
 			flushCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)

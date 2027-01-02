@@ -80,6 +80,15 @@ func execClaimTest(t *testing.T, ctx context.Context, database *sql.DB, query st
 	}
 }
 
+func reapClaimableTest(t *testing.T, ctx context.Context, store *DB) []string {
+	t.Helper()
+	ids, err := store.ReapClaimableCodeSessions(ctx, 10*time.Second, 100)
+	if err != nil {
+		t.Fatalf("ReapClaimableCodeSessions: %v", err)
+	}
+	return ids
+}
+
 func registerIdleClaimTest(t *testing.T, ctx context.Context, store *DB, claim CodeSessionClaim) {
 	t.Helper()
 	if _, _, err := store.RegisterCodeSessionWorkerAtEpoch(ctx, claim.CodeSessionExternalID, claim.WorkerEpoch, CodeSessionWorkerBinding{}, 20*time.Second); err != nil {
@@ -102,6 +111,7 @@ func TestCodeSessionClaimsPostgresNoProgressIdleReleasesExhaustBeyondCapacity(t 
 		seedClaimCodeSession(t, ctx, database, index, "claim", status)
 	}
 	for attempt := 1; attempt <= 3; attempt++ {
+		reapClaimableTest(t, ctx, store)
 		seen := make(map[string]bool)
 		for len(seen) < sessionCount {
 			batch := make([]CodeSessionClaim, 0, slots)
@@ -131,6 +141,7 @@ func TestCodeSessionClaimsPostgresNoProgressIdleReleasesExhaustBeyondCapacity(t 
 		}
 		execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = now() - interval '1 second'`)
 	}
+	reapClaimableTest(t, ctx, store)
 	for index := range sessionCount {
 		claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b"))
 		if err != nil || !found || !claim.Exhausted {
@@ -150,6 +161,7 @@ func TestCodeSessionClaimsPostgresRequestedInputPrecedesRecovery(t *testing.T) {
 	if err := store.RequestCodeSessionWorker(ctx, claimTestOrganization, claimTestWorkspace, requested, claimTestTraceParent); err != nil {
 		t.Fatal(err)
 	}
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found || claim.CodeSessionExternalID != requested || claim.TraceParent != claimTestTraceParent {
 		t.Fatalf("requested input claim = %+v found=%t err=%v", claim, found, err)
@@ -161,6 +173,7 @@ func TestCodeSessionClaimsPostgresFreshInputBypassesOnlyNoProgressIdleCooldown(t
 		t.Run(fmt.Sprintf("release_before_input_%t", releaseBeforeInput), func(t *testing.T) {
 			ctx, database, store := newCodeSessionClaimTestStore(t)
 			id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+			reapClaimableTest(t, ctx, store)
 			claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 			if err != nil || !found {
 				t.Fatalf("initial claim=%+v found=%t err=%v", claim, found, err)
@@ -199,6 +212,7 @@ func TestCodeSessionClaimsPostgresFreshInputPreservesOtherClaimBudgets(t *testin
 		t.Run(state, func(t *testing.T) {
 			ctx, database, store := newCodeSessionClaimTestStore(t)
 			id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+			reapClaimableTest(t, ctx, store)
 			claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 			if err != nil || !found {
 				t.Fatalf("initial claim=%+v found=%t err=%v", claim, found, err)
@@ -212,6 +226,7 @@ func TestCodeSessionClaimsPostgresFreshInputPreservesOtherClaimBudgets(t *testin
 			case "exhausted":
 				registerIdleClaimTest(t, ctx, store, claim)
 				execClaimTest(t, ctx, database, `update code_sessions set worker_claim_attempts = 3, worker_lease_expires_at = now() - interval '11 seconds' where external_id = $1`, id)
+				reapClaimableTest(t, ctx, store)
 				if exhausted, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b")); err != nil || !found || !exhausted.Exhausted {
 					t.Fatalf("exhausted claim=%+v found=%t err=%v", exhausted, found, err)
 				}
@@ -241,6 +256,7 @@ func TestCodeSessionClaimsPostgresFreshInputDuringExhaustion(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_attempts = 3, worker_claimed_by = 'empty'`)
+	reapClaimableTest(t, ctx, store)
 	hold, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found || !hold.Exhausted {
 		t.Fatalf("expected exhausted hold: %+v err=%v", hold, err)
@@ -275,6 +291,7 @@ func checkWorkerProgressClearsRequest(t *testing.T, status string) {
 	t.Helper()
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found {
 		t.Fatalf("initial claim=%+v found=%t err=%v", claim, found, err)
@@ -316,6 +333,7 @@ func TestCodeSessionClaimsPostgresRejectsIneligibleSessions(t *testing.T) {
 	}
 	execClaimTest(t, ctx, database, `update sessions set deleted_at = now() where external_id = 'sesn_claim_4'`)
 
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || found {
 		t.Fatalf("ineligible sessions claimed: found=%t err=%v", found, err)
 	}
@@ -429,10 +447,12 @@ func TestCodeSessionClaimsPostgresLifecycle(t *testing.T) {
 	}
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_lease_expires_at = now() - interval '5 seconds' where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-d")); err != nil || found {
 		t.Fatalf("idle session with expired lease claimed: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'running' where external_id = 'sesn_claim_1'`)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-d")); err != nil || found {
 		t.Fatalf("running session claimed within lease grace: found=%t err=%v", found, err)
 	}
@@ -440,12 +460,13 @@ func TestCodeSessionClaimsPostgresLifecycle(t *testing.T) {
 		t.Fatalf("heartbeat within grace: %v", err)
 	}
 	execClaimTest(t, ctx, database, `update code_sessions set worker_lease_expires_at = now() - interval '11 seconds' where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	takeover, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-d"))
 	if err != nil || !found || takeover.WorkerEpoch != 5 {
 		t.Fatalf("takeover after grace = %+v found=%t err=%v", takeover, found, err)
 	}
-	if takeover.TraceParent != "" || takeover.RequestedAt != nil {
-		t.Fatalf("lease takeover reused dispatch trace=%q requested_at=%v", takeover.TraceParent, takeover.RequestedAt)
+	if takeover.TraceParent != "" {
+		t.Fatalf("lease takeover reused dispatch trace=%q", takeover.TraceParent)
 	}
 	if _, err := store.RecordCodeSessionWorkerHeartbeat(ctx, codeSessionID, third.WorkerEpoch, fixedWorkerLease(20*time.Second, 10*time.Second)); err == nil {
 		t.Fatal("stale worker heartbeat accepted after takeover")
@@ -456,6 +477,7 @@ func TestCodeSessionClaimsPostgresExhaustion(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeSessionID := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
 	expire := `update code_sessions set worker_claim_expires_at = now() - interval '1 second' where external_id = $1`
+	reapClaimableTest(t, ctx, store)
 	for attempt := 1; attempt <= 3; attempt++ {
 		claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 		if err != nil || !found || claim.Exhausted {
@@ -471,6 +493,7 @@ func TestCodeSessionClaimsPostgresExhaustion(t *testing.T) {
 		t.Fatalf("claim during exhausted hold: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, expire, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	repeated, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found || !repeated.Exhausted || repeated.WorkerEpoch != exhausted.WorkerEpoch {
 		t.Fatalf("repeated hold after failed publication = %+v found=%t err=%v", repeated, found, err)
@@ -482,10 +505,13 @@ func TestCodeSessionClaimsPostgresExhaustion(t *testing.T) {
 		t.Fatal(err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'idle' where external_id = 'sesn_claim_1'`)
+	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_requested_at = null where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || found {
 		t.Fatalf("failed idle session claimed: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'running' where external_id = 'sesn_claim_1'`)
+	reapClaimableTest(t, ctx, store)
 	if claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || !found || claim.Exhausted {
 		t.Fatalf("claim after new input = %+v found=%t err=%v", claim, found, err)
 	}
@@ -494,6 +520,7 @@ func TestCodeSessionClaimsPostgresExhaustion(t *testing.T) {
 func TestCodeSessionClaimsPostgresExhaustionClearsCrashedRegistration(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeSessionID := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found {
 		t.Fatalf("claim = %+v found=%t err=%v", claim, found, err)
@@ -504,6 +531,7 @@ func TestCodeSessionClaimsPostgresExhaustionClearsCrashedRegistration(t *testing
 	execClaimTest(t, ctx, database, `update code_sessions
 		set worker_lease_expires_at = now() - interval '11 seconds', worker_claim_attempts = 3
 		where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	exhausted, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b"))
 	if err != nil || !found || !exhausted.Exhausted || exhausted.WorkerEpoch != claim.WorkerEpoch+1 {
 		t.Fatalf("exhausted claim = %+v found=%t err=%v", exhausted, found, err)
@@ -519,6 +547,7 @@ func TestCodeSessionClaimsPostgresExhaustionClearsCrashedRegistration(t *testing
 		t.Fatalf("reset after crashed registration: %v", err)
 	}
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = null where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	if recovered, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b")); err != nil || !found || recovered.Exhausted {
 		t.Fatalf("claim after reset = %+v found=%t err=%v", recovered, found, err)
 	}
@@ -527,6 +556,7 @@ func TestCodeSessionClaimsPostgresExhaustionClearsCrashedRegistration(t *testing
 func TestCodeSessionClaimsPostgresPermanentFailure(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeSessionID := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found {
 		t.Fatalf("claim = %+v found=%t err=%v", claim, found, err)
@@ -547,6 +577,7 @@ func TestCodeSessionClaimsPostgresPermanentFailure(t *testing.T) {
 		t.Fatalf("permanently failed session claimed during hold: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = now() - interval '1 second' where external_id = $1`, codeSessionID)
+	reapClaimableTest(t, ctx, store)
 	again, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b"))
 	if err != nil || !found || !again.Exhausted || again.WorkerEpoch != failed.WorkerEpoch {
 		t.Fatalf("unreset permanent failure must stay exhausted: %+v found=%t err=%v", again, found, err)
@@ -562,6 +593,7 @@ func TestCodeSessionClaimsPostgresPermanentFailure(t *testing.T) {
 func TestCodeSessionClaimsPostgresIdleReleaseClearsLease(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeSessionID := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
 	if err != nil || !found {
 		t.Fatalf("claim = %+v found=%t err=%v", claim, found, err)
@@ -576,10 +608,12 @@ func TestCodeSessionClaimsPostgresIdleReleaseClearsLease(t *testing.T) {
 	if err := store.ReleaseCodeSessionClaim(ctx, codeSessionID, "worker-a", claim.WorkerEpoch, CodeSessionClaimReleaseIdle); err != nil {
 		t.Fatal(err)
 	}
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b")); err != nil || found {
 		t.Fatalf("idle released session claimed without input: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'running' where external_id = 'sesn_claim_1'`)
+	reapClaimableTest(t, ctx, store)
 	next, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b"))
 	if err != nil || !found || next.WorkerEpoch != claim.WorkerEpoch+1 {
 		t.Fatalf("claim after idle release = %+v found=%t err=%v", next, found, err)
@@ -636,20 +670,34 @@ func TestOAuthHandoffCommitsBeforeWorkerClaim(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "idle")
 	execClaimTest(t, ctx, database, `update code_sessions set worker_external_metadata='{"managed_agent_tool_permission_request:grant":{}}' where external_id=$1`, id)
-	failed := errors.New("交接失败")
-	if _, err := store.WithLockedActiveCodeSession(ctx, id, CodeSessionHandoffOptions{CompletedToolID: "grant", WorkerTraceParent: new(claimTestTraceParent)}, func(CodeSession, map[string]bool) error { return failed }); !errors.Is(err, failed) {
+	options := CodeSessionHandoffOptions{CompletedToolID: "grant", WorkerTraceParent: new(claimTestTraceParent)}
+	if _, err := store.PrepareActiveCodeSessionHandoff(ctx, id, options); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT external_id FROM code_sessions WHERE external_id = $1 FOR UPDATE NOWAIT`, id).Scan(&lockedID); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("PrepareActiveCodeSessionHandoff held row lock: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := store.ClaimNextCodeSession(ctx, claimTestInput("before")); ok || err != nil {
 		t.Fatalf("交接前领取 %v, %v", ok, err)
 	}
-	if _, err := store.WithLockedActiveCodeSession(ctx, id, CodeSessionHandoffOptions{CompletedToolID: "grant", WorkerTraceParent: new(claimTestTraceParent)}, func(CodeSession, map[string]bool) error {
-		if _, ok, err := store.ClaimNextCodeSession(ctx, claimTestInput("during")); ok || err != nil {
-			return fmt.Errorf("交接中领取 %v, %w", ok, err)
-		}
-		return nil
-	}); err != nil {
+	failed := errors.New("交接失败")
+	if _, _, err := store.CompleteActiveCodeSessionHandoff(ctx, id, options, func(CodeSession) error { return failed }); !errors.Is(err, failed) {
 		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimNextCodeSession(ctx, claimTestInput("during")); ok || err != nil {
+		t.Fatalf("交接失败后领取 %v, %v", ok, err)
+	}
+	if _, woke, err := store.CompleteActiveCodeSessionHandoff(ctx, id, options, nil); err != nil || !woke {
+		t.Fatalf("CompleteActiveCodeSessionHandoff = (woke=%t, err=%v)", woke, err)
 	}
 	worker, ok, err := store.ClaimNextCodeSession(ctx, claimTestInput("after"))
 	if err != nil || !ok || worker.CodeSessionExternalID != id {
@@ -659,13 +707,13 @@ func TestOAuthHandoffCommitsBeforeWorkerClaim(t *testing.T) {
 	if err := database.QueryRowContext(ctx, `select worker_external_metadata ? 'managed_agent_tool_permission_request:grant' from code_sessions where external_id=$1`, id).Scan(&pending); err != nil || pending {
 		t.Fatalf("交接后仍有待授权请求 %v, %v", pending, err)
 	}
-
 }
 
 func TestCodeSessionClaimsPostgresMetadataPreservesClaimBudget(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	id := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
 	execClaimTest(t, ctx, database, `UPDATE code_sessions SET worker_status = 'requires_action'`)
+	reapClaimableTest(t, ctx, store)
 	input := claimTestInput("replacement")
 	input.MaxAttempts = 5
 	for attempt := 1; attempt <= input.MaxAttempts; attempt++ {
@@ -718,11 +766,13 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 	)
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_status = 'requires_action', worker_external_metadata = '{"managed_agent_tool_permission_request":{"public_event_id":"sevt_1","request_id":"req_1","provider_tool_use_id":"call_1"}}' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-legacy")); err != nil || found {
 		t.Fatalf("legacy pending key must stay dormant: found=%t err=%v", found, err)
 	}
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_external_metadata = '{"managed_agent_tool_permission_request:sevt_1":{"public_event_id":"sevt_1","request_id":"req_1","provider_tool_use_id":"call_1"}}' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-keyed")); err != nil || found {
 		t.Fatalf("keyed pending key must stay dormant: found=%t err=%v", found, err)
 	}
@@ -749,6 +799,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, primaryUUID, primaryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-wrong-kind")); err != nil || found {
 		t.Fatalf("plain user.tool_result must not satisfy AskUserQuestion: found=%t err=%v", found, err)
 	}
@@ -775,6 +826,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	execClaimTest(t, ctx, database, `update code_sessions set worker_lease_expires_at = now() - interval '1 minute' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	secondTakeover, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-post-register-crash"))
 	if err != nil || !found || secondTakeover.Exhausted || secondTakeover.WorkerEpoch != firstTakeover.WorkerEpoch+1 {
 		t.Fatalf("second takeover after RegisterWorker crash while pending key present = %+v found=%t err=%v", secondTakeover, found, err)
@@ -824,6 +876,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, primaryUUID, primaryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-primary-intr-vs-child")); err != nil || found {
 		t.Fatalf("primary-only interrupt must not satisfy unanswered child request: found=%t err=%v", found, err)
 	}
@@ -839,6 +892,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, childUUID, childID, childHistoryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	childClaim1, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-child-hist-1"))
 	if err != nil || !found || childClaim1.Exhausted {
 		t.Fatalf("child history ID reply must wake session: %+v found=%t err=%v", childClaim1, found, err)
@@ -847,6 +901,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	execClaimTest(t, ctx, database, `update code_sessions set worker_lease_expires_at = now() - interval '1 minute' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	childClaim2, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-child-hist-2"))
 	if err != nil || !found || childClaim2.Exhausted || childClaim2.WorkerEpoch != childClaim1.WorkerEpoch+1 {
 		t.Fatalf("second takeover after child RegisterWorker crash = %+v found=%t err=%v", childClaim2, found, err)
@@ -877,6 +932,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, childBUUID, childBID, childHistoryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-wrong-child-b")); err != nil || found {
 		t.Fatalf("reply attributed to child B must not satisfy child A pending tool: found=%t err=%v", found, err)
 	}
@@ -892,6 +948,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, primaryUUID, primaryID, childHistoryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	omittedClaim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-omitted-thread"))
 	if err != nil || !found || omittedClaim.Exhausted {
 		t.Fatalf("omitted-thread reply must satisfy child A pending tool: %+v found=%t err=%v", omittedClaim, found, err)
@@ -915,6 +972,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, childUUID, childID,
 	)
+	reapClaimableTest(t, ctx, store)
 	childIntrClaim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-child-intr"))
 	if err != nil || !found || childIntrClaim.Exhausted {
 		t.Fatalf("child-only interrupt must satisfy child request: %+v found=%t err=%v", childIntrClaim, found, err)
@@ -928,6 +986,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = now() - interval '1 second', worker_claim_attempts = 0 where external_id = $1`, id)
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_external_metadata = '{"managed_agent_tool_permission_request:sevt_1":{"public_event_id":"sevt_1","event_type":"agent.custom_tool_use","request_id":"req_1","provider_tool_use_id":"call_1"}}' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-child-intr-vs-primary")); err != nil || found {
 		t.Fatalf("child-only interrupt must not satisfy unanswered primary request: found=%t err=%v", found, err)
 	}
@@ -943,6 +1002,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, childUUID, childID,
 	)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-offloaded-child-intr-summary")); err != nil || found {
 		t.Fatalf("offloaded >32 KiB child-only interrupt summary must not wake unanswered primary: found=%t err=%v", found, err)
 	}
@@ -958,6 +1018,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, childUUID, childID,
 	)
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-legacy-offloaded-child-intr")); err != nil || found {
 		t.Fatalf("legacy offloaded child-only interrupt (column fallback) must not wake unanswered primary: found=%t err=%v", found, err)
 	}
@@ -1000,6 +1061,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = now() - interval '1 second', worker_claim_attempts = 0 where external_id = $1`, id)
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_external_metadata = '{"managed_agent_tool_permission_request":{"public_event_id":"sevt_1","request_id":"req_1","provider_tool_use_id":"call_1"},"managed_agent_tool_permission_request:sevt_1":null}' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	shadowed, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-shadowed"))
 	if err != nil || !found || shadowed.Exhausted || shadowed.CodeSessionExternalID != id {
 		t.Fatalf("legacy key shadowed by invalid keyed entry must be claimable: %+v found=%t err=%v", shadowed, found, err)
@@ -1013,6 +1075,7 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_expires_at = now() - interval '1 second', worker_claim_attempts = 0 where external_id = $1`, id)
 
 	execClaimTest(t, ctx, database, `update code_sessions set worker_external_metadata = '{"pending_action":{"request_id":"req_1"},"managed_agent_tool_permission_request:wrong":{"public_event_id":"sevt_1","request_id":"req_1","provider_tool_use_id":"call_1"}}' where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-orphan"))
 	if err != nil || !found || claim.Exhausted || claim.CodeSessionExternalID != id {
 		t.Fatalf("orphan requires_action claim = %+v found=%t err=%v", claim, found, err)
@@ -1020,12 +1083,14 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 	if _, _, err := store.RegisterCodeSessionWorkerAtEpoch(ctx, id, claim.WorkerEpoch, CodeSessionWorkerBinding{}, 20*time.Second); err != nil {
 		t.Fatal(err)
 	}
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-leased")); err != nil || found {
 		t.Fatalf("active lease must exclude orphan claim: found=%t err=%v", found, err)
 	}
 	if err := store.ReleaseCodeSessionClaim(ctx, id, "worker-orphan", claim.WorkerEpoch, CodeSessionClaimReleaseIdle); err != nil {
 		t.Fatal(err)
 	}
+	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-cooldown")); err != nil || found {
 		t.Fatalf("no-progress orphan release must enter cooldown: found=%t err=%v", found, err)
 	}
@@ -1055,12 +1120,14 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		)`,
 		claimTestOrganization, claimTestWorkspace, sessionUUID, primaryUUID, primaryID,
 	)
+	reapClaimableTest(t, ctx, store)
 	split, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-split"))
 	if err != nil || !found || split.Exhausted {
 		t.Fatalf("split-running orphan claim = %+v found=%t err=%v", split, found, err)
 	}
 
-	execClaimTest(t, ctx, database, `update code_sessions set worker_status = 'requires_action', worker_lease_expires_at = null, worker_claim_expires_at = null, worker_claim_attempts = 3 where external_id = $1`, id)
+	execClaimTest(t, ctx, database, `update code_sessions set worker_status = 'requires_action', worker_lease_expires_at = null, worker_claim_expires_at = null, worker_claim_requested_at = null, worker_claim_attempts = 3 where external_id = $1`, id)
+	reapClaimableTest(t, ctx, store)
 	hold, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-exhaust"))
 	if err != nil || !found || !hold.Exhausted {
 		t.Fatalf("exhausted orphan claim = %+v found=%t err=%v", hold, found, err)
@@ -1076,14 +1143,14 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		claimTestOrganization, claimTestWorkspace, sessionUUID, primaryUUID, primaryID,
 	)
 	execClaimTest(t, ctx, database, `ANALYZE session_events`)
-	bound := buildCodeSessionClaimMapperLockNextClaimable(yourbatis.DialectPostgres, int64((10 * time.Second).Microseconds()))
+	bound := buildCodeSessionClaimMapperRequeueRecoverable(yourbatis.DialectPostgres, 10, 100)
 	args := make([]any, len(bound.Args))
 	for i, arg := range bound.Args {
 		args[i] = arg.Value
 	}
 	rows, err := database.QueryContext(ctx, "EXPLAIN (COSTS OFF) "+bound.SQL, args...)
 	if err != nil {
-		t.Fatalf("explain LockNextClaimable: %v", err)
+		t.Fatalf("explain RequeueRecoverable: %v", err)
 	}
 	defer rows.Close()
 	var planLines []string
@@ -1098,10 +1165,10 @@ func TestCodeSessionClaimsPostgresOrphanAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	plan := strings.Join(planLines, "\n")
-	t.Logf("LockNextClaimable EXPLAIN:\n%s", plan)
+	t.Logf("RequeueRecoverable EXPLAIN:\n%s", plan)
 	for _, wantIdx := range []string{"session_events_control_reply_lookup_idx", "session_events_interrupt_lookup_idx", "session_activity_status_idx"} {
 		if !strings.Contains(plan, wantIdx) {
-			t.Fatalf("expected index %s in LockNextClaimable EXPLAIN:\n%s", wantIdx, plan)
+			t.Fatalf("expected index %s in RequeueRecoverable EXPLAIN:\n%s", wantIdx, plan)
 		}
 	}
 }

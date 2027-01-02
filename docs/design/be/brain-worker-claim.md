@@ -83,16 +83,26 @@ sequenceDiagram
 
 部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql` 与 `00190_session_events_control_claim_indexes.sql`。从主分支的 `00186` 升级时，新增的 `session_events.claim_exhausted` 默认为 false；`00190` 为 `session_events` 补充控制回复（`session_events_control_reply_lookup_idx`）与中断（`session_events_interrupt_lookup_idx`）的部分索引，供 `LockNextClaimable` 的孤立 `requires_action` 恢复分支按索引匹配主/子线程回答、回复类型、事件顺序与中断作用域，避免空闲轮询触发全表扫描。已执行本 PR 早期版本 `00175` 的数据库会保留已有列和标记值。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
 
-部分索引：
+部分索引（迁移 `00207_code_sessions_claim_queue_v2_idx.sql` 与 `00208_code_sessions_claim_reaper_v1_idx.sql`）：
 
 ```sql
-create index if not exists code_sessions_worker_claim_v1_idx
-    on code_sessions (worker_claim_requested_at)
-    where deleted_at is null and status = 'active'
-      and metadata #>> '{config,worker_transport}' = 'claim';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS code_sessions_claim_queue_v2_idx
+    ON code_sessions (worker_claim_requested_at ASC, uuid ASC)
+    WHERE deleted_at IS NULL
+      AND status = 'active'
+      AND worker_claim_requested_at IS NOT NULL
+      AND metadata #>> '{config,worker_transport}' = 'claim';
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS code_sessions_claim_reaper_v1_idx
+    ON code_sessions (worker_lease_expires_at ASC NULLS FIRST, uuid ASC)
+    WHERE deleted_at IS NULL
+      AND status = 'active'
+      AND worker_claim_requested_at IS NULL
+      AND worker_status IN ('running', 'requires_action')
+      AND metadata #>> '{config,worker_transport}' = 'claim';
 ```
 
-崩溃后重领依赖已有的 `code_sessions_worker_lease_expiry_v1_idx`。
+热路径 `LockNextClaimable` 只认领 `worker_claim_requested_at IS NOT NULL` 的排队会话，沿 `code_sessions_claim_queue_v2_idx` 按 `(worker_claim_requested_at ASC, uuid ASC)` 顺序扫描；租约过期恢复与孤立 `requires_action` 恢复迁入 15s 单领导者 River 周期任务 `BrainClaimReaper`（`CodeSessionClaimMapper.RequeueRecoverable`），命中后回填 `worker_claim_requested_at = NOW()` 并清空 `worker_claim_trace_parent` 交回快路径认领，同时触发 `notifyBrainWork`。
 
 `code_sessions.metadata.config.worker_transport` 取值 `claim`，由 Runner 在 brain 模式下写入（`internal/environments/runner.go` 中 `runtimeResources.workerTransport`），替代原来的 `nats`。
 
@@ -154,24 +164,23 @@ stateDiagram-v2
 领取事务（`DB.ClaimNextCodeSession`，Mapper 为 `code_session_claim_mapper.xml`）在一个 Yourbatis transaction 内执行两步：
 
 ```sql
--- LockNextClaimable
+-- LockNextClaimable（快路径，仅扫 worker_claim_requested_at IS NOT NULL 部分索引）
 SELECT cs.uuid, cs.external_id, cs.organization_uuid, cs.workspace_uuid, cs.session_external_id,
        cs.current_worker_epoch, cs.worker_claim_attempts, cs.worker_claim_requested_at,
-       CASE WHEN cs.worker_claim_requested_at IS NOT NULL THEN cs.worker_claim_trace_parent END AS worker_claim_trace_parent
+       cs.worker_claim_trace_parent
 FROM code_sessions cs
-LEFT JOIN sessions s
+JOIN sessions s
   ON s.uuid = cs.session_uuid
  AND s.organization_uuid = cs.organization_uuid
  AND s.workspace_uuid = cs.workspace_uuid
  AND s.deleted_at IS NULL
 WHERE cs.deleted_at IS NULL AND cs.status = 'active'
-  AND cs.metadata #>> '{config,worker_transport}' = 'claim' AND s.uuid IS NOT NULL
+  AND cs.metadata #>> '{config,worker_transport}' = 'claim'
+  AND cs.worker_claim_requested_at IS NOT NULL
   AND (cs.worker_claim_expires_at IS NULL OR cs.worker_claim_expires_at <= NOW())
   AND (cs.worker_lease_expires_at IS NULL
-       OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' < NOW())
-  AND (cs.worker_claim_requested_at IS NOT NULL OR s.status IN ('running', 'rescheduling'))
-ORDER BY (cs.worker_claim_requested_at IS NULL) ASC,
-         COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
+       OR cs.worker_lease_expires_at < NOW() - make_interval(secs => #{leaseGraceSeconds}))
+ORDER BY cs.worker_claim_requested_at ASC, cs.uuid ASC
 LIMIT 1
 FOR UPDATE OF cs SKIP LOCKED;
 

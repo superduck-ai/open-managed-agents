@@ -36,7 +36,7 @@ func (d *DB) ClaimNextCodeSession(ctx context.Context, input ClaimCodeSessionInp
 	var found bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewCodeSessionClaimMapper(executor)
-		row, ok, err := mapper.LockNextClaimable(ctx, input.LeaseGrace.Microseconds())
+		row, ok, err := mapper.LockNextClaimable(ctx, input.LeaseGrace.Seconds())
 		if err != nil || !ok {
 			return err
 		}
@@ -73,6 +73,13 @@ func (d *DB) ClaimNextCodeSession(ctx context.Context, input ClaimCodeSessionInp
 		return CodeSessionClaim{}, false, err
 	}
 	return claim, found, nil
+}
+
+func (d *DB) ReapClaimableCodeSessions(ctx context.Context, leaseGrace time.Duration, limit int) ([]string, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	return NewCodeSessionClaimMapper(d.mapperDB).RequeueRecoverable(ctx, leaseGrace.Seconds(), limit)
 }
 
 func (d *DB) ResetExhaustedCodeSessionClaim(ctx context.Context, codeSessionUUID string, epoch int64) error {

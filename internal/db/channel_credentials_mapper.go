@@ -20,6 +20,7 @@ type insertChannelCredentialParams struct {
 }
 
 type ChannelCredentialMapper interface {
+	FindWorkspace(ctx context.Context, organizationUUID, workspaceUUID string) (string, error)
 	LockWorkspace(ctx context.Context, organizationUUID, workspaceUUID string) (string, error)
 	Find(ctx context.Context, organizationUUID, workspaceUUID string) (channelCredentialRow, bool, error)
 	Insert(ctx context.Context, params insertChannelCredentialParams) error

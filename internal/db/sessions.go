@@ -480,10 +480,13 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 			removal.Session = row.session()
 			changed = true
 		}
+		if err := d.retireSessionCodeSessionsTx(ctx, executor, &removal); err != nil {
+			return err
+		}
 		if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID); err != nil {
 			return err
 		}
-		return d.retireSessionWorkersTx(ctx, executor, &removal)
+		return NewEnvironmentWorkMapper(executor).StopWithoutSandbox(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID)
 	})
 	return removal, changed && err == nil, err
 }
@@ -519,13 +522,16 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 		if _, txErr = eventMapper.SoftDeleteBySession(ctx, workspaceUUID, externalID); txErr != nil {
 			return txErr
 		}
+		if txErr = d.retireSessionCodeSessionsTx(ctx, executor, &removal); txErr != nil {
+			return txErr
+		}
 		if txErr = NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID); txErr != nil {
 			return txErr
 		}
 		if _, txErr = workMapper.StopForDeletedSession(ctx, workspaceUUID, session.EnvironmentExternalID, session.UUID); txErr != nil {
 			return txErr
 		}
-		return d.retireSessionWorkersTx(ctx, executor, &removal)
+		return workMapper.StopWithoutSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID)
 	})
 	return removal, err
 }

@@ -538,6 +538,15 @@
     </update>
 
     <update id="TerminateBySession" result="returning" resultType="string">
+        WITH targets AS (
+            SELECT uuid
+            FROM code_sessions
+            WHERE organization_uuid = #{organizationUUID}
+              AND workspace_uuid = #{workspaceUUID}
+              AND session_uuid = #{sessionUUID}
+            ORDER BY uuid
+            FOR UPDATE
+        )
         UPDATE code_sessions
         SET status = 'terminated',
             oauth_access_token_hash = NULL,
@@ -545,9 +554,8 @@
             worker_lease_expires_at = NULL,
             connection_status = 'disconnected',
             updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND session_uuid = #{sessionUUID}
+        FROM targets
+        WHERE code_sessions.uuid = targets.uuid
         RETURNING external_id
     </update>
 

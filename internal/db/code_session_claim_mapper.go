@@ -49,7 +49,8 @@ type failCodeSessionClaimParams struct {
 }
 
 type CodeSessionClaimMapper interface {
-	LockNextClaimable(ctx context.Context, leaseGraceMicros int64) (codeSessionClaimCandidateRow, bool, error)
+	LockNextClaimable(ctx context.Context, leaseGraceSeconds float64) (codeSessionClaimCandidateRow, bool, error)
+	RequeueRecoverable(ctx context.Context, leaseGraceSeconds float64, limit int) ([]string, error)
 	Claim(ctx context.Context, params claimCodeSessionParams) (int64, error)
 	HoldExhausted(ctx context.Context, uuid string, holdUntil time.Time) (int64, error)
 	LockExhausted(ctx context.Context, workspaceUUID, sessionUUID, codeSessionUUID string, epoch int64) (bool, error)

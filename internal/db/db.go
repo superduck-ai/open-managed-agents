@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os/user"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"uuid"
@@ -54,6 +55,9 @@ var (
 
 type DB struct {
 	pool              *pgxpool.Pool
+	riverPool         *pgxpool.Pool
+	riverSQLDB        *sql.DB
+	listenerPool      *pgxpool.Pool
 	mapperDB          *yourbatis.DB
 	runtimeUSDPerHour *big.Rat
 }
@@ -103,7 +107,25 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, err
 }
 
 func OpenServer(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	return openWithDefaults(ctx, cfg, logger, serverDBPoolDefaults)
+	database, err := openWithDefaults(ctx, cfg, logger, applyServerDatabaseConfig(serverDBPoolDefaults, cfg.Database))
+	if err != nil {
+		return nil, err
+	}
+	riverPool, err := openPool(ctx, cfg.Database.URL, applyRiverDatabaseConfig(serverRiverPoolDefaults, cfg.Database))
+	if err != nil {
+		database.Close()
+		return nil, fmt.Errorf("connect river database pool: %w", err)
+	}
+	listenerPool, err := openPool(ctx, cfg.Database.URL, applyListenerDatabaseConfig(serverListenerPoolDefaults, cfg.Database))
+	if err != nil {
+		riverPool.Close()
+		database.Close()
+		return nil, fmt.Errorf("connect listener database pool: %w", err)
+	}
+	database.riverPool = riverPool
+	database.riverSQLDB = newStandardDB(riverPool)
+	database.listenerPool = listenerPool
+	return database, nil
 }
 
 func openWithDefaults(ctx context.Context, cfg config.Config, logger *slog.Logger, defaults poolDefaults) (*DB, error) {
@@ -174,25 +196,129 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 }
 
 type poolDefaults struct {
-	maxConns int32
-	minConns int32
+	maxConns                        int32
+	minConns                        int32
+	statementTimeout                time.Duration
+	lockTimeout                     time.Duration
+	idleInTransactionSessionTimeout time.Duration
+	forceStatementTimeout           bool
+	ignoreDSNPoolBounds             bool
 }
 
-var (
-	serverDBPoolDefaults = poolDefaults{maxConns: 25, minConns: 4}
-	cliDBPoolDefaults    = poolDefaults{maxConns: 4, minConns: 0}
+const (
+	defaultPoolHealthCheckPeriod = 30 * time.Second
+	defaultPoolMaxConnLifetime   = 30 * time.Minute
+	defaultPoolMaxConnIdleTime   = 5 * time.Minute
+	defaultMigrationLockTimeout  = 5 * time.Second
 )
+
+var (
+	serverDBPoolDefaults = poolDefaults{
+		maxConns:                        48,
+		minConns:                        4,
+		statementTimeout:                30 * time.Second,
+		lockTimeout:                     5 * time.Second,
+		idleInTransactionSessionTimeout: 30 * time.Second,
+	}
+	serverRiverPoolDefaults = poolDefaults{
+		maxConns:                        16,
+		minConns:                        2,
+		statementTimeout:                60 * time.Second,
+		lockTimeout:                     5 * time.Second,
+		idleInTransactionSessionTimeout: 30 * time.Second,
+		ignoreDSNPoolBounds:             true,
+	}
+	serverListenerPoolDefaults = poolDefaults{
+		maxConns:                        2,
+		minConns:                        0,
+		statementTimeout:                0,
+		lockTimeout:                     5 * time.Second,
+		idleInTransactionSessionTimeout: 30 * time.Second,
+		forceStatementTimeout:           true,
+		ignoreDSNPoolBounds:             true,
+	}
+	cliDBPoolDefaults = poolDefaults{
+		maxConns:                        4,
+		minConns:                        0,
+		statementTimeout:                30 * time.Second,
+		lockTimeout:                     5 * time.Second,
+		idleInTransactionSessionTimeout: 30 * time.Second,
+	}
+)
+
+func applyServerDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
+	if cfg.MaxConns > 0 {
+		defaults.maxConns = cfg.MaxConns
+	}
+	if cfg.MinConns > 0 {
+		defaults.minConns = cfg.MinConns
+	}
+	if cfg.StatementTimeout > 0 {
+		defaults.statementTimeout = cfg.StatementTimeout
+	}
+	if cfg.LockTimeout > 0 {
+		defaults.lockTimeout = cfg.LockTimeout
+	}
+	if cfg.IdleInTransactionSessionTimeout > 0 {
+		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
+	}
+	return defaults
+}
+
+func applyRiverDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
+	if cfg.RiverMaxConns > 0 {
+		defaults.maxConns = cfg.RiverMaxConns
+	}
+	if cfg.RiverMinConns > 0 {
+		defaults.minConns = cfg.RiverMinConns
+	}
+	if cfg.LockTimeout > 0 {
+		defaults.lockTimeout = cfg.LockTimeout
+	}
+	if cfg.IdleInTransactionSessionTimeout > 0 {
+		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
+	}
+	return defaults
+}
+
+func applyListenerDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
+	if cfg.ListenerMaxConns > 0 {
+		defaults.maxConns = cfg.ListenerMaxConns
+	}
+	if cfg.LockTimeout > 0 {
+		defaults.lockTimeout = cfg.LockTimeout
+	}
+	if cfg.IdleInTransactionSessionTimeout > 0 {
+		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
+	}
+	return defaults
+}
 
 func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	if !hasPoolParam(databaseURL, "pool_max_conns") {
+	if defaults.ignoreDSNPoolBounds {
 		poolCfg.MaxConns = defaults.maxConns
-	}
-	if !hasPoolParam(databaseURL, "pool_min_conns") {
 		poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
+		poolCfg.MinIdleConns = 0
+	} else {
+		if !hasPoolParam(databaseURL, "pool_max_conns") {
+			poolCfg.MaxConns = defaults.maxConns
+		}
+		if !hasPoolParam(databaseURL, "pool_min_conns") {
+			poolCfg.MinConns = min(defaults.minConns, poolCfg.MaxConns)
+		}
+	}
+	if !hasPoolParam(databaseURL, "pool_health_check_period") {
+		poolCfg.HealthCheckPeriod = defaultPoolHealthCheckPeriod
+	}
+	if !hasPoolParam(databaseURL, "pool_max_conn_lifetime") {
+		poolCfg.MaxConnLifetime = defaultPoolMaxConnLifetime
+	}
+	if !hasPoolParam(databaseURL, "pool_max_conn_idle_time") {
+		poolCfg.MaxConnIdleTime = defaultPoolMaxConnIdleTime
 	}
 	for _, bound := range []struct {
 		name string
@@ -205,7 +331,55 @@ func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config
 			return nil, fmt.Errorf("invalid database pool config: %s (%d) exceeds pool_max_conns (%d)", bound.name, bound.val, poolCfg.MaxConns)
 		}
 	}
+	applySessionTimeouts(poolCfg, defaults)
 	return poolCfg, nil
+}
+
+func applySessionTimeouts(poolCfg *pgxpool.Config, defaults poolDefaults) {
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	params := poolCfg.ConnConfig.RuntimeParams
+	if defaults.forceStatementTimeout {
+		params["statement_timeout"] = formatTimeoutMillis(defaults.statementTimeout)
+	} else if defaults.statementTimeout > 0 && !hasRuntimeParam(params, "statement_timeout") {
+		params["statement_timeout"] = formatTimeoutMillis(defaults.statementTimeout)
+	}
+	if defaults.lockTimeout > 0 && !hasRuntimeParam(params, "lock_timeout") {
+		params["lock_timeout"] = formatTimeoutMillis(defaults.lockTimeout)
+	}
+	if defaults.idleInTransactionSessionTimeout > 0 && !hasRuntimeParam(params, "idle_in_transaction_session_timeout") {
+		params["idle_in_transaction_session_timeout"] = formatTimeoutMillis(defaults.idleInTransactionSessionTimeout)
+	}
+}
+
+func formatTimeoutMillis(d time.Duration) string {
+	if d <= 0 {
+		return "0"
+	}
+	return strconv.FormatInt(d.Milliseconds(), 10)
+}
+
+func hasRuntimeParam(params map[string]string, key string) bool {
+	if _, ok := params[key]; ok {
+		return true
+	}
+	if options, ok := params["options"]; ok && strings.Contains(options, key+"=") {
+		return true
+	}
+	return false
+}
+
+func migrationPoolConfig(base *pgxpool.Config) *pgxpool.Config {
+	migCfg := base.Copy()
+	migCfg.MaxConns, migCfg.MinConns, migCfg.MinIdleConns = 1, 0, 0
+	if migCfg.ConnConfig.RuntimeParams == nil {
+		migCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	migCfg.ConnConfig.RuntimeParams["statement_timeout"] = "0"
+	migCfg.ConnConfig.RuntimeParams["lock_timeout"] = formatTimeoutMillis(defaultMigrationLockTimeout)
+	migCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "0"
+	return migCfg
 }
 
 func parseMaintenancePoolConfig(databaseURL string) (*pgxpool.Config, error) {
@@ -261,21 +435,35 @@ func (d *DB) Close() {
 	if d.mapperDB != nil {
 		_ = d.mapperDB.Close()
 	}
+	if d.riverSQLDB != nil {
+		_ = d.riverSQLDB.Close()
+	}
+	if d.listenerPool != nil {
+		d.listenerPool.Close()
+	}
+	if d.riverPool != nil {
+		d.riverPool.Close()
+	}
 	if d.pool != nil {
 		d.pool.Close()
 	}
 }
 
-// SQLDB exposes the Yourbatis-owned database/sql wrapper to integrations.
-// Callers must not close it or use it for application queries.
 func (d *DB) SQLDB() *sql.DB {
 	return d.mapperDB.SQLDB()
 }
 
-// ListenerPool exposes the existing pool for integration-owned LISTEN connections.
-// Callers must not close it or use it for application queries. Stop integrations
-// before DB.Close so their dedicated listener connections are also closed.
+func (d *DB) RiverSQLDB() *sql.DB {
+	if d.riverSQLDB != nil {
+		return d.riverSQLDB
+	}
+	return d.SQLDB()
+}
+
 func (d *DB) ListenerPool() *pgxpool.Pool {
+	if d.listenerPool != nil {
+		return d.listenerPool
+	}
 	return d.pool
 }
 
@@ -486,7 +674,12 @@ func migrateLegacyTextIDSchema(ctx context.Context, database *sql.DB) error {
 }
 
 func (d *DB) Migrate(ctx context.Context) error {
-	standardDB := newStandardDB(d.pool)
+	migrationPool, err := openPoolWithConfig(ctx, migrationPoolConfig(d.pool.Config()))
+	if err != nil {
+		return err
+	}
+	defer migrationPool.Close()
+	standardDB := newStandardDB(migrationPool)
 	defer standardDB.Close()
 
 	dataType, err := idColumnDataType(ctx, standardDB, "organizations")

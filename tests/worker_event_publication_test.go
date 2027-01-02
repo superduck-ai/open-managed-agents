@@ -142,6 +142,69 @@ func TestActivationWaitsForEveryJetStreamPubAck(t *testing.T) {
 	}
 }
 
+func TestActivationDoesNotHoldCodeSessionRowLockDuringJetStreamPublish(t *testing.T) {
+	app := newTestAppWithStore(t, nil, newFakeStore("activation-nonlocking-bucket"))
+	defer app.close()
+
+	suffix := strings.ReplaceAll(time.Now().UTC().Format("150405.000000000"), ".", "")
+	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"activation-nonlocking-`+suffix+`"}`)
+	defer cleanupAgentRows(t, app.pool, agent.ID)
+	environment := createEnvironment(t, app, `{"name":"activation-nonlocking-`+suffix+`"}`)
+	defer cleanupEnvironmentRows(t, app.pool, environment.ID)
+	session := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(environment.ID)+`}`)
+	defer deleteSession(t, app, session.ID)
+	codeSessionID := launchLocalCodeSession(t, app, session.ID)
+	if _, err := app.pool.Exec(context.Background(), `update code_sessions set status = 'initializing' where external_id = $1`, codeSessionID); err != nil {
+		t.Fatal(err)
+	}
+	codeSession, err := getCodeSession(app, context.Background(), codeSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	broker := &failingPubAckBroker{
+		MemoryBroker: workerevents.NewMemory(),
+		published:    make(chan struct{}),
+		release:      release,
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	service := newCodeSessionService(app, broker, nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- service.ActivateManagedAgentCodeSession(context.Background(), codeSession)
+	}()
+	<-broker.published
+
+	tx, err := app.pool.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedID string
+	if err := tx.QueryRow(context.Background(), `SELECT external_id FROM code_sessions WHERE external_id = $1 FOR UPDATE NOWAIT`, codeSessionID).Scan(&lockedID); err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatalf("code_sessions row lock must not be held during activation JetStream publish: %v", err)
+	}
+	if err := tx.Rollback(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("ActivateManagedAgentCodeSession: %v", err)
+	}
+	activated, err := getCodeSession(app, context.Background(), codeSessionID)
+	if err != nil || activated.Status != "active" {
+		t.Fatalf("activated status = %q err=%v, want active", activated.Status, err)
+	}
+}
+
 func TestExpiredJetStreamEventTerminatesCodeSessionAndPurgesSubject(t *testing.T) {
 	app := newTestAppWithStore(t, nil, newFakeStore("worker-event-expiry-bucket"))
 	defer app.close()
@@ -220,9 +283,6 @@ func TestToolResponsePublicationClearsPendingOnlyAfterSuccess(t *testing.T) {
 	if err != nil || !strings.Contains(string(current.WorkerExternalMetadata), toolID) {
 		t.Fatal("failed publish lost request")
 	}
-	// Queue a running report behind the publication lock. PostgreSQL hands the
-	// waiting worker the lock as soon as publication commits; it must see the
-	// pending request already cleared, never the old metadata.
 	broker.published = make(chan struct{})
 	release := make(chan struct{})
 	broker.release = release
@@ -236,37 +296,26 @@ func TestToolResponsePublicationClearsPendingOnlyAfterSuccess(t *testing.T) {
 	published := make(chan error, 1)
 	go func() { published <- service.QueuePublicSessionEvents(t.Context(), session, []db.SessionEvent{event}) }()
 	<-broker.published
-	reported := make(chan *http.Response, 1)
-	go func() {
-		reported <- doCodeSessionWorkerRequestWithMethod(t, app, http.MethodPut, worker.ExternalID, "", `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
-	}()
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var waiting bool
-		err := app.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks waiting JOIN pg_locks held USING (pid) WHERE NOT waiting.granted AND held.relation='code_sessions'::regclass)`).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case <-deadline.C:
-			t.Fatal("worker did not wait for publication lock")
-		case <-ticker.C:
-		}
+	tx, err := app.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedID string
+	if err := tx.QueryRow(t.Context(), `SELECT external_id FROM code_sessions WHERE external_id = $1 FOR UPDATE NOWAIT`, worker.ExternalID).Scan(&lockedID); err != nil {
+		_ = tx.Rollback(t.Context())
+		t.Fatalf("code_sessions row lock must not be held during JetStream publish: %v", err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	response := doCodeSessionWorkerRequestWithMethod(t, app, http.MethodPut, worker.ExternalID, "", `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("running report during in-flight publish: %d %s", response.StatusCode, readAll(t, response.Body))
 	}
 	close(release)
 	if err := <-published; err != nil {
 		t.Fatal(err)
-	}
-	response := <-reported
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("running report: %d %s", response.StatusCode, readAll(t, response.Body))
 	}
 
 	current, _, err = app.db.GetCodeSession(t.Context(), worker.ExternalID)

@@ -502,7 +502,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			},
 			wantSensitiveArgumentNames: []string{"params.LastError"},
 			wantSQLFragments: []string{
-				"WITH recovery_target AS", "FOR UPDATE OF code_session, work, sandbox",
+				"WITH recovery_target AS", "FOR UPDATE OF s, code_session, work, sandbox",
 				"work.session_uuid = code_session.session_uuid", "state = 'failed'", "state = 'queued'",
 			},
 		}},

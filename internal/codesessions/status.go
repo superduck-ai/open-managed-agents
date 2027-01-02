@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -42,6 +43,33 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 		return err
 	}
 	return s.publishWorkerPublicPayloads(ctx, record.ExternalID, []json.RawMessage{raw})
+}
+
+func (s *Service) syncRunningSessionAfterToolClear(ctx context.Context, record db.CodeSession) error {
+	if record.SessionExternalID == "" {
+		return nil
+	}
+	if s.sink != nil {
+		return s.syncPublicSessionFromWorker(ctx, record, "running")
+	}
+	eventID, err := ids.New("sevt_")
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	raw, err := marshalRaw(workerStatusPublicPayload("session.status_running", eventID, now, nil))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.AppendSessionEventsIfAbsent(ctx, record.WorkspaceUUID, record.SessionExternalID, []db.SessionEvent{{
+		UUID:        uuid.NewV4().String(),
+		ExternalID:  eventID,
+		EventType:   "session.status_running",
+		Payload:     raw,
+		CreatedAt:   now,
+		ProcessedAt: now,
+	}})
+	return err
 }
 
 func workerStatusPublicPayload(eventType, eventID string, now time.Time, pending []string) map[string]any {

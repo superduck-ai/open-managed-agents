@@ -16,6 +16,17 @@ func TestChannelCredentialMapper(t *testing.T) {
 		}
 		assertMapperTestExecution(t, executor, "ChannelCredentialMapper.Find", yourbatis.StatementSelect, []any{"org", "other"}, "c.organization_uuid = $1 AND c.workspace_uuid = $2", "k.workspace_uuid = c.workspace_uuid")
 	})
+	t.Run("查询有效工作区不加锁", func(t *testing.T) {
+		executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"external_id"}, rows: [][]driver.Value{{"wrkspc_a"}}})
+		id, err := NewChannelCredentialMapper(executor).FindWorkspace(t.Context(), "org", "workspace")
+		if err != nil || id != "wrkspc_a" {
+			t.Fatalf("FindWorkspace = %s, %v", id, err)
+		}
+		assertMapperTestExecution(t, executor, "ChannelCredentialMapper.FindWorkspace", yourbatis.StatementSelect, []any{"org", "workspace"}, "organization_uuid = $1 AND uuid = $2", "archived_at IS NULL")
+		if containsMapperSQL(executor.bound.SQL, "FOR UPDATE") {
+			t.Fatalf("FindWorkspace must not lock workspace: %s", executor.bound.SQL)
+		}
+	})
 	t.Run("锁定有效工作区", func(t *testing.T) {
 		executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"external_id"}, rows: [][]driver.Value{{"wrkspc_a"}}})
 		id, err := NewChannelCredentialMapper(executor).LockWorkspace(t.Context(), "org", "workspace")

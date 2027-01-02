@@ -246,8 +246,10 @@ func run(bootstrap *slog.Logger) (err error) {
 	evaluationJobs := evaluations.NewJobs(evaluationRunner)
 	evaluationJobs.Register(workers)
 	identities.RegisterWorkers(workers, database, logger.With("component", "identities"))
+	brainClaimReaper := codesessions.NewBrainClaimReaper(runnerCodeSessions, logger.With("component", "brain_claim_reaper"))
+	brainClaimReaper.Register(workers)
 
-	jobClient, err := riverjobs.NewClient(database, logger.With("component", "river_jobs"), workers, queues)
+	jobClient, err := riverjobs.NewClient(database, logger.With("component", "river_jobs"), workers, queues, brainClaimReaper.PeriodicJob())
 	if err != nil {
 		return fmt.Errorf("create River client: %w", err)
 	}
@@ -351,17 +353,18 @@ func configurePeriodicJobs(ctx context.Context, client *river.Client[*sql.Tx], j
 
 func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logger *slog.Logger, invitationsEnabled bool) map[string]river.QueueConfig {
 	queues := map[string]river.QueueConfig{
-		environments.PrebuildQueue:         {MaxWorkers: 4},
-		deploymentjobs.Queue:               {MaxWorkers: 10},
-		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
-		environments.TemplateGCQueue:       {MaxWorkers: 2},
-		transcriptretention.Queue:          {MaxWorkers: 2},
-		evaluations.JobQueue:               {MaxWorkers: 4},
-		identities.CleanupQueue:            {MaxWorkers: 2},
+		environments.PrebuildQueue:         {MaxWorkers: 2},
+		deploymentjobs.Queue:               {MaxWorkers: 6},
+		environments.SandboxLifecycleQueue: {MaxWorkers: 2},
+		environments.TemplateGCQueue:       {MaxWorkers: 1},
+		transcriptretention.Queue:          {MaxWorkers: 1},
+		evaluations.JobQueue:               {MaxWorkers: 2},
+		identities.CleanupQueue:            {MaxWorkers: 1},
 		sessions.TitleQueue:                {MaxWorkers: 2},
+		codesessions.BrainClaimReaperQueue: {MaxWorkers: 1},
 	}
 	if invitationsEnabled {
-		queues[platformadmin.DeliveryQueue] = river.QueueConfig{MaxWorkers: 4}
+		queues[platformadmin.DeliveryQueue] = river.QueueConfig{MaxWorkers: 2}
 		platformadmin.RegisterDeliveryWorker(workers, database, invitations.NewMailer(cfg.Auth, database, logger.With("component", "platform_invitation_mail")))
 	}
 	return queues

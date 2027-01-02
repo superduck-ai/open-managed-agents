@@ -87,9 +87,13 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 	}
 	batch := &inboundPublicationBatch{service: s, events: []preparedInboundEvent{prepared}}
 	defer batch.cleanupUnpublished(ctx)
-	err = s.publishInboundHandoff(ctx, codeSession, db.CodeSessionHandoffOptions{CompletedToolID: completedToolID, WakeWithoutInterrupts: wake}, wake, func(locked db.CodeSession, _ map[string]bool) error {
+	options := db.CodeSessionHandoffOptions{CompletedToolID: completedToolID, WakeWithoutInterrupts: wake}
+	if wake && usesBrainClaimTransport(codeSession) {
+		options.WorkerTraceParent = new(telemetry.TraceParent(ctx))
+	}
+	validateControl := func(currentCodeSession db.CodeSession) error {
 		if expectedRequest != nil {
-			current, err := toolPermissionRequestFromMetadata(locked.WorkerExternalMetadata, locked.ExternalID, expectedRequest.PublicEventID)
+			current, err := toolPermissionRequestFromMetadata(currentCodeSession.WorkerExternalMetadata, currentCodeSession.ExternalID, expectedRequest.PublicEventID)
 			if errors.Is(err, db.ErrNotFound) {
 				return errPendingToolRequestMissing
 			}
@@ -99,24 +103,49 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 			if !samePendingToolPermissionRequest(*expectedRequest, current, primaryThreadID) {
 				return pendingToolRequestChangedError(*expectedRequest)
 			}
-		} else if workerEpoch > 0 && locked.CurrentWorkerEpoch != workerEpoch {
+		} else if workerEpoch > 0 && currentCodeSession.CurrentWorkerEpoch != workerEpoch {
 			return db.ErrWorkerEpochMismatch
 		}
-		return batch.publish(ctx)
-	})
-	if errors.Is(err, errPendingToolRequestMissing) && expectedRequest != nil {
-		altToolRef := maevents.ToolUseEventID(codeSession.ExternalID, expectedRequest.ToolUseID, expectedRequest.SessionThreadID)
-		ownerThreadID := normalizedToolPermissionOwner(expectedRequest.SessionThreadID, primaryThreadID)
-		settled, settledErr := s.db.HasSettledToolControlInput(ctx, codeSession.WorkspaceUUID, codeSession.SessionUUID, inputEventID, expectedRequest.PublicEventID, altToolRef, ownerThreadID)
-		if settledErr != nil {
-			return settledErr
-		}
-		if settled {
-			return nil
-		}
-		return pendingToolRequestChangedError(*expectedRequest)
+		return nil
 	}
-	return err
+	handleMissingRequest := func(err error) error {
+		if errors.Is(err, errPendingToolRequestMissing) && expectedRequest != nil {
+			altToolRef := maevents.ToolUseEventID(codeSession.ExternalID, expectedRequest.ToolUseID, expectedRequest.SessionThreadID)
+			ownerThreadID := normalizedToolPermissionOwner(expectedRequest.SessionThreadID, primaryThreadID)
+			settled, settledErr := s.db.HasSettledToolControlInput(ctx, codeSession.WorkspaceUUID, codeSession.SessionUUID, inputEventID, expectedRequest.PublicEventID, altToolRef, ownerThreadID)
+			if settledErr != nil {
+				return settledErr
+			}
+			if settled {
+				return nil
+			}
+			return pendingToolRequestChangedError(*expectedRequest)
+		}
+		return err
+	}
+	plan, err := s.db.PrepareActiveCodeSessionHandoff(ctx, codeSession.ExternalID, options)
+	if err != nil {
+		return err
+	}
+	if err := validateControl(plan.CodeSession); err != nil {
+		return handleMissingRequest(err)
+	}
+	if err := batch.publish(ctx); err != nil {
+		return err
+	}
+	locked, woke, err := s.db.CompleteActiveCodeSessionHandoff(ctx, codeSession.ExternalID, options, validateControl)
+	if err != nil {
+		return handleMissingRequest(err)
+	}
+	if completedToolID != "" && locked.WorkerStatus == "running" {
+		if syncErr := s.syncRunningSessionAfterToolClear(ctx, locked); syncErr != nil {
+			return syncErr
+		}
+	}
+	if woke {
+		s.notifyBrainWork(ctx, codeSession.ExternalID)
+	}
+	return nil
 }
 
 func (s *Service) hasSettledToolControlInput(ctx context.Context, codeSession db.CodeSession, inputEventID, toolRef, explicitOwnerThreadID string) (bool, error) {
@@ -178,8 +207,20 @@ func (s *Service) publishInboundHandoff(ctx context.Context, code db.CodeSession
 	if wake && usesBrainClaimTransport(code) {
 		options.WorkerTraceParent = new(telemetry.TraceParent(ctx))
 	}
-	woke, err := s.db.WithLockedActiveCodeSession(ctx, code.ExternalID, options, publish)
+	if publish != nil {
+		plan, err := s.db.PrepareActiveCodeSessionHandoff(ctx, code.ExternalID, options)
+		if err != nil {
+			return err
+		}
+		if err := publish(plan.CodeSession, plan.SupersededInterrupts); err != nil {
+			return err
+		}
+	}
+	_, woke, err := s.db.CompleteActiveCodeSessionHandoff(ctx, code.ExternalID, options, nil)
 	if err != nil {
+		if publish != nil && (errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState)) && s.workerEvents != nil {
+			_ = s.workerEvents.PurgeSession(ctx, code.ExternalID)
+		}
 		return err
 	}
 	if woke {

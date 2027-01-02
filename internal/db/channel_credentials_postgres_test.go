@@ -4,6 +4,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"strings"
@@ -18,6 +19,127 @@ import (
 type channelMigrationTarget struct{ secrets.KeyProvider }
 
 func (p channelMigrationTarget) Name() string { return "hashicorp_vault" }
+
+type blockingKeyProvider struct {
+	secrets.KeyProvider
+	mu            sync.Mutex
+	blockWrap     bool
+	blockUnwrap   bool
+	wrapEntered   chan struct{}
+	wrapRelease   chan struct{}
+	unwrapEntered chan struct{}
+	unwrapRelease chan struct{}
+}
+
+func (p *blockingKeyProvider) WrapDEK(ctx context.Context, dek []byte) (secrets.WrappedKey, error) {
+	p.mu.Lock()
+	shouldBlock := p.blockWrap
+	p.blockWrap = false
+	entered, release := p.wrapEntered, p.wrapRelease
+	p.mu.Unlock()
+	if shouldBlock {
+		close(entered)
+		<-release
+	}
+	return p.KeyProvider.WrapDEK(ctx, dek)
+}
+
+func (p *blockingKeyProvider) UnwrapDEK(ctx context.Context, wrapped secrets.WrappedKey) ([]byte, error) {
+	p.mu.Lock()
+	shouldBlock := p.blockUnwrap
+	p.blockUnwrap = false
+	entered, release := p.unwrapEntered, p.unwrapRelease
+	p.mu.Unlock()
+	if shouldBlock {
+		close(entered)
+		<-release
+	}
+	return p.KeyProvider.UnwrapDEK(ctx, wrapped)
+}
+
+func TestChannelWorkspaceCredentialKMSOutsideWorkspaceLockPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	identity := devIdentityFixture()
+	if err := store.CreateDevIdentity(ctx, identity); err != nil {
+		t.Fatal(err)
+	}
+	baseProvider, err := localkeys.New(localkeys.KeyMaterial{Version: 1, KEK: make([]byte, 32)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := store.GetActivePlatformUserByEmail(ctx, identity.OrganizationUUID, identity.User.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := platform.CreateConsoleAPIKeyInput{
+		OrgUUID:         identity.OrganizationUUID,
+		WorkspaceUUID:   identity.Workspaces[0].UUID,
+		RuntimeUserUUID: member.UUID,
+	}
+
+	assertWorkspaceUnlocked := func(t *testing.T, phase string) {
+		t.Helper()
+		tx, err := database.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		var displayID string
+		if err := tx.QueryRowContext(ctx, `SELECT external_id FROM workspaces WHERE organization_uuid = $1 AND uuid = $2 FOR UPDATE NOWAIT`, input.OrgUUID, input.WorkspaceUUID).Scan(&displayID); err != nil {
+			t.Fatalf("%s held workspaces FOR UPDATE lock during KMS RPC: %v", phase, err)
+		}
+	}
+
+	blocking := &blockingKeyProvider{
+		KeyProvider: baseProvider,
+		blockWrap:   true,
+		wrapEntered: make(chan struct{}),
+		wrapRelease: make(chan struct{}),
+	}
+	cipher := secrets.NewService(blocking)
+	createdCh := make(chan struct {
+		key string
+		err error
+	}, 1)
+	go func() {
+		key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
+		createdCh <- struct {
+			key string
+			err error
+		}{key: key, err: err}
+	}()
+	<-blocking.wrapEntered
+	assertWorkspaceUnlocked(t, "cold creation Seal")
+	close(blocking.wrapRelease)
+	created := <-createdCh
+	if created.err != nil || !strings.HasPrefix(created.key, "sk-ant-api03-") {
+		t.Fatalf("cold create failed: %v", created.err)
+	}
+
+	blocking.mu.Lock()
+	blocking.blockUnwrap = true
+	blocking.unwrapEntered = make(chan struct{})
+	blocking.unwrapRelease = make(chan struct{})
+	blocking.mu.Unlock()
+	openedCh := make(chan struct {
+		key string
+		err error
+	}, 1)
+	go func() {
+		key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
+		openedCh <- struct {
+			key string
+			err error
+		}{key: key, err: err}
+	}()
+	<-blocking.unwrapEntered
+	assertWorkspaceUnlocked(t, "steady-state Open")
+	close(blocking.unwrapRelease)
+	opened := <-openedCh
+	if opened.err != nil || opened.key != created.key {
+		t.Fatalf("steady-state open = (%q, %v), want %q", opened.key, opened.err, created.key)
+	}
+}
 
 func TestChannelWorkspaceCredentialsPostgreSQL(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)

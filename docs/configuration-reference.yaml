@@ -23,6 +23,14 @@ database:
   url: postgresql://claude:123456@localhost:5432/claude_api?sslmode=disable
   # Derived default: true for dev and false for prod.
   auto_migrate: true
+  max_conns: 48
+  min_conns: 4
+  river_max_conns: 16
+  river_min_conns: 2
+  listener_max_conns: 2
+  statement_timeout: 30s
+  lock_timeout: 5s
+  idle_in_transaction_session_timeout: 30s
 
 pricing:
   # Relative paths resolve from the config file directory. The process user must be able

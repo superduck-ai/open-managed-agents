@@ -272,12 +272,14 @@ func TestBrainClaimTakeoverFencesStaleWorker(t *testing.T) {
 	if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '5 seconds' WHERE uuid = $1`, code.UUID); err != nil {
 		t.Fatal(err)
 	}
+	reapBrainClaims(t, app)
 	if _, found := claimBrainWorker(t, app, "worker-b", 0); found {
 		t.Fatal("session taken over during lease grace")
 	}
 	if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '11 seconds' WHERE uuid = $1`, code.UUID); err != nil {
 		t.Fatal(err)
 	}
+	reapBrainClaims(t, app)
 	second, found := claimBrainWorker(t, app, "worker-b", 0)
 	if !found || second.WorkerEpoch != first.WorkerEpoch+1 {
 		t.Fatalf("takeover claim = %+v found=%t", second, found)
@@ -380,6 +382,7 @@ func TestBrainClaimPermanentReleasePublishesSessionErrorImmediately(t *testing.T
 	if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_claim_expires_at = NULL WHERE uuid = $1`, code.UUID); err != nil {
 		t.Fatal(err)
 	}
+	reapBrainClaims(t, app)
 	if retry, found := claimBrainWorker(t, app, "worker-a", 0); !found || retry.WorkerEpoch != claim.WorkerEpoch+2 {
 		t.Fatalf("new input after permanent failure = %+v found=%t", retry, found)
 	}
@@ -402,6 +405,7 @@ func TestBrainClaimIdleReleaseAllowsImmediateReclaim(t *testing.T) {
 		t.Fatal("idle released session claimed without new input")
 	}
 	setBrainClaimSessionStatus(t, app, code, "running")
+	reapBrainClaims(t, app)
 	next, found := claimBrainWorker(t, app, "worker-b", 0)
 	if !found || next.WorkerEpoch != claim.WorkerEpoch+1 {
 		t.Fatalf("claim after idle release = %+v found=%t", next, found)
@@ -413,6 +417,7 @@ func TestBrainClaimEmptyWorkerStopsAfterRepeatedIdle(t *testing.T) {
 	code, public := prepareBrainClaimSession(t, app)
 	setBrainClaimSessionStatus(t, app, code, "running")
 	for attempt := 1; attempt <= 5; attempt++ {
+		reapBrainClaims(t, app)
 		claim, found := claimBrainWorker(t, app, "empty", 0)
 		if !found || registerBrainWorker(t, app, claim) != http.StatusOK {
 			t.Fatalf("attempt %d did not register", attempt)
@@ -423,11 +428,13 @@ func TestBrainClaimEmptyWorkerStopsAfterRepeatedIdle(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || releaseBrainClaim(t, app, claim, "empty", "idle") != http.StatusOK {
 			t.Fatalf("attempt %d failed to report or release idle, status %d", attempt, resp.StatusCode)
 		}
+		reapBrainClaims(t, app)
 		if _, found := claimBrainWorker(t, app, "other", 0); found {
 			t.Fatalf("empty session immediately reclaimed after attempt %d", attempt)
 		}
 		expireBrainClaim(t, app, code)
 	}
+	reapBrainClaims(t, app)
 	if _, found := claimBrainWorker(t, app, "other", 0); found {
 		t.Fatal("empty session still claimable after five attempts")
 	}
@@ -566,6 +573,7 @@ func TestBrainClaimCanceledReleaseFinishesExhaustion(t *testing.T) {
 	app := newBrainClaimApp(t)
 	code, public := prepareBrainClaimSession(t, app)
 	setBrainClaimSessionStatus(t, app, code, "running")
+	reapBrainClaims(t, app)
 	first, found := claimBrainWorker(t, app, "failed", 0)
 	if !found {
 		t.Fatal("missing initial claim")
@@ -653,6 +661,7 @@ func TestBrainClaimDelayedFailurePreservesFreshInput(t *testing.T) {
 			if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '11 seconds' WHERE uuid = $1`, code.UUID); err != nil {
 				t.Fatal(err)
 			}
+			reapBrainClaims(t, app)
 			next, found := claimBrainWorker(t, app, "replacement", 0)
 			if !found || next.WorkerEpoch <= first.WorkerEpoch || registerBrainWorker(t, app, next) != http.StatusOK {
 				t.Fatal("pending input stranded after lease expiry")
@@ -742,9 +751,17 @@ func TestBrainClaimStaleFailureCannotCloseFreshTurn(t *testing.T) {
 			if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '11 seconds' WHERE uuid = $1`, code.UUID); err != nil {
 				t.Fatal(err)
 			}
+			reapBrainClaims(t, app)
 			if replacement, found := claimBrainWorker(t, app, "replacement", 0); !found || replacement.WorkerEpoch <= next.WorkerEpoch {
 				t.Fatal("fresh input cannot recover after lease expiry")
 			}
 		})
+	}
+}
+
+func reapBrainClaims(t *testing.T, app *testApp) {
+	t.Helper()
+	if _, err := codesessions.NewBrainClaimReaper(newCodeSessionService(app, nil, nil), nil).RunOnce(t.Context()); err != nil {
+		t.Fatalf("reap brain claims: %v", err)
 	}
 }

@@ -3,7 +3,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import type { Payload } from "../json.ts";
-import type { LlmCallConfig, LlmFailure, ReasoningEffortId } from "@deepseek-ai/dsh-llm";
+import type { LlmCallConfig, LlmFailure, ReasoningEffortId, ToolCallBlock } from "@deepseek-ai/dsh-llm";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 
 export const MAX_LIVE_SUBAGENT_THREADS = 25;
@@ -66,6 +66,12 @@ export interface RemoteTool {
   readOnly?: boolean;
 }
 
+export interface CustomToolDefinition {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
 export type ToolPermission = "allow" | "ask" | "deny";
 export type ToolPermissions = Record<string, ToolPermission>;
 
@@ -85,7 +91,7 @@ export type RecoveredQuestionResult =
 
 export function validatedExternalToolResult(value: unknown): { content: { type: "text"; text: string }[]; isError: boolean } {
   const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  if (typeof result.isError !== "boolean" || !Array.isArray(result.content) || !result.content.length
+  if (typeof result.isError !== "boolean" || !Array.isArray(result.content)
     || result.content.some((block: unknown) => !block || typeof block !== "object" || (block as Record<string, unknown>).type !== "text" || typeof (block as Record<string, unknown>).text !== "string")) {
     throw new Error("Invalid external tool result");
   }
@@ -104,11 +110,18 @@ export interface ThreadMcpContext {
   fetcher: typeof fetch;
 }
 
+export interface UnstartedStepCalls {
+  turn: number;
+  step: number;
+  calls: ToolCallBlock[];
+}
+
 export interface SandboxRecovery {
   interrupt: AbortSignal;
   blocking(): void;
   questionResult?(callId: string, signal: AbortSignal): Promise<RecoveredQuestionResult>;
   onQuestionRecovered?(callId: string, outcome: { verified: boolean; interrupted: boolean }): void;
+  onUnstartedStepCalls?(pending: UnstartedStepCalls): void;
 }
 
 /** Host-provided sandbox readiness and execution. Resource creation belongs to the provider service. */
@@ -126,7 +139,7 @@ declare module "@deepseek-ai/cordis" {
 
 export interface SessionRuntimeConfig {
   configureModel?(call: LlmCallConfig): LlmCallConfig;
-  refreshTools?(signal: AbortSignal): Promise<{ tools: string[]; externalMcpConfig: unknown }>;
+  refreshTools?(signal: AbortSignal): Promise<{ tools: string[]; externalMcpConfig: unknown; customTools?: CustomToolDefinition[] }>;
   threadMcpContext?(threadId: string): Promise<ThreadMcpContext>;
   externalMcpConfig?: unknown;
   externalMcpFetch?: typeof fetch;
@@ -140,11 +153,12 @@ export interface SessionRuntimeConfig {
   workDir: string;
   systemPrompt: string;
   /** Mount root-session services before tool registration. Children share these services. */
-  recoverSandboxCalls?(sessionId: string, signal: AbortSignal, mcp: ThreadMcpContext | undefined, threadId?: string, recovery?: SandboxRecovery): Promise<void>;
+  recoverSandboxCalls?(sessionId: string, signal: AbortSignal, mcp: ThreadMcpContext | undefined, threadId?: string, recovery?: SandboxRecovery): Promise<boolean | void>;
   setup?(scope: Context): Promise<void>;
   setupTools?(scope: Context, bridge: ToolExecutionBridge, tools?: string[], threadId?: string, permissions?: ToolPermissions): Promise<Fiber | void>;
   subagentSystemPrompt?(thread: SubagentThread): string;
   tools?: string[];
+  customTools?: CustomToolDefinition[];
   toolPermissions?: ToolPermissions;
   refreshSessionContext?(signal: AbortSignal, threadId?: string): Promise<{ toolPermissions?: ToolPermissions }>;
   subagents?: SubagentConfig;
@@ -160,7 +174,7 @@ export type ToolExecutionContext = Pick<
 >;
 
 export interface ToolApproval {
-  kind?: "oauth";
+  kind?: "oauth" | "custom_tool";
   callId: string;
   toolName: string;
   input: Payload;

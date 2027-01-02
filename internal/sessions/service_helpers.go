@@ -10,6 +10,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/agentsnapshot"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/common/jsonx"
@@ -93,6 +94,9 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	}
 	snapshot, err := agentsnapshot.Resolve(r.Context(), h.db, effective)
 	if err != nil {
+		return db.Agent{}, nil, err
+	}
+	if err := agents.ValidateSnapshotCustomTools(snapshot); err != nil {
 		return db.Agent{}, nil, err
 	}
 	return agent, snapshot, nil
@@ -363,7 +367,7 @@ func validatePublicInputEvent(eventType string, payload map[string]any) error {
 	case "user.tool_result":
 		err = validateToolResultPayload(payload, "tool_use_id")
 	case "user.custom_tool_result":
-		err = validateToolResultPayload(payload, "custom_tool_use_id")
+		err = validateCustomToolResultPayload(payload)
 	case "user.define_outcome":
 		err = validateDefineOutcomePayload(payload)
 	}
@@ -412,7 +416,26 @@ func validateToolResultPayload(payload map[string]any, idField string) error {
 	if requiredStringValue(payload, idField) == "" {
 		return fmt.Errorf("%s is required", idField)
 	}
+	if value, ok := payload["is_error"]; ok && value != nil {
+		if _, ok := value.(bool); !ok {
+			return errors.New("is_error must be a boolean")
+		}
+	}
 	return validateContentBlocks(payload, "content", false)
+}
+
+func validateCustomToolResultPayload(payload map[string]any) error {
+	if err := validateToolResultPayload(payload, "custom_tool_use_id"); err != nil {
+		return err
+	}
+	items, _ := payload["content"].([]any)
+	for _, item := range items {
+		block, _ := item.(map[string]any)
+		if block["type"] != "text" {
+			return errors.New("content items for user.custom_tool_result must be text blocks")
+		}
+	}
+	return nil
 }
 
 func validateDefineOutcomePayload(payload map[string]any) error {

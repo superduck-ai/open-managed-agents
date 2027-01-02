@@ -1,7 +1,8 @@
 import { isModelEffort, modelEffortLevels } from "./model-configs.ts";
 import { MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
 import type { CcrSubagentConfig } from "./ccrv2/contracts.ts";
-import type { ToolPermissions } from "./runtime/contracts.ts";
+import type { CustomToolDefinition, ToolPermissions } from "./runtime/contracts.ts";
+import { validateCustomTools } from "./custom-tools/index.ts";
 import { sessionBilling, type SessionBilling } from "./billing.ts";
 import { sandboxToolDefinitions } from "./sandbox-tools/definitions.ts";
 import { webToolDefinitions } from "./web-tools/definitions.ts";
@@ -39,6 +40,7 @@ export interface Assignment {
     work_dir: string;
     system: string;
     tools: string[];
+    custom_tools?: CustomToolDefinition[];
     subagents?: CcrSubagentConfig;
     tool_permissions?: ToolPermissions;
     environment_prompt?: string;
@@ -73,6 +75,7 @@ export function validateAssignment(a: Assignment): void {
   if (!Array.isArray(a.launch.tools)
     || a.launch.tools.some((name) => !childTools.has(name)))
     throw new Error("Invalid launch tools");
+  validateCustomTools(a.launch.custom_tools);
   sessionBilling(a.launch.billing);
   validateToolPermissions(a.launch.tool_permissions);
   const config = a.launch.subagents;

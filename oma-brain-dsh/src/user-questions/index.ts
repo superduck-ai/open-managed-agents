@@ -1,5 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { defineTool, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
+import { defineTool, ToolArgsError, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
 import { approveToolCall } from "../runtime/tool-approvals.ts";
 import type { ToolExecutionBridge } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
@@ -42,6 +42,7 @@ export function apply(ctx: Context, config: Config): void {
     description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. Wait for their answer before continuing.",
     parameters,
     output: { schema: output, render: (_args, value) => renderQuestionAnswers(value) },
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       validateQuestionArgs(args.questions);
       const decision = await approveToolCall(config.bridge, {
@@ -57,9 +58,9 @@ export function apply(ctx: Context, config: Config): void {
 
 export function validateQuestionArgs(questions: InferArgs<typeof parameters>["questions"]): void {
   if (!questions.length || questions.some(question => !question || typeof question !== "object" || typeof question.id !== "string" || !question.id || typeof question.question !== "string" || !question.question))
-    throw new Error("Questions require non-empty ids and text");
+    throw new ToolArgsError(["Questions require non-empty ids and text"]);
   if (new Set(questions.map(question => question.id)).size !== questions.length)
-    throw new Error("Question ids must be unique");
+    throw new ToolArgsError(["Question ids must be unique"]);
 }
 
 export function parseAskUserQuestionArgs(raw: unknown): InferArgs<typeof parameters>["questions"] {

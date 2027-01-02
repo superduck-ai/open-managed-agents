@@ -236,6 +236,63 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantInt:     false,
 				wantContent: []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}},
 			},
+			{
+				name: "persisted custom tool pending returns pending regardless of later tool edits",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("webhook_list", "sthr_primary")},
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+				},
+				wantStatus: "pending",
+			},
+			{
+				name: "persisted custom tool answered preserves text blocks even after tool removed from snapshot",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}}),
+				},
+				wantStatus:  "answered",
+				wantIsError: false,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}},
+			},
+			{
+				name: "persisted custom tool answered with empty content preserves empty slice",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(false, nil),
+				},
+				wantStatus:  "answered",
+				wantIsError: false,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{},
+			},
+			{
+				name: "persisted custom tool error with empty content uses custom tool fallback",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(true, nil),
+				},
+				wantStatus:  "answered",
+				wantIsError: true,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}},
+			},
+			{
+				name: "reserved non-custom tool name returns not_requested",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("Bash", "sthr_primary")},
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "Bash"),
+				},
+				wantStatus: "not_requested",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

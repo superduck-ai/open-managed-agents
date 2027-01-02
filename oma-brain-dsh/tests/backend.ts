@@ -262,7 +262,7 @@ export class Backend {
       return json({ skills: this.skillDocuments.filter(skill => !directory || skill.path.split("/").at(-2) === directory) });
     }
     if (path === `/v2/sessions/${this.a.session_id}`) return json({session_context: {
-      runtime_tools: this.a.launch.tools, mcp_config: this.a.external_mcp_config ?? {},
+      runtime_tools: this.a.launch.tools, custom_tools: this.a.launch.custom_tools ?? [], mcp_config: this.a.external_mcp_config ?? {},
       cwd: this.a.launch.work_dir, model: this.a.launch.model,
       ...(typeof this.a.launch.model_effort === "string" ? { model_effort: this.a.launch.model_effort } : {}),
       system_prompt: this.a.launch.system,

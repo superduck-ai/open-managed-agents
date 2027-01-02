@@ -743,6 +743,9 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))
 		return
 	}
+	if threadID != "" {
+		sessionContext["custom_tools"] = make([]runtimeCustomTool, 0)
+	}
 	external, err := h.service.selfHostedCodeSession(r.Context(), record.ExternalID)
 	if err != nil {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))
@@ -799,6 +802,7 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		"system_prompt":            stringField(config, "system_prompt"),
 		"runtime_skills":           config["runtime_skills"],
 		"runtime_tools":            catalog.runtimeTools(permissions.Tools),
+		"custom_tools":             runtimeCustomTools(permissions.Tools),
 		"runtime_tool_permissions": catalog.toolPolicies(permissions.Tools),
 		"subagents":                config["subagents"],
 		"outcomes":                 arrayConfigValue(config["outcomes"]),

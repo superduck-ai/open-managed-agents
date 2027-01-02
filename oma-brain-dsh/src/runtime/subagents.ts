@@ -84,6 +84,7 @@ export class Subagents {
         ? (signal) => config.refreshSessionContext!(signal, thread.id) : undefined,
       externalMcpConfig: mcp ? mcp.config : config.externalMcpConfig,
       externalMcpFetch: mcp?.fetcher ?? config.externalMcpFetch,
+      customTools: [],
       subagents: undefined, bindThread: undefined, setup: undefined,
       systemPrompt: config.subagentSystemPrompt?.(thread)
         ?? `${config.systemPrompt}\n\nYou are subagent ${thread.name}. Your conversation is isolated. Delegation tools are unavailable. Report your findings to the parent.\nSpecialist instructions:\n${thread.systemPrompt}`,

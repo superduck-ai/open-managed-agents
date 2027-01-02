@@ -2,9 +2,9 @@ import { recordRuntimeDiagnostic, recordRuntimeEvent } from "./runtime-diagnosti
 import { createHash } from "node:crypto";
 import type { Context } from "@deepseek-ai/cordis";
 import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
-import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { SessionId, appendPluginRecord, interruptedTurnClosers, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { lastAssistantStreamChunk, freezeMessage, MessageId, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
-import { isShutdownCancel, SessionParkedError, ToolNotForwardedError, validatedExternalToolResult } from "../runtime/contracts.ts";
+import { isShutdownCancel, SessionParkedError, SHUTDOWN_CANCEL, ToolNotForwardedError, validatedExternalToolResult, type UnstartedStepCalls } from "../runtime/contracts.ts";
 import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
 import { Subagents } from "../runtime/subagents.ts";
@@ -29,11 +29,15 @@ import { appendedSystemContext } from "./system-context.ts";
 import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { TRACE_TURNS_METADATA, traceHooks, traceTurnsOf, type TurnTrace } from "../observability/trace-context.ts";
 import { parseAskUserQuestionArgs, resolveQuestionExternalResult } from "../user-questions/index.ts";
+import { CUSTOM_TOOL_RECORD, STEP_EXTERNAL_CALLS_RECORD, customToolCallIds } from "../custom-tools/index.ts";
 
 declare module "@deepseek-ai/dsh-session/types" {
   interface PluginRecordMap {
     "plugin:oma/tool-oauth": {callId: string; invocation?: string; dispatched?: boolean; server?: string; discovery?: boolean};
     "plugin:oma/subagent-runtime": { version: 1; runtime: "oma" | "dsh" };
+    "plugin:oma/custom-tool": { callId: string };
+    "plugin:oma/tool-args-error": { callId: string; reason: string };
+    "plugin:oma/step-external-calls": { turn: number; step: number; callIds: string[] };
   }
 }
 
@@ -76,6 +80,8 @@ export class CcrSession {
   private continuingRecovery = false;
   private forceReplicationFlushBeforeModelRequest = false;
   private readonly recoveredQuestionResults = new Map<string, { verified: boolean; interrupted: boolean }>();
+  private readonly externalCustomCallIds = new Set<string>();
+  private recordedStepExternalKey?: string;
   private readonly dispatchWaiters = new Set<() => void>();
   private waitingOnInterruptedChild = false;
   private readonly interruptedApprovals = new Set<string>();
@@ -88,7 +94,9 @@ export class CcrSession {
   private restoredInterruptedSubagentInput?: string;
   private recoveryContinuationHandler?: (task: Promise<void>) => void;
   private recoveryContinuation?: Promise<void>;
-  private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" };
+  private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" | "custom_tool"; unstartedStep?: UnstartedStepCalls };
+  private pendingUnstartedStep?: UnstartedStepCalls;
+  private recoveryStepAbort?: AbortController;
   private readonly recoveryInterrupts = new Map<string, AbortController>();
   private recoveryInterruptedAll = false;
   private recoveryRootInterrupted = false;
@@ -139,6 +147,9 @@ export class CcrSession {
             onQuestionRecovered: (callId, outcome) => {
               this.recoveredQuestionResults.set(callId, outcome);
               if (outcome.interrupted) this.recoveryRootInterrupted = true;
+            },
+            onUnstartedStepCalls: (pending) => {
+              this.pendingUnstartedStep = pending;
             },
           } : {}),
         },
@@ -619,103 +630,235 @@ export class CcrSession {
       if (!alreadySettled && !childInterrupted && !this.recoveryRootInterrupted && !this.budgetPaused && pendingInputId === this.inputId && last?.type === "tool/result") {
         const oauthFollowup = !last.data.message.isError
           && events.some(event => { const record = pluginRecordOf(event); return record?.type === "plugin:oma/tool-oauth" && object(record.data).callId === last.data.message.toolCallId; });
-        const questionFollowup = !oauthFollowup && await this.canContinueRecoveredQuestion(events, last);
-        if (oauthFollowup || questionFollowup) {
+        const matchingUnstarted = this.pendingUnstartedStep
+          && this.pendingUnstartedStep.turn === last.data.turn
+          && this.pendingUnstartedStep.step === last.data.step
+          ? this.pendingUnstartedStep
+          : undefined;
+        const unstartedIds = matchingUnstarted ? new Set(matchingUnstarted.calls.map(call => call.id)) : undefined;
+        const customFollowup = !oauthFollowup ? await this.canContinueRecoveredCustomTool(events, last, unstartedIds) : undefined;
+        if (oauthFollowup || customFollowup) {
+          if (matchingUnstarted && customFollowup) this.pendingUnstartedStep = undefined;
           this.pendingContinuation = {
             inputId: pendingInputId,
             callSeq: last.seq,
             prompt: oauthFollowup
               ? "授权后的工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。"
-              : "用户已回复上述提问，请根据提问结果继续处理用户的原问题。",
-            kind: oauthFollowup ? "oauth" : "question",
+              : customFollowup === "question"
+                ? "用户已回复上述提问，请根据提问结果继续处理用户的原问题。"
+                : "外部自定义工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。",
+            kind: oauthFollowup ? "oauth" : customFollowup!,
+            ...(matchingUnstarted && customFollowup ? { unstartedStep: matchingUnstarted } : {}),
           };
           continue;
         } else if (this.recoveryRootInterrupted) {
           outcome = turnOutcome({ kind: "aborted", reason: { kind: "user" } });
         }
       }
+      this.closeDeferredOpenTurn();
       appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId: pendingInputId, outcome });
       completions.push(...completionOutput(pendingInputId, outcome));
     }
+    this.closeDeferredOpenTurn();
     return completions;
   }
 
-  private async canContinueRecoveredQuestion(
+  private closeDeferredOpenTurn(): void {
+    if (!this.pendingUnstartedStep) return;
+    this.pendingUnstartedStep = undefined;
+    const closers = interruptedTurnClosers(this.agent.session.snapshotEvents());
+    for (const event of closers) {
+      if (event.type === "tool/result") {
+        const appended = this.agent.session.append("tool/result", event.data, {
+          surfaceOp: "append",
+          ...(event.sourceEventSeqs ? { sourceEventSeqs: event.sourceEventSeqs } : {}),
+        });
+        const toolName = this.toolResults.record(appended, this.id);
+        this.pendingEvents.push(...sessionEventOutput(this.id, this.inputId, appended, toolName));
+      } else if (event.type === "step/end") {
+        this.agent.session.append("step/end", event.data);
+      } else if (event.type === "turn/end") {
+        this.agent.session.append("turn/end", event.data);
+      }
+    }
+  }
+
+  private async canContinueRecoveredCustomTool(
     events: readonly SessionEvent[],
     last: Extract<SessionEvent, { type: "tool/result" }>,
-  ): Promise<boolean> {
+    unstartedIds?: ReadonlySet<string>,
+  ): Promise<"question" | "custom_tool" | undefined> {
     const lastIndex = events.lastIndexOf(last);
-    if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return false;
-    const stepCalls = events.filter(
-      (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
-        event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
+    if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return undefined;
+    const stepAssistant = events.findLast(
+      (event): event is Extract<SessionEvent, { type: "assistant/message" }> =>
+        event.type === "assistant/message" && event.data.turn === last.data.turn && event.data.step === last.data.step,
     );
-    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion")) return false;
+    const stepCalls = stepAssistant
+      ? stepAssistant.data.message.content
+          .filter(block => block.type === "tool-call")
+          .map(block => ({ callId: block.id, name: block.name, arguments: block.arguments }))
+      : events
+          .filter((event): event is Extract<SessionEvent, { type: "tool/call" }> =>
+            event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step)
+          .map(event => ({ callId: event.data.callId, name: event.data.name, arguments: event.data.arguments }));
+    if (!stepCalls.length) return undefined;
+    const startedCallIds = new Set(
+      events
+        .filter((event): event is Extract<SessionEvent, { type: "tool/call" }> =>
+          event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step)
+        .map(event => event.data.callId),
+    );
+    const customCalls = customToolCallIds(events);
     const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
     for (const event of events) {
       if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
         resultsByCall.set(event.data.message.toolCallId, event);
       }
     }
+    let verifiedExternal = 0;
+    let hasCustomTool = false;
     for (const call of stepCalls) {
-      const result = resultsByCall.get(call.data.callId);
-      if (!result || isSyntheticToolResult(result)) return false;
-      const recorded = this.recoveredQuestionResults.get(call.data.callId);
-      if (recorded) {
-        if (!recorded.verified || recorded.interrupted) return false;
+      const result = resultsByCall.get(call.callId);
+      if (!result) {
+        if (unstartedIds?.has(call.callId) && !startedCallIds.has(call.callId)) continue;
+        return undefined;
+      }
+      if (isSyntheticToolResult(result)) return undefined;
+      if (result.data.message.isError && result.data.error?.code === "INVALID_ARGS") {
         continue;
       }
-      if (!this.backend.getQuestionResult) return false;
-      const remote = await this.backend.getQuestionResult(this.id, call.data.callId, this.abort.signal);
+      if (call.name !== "AskUserQuestion" && !customCalls.has(call.callId)) return undefined;
+      if (call.name !== "AskUserQuestion") hasCustomTool = true;
+      const recorded = this.recoveredQuestionResults.get(call.callId);
+      if (recorded) {
+        if (!recorded.verified || recorded.interrupted) return undefined;
+        verifiedExternal++;
+        continue;
+      }
+      if (!this.backend.getQuestionResult) return undefined;
+      const remote = await this.backend.getQuestionResult(this.id, call.callId, this.abort.signal);
       if (remote.status !== "answered") {
         if (remote.status === "interrupted") this.recoveryRootInterrupted = true;
-        return false;
+        return undefined;
       }
       if (remote.interrupted_after) {
         this.recoveryRootInterrupted = true;
-        return false;
+        return undefined;
       }
       let external: { content: { type: "text"; text: string }[]; isError: boolean };
       try {
         external = validatedExternalToolResult({ content: remote.content, isError: remote.is_error });
       } catch {
-        return false;
+        return undefined;
       }
-      if (Boolean(result.data.message.isError) !== external.isError) return false;
-      if (!external.isError) {
+      if (Boolean(result.data.message.isError) !== external.isError) return undefined;
+      if (!external.isError && call.name === "AskUserQuestion") {
         try {
-          const questions = parseAskUserQuestionArgs(call.data.arguments);
+          const questions = parseAskUserQuestionArgs(call.arguments);
           resolveQuestionExternalResult(questions, external);
         } catch {
-          return false;
+          return undefined;
         }
       }
+      verifiedExternal++;
     }
-    return !this.recoveryRootInterrupted;
+    if (this.recoveryRootInterrupted || verifiedExternal === 0) return undefined;
+    return hasCustomTool ? "custom_tool" : "question";
+  }
+
+  private async resumeUnstartedStep(
+    pending: UnstartedStepCalls,
+  ): Promise<"completed" | "concluded" | "interrupted" | "shutdown"> {
+    const controller = new AbortController();
+    this.recoveryStepAbort = controller;
+    const signal = AbortSignal.any([controller.signal, this.abort.signal]);
+    const modelSelection = this.agent.model.current() ?? selectedModel(this.runtime.config);
+    let toolSet: Awaited<ReturnType<Context["tools"]["resolve"]>> | undefined;
+    try {
+      toolSet = await this.ctx.tools.resolve({ agent: this.agent, modelSelection, signal });
+      const result = await this.ctx.agents.withInitiator(this.agent, () => this.ctx.tools.execute({
+        calls: pending.calls,
+        signal,
+        agent: this.agent,
+        log: { turn: pending.turn, step: pending.step },
+        maxParallelToolCalls: this.ctx.agentLoop.config.maxParallelToolCalls.get(),
+        toolSet,
+      }));
+      if (this.shuttingDown || this.abort.signal.aborted || isShutdownCancel(controller.signal.reason)) {
+        return "shutdown";
+      }
+      if (this.interrupted || controller.signal.aborted) {
+        this.agent.session.append("step/end", { turn: pending.turn, step: pending.step });
+        this.agent.session.append("turn/end", { turn: pending.turn, reason: { kind: "aborted", reason: { kind: "user" } } });
+        return "interrupted";
+      }
+      this.agent.session.append("step/end", { turn: pending.turn, step: pending.step });
+      this.agent.session.append("turn/end", { turn: pending.turn, reason: { kind: "interrupted" } });
+      for (const context of result.additionalContexts) {
+        this.agent.inbox.splice("next-step", this.agent.inbox.nextStep.length, 0, [context]);
+      }
+      return result.concluded ? "concluded" : "completed";
+    } catch (error) {
+      if (this.shuttingDown || this.abort.signal.aborted || isShutdownCancel(controller.signal.reason)) {
+        return "shutdown";
+      }
+      if (this.interrupted || controller.signal.aborted) {
+        this.agent.session.append("step/end", { turn: pending.turn, step: pending.step });
+        this.agent.session.append("turn/end", { turn: pending.turn, reason: { kind: "aborted", reason: { kind: "user" } } });
+        return "interrupted";
+      }
+      throw error;
+    } finally {
+      toolSet?.dispose();
+      if (this.recoveryStepAbort === controller) this.recoveryStepAbort = undefined;
+    }
   }
 
   private async runRecoveryContinuation(
-    continuation: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" },
+    continuation: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" | "custom_tool"; unstartedStep?: UnstartedStepCalls },
   ): Promise<void> {
-    const { inputId, callSeq, prompt, kind } = continuation;
-    const followupId = MessageId(`oma:${kind}-followup:${inputId}:${callSeq}`);
+    const { inputId, prompt, kind, unstartedStep } = continuation;
+    let callSeq = continuation.callSeq;
     this.rootTurnReason = undefined;
     this.turnErrorMessage = undefined;
     this.budgetPaused = false;
     this.interrupted = false;
     this.waitingOnInterruptedChild = false;
     try {
-      this.agent.inbox.remove(followupId);
-      this.forceReplicationFlushBeforeModelRequest = true;
-      this.agent.followup(freezeMessage({
-        id: followupId,
-        role: "user",
-        source: { kind: "system-prompt" },
-        content: [{ type: "text", text: prompt }],
-      }));
-      do {
-        await this.agent.whenIdle();
-      } while (!this.shuttingDown && !this.abort.signal.aborted && await this.subagents.wait());
+      let skipFollowup = false;
+      if (unstartedStep) {
+        const resumed = await this.resumeUnstartedStep(unstartedStep);
+        if (resumed === "shutdown") {
+          await this.runtime.flushLog();
+          await this.ctx.ccrReplication.flush(this.id);
+          return;
+        }
+        if (resumed === "interrupted") {
+          this.interrupted = true;
+          skipFollowup = true;
+        } else if (resumed === "concluded") {
+          this.rootTurnReason = { kind: "completed" };
+          skipFollowup = true;
+        } else {
+          this.rootTurnReason = undefined;
+          callSeq = this.agent.session.snapshotEvents().at(-1)?.seq ?? callSeq;
+        }
+      }
+      if (!skipFollowup) {
+        const followupId = MessageId(`oma:${kind}-followup:${inputId}:${callSeq}`);
+        this.agent.inbox.remove(followupId);
+        this.forceReplicationFlushBeforeModelRequest = true;
+        this.agent.followup(freezeMessage({
+          id: followupId,
+          role: "user",
+          source: { kind: "system-prompt" },
+          content: [{ type: "text", text: prompt }],
+        }));
+        do {
+          await this.agent.whenIdle();
+        } while (!this.shuttingDown && !this.abort.signal.aborted && await this.subagents.wait());
+      }
       if (this.shuttingDown || this.abort.signal.aborted) {
         await this.runtime.flushLog();
         await this.ctx.ccrReplication.flush(this.id);
@@ -769,6 +912,7 @@ export class CcrSession {
     if (event.type === "turn/end") {
       if (!threadId) {
         this.rootTurnReason = event.data.reason;
+        this.externalCustomCallIds.clear();
       }
       this.activity.endThread(threadId ?? this.id);
       const reason = event.data.reason;
@@ -800,7 +944,8 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
-      if (!threadId && toolName === "AskUserQuestion") {
+      const wasExternalCustom = !threadId && this.externalCustomCallIds.delete(callId);
+      if (!threadId && (toolName === "AskUserQuestion" || wasExternalCustom || (toolName ? this.runtime.hasCustomTool(toolName) : false))) {
         this.forceReplicationFlushBeforeModelRequest = true;
       }
       this.activity.end(owner, "tool_exec", callId);
@@ -841,6 +986,34 @@ export class CcrSession {
     let decision: Payload;
     try {
       signal.throwIfAborted();
+      if (!threadId && (request.kind === "custom_tool" || request.toolName === "AskUserQuestion")) {
+        const stepAssistant = this.agent.session.snapshotEvents().findLast(
+          (event): event is Extract<SessionEvent, { type: "assistant/message" }> => event.type === "assistant/message",
+        );
+        if (stepAssistant) {
+          const stepKey = `${stepAssistant.data.turn}:${stepAssistant.data.step}`;
+          if (this.recordedStepExternalKey !== stepKey) {
+            this.recordedStepExternalKey = stepKey;
+            const callIds = stepAssistant.data.message.content
+              .filter(block => block.type === "tool-call")
+              .filter(block => block.name === "AskUserQuestion" || this.runtime.hasCustomTool(block.name))
+              .map(block => block.id);
+            if (callIds.length > 0) {
+              appendPluginRecord(this.agent.session, STEP_EXTERNAL_CALLS_RECORD, {
+                turn: stepAssistant.data.turn,
+                step: stepAssistant.data.step,
+                callIds,
+              });
+            }
+          }
+        }
+        if (request.kind === "custom_tool") {
+          this.externalCustomCallIds.add(request.callId);
+          appendPluginRecord(this.agent.session, CUSTOM_TOOL_RECORD, { callId: request.callId });
+        }
+        await this.checkpoint();
+        signal.throwIfAborted();
+      }
       await this.flushEvents();
       signal.throwIfAborted();
       await this.updateStatus();
@@ -978,6 +1151,7 @@ export class CcrSession {
     if (threadId !== this.id) this.subagents.interrupt(threadId);
     if (!threadId || threadId === this.id) {
       this.interrupted = true;
+      this.recoveryStepAbort?.abort({ kind: "user" });
       this.agent.cancel({ kind: "user" });
     }
   }
@@ -1213,6 +1387,7 @@ export class CcrSession {
     if (!this.busy) return;
     this.turnErrorMessage = "The Brain worker shut down during this turn. Unfinished tool calls were interrupted and their outcomes are unknown.";
     this.subagents.cancelForShutdown();
+    this.recoveryStepAbort?.abort(SHUTDOWN_CANCEL);
     this.runtime.cancelForShutdown();
     const deadline = Date.now() + settleMs;
     while (this.busy && !this.abort.signal.aborted && Date.now() < deadline)
@@ -1221,6 +1396,7 @@ export class CcrSession {
 
   stop() {
     this.shuttingDown = true;
+    this.recoveryStepAbort?.abort(SHUTDOWN_CANCEL);
     try { this.subagents.stop(); }
     finally {
       try { this.runtime.stop(); }
@@ -1261,6 +1437,7 @@ function isSyntheticToolResult(event: Extract<SessionEvent, { type: "tool/result
     || err.code === "TOOL_NOT_STARTED"
     || err.code === "TOOL_INTERRUPTED"
     || err.code === "INVALID_QUESTION_ANSWER"
+    || err.code === "INVALID_CUSTOM_TOOL_RESULT"
   )) {
     return true;
   }

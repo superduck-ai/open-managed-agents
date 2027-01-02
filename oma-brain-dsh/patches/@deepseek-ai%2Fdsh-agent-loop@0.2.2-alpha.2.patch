@@ -10,3 +10,6 @@ diff --git a/lib/index.js b/lib/index.js
 @@ -819 +819 @@
 -				this.session.append("turn/end", {
 +				if (!signal.reason?.deferToolResults) this.session.append("turn/end", {
+@@ -1739 +1739 @@
+-					const closers = interruptedTurnClosers(persisted);
++					const closers = options.deferOpenTurnClosers ? [] : interruptedTurnClosers(persisted);

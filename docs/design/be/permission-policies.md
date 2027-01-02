@@ -888,7 +888,13 @@ MCP 工具集默认为 `always_ask`。这可确保添加到 MCP 服务器的新�
 
 ## 自定义工具
 
-权限策略不适用于自定义工具。当智能体调用自定义工具时，您的应用程序会收到 `agent.custom_tool_use` 事件，并负责在发回 `user.custom_tool_result` 之前决定是否执行该工具。`AskUserQuestion` 也使用这组标准事件，不扩展 `user.tool_confirmation` 的 `updated_input` 或 `answers` 字段。有关完整流程，请参阅[会话事件流](/docs/zh-CN/managed-agents/events-and-streaming#handling-custom-tool-calls)。
+权限策略不适用于自定义工具。当智能体调用 `type: "custom"` 工具时，控制面校验工具名属于当前线程快照声明的自定义工具且不在保留名清单内，直接发出 `agent.custom_tool_use` 事件（**不**包含 `evaluated_permission` 或 `evaluation`）并使会话进入 `session.status_idle(stop_reason: requires_action, event_ids: [...])`。应用程序在客户端侧执行工具后，通过 `POST /v1/sessions/:id/events` 回传 `user.custom_tool_result`（接收时立即填充 `processed_at`），控制面经 `control_response.externalResult` 唤醒执行端续跑。`AskUserQuestion` 也使用这组标准事件，不扩展 `user.tool_confirmation` 的 `updated_input` 或 `answers` 字段。有关完整流程，请参阅[会话事件流](/docs/zh-CN/managed-agents/events-and-streaming#handling-custom-tool-calls)。
+
+自定义工具边界与校验规则：
+
+- **命名与快照校验**：`name` 必须匹配 `^[A-Za-z0-9_-]{1,128}$` 并在同一工具列表内按大小写不敏感唯一；`description` 按 Unicode 字符数（`utf8.RuneCountInString`）限制在 `1..1024`；按大小写不敏感拦截 `mcp__` 与 `ant__` 保留前缀、全部内置工具名及别名（`bash`、`read`、`write`、`edit`、`multiedit`、`glob`、`grep`、`web_search`/`websearch`、`web_fetch`/`webfetch`、`ask_user_question`/`askuserquestion`、`get_port_url`）、`RequestOAuth`/`request_oauth` 以及 DSH 保留名（`run_code`、`skill`、`subagent`、`list_agents`、`send_message`、`interrupt_agent`、`list_subagent_models`、`todo_write`）。`input_schema` 必须为可编译的标准 JSON Schema（Draft 2020-12 或 Draft-07，顶层 `type: "object"`，注册阶段由 Go `jsonschema` 与 DSH `ajv` 校验方言、`$ref`、正则与关键字可编译性，运行时在发出 `control_request` 前由 `ajv` 执行完整入参校验）。创建会话及更新会话工具配置时按相同字段合同 fail-closed 复核快照中的自定义工具（拒绝非法 JSON、非数组 `tools` 及不可编译 `input_schema` 的条目），同时允许通过更新 `tools` 替换修复历史脏快照。
+- **结果内容契约**：`user.custom_tool_result` 与 `user.tool_result` 的 `is_error` 允许省略、`null` 或 JSON 布尔值（传入字符串/数字/数组等非法类型在入库前返回 `400`）；`user.custom_tool_result` 允许省略 `content` 或提交空数组 `content: []`，内容块当前 MVP 仅支持 `text` 块，提交 `image`、`document` 或 `search_result` 等非文本块在入口明确返回 `400`。`is_error: true` 且 `content` 为空时，`AskUserQuestion` 兜底为 `"User declined to answer."`，通用自定义工具兜底为 `"Custom tool execution failed."`。
+- **作用域与防竞态发射**：与 `AskUserQuestion` 一致，通用 `type: "custom"` 工具仅对主线程开放，子线程上下文不下发自定义工具且权限校验按 deny 拦截。`span.model_request_end` 提前预览阶段跳过 `custom` 工具，确保仅在 Brain 发出 `control_request` 并持久化待审批元数据后才公开 `agent.custom_tool_use`。
 
 ## 后续步骤
 

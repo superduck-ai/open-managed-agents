@@ -107,7 +107,7 @@ Brain 会话收到新输入时不再通过 sandbox 续期路径延长 worker 租
 
 - **在线交接与唤醒**：用户提交工具确认、`user.custom_tool_result`、`user.tool_result` 或未结案中断时，`insertSessionEventsTx` 在提交公开事件的同一事务内先为活跃 `claim` 会话登记领取请求（防止提交后、发布前进程崩溃导致离线会话死锁）；随后 `sendToolDecision` 在 `claim` 模式下设置唤醒标记，`publishControlResponse` 在行锁内按规范公开 ID、请求 ID、provider call、事件类型与归一化线程归属重新校验待审批条目，不因并发 `worker_epoch` 递增而误拒，若待审批键已被快路径恢复结案且对应输入事件已落库结案则幂等返回成功，同时保留自动策略决定的严格 epoch 校验。转发 `control_request`/`interrupt` 时单独触发唤醒，若目标线程已在更新的 `user.message` 轮次则跳过过时中断发布；成功发布后的同一行锁事务中按中断事件创建时间仅清除目标作用域中不晚于该中断的待审批键，并按实际被移除的 `request_id` 清理 `worker_requires_action_details`，避免误清其他线程或后续轮次的新审批。
 - **停靠释放与关闭抑制**：SIGTERM 时 DSH 在取消前快照仅等待用户确认的会话（`parkedOnApproval`：存在 `confirmation` 审批、无在途派发或模型请求、无未暂停子线程），停止后以 `idle` 释放领取（活跃工作仍以 `shutdown` 交还）。`CcrSession.stop()` 显式标记停机状态，抑制延迟取消（`SHUTDOWN_CANCEL`）导致的审批 `finally` 状态覆盖及 `afterRun`/`replay` 提前完成、发布与 ACK，同时保留底层持久化/租约异常并拒绝 `receive()`。
-- **离线恢复接口与单次续跑**：新增 Worker 专用只读端点 `GET /v1/code/sessions/{code_session_id}/worker/question-result?worker_epoch=N&call_id=X`（`Cache-Control: no-store`，严格校验当前正 epoch 与租户/会话归属，仅暴露主线程 `AskUserQuestion` 的回答内容块、`is_error` 与输入窗口内中断标记，对非 `AskUserQuestion` 或 `RequestOAuth` 返回 `not_requested`，还原外置大对象失败返回非 2xx）。DSH 在根会话 `agents.resume()` 前查询开放步中的所有 `AskUserQuestion` 调用：任一仍为 `pending` 时若存在运行中子线程先修复并发布子线程空闲状态再停靠（保持无入站流回调并保留中断子线程标记供重开后抑制根续跑），随后抛出 `SessionParkedError` 并通过 `retireIdle` 释放 `idle` 且不写根状态或打开入站流；全部落定后按实时相同 `validatedExternalToolResult`、校验与拒答兜底逻辑写入 `tool/result`、落盘并复制到远端，再交由原生恢复。`replay()` 仅在最后实质结果为已验证的 `AskUserQuestion` 回答或拒答、无子线程/根中断或预算暂停、同步无不安全兄弟工具且其后无新的 `step/start` 时，使用确定性 `MessageId` 去重入队并续跑一次，在 Worker 模式下通过任务跟踪器后台执行不阻塞领取循环且避免停机重复释放；`receive()` 在检查重复输入前等待后台恢复续跑完成，确保重投原输入在续跑结束后正确 ACK 且后续新输入按序执行；停机释放列表排除仍在 `initializing` 阶段的会话，由 `claim.ts` 统一负责准入释放；`beforeModelRequest` 在实时和恢复回答后均强制先复制 `step/start` 再发模型请求；重投或未匹配的 `control_response` 仅确认不提前写 `idle`。缺失 `oma_published_events` 水位时推迟到 `runtime.open()` 之后仅对未完成输入（无 `plugin:oma/input-completion`）补发未发布后缀，不重复发布已完成输入。
+- **离线恢复接口与单次续跑**：Worker 专用只读端点 `GET /v1/code/sessions/{code_session_id}/worker/question-result?worker_epoch=N&call_id=X`（`Cache-Control: no-store`，严格校验当前正 epoch 与租户/会话归属）按已持久化的主线程 `agent.custom_tool_use` 锚点统一支持 `AskUserQuestion` 与合法自定义工具名恢复（即使后续 `POST /v1/sessions/{id}` 已移除该工具也能取回已接受的结果），暴露回答内容块、`is_error` 与输入窗口内中断标记，对 `RequestOAuth` 及保留/非自定义工具名严格返回 `not_requested`，还原外置大对象失败返回非 2xx；`is_error: true` 且内容为空时按工具区分 `"User declined to answer."` 与 `"Custom tool execution failed."`。DSH 在发送自定义工具 `control_request` 前向会话日志持久化并复制 `plugin:oma/custom-tool` 锚点记录，并在工具执行返回 `INVALID_ARGS` 时持久化并复制 `plugin:oma/tool-args-error` 记录，使恢复直接消费原始校验结论而不依赖重启后的当前工具快照；`SHUTDOWN_CANCEL`（`deferToolResults`）期间不再为未启动调用伪造 `tool/call`，保持 `maxParallelToolCalls: 25` 基准不变。根会话 `agents.resume()` 前仅将 `AskUserQuestion` 或已落盘 `plugin:oma/custom-tool` 锚点的开放调用视作外部自定义工具：任一仍为 `pending` 时若存在运行中子线程先修复并发布子线程空闲状态再停靠（零部分写入），随后抛出 `SessionParkedError` 并通过 `retireIdle` 释放 `idle` 且不写根状态或打开入站流；全部落定后按实时相同 `validatedExternalToolResult`（允许空 `content: []`）、校验与错误兜底逻辑写入 `tool/result`，对已落盘 `plugin:oma/tool-args-error` 的兄弟调用直接写入 `ToolArgsError`（`INVALID_ARGS`）且不查后端。若开放步中所有已启动调用均已验证结案且仍存在确认未启动（无 `tool/call`）的剩余调用（例如排他屏障后或超出 `maxParallelToolCalls: 25` 并发上限的兄弟调用），`agents.resume()` 延后关闭开放步，由 `runRecoveryContinuation` 先通过真实工具执行器按序续跑剩余未启动调用（保留用户中断与停靠关机语义，绝不重放已启动的不确定调用），全部结案后再关闭步骤并续跑一次模型请求；若期间发生中断或不可续跑条件则立即以 `interruptedTurnClosers` 闭合开放步。`beforeModelRequest` 在实时和恢复回答后均强制先复制 `step/start` 再发模型请求；重投或未匹配的 `control_response` 仅确认不提前写 `idle`。缺失 `oma_published_events` 水位时推迟到 `runtime.open()` 之后仅对未完成输入（无 `plugin:oma/input-completion`）补发未发布后缀，不重复发布已完成输入。
 
 ## 活跃会话输入
 
@@ -146,6 +146,7 @@ DSH 开始模型执行前等待首个 `processing` 回执确认；后端通过�
 - `cwd`、`model`、`model_effort`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。`model_effort` 仅在会话 Agent 快照含合法 `model.effort` 时出现，取值为 `low`、`medium`、`high`、`xhigh` 或 `max`。Brain 把它写入启动配置。服务端通过统一解析器按该路由的 `(upstream_model_id, api_backend)` 发布 `efforts` 字符串数组：命中人工目录时发布精确子集，未命中或未配置目录时发布 5 档透传列表 `["low","medium","high","xhigh","max"]`（永不发 `[]` 或 `null`），且不设默认值，因此只有显式选择才会进入请求。Messages 写成 `output_config.effort`，Chat Completions 写成 `reasoning_effort`，Responses 写成 `reasoning.effort`。档位不在列表里时，请求不带该参数；省略时不改写提供商默认。当携带 `reasoningEffort` 的请求收到上游 HTTP 400/422 明确拒绝 effort 参数时，Brain 不重试也不静默降级，直接以 `UNSUPPORTED_EFFORT` 结束本轮，并向用户输出包含模型引用、协议后端与档位名的安全可操作提示（不泄露上游原始响应体或凭据），而不吞为通用失败兜底；无关 400/422 仍按普通 `HTTP_ERROR` 处理。会话 `model` 覆盖会整体替换模型对象，因此覆盖里省略 effort 不会保留智能体原来的级别。档位在 step 开始前通过 `model.select()` 写入；`agent/request` 不改已经确定的档位。每次用户输入开始前先按当前目录重选。`set_model` 同样按新模型目录重选：仍列出原档位就保留，否则后续请求不带该参数。同一次 step 内目录刚拿掉已选定的档位时，这一次请求仍发送进入 step 时的档位，模型信息暂时仍声明该档位，避免这一步被拒绝。请求回调先固定本次正文，再记录下一步的选择。
 - `runtime_skills`：Skill 名称、描述、固定版本及沙箱内 `SKILL.md` 路径。Brain 的 OMA Skill provider 通过内部 Session Skills 接口读取相同快照，以 DSH 原生 `skill` 工具加载；目录以持久化 user-role 消息发布，不进入 system prompt。详见 [Skill 运行时](managed-agent-skills-runtime.md)。
 - `runtime_tools`：从 Session 固化的工具配置解析出的内置工具白名单，使用 DSH 工具名。禁用工具不列入，需审批工具仍列入；没有内置 toolset 时返回空数组。
+- `custom_tools`：仅对主线程从当前会话快照解析出的 `type: "custom"` 客户端工具数组（`{ name, description, input_schema }`，无自定义工具或子线程请求时恒为空数组 `[]`，Brain 缺省兼容 `context.custom_tools ?? []`）。DSH 仅在根会话挂载独立插件并直接调用 `ctx.tools.register(...)` 原样透传 `input_schema` 给模型，不调用 `defineTool()` 或 `@deepseek-ai/dsh-tools` 的 `validateJsonSchemaValue`（避免拒绝 `type: ["string", "null"]`、`minItems`/`maxItems` 等标准 JSON Schema）；描述长度与 Go 一致按 Unicode 码点数（`Array.from(description).length`）校验，注册前拦截与已注册工具的大小写冲突，声明 `isConcurrencySafe: () => true` 并在 `execute()` 入口先按开放式 JSON Schema（含 `required`、`type` 联合类型、`properties`/`patternProperties` 与 `additionalProperties: false`、`prefixItems`/`items`/`minItems`/`maxItems`）校验入参，非法调用直接抛 `ToolArgsError`（零幽灵 `control_request`），配合 `maxParallelToolCalls: 128` 并行挂起多个自定义工具与问卷调用（不做跳过 schema 校验的投机 prefetch），使用 `finalizeContent` 保持实时与重启恢复错误正文一致，并在 `oma_refresh_tools: true` 时随 `GET /v2/sessions/:id` 热更新。
 - `subagents`：由会话 Agent 快照中的固定版本引用解析出的子 Agent 定义及工具权限。
 - `runtime_tools`：主 Agent 启用的沙箱工具名，按与权限执行相同的规则从会话 Agent 快照计算；缺失时注册全部沙箱工具。
 - `runtime_tool_permissions`：以沙箱 MCP 工具名（`bash`、`read`、`write`、`edit`、`grep`、`glob`）为键的策略表，值为 `allow`、`ask` 或 `deny`，由 Go 用与 `can_use_tool` 审批相同的 `resolveAgentToolPermission` 从当前线程的 Agent 快照计算。 API 的 `auto` 策略在这个运行时提示表中映射为 `ask`，表示必须把调用交给 Go 原有自动权限引擎判定，而不是本地放行或预先创建用户确认；服务端仍从真实线程快照解析 Automatic 标记、真实用户意图和实际审批结果。不得将 `auto` 原样下发给仅接受三态提示的 Brain，或将其映射为 `allow`。创建时写入 Code Session 的表仅用于启动；`session_context` 每次读取最新 Session 或子线程快照重新计算权限，包括创建时未带权限表的旧会话。DSH 在每次模型请求前读取该上下文并更新权限表。自托管会话不下发本地放行表，所有调用都通过后端审批和外部结果路由。读取或校验失败时不发送模型请求，不沿用旧的放行结果；响应缺失该字段时清空本地表，所有工具走审批请求。会话只允许在 idle 时更新工具策略，因此下一轮模型执行前即可应用 `allow` 改为 `ask` 或 `deny` 的变化。
@@ -608,13 +609,33 @@ Brain 保持运行而沙箱已被 Provider 删除时，下一次 MCP 调用先�
 `launch.tools` 含 `get_port_url` 时，Brain 注册同名工具；服务端只在启用 `session_ports` 时下发它，Brain 不需要知道部署开关，经 `POST /v2/ccr-sessions/{id}/port-url` 用 ingress token 取地址，不访问沙箱，子线程调用带 `X-OMA-Session-Thread-ID`。
 该工具与 web 工具同在 host-tools 插件中注册，工具列表刷新时一起增删。端口范围在本地先校验，成功结果是纯文本 URL。工具描述说明只监听 127.0.0.1 的服务可直接访问，避免模型建议改成 0.0.0.0。合同、开启方式与错误见 [Session 端口访问](session-port-access.md#agent-内置工具-get_port_url)。服务端启用 `session_ports` 前必须先部署包含该工具的 Brain，否则默认配置的 Agent 的 `launch.tools` 会被旧 Brain 以 `Invalid launch tools` 拒绝。
 
-## DSH 自定义问卷工具
+## DSH 自定义工具与问卷工具
 
 主 Agent 显式启用 `ask_user_question` 后，Brain 注册 `AskUserQuestion`，不访问沙箱。
 参数采用 DeepSeek 的 `questions`：每题必填唯一 `id`、`question`，可选 `header`、`options`、`multi_select`。
 答案为 `{answers:[{id,selected,custom?}]}`；单选自由文本替代选择，多选自由文本补充选择。
 沿用 `agent.custom_tool_use` / `user.custom_tool_result` 和现有控制通道，按调用 ID、问题 ID 关联答案。
 服务端通过 `externalResult` 返回结果，不再兼容旧 Claude Code 的 `updatedInput.answers`。
+
+对于 `Agent.tools` 或会话覆盖中声明的通用 `type: "custom"` 客户端工具，Brain 经 `session_context.custom_tools` 直接调用 `ctx.tools.register` 注册并启用并发安全（`isConcurrencySafe: () => true`），调用时不触发沙箱冷启动，复用相同的 `control_request` → `agent.custom_tool_use` + `requires_action` → `user.custom_tool_result` → `control_response.externalResult` 与跨重启 `/worker/question-result` 恢复路径：
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Server as OMA Go Server
+    participant Brain as oma-brain-dsh
+    participant Model as LLM
+    Brain->>Server: GET /v2/sessions/:id
+    Server-->>Brain: session_context { runtime_tools, custom_tools }
+    Brain->>Model: Prompt + verbatim custom input_schema
+    Model-->>Brain: tool_use (1..N custom tools)
+    Brain->>Server: control_request (can_use_tool)
+    Server-->>Client: agent.custom_tool_use + session.status_idle(requires_action)
+    Client->>Server: user.custom_tool_result (processed_at=now)
+    Server->>Brain: control_response (externalResult)
+    Brain->>Model: Next request with tool_result
+```
+
 不新增依赖、接口或存储；取消、线程归属、epoch 与恢复沿用现有机制。
 
 ## 会话关闭与复制确认

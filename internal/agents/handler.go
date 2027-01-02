@@ -31,6 +31,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 const (
@@ -40,8 +41,15 @@ const (
 )
 
 var (
-	customToolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	mcpToolNamePattern    = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	customToolNamePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	mcpToolNamePattern      = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	reservedCustomToolNames = map[string]struct{}{
+		"bash": {}, "read": {}, "write": {}, "edit": {}, "multiedit": {}, "glob": {}, "grep": {},
+		"web_search": {}, "websearch": {}, "web_fetch": {}, "webfetch": {},
+		"ask_user_question": {}, "askuserquestion": {}, sessionports.ToolName: {},
+		"requestoauth": {}, "request_oauth": {}, "run_code": {}, "skill": {}, "subagent": {},
+		"list_agents": {}, "send_message": {}, "interrupt_agent": {}, "list_subagent_models": {}, "todo_write": {},
+	}
 )
 
 type Handler struct {
@@ -1036,11 +1044,11 @@ func normalizeTools(raw json.RawMessage, mcpServers json.RawMessage) (json.RawMe
 			if err != nil {
 				return nil, err
 			}
-			customName := custom["name"].(string)
-			if _, exists := seenCustomTools[customName]; exists {
+			customKey := strings.ToLower(custom["name"].(string))
+			if _, exists := seenCustomTools[customKey]; exists {
 				return nil, errors.New("custom tool names must be unique")
 			}
-			seenCustomTools[customName] = struct{}{}
+			seenCustomTools[customKey] = struct{}{}
 			normalized = append(normalized, custom)
 		default:
 			return nil, errors.New("tools.type must be agent_toolset_20260401, mcp_toolset, or custom")
@@ -1203,25 +1211,130 @@ func permissionPolicyType(config map[string]any, fallback string) string {
 	return policy["type"]
 }
 
-func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
-	name, _ := tool["name"].(string)
-	if strings.HasPrefix(name, "mcp__") {
-		return nil, errors.New("custom tool name must not start with mcp__ (reserved for MCP tools)")
+func ValidateCustomToolName(name string) error {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "mcp__") {
+		return errors.New("custom tool name must not start with mcp__ (reserved for MCP tools)")
+	}
+	if strings.HasPrefix(lower, "ant__") {
+		return errors.New("custom tool name must not start with ant__ (reserved prefix)")
 	}
 	if !customToolNamePattern.MatchString(name) {
-		return nil, errors.New("custom tool name must match ^[A-Za-z0-9_-]{1,128}$")
+		return errors.New("custom tool name must match ^[A-Za-z0-9_-]{1,128}$")
 	}
+	if _, reserved := reservedCustomToolNames[lower]; reserved {
+		return fmt.Errorf("custom tool name %q is reserved", name)
+	}
+	return nil
+}
+
+func ValidateCustomToolMetadata(name, description string) error {
+	if err := ValidateCustomToolName(name); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(description); n < 1 || n > 1024 {
+		return errors.New("custom tool description must be between 1 and 1024 characters")
+	}
+	return nil
+}
+
+func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
+	if len(snapshot) == 0 || httpapi.IsJSONNull(snapshot) {
+		return nil
+	}
+	var parsed struct {
+		Tools json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(snapshot, &parsed); err != nil {
+		return errors.New("agent snapshot is invalid")
+	}
+	if len(parsed.Tools) == 0 || httpapi.IsJSONNull(parsed.Tools) {
+		return nil
+	}
+	var tools []map[string]any
+	if err := json.Unmarshal(parsed.Tools, &tools); err != nil {
+		return errors.New("agent snapshot tools must be an array")
+	}
+	seen := make(map[string]struct{})
+	for _, tool := range tools {
+		if tool == nil {
+			return errors.New("agent snapshot tool must be an object")
+		}
+		if toolType, _ := tool["type"].(string); toolType != "custom" {
+			continue
+		}
+		custom, err := normalizeCustomTool(tool)
+		if err != nil {
+			return err
+		}
+		key := strings.ToLower(custom["name"].(string))
+		if _, exists := seen[key]; exists {
+			return errors.New("custom tool names must be unique")
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+var supportedCustomToolSchemaDialects = map[string]struct{}{
+	"https://json-schema.org/draft/2020-12/schema":  {},
+	"https://json-schema.org/draft/2020-12/schema#": {},
+	"http://json-schema.org/draft/2020-12/schema":   {},
+	"http://json-schema.org/draft/2020-12/schema#":  {},
+	"http://json-schema.org/draft-07/schema":        {},
+	"http://json-schema.org/draft-07/schema#":       {},
+	"https://json-schema.org/draft-07/schema":       {},
+	"https://json-schema.org/draft-07/schema#":      {},
+}
+
+func ValidateCustomToolInputSchema(schema map[string]any) error {
+	if schema == nil {
+		return errors.New("custom tool input_schema must be an object")
+	}
+	schemaType, _ := schema["type"].(string)
+	if schemaType != "object" {
+		return errors.New("custom tool input_schema.type must be object")
+	}
+	for key := range schema {
+		if key != "properties" && strings.EqualFold(key, "properties") {
+			return errors.New("custom tool input_schema.properties must be lowercase")
+		}
+	}
+	if rawDialect, hasDialect := schema["$schema"]; hasDialect {
+		dialect, ok := rawDialect.(string)
+		if !ok {
+			return errors.New("custom tool input_schema.$schema must be a string")
+		}
+		if _, supported := supportedCustomToolSchemaDialects[dialect]; !supported {
+			return fmt.Errorf("unsupported custom tool input_schema.$schema dialect %q", dialect)
+		}
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return errors.New("custom tool input_schema must be valid JSON Schema")
+	}
+	var parsed jsonschema.Schema
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Errorf("custom tool input_schema is invalid: %w", err)
+	}
+	if _, err := parsed.Resolve(nil); err != nil {
+		return fmt.Errorf("custom tool input_schema is invalid: %w", err)
+	}
+	return nil
+}
+
+func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
+	name, _ := tool["name"].(string)
 	description, _ := tool["description"].(string)
-	if len(description) < 1 || len(description) > 1024 {
-		return nil, errors.New("custom tool description must be between 1 and 1024 characters")
+	if err := ValidateCustomToolMetadata(name, description); err != nil {
+		return nil, err
 	}
 	schema, ok := tool["input_schema"].(map[string]any)
 	if !ok {
 		return nil, errors.New("custom tool input_schema must be an object")
 	}
-	schemaType, _ := schema["type"].(string)
-	if schemaType != "object" {
-		return nil, errors.New("custom tool input_schema.type must be object")
+	if err := ValidateCustomToolInputSchema(schema); err != nil {
+		return nil, err
 	}
 	return map[string]any{"description": description, "input_schema": schema, "name": name, "type": "custom"}, nil
 }

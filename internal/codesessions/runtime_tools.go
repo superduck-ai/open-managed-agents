@@ -2,8 +2,11 @@ package codesessions
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"slices"
+	"strings"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 )
 
@@ -62,6 +65,60 @@ func (c builtinToolCatalog) toolPolicies(tools []toolPermissionToolset) map[stri
 		policies[remoteName] = string(permission)
 	}
 	return policies
+}
+
+type runtimeCustomTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+func isValidCustomToolInputSchema(raw json.RawMessage) bool {
+	var schema map[string]any
+	if jsonv2.Unmarshal(raw, &schema) != nil {
+		return false
+	}
+	return agents.ValidateCustomToolInputSchema(schema) == nil
+}
+
+func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {
+	return tool.Type == "custom" &&
+		agents.ValidateCustomToolMetadata(tool.Name, tool.Description) == nil &&
+		isValidCustomToolInputSchema(tool.InputSchema)
+}
+
+func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
+	custom := make([]runtimeCustomTool, 0)
+	seen := make(map[string]struct{})
+	for _, tool := range tools {
+		if !isValidRuntimeCustomTool(tool) {
+			continue
+		}
+		key := strings.ToLower(tool.Name)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		custom = append(custom, runtimeCustomTool{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: copyRawMessage(tool.InputSchema),
+		})
+	}
+	return custom
+}
+
+func hasConfiguredCustomTool(tools []toolPermissionToolset, toolName string) bool {
+	for _, tool := range tools {
+		if tool.Type != "custom" || !strings.EqualFold(tool.Name, toolName) {
+			continue
+		}
+		if !isValidRuntimeCustomTool(tool) {
+			continue
+		}
+		return tool.Name == toolName
+	}
+	return false
 }
 
 func (c builtinToolCatalog) toolEnabled(snapshot json.RawMessage, name string) (bool, error) {

@@ -3,12 +3,13 @@ import { RetryableInputError } from "./contracts.ts";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
 import { freezeMessage, MessageId, createUserMessage, type ContentBlock, type ToolCallBlock } from "@deepseek-ai/dsh-llm";
-import { SessionId } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord, SessionId } from "@deepseek-ai/dsh-session";
 import { ModelRetry } from "./model-retry.ts";
 import { ExternalMcp } from "../external-mcp/index.ts";
 import * as SandboxTools from "../sandbox-tools/index.ts";
 import { approveToolCall, releaseToolApproval, clearToolApprovals, prefetchMcpApprovals } from "./tool-approvals.ts";
 import * as UserQuestions from "../user-questions/index.ts";
+import * as CustomTools from "../custom-tools/index.ts";
 import { SHUTDOWN_CANCEL } from "./contracts.ts";
 import { object } from "../json.ts";
 import { traceHooks } from "../observability/trace-context.ts";
@@ -38,6 +39,7 @@ export class SessionRuntime {
   private sandboxTools?: Fiber;
   private hostTools?: Fiber | void;
   private questionTools?: Fiber;
+  private customTools?: Fiber;
 
   constructor(
     readonly ctx: Context,
@@ -89,6 +91,7 @@ export class SessionRuntime {
     });
     if (!this.parent) this.questionTools = await scope.plugin(UserQuestions, { bridge: this.bridge, tools: this.config.tools });
     this.hostTools = await this.config.setupTools?.(scope, this.bridge, this.config.tools, this.parent ? this.config.id : undefined, toolPermissions);
+    if (!this.parent) this.customTools = await scope.plugin(CustomTools, { bridge: this.bridge, customTools: this.config.customTools, reservedTools: this.config.tools });
     await this.externalMcp.register(scope, this.bridge, this.abort.signal, async (serverName, phase) => {
       await this.hooks.onExternalMcpAuthenticationFailure?.(serverName, phase);
     }, scope.get("sandboxExecutor")!, async (serverName) => {
@@ -110,8 +113,19 @@ export class SessionRuntime {
         await this.ctx.get("ccrReplication")?.flush(exec.agent.session.id);
       }
       exec.signal.throwIfAborted();
-      const dispatch = () => traceHooks.runTool(this.config.id, exec.callId, next);
-      if (exec.name === "AskUserQuestion" || exec.name === "skill") return dispatch();
+      const dispatch = async () => {
+        const result = await traceHooks.runTool(this.config.id, exec.callId, next);
+        if (!this.parent && exec.agent && result.isError && result.error?.info?.code === "INVALID_ARGS") {
+          appendPluginRecord(exec.agent.session, CustomTools.TOOL_ARGS_ERROR_RECORD, {
+            callId: exec.callId,
+            reason: result.error.message,
+          });
+          await this.ctx.sessions.flush(exec.agent.session);
+          await this.ctx.get("ccrReplication")?.flush(exec.agent.session.id);
+        }
+        return result;
+      };
+      if (exec.name === "skill" || exec.name === "AskUserQuestion" || this.hasCustomTool(exec.name)) return dispatch();
       if (!exec.name.startsWith("mcp__") && toolPermissions[exec.name.toLowerCase()] === "allow") return dispatch();
       prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
         name => name.startsWith("mcp__") && !!scope.tools.get(name, exec.agent), exec.signal);
@@ -178,13 +192,17 @@ export class SessionRuntime {
       signal: this.abort.signal,
     };
     await this.ctx.get("ccrReplication")?.ensure(this.config.id);
-    await this.config.recoverSandboxCalls?.(
+    const deferOpenTurnClosers = Boolean(await this.config.recoverSandboxCalls?.(
       this.config.id, this.abort.signal,
       this.config.externalMcpFetch ? { config: this.config.externalMcpConfig, fetcher: this.config.externalMcpFetch } : undefined,
       this.parent ? this.config.id : undefined,
-    );
+    ));
     this.handle = (await this.ctx.sessionPersistence.stat(SessionId(this.config.id)))
-      ? await this.ctx.agents.resume({ resumeSessionId: SessionId(this.config.id), ...options })
+      ? await this.ctx.agents.resume({
+          resumeSessionId: SessionId(this.config.id),
+          ...options,
+          ...(deferOpenTurnClosers ? { deferOpenTurnClosers: true } : {}),
+        } as Parameters<typeof this.ctx.agents.resume>[0])
       : await this.ctx.agents.create({
           sessionId: SessionId(this.config.id),
           meta: { cwd: this.config.workDir, ...(this.parent ? {
@@ -216,8 +234,20 @@ export class SessionRuntime {
       }
       this.config.tools = next.tools;
     }
+    const nextCustomTools = next.customTools ?? [];
+    if (JSON.stringify(nextCustomTools) !== JSON.stringify(this.config.customTools ?? [])) {
+      if (this.customTools) {
+        this.customTools.update({ bridge: this.bridge, customTools: nextCustomTools, reservedTools: this.config.tools });
+        await this.customTools.await();
+      }
+      this.config.customTools = nextCustomTools;
+    }
     await this.externalMcp.update(next.externalMcpConfig);
     this.config.externalMcpConfig = next.externalMcpConfig;
+  }
+
+  hasCustomTool(name: string): boolean {
+    return (this.config.customTools ?? []).some((tool) => tool.name === name);
   }
 
   async run(input: string | (() => Promise<ContentBlock[]>), hooks: TurnHooks): Promise<void> {

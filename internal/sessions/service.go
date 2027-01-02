@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
@@ -507,6 +508,9 @@ func (h *Handler) patchSession(r *http.Request, current db.Session, body *sessio
 	if len(body.Agent) > 0 {
 		next.AgentSnapshot, err = patchSessionAgent(next.AgentSnapshot, body.Agent)
 		if err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+		if err := agents.ValidateSnapshotCustomTools(next.AgentSnapshot); err != nil {
 			return db.Session{}, invalidRequest(err)
 		}
 		env, err := h.db.GetEnvironment(r.Context(), current.WorkspaceUUID, current.EnvironmentExternalID)

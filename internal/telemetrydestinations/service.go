@@ -105,6 +105,11 @@ func (s *Service) Update(ctx context.Context, organizationUUID, id string, reque
 	if err != nil {
 		return destinationResponse{}, mapStoreError(id, err)
 	}
+	if len(request.Headers) > 0 && current.Headers != nil {
+		if invalidator, ok := s.sealer.(interface{ Invalidate(secrets.Envelope) }); ok {
+			invalidator.Invalidate(*current.Headers)
+		}
+	}
 	return s.response(ctx, updated)
 }
 

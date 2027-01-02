@@ -274,10 +274,14 @@ func isRetryableTemplateDistributionFailure(message string) bool {
 		"bad request",
 		"invalid ",
 		"denied",
+		"quota",
+		"limit exceeded",
 		"400 ",
 		"401 ",
 		"403 ",
 		"404 ",
+		"409 ",
+		"422 ",
 	} {
 		if strings.Contains(lower, permanent) {
 			return false
@@ -287,7 +291,7 @@ func isRetryableTemplateDistributionFailure(message string) bool {
 		"connection reset by peer",
 		"broken pipe",
 		"unexpected eof",
-		"eof",
+		": eof",
 		"i/o timeout",
 		"tls handshake timeout",
 		"context deadline exceeded",

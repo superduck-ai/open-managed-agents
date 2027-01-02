@@ -94,13 +94,6 @@ func (s *Service) Invalidate(envelope Envelope) {
 	s.dekCache.invalidate(provider, WrappedKey{Ciphertext: envelope.WrappedDEK, KeyVersion: envelope.KeyVersion})
 }
 
-func (s *Service) ClearCache() {
-	if s == nil || s.dekCache == nil {
-		return
-	}
-	s.dekCache.clearAll()
-}
-
 // Seal encrypts plaintext under a fresh one-time DEK and returns the envelope.
 func (s *Service) Seal(ctx context.Context, binding Binding, plaintext []byte) (Envelope, error) {
 	if err := validateBinding(binding); err != nil {

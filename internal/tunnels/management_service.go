@@ -61,7 +61,7 @@ func (s *Service) Create(ctx context.Context, input createTunnelInput) (db.MCPTu
 	scope := tunnelScope{OrganizationUUID: input.OrganizationUUID, WorkspaceUUID: input.WorkspaceUUID}
 	envelope, err := s.secretSvc.SealTunnel(ctx, tokenBinding(scope, tunnelID, token.ID), token.Plaintext)
 	if err != nil {
-		return db.MCPTunnel{}, internalError("Could not protect tunnel token", fmt.Errorf("seal tunnel token: %w", err))
+		return db.MCPTunnel{}, tunnelSecretError("Could not protect tunnel token", fmt.Errorf("seal tunnel token: %w", err))
 	}
 	now := s.now()
 	created, err := s.db.CreateMCPTunnel(ctx, db.MCPTunnel{
@@ -117,15 +117,20 @@ func (s *Service) Archive(ctx context.Context, scope tunnelScope, tunnelID strin
 	if tunnel.ArchivedAt != nil {
 		return tunnel, nil
 	}
+	var archivedEnvelope *secrets.Envelope
 	transitionCtx, cancel := context.WithTimeout(ctx, tokenTransitionTimeout)
 	defer cancel()
 	err = s.db.WithMCPTunnelTokenTx(transitionCtx, scope.OrganizationUUID, scope.WorkspaceUUID, tunnelID, func(tx *db.MCPTunnelTokenTx) error {
+		archivedEnvelope = tx.Token.Envelope
 		var err error
 		tunnel, err = tx.Archive(transitionCtx)
 		return err
 	})
 	if err != nil {
 		return db.MCPTunnel{}, mapTunnelLookupError(err, tunnelID, "archive")
+	}
+	if archivedEnvelope != nil {
+		s.secretSvc.Invalidate(*archivedEnvelope)
 	}
 	return tunnel, nil
 }
@@ -174,7 +179,7 @@ func (s *Service) RotateToken(ctx context.Context, scope tunnelScope, tunnelID s
 	envelope, err := s.secretSvc.SealTunnel(ctx, tokenBinding(scope, tunnelID, token.ID), plaintext)
 	if err != nil {
 		clear(plaintext)
-		return db.MCPTunnelTokenVersion{}, nil, internalError("Could not protect tunnel token", fmt.Errorf("seal tunnel token: %w", err))
+		return db.MCPTunnelTokenVersion{}, nil, tunnelSecretError("Could not protect tunnel token", fmt.Errorf("seal tunnel token: %w", err))
 	}
 	transitionCtx, cancel := context.WithTimeout(ctx, tokenTransitionTimeout)
 	defer cancel()

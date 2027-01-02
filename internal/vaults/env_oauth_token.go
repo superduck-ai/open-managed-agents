@@ -275,6 +275,9 @@ func (r *envOAuthTokenResolver) persist(
 		}
 		_, err = r.store.UpdateVaultCredential(ctx, updated.WorkspaceUUID, updated.VaultExternalID, updated.ExternalID, updated)
 		if err == nil {
+			if current.SecretEnvelope != nil {
+				r.secretSvc.Invalidate(*current.SecretEnvelope)
+			}
 			*current = updated
 			return accessToken, nil
 		}

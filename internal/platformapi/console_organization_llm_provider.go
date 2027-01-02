@@ -142,7 +142,9 @@ func updateConsoleOrganizationLLMProvider(
 	}
 	current.Models = llmproviders.ApplyNewModelDefaults(models, current.Models, capabilities)
 	current.UpdatedAt = time.Now().UTC()
+	var previousEnvelope *secrets.Envelope
 	if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
+		previousEnvelope = current.SecretEnvelope
 		apiKey := strings.TrimSpace(*body.APIKey)
 		current.APIKeyLast4 = lastFour(apiKey)
 		if !sealLLMProviderAPIKey(w, r, secretService, &current, apiKey) {
@@ -158,10 +160,13 @@ func updateConsoleOrganizationLLMProvider(
 		internalError(w, "failed to update LLM provider")
 		return
 	}
+	if previousEnvelope != nil {
+		secretService.Invalidate(*previousEnvelope)
+	}
 	writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
 }
 
-func deleteConsoleOrganizationLLMProvider(database *db.DB) http.HandlerFunc {
+func deleteConsoleOrganizationLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -187,6 +192,9 @@ func deleteConsoleOrganizationLLMProvider(database *db.DB) http.HandlerFunc {
 		if err != nil {
 			internalError(w, "failed to delete LLM provider")
 			return
+		}
+		if provider.SecretEnvelope != nil {
+			secretService.Invalidate(*provider.SecretEnvelope)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}

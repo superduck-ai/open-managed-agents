@@ -104,21 +104,15 @@ func (d *DB) ScheduleEventPayloadCleanupBatch(
 	err := d.mapperDB.Transaction(batchCtx, func(executor yourbatis.Executor) error {
 		mapper := NewEventPayloadBlobMapper(executor)
 		locked, err := mapper.TryLockCleanup(batchCtx)
-		if err != nil {
+		if err != nil || !locked {
+			result.Done = !locked
 			return err
-		}
-		if !locked {
-			result = EventPayloadCleanupBatchResult{LockAcquired: false, Done: true}
-			return nil
 		}
 		result.LockAcquired = true
 		var afterUpdatedAt *time.Time
 		var afterUUID *string
 		if cursor != nil {
-			updatedAt := cursor.UpdatedAt
-			uuid := cursor.UUID
-			afterUpdatedAt = &updatedAt
-			afterUUID = &uuid
+			afterUpdatedAt, afterUUID = &cursor.UpdatedAt, &cursor.UUID
 		}
 		window, err := mapper.ListCleanupWindow(batchCtx, afterUpdatedAt, afterUUID, scanLimit)
 		if err != nil {
@@ -159,9 +153,6 @@ func nextEventPayloadCleanupCursor(
 	claimed []eventPayloadBlobRow,
 	scanLimit, claimLimit int,
 ) (*EventPayloadCleanupCursor, bool) {
-	if len(window) == 0 {
-		return nil, true
-	}
 	if len(claimed) >= claimLimit && len(claimed) > 0 {
 		claimedSet := make(map[string]struct{}, len(claimed))
 		for _, blob := range claimed {
@@ -172,10 +163,7 @@ func nextEventPayloadCleanupCursor(
 				if i == len(window)-1 && len(window) < scanLimit {
 					return nil, true
 				}
-				return &EventPayloadCleanupCursor{
-					UpdatedAt: window[i].UpdatedAt,
-					UUID:      window[i].UUID,
-				}, false
+				return &EventPayloadCleanupCursor{UpdatedAt: window[i].UpdatedAt, UUID: window[i].UUID}, false
 			}
 		}
 	}
@@ -183,8 +171,5 @@ func nextEventPayloadCleanupCursor(
 		return nil, true
 	}
 	last := window[len(window)-1]
-	return &EventPayloadCleanupCursor{
-		UpdatedAt: last.UpdatedAt,
-		UUID:      last.UUID,
-	}, false
+	return &EventPayloadCleanupCursor{UpdatedAt: last.UpdatedAt, UUID: last.UUID}, false
 }

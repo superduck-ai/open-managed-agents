@@ -24,11 +24,9 @@ type countingRemoteProvider struct {
 
 func (p *countingRemoteProvider) Name() string           { return p.name }
 func (p *countingRemoteProvider) KeyFingerprint() string { return p.fingerprint }
-
 func (p *countingRemoteProvider) WrapDEK(ctx context.Context, dek []byte) (secrets.WrappedKey, error) {
 	return p.inner.WrapDEK(ctx, dek)
 }
-
 func (p *countingRemoteProvider) UnwrapDEK(ctx context.Context, wrapped secrets.WrappedKey) ([]byte, error) {
 	call := p.unwrapCalls.Add(1)
 	if p.onUnwrap != nil {
@@ -50,9 +48,8 @@ func newCountingRemoteProvider(t *testing.T, name, fingerprint string) *counting
 
 func TestDEKCacheFailsClosedAndNeverCachesErrors(t *testing.T) {
 	remote := newCountingRemoteProvider(t, "aliyun_kms", "kms.example|cmk-1")
-	failFirst := true
 	remote.onUnwrap = func(_ context.Context, call int32) error {
-		if failFirst && call == 1 {
+		if call == 1 {
 			return fmt.Errorf("kms outage: %w", secrets.ErrKeyManagementUnavailable)
 		}
 		return nil
@@ -66,15 +63,10 @@ func TestDEKCacheFailsClosedAndNeverCachesErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := svc.Open(t.Context(), binding, env); !errors.Is(err, secrets.ErrKeyManagementUnavailable) {
-		t.Fatalf("first open error = %v, want ErrKeyManagementUnavailable", err)
+		t.Fatalf("first open = %v, want ErrKeyManagementUnavailable", err)
 	}
-	failFirst = false
-	plain, err := svc.Open(t.Context(), binding, env)
-	if err != nil || string(plain) != "top-secret-key" {
-		t.Fatalf("second open after transient error = (%q, %v)", string(plain), err)
-	}
-	if remote.unwrapCalls.Load() != 2 {
-		t.Fatalf("unwrapCalls = %d, want 2 (errors must not be cached)", remote.unwrapCalls.Load())
+	if plain, err := svc.Open(t.Context(), binding, env); err != nil || string(plain) != "top-secret-key" || remote.unwrapCalls.Load() != 2 {
+		t.Fatalf("second open = (%q, %v) calls=%d", string(plain), err, remote.unwrapCalls.Load())
 	}
 	wrongBinding := binding
 	wrongBinding.WorkspaceUUID = "other-ws"
@@ -91,14 +83,10 @@ func TestDEKCacheFailsClosedAndNeverCachesErrors(t *testing.T) {
 
 func TestDEKCacheSingleflightCoalescesBurstAndHandlesCallerCancel(t *testing.T) {
 	remote := newCountingRemoteProvider(t, "aliyun_kms", "kms.example|cmk-1")
-	started := make(chan struct{})
-	release := make(chan struct{})
+	started, release := make(chan struct{}), make(chan struct{})
+	var startOnce sync.Once
 	remote.onUnwrap = func(ctx context.Context, _ int32) error {
-		select {
-		case <-started:
-		default:
-			close(started)
-		}
+		startOnce.Do(func() { close(started) })
 		select {
 		case <-release:
 			return nil
@@ -129,18 +117,14 @@ func TestDEKCacheSingleflightCoalescesBurstAndHandlesCallerCancel(t *testing.T) 
 	for range burst {
 		wg.Go(func() {
 			plain, openErr := svc.Open(t.Context(), binding, env)
-			if openErr != nil {
-				errs <- openErr
-				return
-			}
-			if string(plain) != "burst-secret-value" {
-				errs <- fmt.Errorf("got %q, want burst-secret-value", string(plain))
+			if openErr != nil || string(plain) != "burst-secret-value" {
+				errs <- fmt.Errorf("got (%q, %v)", string(plain), openErr)
 			}
 		})
 	}
 	cancel()
 	if cancelErr := <-cancelledErrCh; !errors.Is(cancelErr, context.Canceled) {
-		t.Fatalf("cancelled caller error = %v, want context.Canceled", cancelErr)
+		t.Fatalf("cancelled caller = %v, want context.Canceled", cancelErr)
 	}
 	close(release)
 	wg.Wait()
@@ -148,15 +132,8 @@ func TestDEKCacheSingleflightCoalescesBurstAndHandlesCallerCancel(t *testing.T) 
 	for openErr := range errs {
 		t.Fatal(openErr)
 	}
-	if calls := remote.unwrapCalls.Load(); calls != 1 {
-		t.Fatalf("singleflight unwrap calls = %d, want 1", calls)
-	}
-	plain, err := svc.Open(t.Context(), binding, env)
-	if err != nil || string(plain) != "burst-secret-value" {
-		t.Fatalf("post-burst cached open = (%q, %v)", string(plain), err)
-	}
-	if calls := remote.unwrapCalls.Load(); calls != 1 {
-		t.Fatalf("cached open triggered extra KMS call: %d", calls)
+	if plain, err := svc.Open(t.Context(), binding, env); err != nil || string(plain) != "burst-secret-value" || remote.unwrapCalls.Load() != 1 {
+		t.Fatalf("post-burst = (%q, %v) calls=%d", string(plain), err, remote.unwrapCalls.Load())
 	}
 }
 
@@ -168,64 +145,59 @@ func TestDEKCacheRotationInvalidationExpiryAndLRU(t *testing.T) {
 		defer clockMu.Unlock()
 		return now
 	}
-	advance := func(d time.Duration) {
-		clockMu.Lock()
-		now = now.Add(d)
-		clockMu.Unlock()
-	}
-
 	remote := newCountingRemoteProvider(t, "aliyun_kms", "kms.example|cmk-1")
 	svc := secrets.NewServiceWithOptions(remote, []secrets.ServiceOption{
 		secrets.WithDEKCache(secrets.DEKCacheConfig{MaxEntries: 2, TTL: time.Minute, Now: clock}),
 	})
 	binding := secrets.Binding{OrganizationUUID: "org", WorkspaceUUID: "ws", VaultExternalID: "v", CredentialExternalID: "c"}
-
-	env1, err := svc.Seal(t.Context(), binding, []byte("secret-v1"))
-	if err != nil {
-		t.Fatal(err)
+	mustSeal := func(value string) secrets.Envelope {
+		t.Helper()
+		env, err := svc.Seal(t.Context(), binding, []byte(value))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return env
 	}
-	plain1, err := svc.Open(t.Context(), binding, env1)
-	if err != nil || string(plain1) != "secret-v1" || remote.unwrapCalls.Load() != 1 {
-		t.Fatalf("v1 open: %q %v calls=%d", string(plain1), err, remote.unwrapCalls.Load())
-	}
-
-	env2, err := svc.Seal(t.Context(), binding, []byte("secret-v2"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	plain2, err := svc.Open(t.Context(), binding, env2)
-	if err != nil || string(plain2) != "secret-v2" || remote.unwrapCalls.Load() != 2 {
-		t.Fatalf("rotated secret must miss cache immediately: %q %v calls=%d", string(plain2), err, remote.unwrapCalls.Load())
+	assertOpen := func(env secrets.Envelope, want string, wantCalls int32) {
+		t.Helper()
+		plain, err := svc.Open(t.Context(), binding, env)
+		if err != nil || string(plain) != want || remote.unwrapCalls.Load() != wantCalls {
+			t.Fatalf("open = (%q, %v) calls=%d, want (%q, nil) calls=%d", string(plain), err, remote.unwrapCalls.Load(), want, wantCalls)
+		}
 	}
 
+	env1, env2, env3 := mustSeal("secret-v1"), mustSeal("secret-v2"), mustSeal("secret-v3")
+	assertOpen(env1, "secret-v1", 1)
+	assertOpen(env2, "secret-v2", 2)
 	svc.Invalidate(env2)
-	plain2Again, err := svc.Open(t.Context(), binding, env2)
-	if err != nil || string(plain2Again) != "secret-v2" || remote.unwrapCalls.Load() != 3 {
-		t.Fatalf("invalidated entry must miss cache: %q %v calls=%d", string(plain2Again), err, remote.unwrapCalls.Load())
-	}
+	assertOpen(env2, "secret-v2", 3)
+	assertOpen(env3, "secret-v3", 4)
+	assertOpen(env1, "secret-v1", 5)
 
-	env3, err := svc.Seal(t.Context(), binding, []byte("secret-v3"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := svc.Open(t.Context(), binding, env3); err != nil {
-		t.Fatal(err)
-	}
-	if remote.unwrapCalls.Load() != 4 {
-		t.Fatalf("calls after env3 = %d, want 4", remote.unwrapCalls.Load())
-	}
-	if _, err := svc.Open(t.Context(), binding, env1); err != nil {
-		t.Fatal(err)
-	}
-	if remote.unwrapCalls.Load() != 5 {
-		t.Fatalf("LRU eviction did not evict env1: calls = %d, want 5", remote.unwrapCalls.Load())
-	}
+	clockMu.Lock()
+	now = now.Add(2 * time.Minute)
+	clockMu.Unlock()
+	assertOpen(env1, "secret-v1", 6)
 
-	advance(2 * time.Minute)
-	if _, err := svc.Open(t.Context(), binding, env1); err != nil {
+	started, release := make(chan struct{}), make(chan struct{})
+	remote.onUnwrap = func(_ context.Context, call int32) error {
+		if call == 7 {
+			close(started)
+			<-release
+		}
+		return nil
+	}
+	env4 := mustSeal("secret-v4")
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.Open(t.Context(), binding, env4)
+		done <- err
+	}()
+	<-started
+	svc.Invalidate(env4)
+	close(release)
+	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if remote.unwrapCalls.Load() != 6 {
-		t.Fatalf("expired entry did not refresh: calls = %d, want 6", remote.unwrapCalls.Load())
-	}
+	assertOpen(env4, "secret-v4", 8)
 }

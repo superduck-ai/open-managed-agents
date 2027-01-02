@@ -567,7 +567,7 @@ func (h *Handler) updateCredentialRoute(w http.ResponseWriter, r *http.Request) 
 		next.SecretPayload = authState.SecretPayload
 		next.CredentialKey = authState.Key
 		if err := SealCredentialSecret(r.Context(), h.secretSvc, &next); err != nil {
-			return internalError("Could not update credential", fmt.Errorf("seal vault credential: %w", err))
+			return credentialSecretError(fmt.Errorf("seal vault credential: %w", err), "Could not update credential")
 		}
 	} else if current.SecretEnvelope == nil {
 		return credentialSecretError(ErrMissingSecretEnvelope, "Could not update credential")

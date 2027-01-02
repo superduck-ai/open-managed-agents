@@ -225,8 +225,11 @@ func (svc *Prebuilds) enqueueWithReusableImage(ctx context.Context, tx *yourbati
 	return nil
 }
 
-func (svc *Prebuilds) reusableImageRefForRetry(previous prebuildTask, spec *environmentBuildSpec) string {
+func (svc *Prebuilds) reusableImageRefForRetry(env db.Environment, previous prebuildTask, spec *environmentBuildSpec) string {
 	if previous.job == nil || spec == nil || !spec.needsImage() {
+		return ""
+	}
+	if previous.job.Args.WorkspaceUUID != env.WorkspaceUUID || previous.job.Args.EnvironmentUUID != env.UUID {
 		return ""
 	}
 	if previous.job.Args.ProviderKey != svc.providerKey || previous.output.ImageRef == "" || previous.output.TemplateID != "" {
@@ -374,7 +377,7 @@ func (svc *Prebuilds) StartOrRetryPrebuild(ctx context.Context, env db.Environme
 			return errPrebuildConflict
 		}
 		previousBuildJobID := current.BuildJobID
-		reusableImageRef := svc.reusableImageRefForRetry(task, spec)
+		reusableImageRef := svc.reusableImageRefForRetry(current, task, spec)
 		if err := svc.enqueueWithReusableImage(ctx, tx, &current, spec, reusableImageRef); err != nil {
 			return err
 		}

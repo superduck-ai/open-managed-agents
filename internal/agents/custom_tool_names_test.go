@@ -82,6 +82,8 @@ func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t 
 		`{"tools":[{"type":"custom","name":42},{"type":"custom","name":"Bash"}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list"}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"object","Properties":{"mode":{"type":"string"}}}}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"object","PROPERTIES":{"mode":{"type":"string"}}}}]}`,
 		`{"tools":[{"type":"custom","name":"lookup","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"lookup","description":"b","input_schema":{"type":"object"}}]}`,
 		`{"tools":[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]}`,
 	}
@@ -90,27 +92,45 @@ func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t 
 			t.Fatalf("malformed snapshot %s was unexpectedly accepted", raw)
 		}
 	}
-	caseDup := json.RawMessage(`[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]`)
-	if _, err := normalizeTools(caseDup, json.RawMessage(`[]`)); err == nil {
-		t.Fatal("case-insensitive duplicate custom tools were unexpectedly accepted")
+	for _, badDecl := range []string{
+		`[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]`,
+		`[{"type":"custom","name":"case_probe","description":"d","input_schema":{"type":"object","Properties":{"mode":{"type":"string"}}}}]`,
+		`[{"type":"custom","name":"case_probe","description":"d","input_schema":{"type":"object","PROPERTIES":{"mode":{"type":"string"}}}}]`,
+	} {
+		if _, err := normalizeTools(json.RawMessage(badDecl), json.RawMessage(`[]`)); err == nil {
+			t.Fatalf("invalid custom tool declaration %s was unexpectedly accepted", badDecl)
+		}
+	}
+	for _, validDecl := range []string{
+		`[{"type":"custom","name":"user_prop_case","description":"d","input_schema":{"type":"object","properties":{"Properties":{"type":"string"}}}}]`,
+		`[{"type":"custom","name":"extra_type_key","description":"d","input_schema":{"type":"object","TYPE":42,"properties":{"body":{}}}}]`,
+	} {
+		if _, err := normalizeTools(json.RawMessage(validDecl), json.RawMessage(`[]`)); err != nil {
+			t.Fatalf("valid custom tool declaration %s rejected: %v", validDecl, err)
+		}
+		if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + validDecl + `}`)); err != nil {
+			t.Fatalf("valid custom tool snapshot %s rejected: %v", validDecl, err)
+		}
 	}
 }
 
 func TestCustomToolsCountDescriptionLengthInUnicodeRunes(t *testing.T) {
-	for _, count := range []int{400, 1024} {
-		tools := customToolJSON("zh_tool", strings.Repeat("中", count))
-		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err != nil {
-			t.Fatalf("%d-rune description rejected by normalizeTools: %v", count, err)
+	for _, ch := range []string{"中", "😀"} {
+		for _, count := range []int{400, 513, 1024} {
+			tools := customToolJSON("unicode_tool", strings.Repeat(ch, count))
+			if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err != nil {
+				t.Fatalf("%d-rune (%q) description rejected by normalizeTools: %v", count, ch, err)
+			}
+			if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tools) + `}`)); err != nil {
+				t.Fatalf("%d-rune (%q) description rejected by ValidateSnapshotCustomTools: %v", count, ch, err)
+			}
 		}
-		if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tools) + `}`)); err != nil {
-			t.Fatalf("%d-rune description rejected by ValidateSnapshotCustomTools: %v", count, err)
+		tooLong := customToolJSON("unicode_tool", strings.Repeat(ch, 1025))
+		if _, err := normalizeTools(tooLong, json.RawMessage(`[]`)); err == nil {
+			t.Fatalf("1025-rune (%q) description was unexpectedly accepted by normalizeTools", ch)
 		}
-	}
-	tooLong := customToolJSON("zh_tool", strings.Repeat("中", 1025))
-	if _, err := normalizeTools(tooLong, json.RawMessage(`[]`)); err == nil {
-		t.Fatal("1025-rune description was unexpectedly accepted by normalizeTools")
-	}
-	if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tooLong) + `}`)); err == nil {
-		t.Fatal("1025-rune description was unexpectedly accepted by ValidateSnapshotCustomTools")
+		if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tooLong) + `}`)); err == nil {
+			t.Fatalf("1025-rune (%q) description was unexpectedly accepted by ValidateSnapshotCustomTools", ch)
+		}
 	}
 }

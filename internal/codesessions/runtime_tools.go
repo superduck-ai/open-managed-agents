@@ -74,10 +74,11 @@ type runtimeCustomTool struct {
 }
 
 func isValidCustomToolInputSchema(raw json.RawMessage) bool {
-	var schema struct {
-		Type string `json:"type"`
+	var schema map[string]any
+	if jsonv2.Unmarshal(raw, &schema) != nil {
+		return false
 	}
-	return jsonv2.Unmarshal(raw, &schema) == nil && schema.Type == "object"
+	return agents.ValidateCustomToolInputSchema(schema) == nil
 }
 
 func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {
@@ -108,8 +109,8 @@ func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
 }
 
 func hasConfiguredCustomTool(tools []toolPermissionToolset, toolName string) bool {
-	return slices.ContainsFunc(tools, func(tool toolPermissionToolset) bool {
-		return tool.Name == toolName && isValidRuntimeCustomTool(tool)
+	return slices.ContainsFunc(runtimeCustomTools(tools), func(tool runtimeCustomTool) bool {
+		return tool.Name == toolName
 	})
 }
 

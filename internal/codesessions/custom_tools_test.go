@@ -113,6 +113,8 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"array"}}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"Type":"object"}}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"object","Properties":{"mode":{"type":"string"}}}}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"object","PROPERTIES":{"mode":{"type":"string"}}}}]}`,
 	} {
 		tools, err := runtimeRootToolsets(json.RawMessage(malformed))
 		if err != nil {
@@ -126,15 +128,19 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		}
 	}
 
-	mixedCaseSchema := `{"type":"object","TYPE":42,"properties":{"body":{}}}`
-	mixedCaseRecord := db.CodeSession{Metadata: json.RawMessage(`{"config":{"tools":[{"type":"custom","name":"webhook_case","description":"Case sensitive schema","input_schema":` + mixedCaseSchema + `}]}}`)}
-	mixedCaseCtx, err := sessionContextFromCodeSession(mixedCaseRecord, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mixedCaseTools := mixedCaseCtx["custom_tools"].([]runtimeCustomTool)
-	if len(mixedCaseTools) != 1 || mixedCaseTools[0].Name != "webhook_case" || string(mixedCaseTools[0].InputSchema) != mixedCaseSchema {
-		t.Fatalf("case-sensitive valid custom tool dropped: %#v", mixedCaseTools)
+	for _, validSchema := range []string{
+		`{"type":"object","TYPE":42,"properties":{"body":{}}}`,
+		`{"type":"object","properties":{"Properties":{"type":"string"}}}`,
+	} {
+		mixedCaseRecord := db.CodeSession{Metadata: json.RawMessage(`{"config":{"tools":[{"type":"custom","name":"webhook_case","description":"Case sensitive schema","input_schema":` + validSchema + `}]}}`)}
+		mixedCaseCtx, err := sessionContextFromCodeSession(mixedCaseRecord, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mixedCaseTools := mixedCaseCtx["custom_tools"].([]runtimeCustomTool)
+		if len(mixedCaseTools) != 1 || mixedCaseTools[0].Name != "webhook_case" || string(mixedCaseTools[0].InputSchema) != validSchema {
+			t.Fatalf("case-sensitive valid custom tool dropped for %s: %#v", validSchema, mixedCaseTools)
+		}
 	}
 
 	bashPerm, bashIdentity := resolveToolPermissionFromAgentSnapshot(snapshot, "Bash")
@@ -142,37 +148,46 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		t.Fatalf("built-in bash policy affected: (%s, %+v)", bashPerm, bashIdentity)
 	}
 
-	for _, count := range []int{400, 1024} {
-		desc := strings.Repeat("中", count)
-		snap := json.RawMessage(`{"tools":[{"type":"custom","name":"zh_tool","description":"` + desc + `","input_schema":{"type":"object"}}]}`)
-		tools, err := runtimeRootToolsets(snap)
+	for _, ch := range []string{"中", "😀"} {
+		for _, count := range []int{400, 513, 1024} {
+			desc := strings.Repeat(ch, count)
+			snap := json.RawMessage(`{"tools":[{"type":"custom","name":"unicode_tool","description":"` + desc + `","input_schema":{"type":"object"}}]}`)
+			tools, err := runtimeRootToolsets(snap)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := runtimeCustomTools(tools); len(got) != 1 || got[0].Name != "unicode_tool" {
+				t.Fatalf("%d-rune (%q) description dropped from runtimeCustomTools: %#v", count, ch, got)
+			}
+			if p, _ := resolveToolPermissionFromAgentSnapshot(snap, "unicode_tool"); p != resolvedToolPermissionAllow {
+				t.Fatalf("%d-rune (%q) description permission = %s, want allow", count, ch, p)
+			}
+		}
+		overSnap := json.RawMessage(`{"tools":[{"type":"custom","name":"unicode_tool","description":"` + strings.Repeat(ch, 1025) + `","input_schema":{"type":"object"}}]}`)
+		overTools, err := runtimeRootToolsets(overSnap)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := runtimeCustomTools(tools); len(got) != 1 || got[0].Name != "zh_tool" {
-			t.Fatalf("%d-rune description dropped from runtimeCustomTools: %#v", count, got)
+		if got := runtimeCustomTools(overTools); len(got) != 0 {
+			t.Fatalf("1025-rune (%q) description exposed: %#v", ch, got)
 		}
-		if p, _ := resolveToolPermissionFromAgentSnapshot(snap, "zh_tool"); p != resolvedToolPermissionAllow {
-			t.Fatalf("%d-rune description permission = %s, want allow", count, p)
+		if p, _ := resolveToolPermissionFromAgentSnapshot(overSnap, "unicode_tool"); p != resolvedToolPermissionDeny {
+			t.Fatalf("1025-rune (%q) description permission = %s, want deny", ch, p)
 		}
 	}
-	overSnap := json.RawMessage(`{"tools":[{"type":"custom","name":"zh_tool","description":"` + strings.Repeat("中", 1025) + `","input_schema":{"type":"object"}}]}`)
-	overTools, err := runtimeRootToolsets(overSnap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := runtimeCustomTools(overTools); len(got) != 0 {
-		t.Fatalf("1025-rune description exposed: %#v", got)
-	}
-	if p, _ := resolveToolPermissionFromAgentSnapshot(overSnap, "zh_tool"); p != resolvedToolPermissionDeny {
-		t.Fatalf("1025-rune description permission = %s, want deny", p)
-	}
-	dupTools, err := runtimeRootToolsets(json.RawMessage(`{"tools":[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]}`))
+	dupSnap := json.RawMessage(`{"tools":[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]}`)
+	dupTools, err := runtimeRootToolsets(dupSnap)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := runtimeCustomTools(dupTools); len(got) != 1 || got[0].Name != "get_weather" {
 		t.Fatalf("case-insensitive duplicate custom tools not deduplicated: %#v", got)
+	}
+	if p, _ := resolveToolPermissionFromAgentSnapshot(dupSnap, "get_weather"); p != resolvedToolPermissionAllow {
+		t.Fatalf("first case-duplicate spelling permission = %s, want allow", p)
+	}
+	if p, _ := resolveToolPermissionFromAgentSnapshot(dupSnap, "Get_Weather"); p != resolvedToolPermissionDeny {
+		t.Fatalf("shadowed case-duplicate spelling permission = %s, want deny", p)
 	}
 }
 

@@ -1275,6 +1275,22 @@ func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
 	return nil
 }
 
+func ValidateCustomToolInputSchema(schema map[string]any) error {
+	if schema == nil {
+		return errors.New("custom tool input_schema must be an object")
+	}
+	schemaType, _ := schema["type"].(string)
+	if schemaType != "object" {
+		return errors.New("custom tool input_schema.type must be object")
+	}
+	for key := range schema {
+		if key != "properties" && strings.EqualFold(key, "properties") {
+			return errors.New("custom tool input_schema.properties must be lowercase")
+		}
+	}
+	return nil
+}
+
 func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
 	name, _ := tool["name"].(string)
 	description, _ := tool["description"].(string)
@@ -1285,9 +1301,8 @@ func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
 	if !ok {
 		return nil, errors.New("custom tool input_schema must be an object")
 	}
-	schemaType, _ := schema["type"].(string)
-	if schemaType != "object" {
-		return nil, errors.New("custom tool input_schema.type must be object")
+	if err := ValidateCustomToolInputSchema(schema); err != nil {
+		return nil, err
 	}
 	return map[string]any{"description": description, "input_schema": schema, "name": name, "type": "custom"}, nil
 }

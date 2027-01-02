@@ -1,5 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { defineTool, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
+import { defineTool, parameterSchemaSpecToJsonSchema, ToolArgsError, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
 import { approveToolCall } from "../runtime/tool-approvals.ts";
 import type { ToolExecutionBridge } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
@@ -33,6 +33,7 @@ const output = {
     },
   } } },
 } as const;
+const parameterSchema = parameterSchemaSpecToJsonSchema(parameters);
 const answerSchema = valueSchemaSpecToJsonSchema(output);
 
 export function apply(ctx: Context, config: Config): void {
@@ -58,9 +59,21 @@ export function apply(ctx: Context, config: Config): void {
 
 export function validateQuestionArgs(questions: InferArgs<typeof parameters>["questions"]): void {
   if (!questions.length || questions.some(question => !question || typeof question !== "object" || typeof question.id !== "string" || !question.id || typeof question.question !== "string" || !question.question))
-    throw new Error("Questions require non-empty ids and text");
+    throw new ToolArgsError(["Questions require non-empty ids and text"]);
   if (new Set(questions.map(question => question.id)).size !== questions.length)
-    throw new Error("Question ids must be unique");
+    throw new ToolArgsError(["Question ids must be unique"]);
+}
+
+export function invalidAskUserQuestionReason(raw: unknown): string | undefined {
+  try {
+    const parsed = typeof raw === "string" ? (raw ? JSON.parse(raw) : {}) : raw;
+    const violations = validateJsonSchemaValue(parameterSchema, parsed, "");
+    if (violations.length > 0) return violations.join("; ");
+    parseAskUserQuestionArgs(parsed);
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : "Invalid AskUserQuestion arguments";
+  }
 }
 
 export function parseAskUserQuestionArgs(raw: unknown): InferArgs<typeof parameters>["questions"] {

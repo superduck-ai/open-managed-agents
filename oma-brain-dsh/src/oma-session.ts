@@ -31,7 +31,7 @@ export function createOmaSession(
     provider,
     recoverSandboxCalls: (id, signal, mcp, threadId, recovery) => recoverSandboxCalls(
       ctx, new SandboxCalls(api, assignment.session_id), id, signal, threadId, recovery, mcp,
-      new Set((assignment.launch.custom_tools ?? []).map((tool) => tool.name)),
+      assignment.launch.custom_tools ?? [],
     ),
     configureModel: call => configureOmaModel(assignment, provider, call),
     model: assignment.launch.model,

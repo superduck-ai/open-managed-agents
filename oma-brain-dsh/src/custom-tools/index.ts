@@ -1,6 +1,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { HarnessError } from "@deepseek-ai/dsh-llm";
 import { pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
+import { ToolArgsError } from "@deepseek-ai/dsh-tools";
 import { approveToolCall } from "../runtime/tool-approvals.ts";
 import type { CustomToolDefinition, ToolExecutionBridge } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
@@ -53,17 +54,24 @@ export function validateCustomTools(value: unknown): asserts value is CustomTool
     if (seen.has(lower))
       throw new Error(`Duplicate custom tool name: ${candidate.name}`);
     seen.add(lower);
-    if (typeof candidate.description !== "string" || candidate.description.length < 1 || candidate.description.length > 1024)
+    const descLen = typeof candidate.description === "string" ? Array.from(candidate.description).length : 0;
+    if (descLen < 1 || descLen > 1024)
       throw new Error(`Invalid custom tool description: ${candidate.name}`);
     const schema = candidate.input_schema;
-    if (!schema || typeof schema !== "object" || Array.isArray(schema) || (schema as Record<string, unknown>).type !== "object")
+    if (!isPlainRecord(schema) || schema.type !== "object")
+      throw new Error(`Invalid custom tool input_schema: ${candidate.name}`);
+    if (Object.keys(schema).some(key => key !== "properties" && key.toLowerCase() === "properties"))
       throw new Error(`Invalid custom tool input_schema: ${candidate.name}`);
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function matchesJsonType(type: unknown, value: unknown): boolean {
   switch (type) {
-    case "object": return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+    case "object": return isPlainRecord(value);
     case "array": return Array.isArray(value);
     case "string": return typeof value === "string";
     case "number": return typeof value === "number" && Number.isFinite(value);
@@ -74,50 +82,117 @@ function matchesJsonType(type: unknown, value: unknown): boolean {
   }
 }
 
-function validateCustomToolArgs(schema: Record<string, unknown>, value: unknown, path = ""): string | undefined {
+function validateObjectArgs(schema: Record<string, unknown>, record: Record<string, unknown>, path: string): string | undefined {
+  if (Array.isArray(schema.required)) {
+    for (const key of schema.required) {
+      if (typeof key === "string" && (!Object.hasOwn(record, key) || record[key] === undefined))
+        return `missing required property "${path ? `${path}.${key}` : key}"`;
+    }
+  }
+  const props = isPlainRecord(schema.properties) ? schema.properties : undefined;
+  const patternEntries: [RegExp, Record<string, unknown>][] = [];
+  let patternCompileFailed = false;
+  if (isPlainRecord(schema.patternProperties)) {
+    for (const [pattern, child] of Object.entries(schema.patternProperties)) {
+      if (!isPlainRecord(child)) continue;
+      try { patternEntries.push([new RegExp(pattern), child]); }
+      catch { patternCompileFailed = true; }
+    }
+  }
+  for (const [key, val] of Object.entries(record)) {
+    if (val === undefined) continue;
+    const childPath = path ? `${path}.${key}` : key;
+    const inProps = Boolean(props && Object.hasOwn(props, key));
+    if (inProps && isPlainRecord(props![key])) {
+      const err = validateCustomToolArgs(props![key], val, childPath);
+      if (err) return err;
+    }
+    let matchedPattern = false;
+    for (const [re, patSchema] of patternEntries) {
+      if (!re.test(key)) continue;
+      matchedPattern = true;
+      const err = validateCustomToolArgs(patSchema, val, childPath);
+      if (err) return err;
+    }
+    if (schema.additionalProperties === false && !inProps && !matchedPattern && !patternCompileFailed)
+      return `unexpected property "${childPath}"`;
+  }
+  return undefined;
+}
+
+function validateArrayArgs(schema: Record<string, unknown>, value: unknown[], path: string): string | undefined {
+  const label = path || "arguments";
+  if (typeof schema.minItems === "number" && value.length < schema.minItems)
+    return `${label} must have at least ${schema.minItems} items`;
+  if (typeof schema.maxItems === "number" && value.length > schema.maxItems)
+    return `${label} must have at most ${schema.maxItems} items`;
+  let itemsStart = 0;
+  if (Array.isArray(schema.prefixItems)) {
+    itemsStart = schema.prefixItems.length;
+    for (let i = 0; i < Math.min(value.length, itemsStart); i++) {
+      const prefixSchema = schema.prefixItems[i];
+      if (!isPlainRecord(prefixSchema)) continue;
+      const err = validateCustomToolArgs(prefixSchema, value[i], `${path}[${i}]`);
+      if (err) return err;
+    }
+  }
+  if (schema.items === false && value.length > itemsStart)
+    return `${label} must have at most ${itemsStart} items`;
+  if (Array.isArray(schema.items)) {
+    const tupleLen = schema.items.length;
+    for (let i = 0; i < Math.min(value.length, tupleLen); i++) {
+      const itemSchema = schema.items[i];
+      if (!isPlainRecord(itemSchema)) continue;
+      const err = validateCustomToolArgs(itemSchema, value[i], `${path}[${i}]`);
+      if (err) return err;
+    }
+    if (schema.additionalItems === false && value.length > tupleLen)
+      return `${label} must have at most ${tupleLen} items`;
+    if (isPlainRecord(schema.additionalItems)) {
+      for (let i = tupleLen; i < value.length; i++) {
+        const err = validateCustomToolArgs(schema.additionalItems, value[i], `${path}[${i}]`);
+        if (err) return err;
+      }
+    }
+  } else if (isPlainRecord(schema.items)) {
+    for (let i = itemsStart; i < value.length; i++) {
+      const err = validateCustomToolArgs(schema.items, value[i], `${path}[${i}]`);
+      if (err) return err;
+    }
+  }
+  return undefined;
+}
+
+function jsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b))
+    return a.length === b.length && a.every((item, i) => jsonValuesEqual(item, b[i]));
+  if (isPlainRecord(a) && isPlainRecord(b)) {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    return keysA.length === keysB.length && keysA.every(key => Object.hasOwn(b, key) && jsonValuesEqual(a[key], b[key]));
+  }
+  return false;
+}
+
+export function validateCustomToolArgs(schema: Record<string, unknown>, value: unknown, path = ""): string | undefined {
   const label = path || "arguments";
   if (typeof schema.type === "string" && !matchesJsonType(schema.type, value))
     return `${label} must be ${schema.type}`;
   if (Array.isArray(schema.type) && !schema.type.some(t => matchesJsonType(t, value)))
     return `${label} must match one of [${schema.type.join(", ")}]`;
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    const record = value as Record<string, unknown>;
-    if (Array.isArray(schema.required)) {
-      for (const key of schema.required) {
-        if (typeof key === "string" && (!Object.hasOwn(record, key) || record[key] === undefined))
-          return `missing required property "${path ? `${path}.${key}` : key}"`;
-      }
-    }
-    const props = schema.properties && typeof schema.properties === "object" && !Array.isArray(schema.properties)
-      ? schema.properties as Record<string, unknown>
-      : undefined;
-    if (schema.additionalProperties === false) {
-      for (const key of Object.keys(record)) {
-        if (!props || !Object.hasOwn(props, key))
-          return `unexpected property "${path ? `${path}.${key}` : key}"`;
-      }
-    }
-    if (props) {
-      for (const [key, childSchema] of Object.entries(props)) {
-        if (!Object.hasOwn(record, key) || record[key] === undefined) continue;
-        if (!childSchema || typeof childSchema !== "object" || Array.isArray(childSchema)) continue;
-        const err = validateCustomToolArgs(childSchema as Record<string, unknown>, record[key], path ? `${path}.${key}` : key);
-        if (err) return err;
-      }
-    }
-  } else if (Array.isArray(value)) {
-    if (typeof schema.minItems === "number" && value.length < schema.minItems)
-      return `${label} must have at least ${schema.minItems} items`;
-    if (typeof schema.maxItems === "number" && value.length > schema.maxItems)
-      return `${label} must have at most ${schema.maxItems} items`;
-    if (schema.items && typeof schema.items === "object" && !Array.isArray(schema.items)) {
-      for (let i = 0; i < value.length; i++) {
-        const err = validateCustomToolArgs(schema.items as Record<string, unknown>, value[i], `${path}[${i}]`);
-        if (err) return err;
-      }
-    }
-  }
+  if (Array.isArray(schema.enum) && !schema.enum.some(choice => jsonValuesEqual(choice, value)))
+    return `${label} must be one of the allowed values`;
+  if (isPlainRecord(value)) return validateObjectArgs(schema, value, path);
+  if (Array.isArray(value)) return validateArrayArgs(schema, value, path);
   return undefined;
+}
+
+export function validateCustomToolRawArgs(schema: Record<string, unknown>, raw: unknown): string | undefined {
+  let parsed: unknown;
+  try { parsed = typeof raw === "string" ? (raw ? JSON.parse(raw) : {}) : raw; }
+  catch { return "arguments must be valid JSON"; }
+  return validateCustomToolArgs(schema, parsed);
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -138,7 +213,7 @@ export function apply(ctx: Context, config: Config): void {
         schema: { type: "string" },
         render: (_args, value) => [{ type: "text", text: String(value) }],
       },
-      isConcurrencySafe: (args) => validateCustomToolArgs(tool.input_schema, args) === undefined,
+      isConcurrencySafe: () => true,
       finalizeContent: (_exec, result) =>
         result.isError && result.error?.info?.code === CUSTOM_TOOL_ERROR_CODE
           ? [{ type: "text", text: result.error.message }]
@@ -146,7 +221,7 @@ export function apply(ctx: Context, config: Config): void {
       execute: async (args, exec) => {
         const violation = validateCustomToolArgs(tool.input_schema, args);
         if (violation)
-          throw new Error(`Invalid arguments for custom tool ${tool.name}: ${violation}`);
+          throw new ToolArgsError([violation]);
         const decision = await approveToolCall(config.bridge, {
           callId: exec.callId, toolName: tool.name, input: args as Payload, available: true, kind: "custom_tool",
         }, exec.signal);

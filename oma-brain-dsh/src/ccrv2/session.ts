@@ -651,28 +651,44 @@ export class CcrSession {
   ): Promise<"question" | "custom_tool" | undefined> {
     const lastIndex = events.lastIndexOf(last);
     if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return undefined;
-    const stepCalls = events.filter(
-      (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
-        event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
+    const stepAssistant = events.findLast(
+      (event): event is Extract<SessionEvent, { type: "assistant/message" }> =>
+        event.type === "assistant/message" && event.data.turn === last.data.turn && event.data.step === last.data.step,
     );
+    const stepCalls = stepAssistant
+      ? stepAssistant.data.message.content
+          .filter(block => block.type === "tool-call")
+          .map(block => ({ callId: block.id, name: block.name, arguments: block.arguments }))
+      : events
+          .filter((event): event is Extract<SessionEvent, { type: "tool/call" }> =>
+            event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step)
+          .map(event => ({ callId: event.data.callId, name: event.data.name, arguments: event.data.arguments }));
+    if (!stepCalls.length) return undefined;
     const customCalls = customToolCallIds(events);
-    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion" && !customCalls.has(call.data.callId))) return undefined;
     const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
     for (const event of events) {
       if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
         resultsByCall.set(event.data.message.toolCallId, event);
       }
     }
+    let verifiedExternal = 0;
+    let hasCustomTool = false;
     for (const call of stepCalls) {
-      const result = resultsByCall.get(call.data.callId);
+      const result = resultsByCall.get(call.callId);
       if (!result || isSyntheticToolResult(result)) return undefined;
-      const recorded = this.recoveredQuestionResults.get(call.data.callId);
+      if (result.data.message.isError && result.data.error?.code === "INVALID_ARGS") {
+        continue;
+      }
+      if (call.name !== "AskUserQuestion" && !customCalls.has(call.callId)) return undefined;
+      if (call.name !== "AskUserQuestion") hasCustomTool = true;
+      const recorded = this.recoveredQuestionResults.get(call.callId);
       if (recorded) {
         if (!recorded.verified || recorded.interrupted) return undefined;
+        verifiedExternal++;
         continue;
       }
       if (!this.backend.getQuestionResult) return undefined;
-      const remote = await this.backend.getQuestionResult(this.id, call.data.callId, this.abort.signal);
+      const remote = await this.backend.getQuestionResult(this.id, call.callId, this.abort.signal);
       if (remote.status !== "answered") {
         if (remote.status === "interrupted") this.recoveryRootInterrupted = true;
         return undefined;
@@ -688,17 +704,18 @@ export class CcrSession {
         return undefined;
       }
       if (Boolean(result.data.message.isError) !== external.isError) return undefined;
-      if (!external.isError && call.data.name === "AskUserQuestion") {
+      if (!external.isError && call.name === "AskUserQuestion") {
         try {
-          const questions = parseAskUserQuestionArgs(call.data.arguments);
+          const questions = parseAskUserQuestionArgs(call.arguments);
           resolveQuestionExternalResult(questions, external);
         } catch {
           return undefined;
         }
       }
+      verifiedExternal++;
     }
-    if (this.recoveryRootInterrupted) return undefined;
-    return stepCalls.every(call => call.data.name === "AskUserQuestion") ? "question" : "custom_tool";
+    if (this.recoveryRootInterrupted || verifiedExternal === 0) return undefined;
+    return hasCustomTool ? "custom_tool" : "question";
   }
 
   private async runRecoveryContinuation(
@@ -776,6 +793,7 @@ export class CcrSession {
     if (event.type === "turn/end") {
       if (!threadId) {
         this.rootTurnReason = event.data.reason;
+        this.externalCustomCallIds.clear();
       }
       this.activity.endThread(threadId ?? this.id);
       const reason = event.data.reason;
@@ -807,7 +825,8 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
-      if (!threadId && (toolName === "AskUserQuestion" || this.externalCustomCallIds.has(callId) || (toolName ? this.runtime.hasCustomTool(toolName) : false))) {
+      const wasExternalCustom = !threadId && this.externalCustomCallIds.delete(callId);
+      if (!threadId && (toolName === "AskUserQuestion" || wasExternalCustom || (toolName ? this.runtime.hasCustomTool(toolName) : false))) {
         this.forceReplicationFlushBeforeModelRequest = true;
       }
       this.activity.end(owner, "tool_exec", callId);
@@ -835,12 +854,6 @@ export class CcrSession {
       ...(request.input.kind === "mcp_oauth" && {server:request.input.mcp_server_name, discovery:request.input.reason === "missing"}),
       ...(invocation && {invocation})
     });
-    if (!threadId && request.kind === "custom_tool") {
-      signal.throwIfAborted();
-      this.externalCustomCallIds.add(request.callId);
-      appendPluginRecord(this.agent.session, CUSTOM_TOOL_RECORD, { callId: request.callId });
-      await this.checkpoint();
-    }
     const details = { tool_name: request.toolName, action_description: `Use ${request.toolName}`,
       tool_use_id: request.callId, request_id: requestId, input: request.input,
       ...(threadId ? { session_thread_id: threadId } : {}) };
@@ -854,6 +867,12 @@ export class CcrSession {
     let decision: Payload;
     try {
       signal.throwIfAborted();
+      if (!threadId && request.kind === "custom_tool") {
+        this.externalCustomCallIds.add(request.callId);
+        appendPluginRecord(this.agent.session, CUSTOM_TOOL_RECORD, { callId: request.callId });
+        await this.checkpoint();
+        signal.throwIfAborted();
+      }
       await this.flushEvents();
       signal.throwIfAborted();
       await this.updateStatus();

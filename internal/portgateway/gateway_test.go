@@ -78,22 +78,28 @@ func (s *fakeStore) TouchCodeSessionPortAccess(context.Context, string, string, 
 }
 
 type fakeSandboxes struct {
-	calls   atomic.Int64
-	err     error
-	started chan struct{}
-	release chan struct{}
+	calls       atomic.Int64
+	err         error
+	blockOnCall int64
+	started     chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
 }
 
 func (s *fakeSandboxes) SetTimeout(context.Context, string, time.Duration) error {
-	s.calls.Add(1)
-	if s.started != nil {
-		select {
-		case s.started <- struct{}{}:
-		default:
+	n := s.calls.Add(1)
+	if s.blockOnCall == 0 || n == s.blockOnCall {
+		if s.started != nil {
+			s.startOnce.Do(func() {
+				select {
+				case s.started <- struct{}{}:
+				default:
+				}
+			})
 		}
-	}
-	if s.release != nil {
-		<-s.release
+		if s.release != nil {
+			<-s.release
+		}
 	}
 	return s.err
 }
@@ -458,25 +464,31 @@ func TestGatewayCancelsTunnelWhenCallerDisconnects(t *testing.T) {
 	}
 }
 
+func (s *fakeStore) setState(state string) {
+	s.mu.Lock()
+	s.target.SandboxState = state
+	s.mu.Unlock()
+}
+
+func (s *fakeStore) recordedPhase() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastPhase
+}
+
 func TestGatewaySkipsRenewalWhenSandboxTransitionsToStopping(t *testing.T) {
 	h := newHarness(t)
 	h.store.target.SandboxUUID = "sbx-uuid-stopping"
 	snapshot := h.store.target
-	h.store.mu.Lock()
-	h.store.target.SandboxState = "stopping"
-	h.store.mu.Unlock()
+	h.store.setState("stopping")
 
 	h.gateway.renewIfDue(snapshot, time.Now())
 	time.Sleep(50 * time.Millisecond)
 	if calls := h.sandboxes.calls.Load(); calls != 0 {
 		t.Fatalf("SetTimeout calls for stopping sandbox = %d, want 0", calls)
 	}
-
-	if err := h.gateway.wake(target{session: snapshot}); !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-		t.Fatalf("wake stopping sandbox err = %v, want ErrSandboxNotFound", err)
-	}
-	if calls := h.sandboxes.calls.Load(); calls != 0 {
-		t.Fatalf("SetTimeout calls after wake on stopping sandbox = %d, want 0", calls)
+	if err := h.gateway.wake(target{session: snapshot}); !errors.Is(err, sandboxruntime.ErrSandboxNotFound) || h.sandboxes.calls.Load() != 0 {
+		t.Fatalf("wake stopping sandbox err=%v calls=%d", err, h.sandboxes.calls.Load())
 	}
 }
 
@@ -496,24 +508,14 @@ func TestGatewayWakesPausedSandboxAndRecordsPortServingPhase(t *testing.T) {
 	if recorder.Code != http.StatusOK || recorder.Body.String() != "woken" {
 		t.Fatalf("response = %d %q", recorder.Code, recorder.Body.String())
 	}
-	if calls := h.sandboxes.calls.Load(); calls != 1 {
-		t.Fatalf("SetTimeout calls = %d, want 1", calls)
-	}
-	if h.store.transitions.Load() < 1 {
-		t.Fatalf("expected port_serving phase transition, got %d", h.store.transitions.Load())
-	}
-	h.store.mu.Lock()
-	gotPhase := h.store.lastPhase
-	h.store.mu.Unlock()
-	if gotPhase != db.SandboxPhasePortServing {
-		t.Fatalf("last phase = %q, want %q", gotPhase, db.SandboxPhasePortServing)
+	if h.sandboxes.calls.Load() != 1 || h.store.transitions.Load() < 1 || h.store.recordedPhase() != db.SandboxPhasePortServing {
+		t.Fatalf("calls=%d transitions=%d phase=%q", h.sandboxes.calls.Load(), h.store.transitions.Load(), h.store.recordedPhase())
 	}
 }
 
 func waitForCount(t *testing.T, counter *atomic.Int64, want int64) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for counter.Load() < want && time.Now().Before(deadline) {
+	for deadline := time.Now().Add(2 * time.Second); counter.Load() < want && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if got := counter.Load(); got < want {
@@ -524,11 +526,9 @@ func waitForCount(t *testing.T, counter *atomic.Int64, want int64) {
 func TestGatewayPropagatesRecordPortServingLeaseErrors(t *testing.T) {
 	h := newHarness(t)
 	h.store.target.SandboxUUID = "sbx-uuid-err"
-	h.store.target.SandboxState = sandboxRunning
-	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("o"), []byte("k")}} }}
-
+	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
 	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
-		t.Fatalf("warm status = %d, want %d", recorder.Code, http.StatusOK)
+		t.Fatalf("warm status = %d", recorder.Code)
 	}
 	waitForCount(t, &h.store.transitions, 1)
 
@@ -538,65 +538,47 @@ func TestGatewayPropagatesRecordPortServingLeaseErrors(t *testing.T) {
 	snapshot := h.store.target
 	h.store.mu.Unlock()
 
-	err := h.gateway.wake(target{session: snapshot})
-	if !errors.Is(err, dbErr) {
+	if err := h.gateway.wake(target{session: snapshot}); !errors.Is(err, dbErr) {
 		t.Fatalf("wake() error = %v, want %v", err, dbErr)
 	}
-
 	h.gateway.renewIfDue(snapshot, time.Now())
 	waitForCount(t, &h.store.transitions, 3)
 
 	h.store.mu.Lock()
 	h.store.transitionErr = nil
 	h.store.mu.Unlock()
-	deadline := time.Now().Add(2 * time.Second)
-	for h.store.transitions.Load() < 4 && time.Now().Before(deadline) {
+	for deadline := time.Now().Add(2 * time.Second); h.store.transitions.Load() < 4 && time.Now().Before(deadline); {
 		h.gateway.renewIfDue(snapshot, time.Now())
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := h.store.transitions.Load(); got != 4 {
-		t.Fatalf("transitions after background failure recovery = %d, want 4", got)
-	}
-	if calls := h.sandboxes.calls.Load(); calls != 4 {
-		t.Fatalf("SetTimeout calls = %d, want 4", calls)
+	if h.store.transitions.Load() != 4 || h.sandboxes.calls.Load() != 4 {
+		t.Fatalf("transitions=%d calls=%d, want 4/4", h.store.transitions.Load(), h.sandboxes.calls.Load())
 	}
 }
 
 func TestGatewayRenewsPausedSandboxWithRegisteredTunnelDespiteThrottle(t *testing.T) {
 	h := newHarness(t)
 	h.store.target.SandboxUUID = "sbx-uuid-paused-tunnel"
-	h.store.target.SandboxState = sandboxRunning
-	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("o"), []byte("k")}} }}
+	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
 
-	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
-		t.Fatalf("initial status = %d, want %d", recorder.Code, http.StatusOK)
+	for range 2 {
+		if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d", recorder.Code)
+		}
 	}
 	waitForCount(t, &h.store.transitions, 1)
-
-	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
-		t.Fatalf("throttled status = %d, want %d", recorder.Code, http.StatusOK)
-	}
 	time.Sleep(50 * time.Millisecond)
 	if calls := h.sandboxes.calls.Load(); calls != 1 {
 		t.Fatalf("throttled SetTimeout calls = %d, want 1", calls)
 	}
 
-	h.store.mu.Lock()
-	h.store.target.SandboxState = sandboxPaused
-	h.store.mu.Unlock()
-
+	h.store.setState(sandboxPaused)
 	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
-		t.Fatalf("paused tunnel status = %d, want %d", recorder.Code, http.StatusOK)
+		t.Fatalf("paused tunnel status = %d", recorder.Code)
 	}
 	waitForCount(t, &h.store.transitions, 2)
-	if calls := h.sandboxes.calls.Load(); calls != 2 {
-		t.Fatalf("SetTimeout calls after paused tunnel request = %d, want 2", calls)
-	}
-	h.store.mu.Lock()
-	gotPhase := h.store.lastPhase
-	h.store.mu.Unlock()
-	if gotPhase != db.SandboxPhasePortServing {
-		t.Fatalf("last phase = %q, want %q", gotPhase, db.SandboxPhasePortServing)
+	if h.sandboxes.calls.Load() != 2 || h.store.recordedPhase() != db.SandboxPhasePortServing {
+		t.Fatalf("calls=%d phase=%q", h.sandboxes.calls.Load(), h.store.recordedPhase())
 	}
 }
 
@@ -606,32 +588,21 @@ func TestGatewayWakeCoalescesRecentRunningButAlwaysWakesPaused(t *testing.T) {
 	snapshot := h.store.target
 
 	if err := h.gateway.wake(target{session: snapshot}); err != nil {
-		t.Fatalf("first wake() error = %v", err)
+		t.Fatal(err)
 	}
-	if err := h.gateway.wake(target{session: snapshot}); err != nil {
-		t.Fatalf("coalesced wake() error = %v", err)
+	if err := h.gateway.wake(target{session: snapshot}); err != nil || h.sandboxes.calls.Load() != 1 {
+		t.Fatalf("coalesced wake err=%v calls=%d", err, h.sandboxes.calls.Load())
 	}
-	if calls := h.sandboxes.calls.Load(); calls != 1 {
-		t.Fatalf("SetTimeout calls after coalesced running wake = %d, want 1", calls)
-	}
-
-	h.store.mu.Lock()
-	h.store.target.SandboxState = sandboxPaused
-	h.store.mu.Unlock()
-
-	if err := h.gateway.wake(target{session: snapshot}); err != nil {
-		t.Fatalf("paused wake() error = %v", err)
-	}
-	if calls := h.sandboxes.calls.Load(); calls != 2 {
-		t.Fatalf("SetTimeout calls after paused wake = %d, want 2", calls)
+	h.store.setState(sandboxPaused)
+	if err := h.gateway.wake(target{session: snapshot}); err != nil || h.sandboxes.calls.Load() != 2 {
+		t.Fatalf("paused wake err=%v calls=%d", err, h.sandboxes.calls.Load())
 	}
 }
 
 func TestGatewayEstablishesPortProtectionBeforeWebSocketOpen(t *testing.T) {
 	h := newHarness(t)
 	h.store.target.SandboxUUID = "sbx-uuid-ws"
-	h.sandboxes.started = make(chan struct{}, 1)
-	h.sandboxes.release = make(chan struct{})
+	h.sandboxes.started, h.sandboxes.release = make(chan struct{}, 1), make(chan struct{})
 	openCalled := make(chan struct{}, 1)
 	var transitionsAtOpen atomic.Int64
 	h.router.tunnel = &fakeTunnel{
@@ -649,9 +620,7 @@ func TestGatewayEstablishesPortProtectionBeforeWebSocketOpen(t *testing.T) {
 	req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- h.serve(req)
-	}()
+	go func() { done <- h.serve(req) }()
 
 	select {
 	case <-h.sandboxes.started:
@@ -671,11 +640,8 @@ func TestGatewayEstablishesPortProtectionBeforeWebSocketOpen(t *testing.T) {
 		t.Fatal("expected OpenWebSocket after port_serving protection completed")
 	}
 	<-done
-	if got := transitionsAtOpen.Load(); got != 1 {
-		t.Fatalf("transitions before OpenWebSocket = %d, want 1", got)
-	}
-	if calls := h.sandboxes.calls.Load(); calls != 1 {
-		t.Fatalf("SetTimeout calls = %d, want 1", calls)
+	if transitionsAtOpen.Load() != 1 || h.sandboxes.calls.Load() != 1 {
+		t.Fatalf("transitions=%d calls=%d, want 1/1", transitionsAtOpen.Load(), h.sandboxes.calls.Load())
 	}
 }
 
@@ -684,14 +650,10 @@ type fakeWSStream struct {
 	once   sync.Once
 }
 
-func newFakeWSStream() *fakeWSStream {
-	return &fakeWSStream{closed: make(chan struct{})}
-}
-
-func (s *fakeWSStream) Protocol() string { return "" }
-
-func (s *fakeWSStream) Send(context.Context, porttunnel.WebSocketMessage) error { return nil }
-
+func newFakeWSStream() *fakeWSStream                                          { return &fakeWSStream{closed: make(chan struct{})} }
+func (*fakeWSStream) Protocol() string                                        { return "" }
+func (*fakeWSStream) Send(context.Context, porttunnel.WebSocketMessage) error { return nil }
+func (s *fakeWSStream) Close(int, string)                                     { s.once.Do(func() { close(s.closed) }) }
 func (s *fakeWSStream) Receive(ctx context.Context) (porttunnel.WebSocketMessage, error) {
 	select {
 	case <-s.closed:
@@ -701,46 +663,32 @@ func (s *fakeWSStream) Receive(ctx context.Context) (porttunnel.WebSocketMessage
 	}
 }
 
-func (s *fakeWSStream) Close(int, string) {
-	s.once.Do(func() { close(s.closed) })
-}
-
 func TestGatewayCreatingTargetProtectsAndRenewsWebSocket(t *testing.T) {
-	for _, tunnelReady := range []bool{false, true} {
-		name := "waits_for_online"
-		if tunnelReady {
-			name = "tunnel_already_online"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		tunnelReady bool
+	}{
+		{"waits_for_online", false},
+		{"tunnel_already_online", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
-			h.gateway.sandboxTimeout = 3 * time.Second
-			h.gateway.renewals = newThrottle(time.Second)
-			h.gateway.cfg.WakeTimeout = 2 * time.Second
-			h.store.target.SandboxUUID = "sbx-uuid-creating"
-			h.store.target.SandboxState = sandboxCreating
+			h.gateway.sandboxTimeout, h.gateway.renewals, h.gateway.cfg.WakeTimeout = 3*time.Second, newThrottle(time.Second), 2*time.Second
+			h.store.target.SandboxUUID, h.store.target.SandboxState = "sbx-uuid-creating", sandboxCreating
 			stream := newFakeWSStream()
 			var transitionsAtOpen atomic.Int64
-			tunnel := &fakeTunnel{
-				wsStream: stream,
-				onOpenWS: func() {
-					transitionsAtOpen.Store(h.store.transitions.Load())
-				},
-			}
-			if tunnelReady {
+			tunnel := &fakeTunnel{wsStream: stream, onOpenWS: func() { transitionsAtOpen.Store(h.store.transitions.Load()) }}
+			if tc.tunnelReady {
 				h.router.tunnel = tunnel
 				go func() {
 					time.Sleep(35 * time.Millisecond)
-					h.store.mu.Lock()
-					h.store.target.SandboxState = sandboxRunning
-					h.store.mu.Unlock()
+					h.store.setState(sandboxRunning)
 				}()
 			} else {
 				h.router.online = make(chan struct{})
 				h.router.onWait = func(int64) {
 					go func() {
-						h.store.mu.Lock()
-						h.store.target.SandboxState = sandboxRunning
-						h.store.mu.Unlock()
+						h.store.setState(sandboxRunning)
 						h.router.mu.Lock()
 						h.router.tunnel = tunnel
 						h.router.mu.Unlock()
@@ -751,8 +699,7 @@ func TestGatewayCreatingTargetProtectsAndRenewsWebSocket(t *testing.T) {
 
 			srv := httptest.NewServer(h.gateway.Middleware(http.NotFoundHandler()))
 			defer srv.Close()
-			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
-			conn, resp, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Host": []string{h.host}})
+			conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", http.Header{"Host": []string{h.host}})
 			if err != nil {
 				t.Fatalf("Dial() error = %v", err)
 			}
@@ -760,30 +707,24 @@ func TestGatewayCreatingTargetProtectsAndRenewsWebSocket(t *testing.T) {
 				_ = conn.Close()
 				stream.Close(websocket.CloseNormalClosure, "")
 			}()
-			if resp.StatusCode != http.StatusSwitchingProtocols {
-				t.Fatalf("status = %d, want 101", resp.StatusCode)
-			}
-			if got := transitionsAtOpen.Load(); got != 1 {
-				t.Fatalf("transitions before OpenWebSocket = %d, want 1", got)
+			if resp.StatusCode != http.StatusSwitchingProtocols || transitionsAtOpen.Load() != 1 {
+				t.Fatalf("status=%d transitionsAtOpen=%d, want 101/1", resp.StatusCode, transitionsAtOpen.Load())
 			}
 			waitForCount(t, &h.store.transitions, 2)
 			if calls := h.sandboxes.calls.Load(); calls < 2 {
-				t.Fatalf("SetTimeout calls after periodic keepalive = %d, want >= 2", calls)
+				t.Fatalf("SetTimeout calls = %d, want >= 2", calls)
 			}
 		})
 	}
 
-	t.Run("target replaced while creating returns conflict", func(t *testing.T) {
+	t.Run("target_replaced_while_creating_returns_conflict", func(t *testing.T) {
 		h := newHarness(t)
-		h.store.target.SandboxUUID = "sbx-uuid-old"
-		h.store.target.SandboxState = sandboxCreating
+		h.store.target.SandboxUUID, h.store.target.SandboxState = "sbx-uuid-old", sandboxCreating
 		h.router.online = make(chan struct{})
 		h.router.onWait = func(int64) {
 			go func() {
 				h.store.mu.Lock()
-				h.store.target.SandboxUUID = "sbx-uuid-new"
-				h.store.target.ProviderSandboxID = "sbx_2"
-				h.store.target.SandboxState = sandboxRunning
+				h.store.target.SandboxUUID, h.store.target.ProviderSandboxID, h.store.target.SandboxState = "sbx-uuid-new", "sbx_2", sandboxRunning
 				h.store.mu.Unlock()
 				h.router.mu.Lock()
 				h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
@@ -793,92 +734,37 @@ func TestGatewayCreatingTargetProtectsAndRenewsWebSocket(t *testing.T) {
 		}
 		assertGatewayError(t, h.serve(h.request(http.MethodGet, "")), http.StatusConflict, codeUnavailable)
 		if calls := h.sandboxes.calls.Load(); calls != 0 {
-			t.Fatalf("SetTimeout calls for replaced target = %d, want 0", calls)
+			t.Fatalf("SetTimeout calls = %d, want 0", calls)
 		}
 	})
 
-	t.Run("still creating past wake timeout returns waking", func(t *testing.T) {
+	t.Run("still_creating_past_wake_timeout_returns_waking", func(t *testing.T) {
 		h := newHarness(t)
 		h.gateway.cfg.WakeTimeout = 60 * time.Millisecond
-		h.store.target.SandboxUUID = "sbx-uuid-slow"
-		h.store.target.SandboxState = sandboxCreating
+		h.store.target.SandboxUUID, h.store.target.SandboxState = "sbx-uuid-slow", sandboxCreating
 		h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
 		assertGatewayError(t, h.serve(h.request(http.MethodGet, "")), http.StatusServiceUnavailable, codeWaking)
 		if calls := h.sandboxes.calls.Load(); calls != 0 {
-			t.Fatalf("SetTimeout calls while still creating = %d, want 0", calls)
+			t.Fatalf("SetTimeout calls = %d, want 0", calls)
 		}
 	})
 }
 
-type silentSSEBody struct {
-	release <-chan struct{}
-	sent    bool
-	closed  atomic.Bool
-}
-
-func (b *silentSSEBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
-	if !b.sent {
-		b.sent = true
-		return []byte("data: start\n\n"), nil
-	}
-	select {
-	case <-b.release:
-		return nil, io.EOF
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func (b *silentSSEBody) Close() {
-	b.closed.Store(true)
-}
-
-func TestGatewayHTTPStreamRenewsPortProtectionDuringSilentSSEInterval(t *testing.T) {
-	h := newHarness(t)
-	h.gateway.sandboxTimeout = 90 * time.Millisecond
-	h.gateway.renewals = newThrottle(30 * time.Millisecond)
-	h.store.target.SandboxUUID = "sbx-uuid-sse"
-	h.store.target.SandboxState = sandboxRunning
-
-	release := make(chan struct{})
-	body := &silentSSEBody{release: release}
-	h.router.tunnel = &fakeTunnel{
-		newBody: func() porttunnel.ResponseBody { return body },
-	}
-
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- h.serve(h.request(http.MethodGet, ""))
-	}()
-
-	waitForCount(t, &h.store.transitions, 3)
-	close(release)
-
-	recorder := <-done
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
-	}
-	if calls := h.sandboxes.calls.Load(); calls < 3 {
-		t.Fatalf("SetTimeout calls during silent SSE stream = %d, want >= 3", calls)
-	}
-	if !body.closed.Load() {
-		t.Fatal("expected SSE response body to be closed")
-	}
-}
-
-type burstBody struct {
+type scriptedBody struct {
+	first     []byte
 	gate      <-chan struct{}
 	remaining int
-	sentFirst bool
 	burstDone chan struct{}
 	burstOnce sync.Once
 	waitCtx   bool
+	sentFirst bool
+	closed    atomic.Bool
 }
 
-func (b *burstBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
+func (b *scriptedBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
 	if !b.sentFirst {
 		b.sentFirst = true
-		return []byte("first"), nil
+		return b.first, nil
 	}
 	if b.gate != nil {
 		select {
@@ -902,58 +788,51 @@ func (b *burstBody) Next(ctx context.Context, _ time.Duration) ([]byte, error) {
 	return nil, io.EOF
 }
 
-func (b *burstBody) Close() {}
+func (b *scriptedBody) Close() { b.closed.Store(true) }
 
-type blockingExtender struct {
-	calls   atomic.Int32
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
+func TestGatewayHTTPStreamRenewsPortProtectionDuringSilentSSEInterval(t *testing.T) {
+	h := newHarness(t)
+	h.gateway.sandboxTimeout, h.gateway.renewals = 90*time.Millisecond, newThrottle(30*time.Millisecond)
+	h.store.target.SandboxUUID = "sbx-uuid-sse"
 
-func (e *blockingExtender) SetTimeout(context.Context, string, time.Duration) error {
-	if e.calls.Add(1) == 2 {
-		e.once.Do(func() { close(e.entered) })
-		<-e.release
+	release := make(chan struct{})
+	body := &scriptedBody{first: []byte("data: start\n\n"), gate: release}
+	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return body }}
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- h.serve(h.request(http.MethodGet, "")) }()
+
+	waitForCount(t, &h.store.transitions, 3)
+	close(release)
+	if recorder := <-done; recorder.Code != http.StatusOK || h.sandboxes.calls.Load() < 3 || !body.closed.Load() {
+		t.Fatalf("status=%d calls=%d closed=%t", recorder.Code, h.sandboxes.calls.Load(), body.closed.Load())
 	}
-	return nil
 }
 
 func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t *testing.T) {
 	h := newHarness(t)
-	h.gateway.sandboxTimeout = 60 * time.Millisecond
-	h.gateway.renewals = newThrottle(20 * time.Millisecond)
+	h.gateway.sandboxTimeout, h.gateway.renewals = 60*time.Millisecond, newThrottle(20*time.Millisecond)
 	h.store.target.SandboxUUID = "sbx-uuid-burst"
-	h.store.target.SandboxState = sandboxRunning
-
 	var renewAttempts atomic.Int32
 	h.gateway.onRenewAttempt = func() { renewAttempts.Add(1) }
 
-	ext := &blockingExtender{entered: make(chan struct{}), release: make(chan struct{})}
-	defer close(ext.release)
+	h.sandboxes.blockOnCall, h.sandboxes.started, h.sandboxes.release = 2, make(chan struct{}, 1), make(chan struct{})
+	defer close(h.sandboxes.release)
 	burstDone := make(chan struct{})
-	h.gateway.sandboxes = ext
 	h.router.tunnel = &fakeTunnel{
 		newBody: func() porttunnel.ResponseBody {
-			return &burstBody{gate: ext.entered, remaining: 200, burstDone: burstDone, waitCtx: true}
+			return &scriptedBody{first: []byte("first"), gate: h.sandboxes.started, remaining: 200, burstDone: burstDone, waitCtx: true}
 		},
 	}
 
 	reqCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req := h.request(http.MethodGet, "").WithContext(reqCtx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer func() { _ = recover() }()
-		_ = h.serve(req)
+		_ = h.serve(h.request(http.MethodGet, "").WithContext(reqCtx))
 	}()
-
-	select {
-	case <-ext.entered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for periodic renewal to block")
-	}
 
 	select {
 	case <-burstDone:
@@ -961,60 +840,45 @@ func TestGatewayHTTPBurstDuringBlockedRenewalCancelsCleanlyWithoutExtraWaiters(t
 		t.Fatal("timed out waiting for 200-chunk burst while renewal was blocked")
 	}
 	if attempts := renewAttempts.Load(); attempts != 2 {
-		t.Fatalf("pre-singleflight renewal attempts during 200-chunk burst = %d, want 2 (initial + single periodic)", attempts)
+		t.Fatalf("renewal attempts during burst = %d, want 2", attempts)
 	}
-
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("ServeHTTP did not exit promptly on request cancellation while renewal was blocked")
+		t.Fatal("ServeHTTP did not exit promptly on request cancellation")
 	}
-	if calls := ext.calls.Load(); calls != 2 {
-		t.Fatalf("SetTimeout calls during 200-chunk burst = %d, want 2 (initial + single periodic)", calls)
+	if calls := h.sandboxes.calls.Load(); calls != 2 {
+		t.Fatalf("SetTimeout calls = %d, want 2", calls)
 	}
 }
 
 func TestGatewaySecondLookupDatabaseTimeoutReturns503Not409(t *testing.T) {
-	t.Run("port protection renewal preserves transient DB timeout as 503", func(t *testing.T) {
-		h := newHarness(t)
-		h.store.target.SandboxUUID = "sbx-uuid-timeout"
-		h.store.target.SandboxState = sandboxRunning
-		h.store.onFind = func(call int) error {
-			if call >= 2 {
-				return context.DeadlineExceeded
+	for _, tc := range []struct {
+		name       string
+		state      string
+		withTunnel bool
+	}{
+		{"port_protection_renewal", sandboxRunning, true},
+		{"wake_path", sandboxPaused, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.gateway.cfg.WakeTimeout = 50 * time.Millisecond
+			h.store.target.SandboxUUID, h.store.target.SandboxState = "sbx-uuid-timeout", tc.state
+			h.store.onFind = func(call int) error {
+				if call >= 2 {
+					return context.DeadlineExceeded
+				}
+				return nil
 			}
-			return nil
-		}
-		h.router.tunnel = &fakeTunnel{}
-
-		recorder := h.serve(h.request(http.MethodGet, ""))
-		if recorder.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d body = %q, want %d", recorder.Code, recorder.Body.String(), http.StatusServiceUnavailable)
-		}
-		if recorder.Header().Get("Retry-After") == "" {
-			t.Fatal("expected Retry-After header for transient 503 error")
-		}
-	})
-
-	t.Run("wake path preserves transient DB timeout as 503", func(t *testing.T) {
-		h := newHarness(t)
-		h.gateway.cfg.WakeTimeout = 50 * time.Millisecond
-		h.store.target.SandboxUUID = "sbx-uuid-wake-timeout"
-		h.store.target.SandboxState = sandboxPaused
-		h.store.onFind = func(call int) error {
-			if call >= 2 {
-				return context.DeadlineExceeded
+			if tc.withTunnel {
+				h.router.tunnel = &fakeTunnel{}
 			}
-			return nil
-		}
-
-		recorder := h.serve(h.request(http.MethodGet, ""))
-		if recorder.Code != http.StatusServiceUnavailable {
-			t.Fatalf("status = %d body = %q, want %d", recorder.Code, recorder.Body.String(), http.StatusServiceUnavailable)
-		}
-		if recorder.Header().Get("Retry-After") == "" {
-			t.Fatal("expected Retry-After header for transient 503 error")
-		}
-	})
+			recorder := h.serve(h.request(http.MethodGet, ""))
+			if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Retry-After") == "" {
+				t.Fatalf("status=%d retryAfter=%q body=%q", recorder.Code, recorder.Header().Get("Retry-After"), recorder.Body.String())
+			}
+		})
+	}
 }

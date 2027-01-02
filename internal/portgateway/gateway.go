@@ -303,14 +303,18 @@ func (g *Gateway) renewPortServingOnce(ctx context.Context, session db.SessionPo
 	}
 }
 
-func (g *Gateway) renewForStream(ctx context.Context, session db.SessionPortTarget, now time.Time) {
+func (g *Gateway) needsRenewal(session db.SessionPortTarget, now time.Time) bool {
 	if session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused {
-		return
+		return false
 	}
 	if session.SandboxState == sandboxPaused {
 		g.renewals.forget(session.ProviderSandboxID)
 	}
-	if g.renewals.fresh(session.ProviderSandboxID, now) {
+	return !g.renewals.fresh(session.ProviderSandboxID, now)
+}
+
+func (g *Gateway) renewForStream(ctx context.Context, session db.SessionPortTarget, now time.Time) {
+	if !g.needsRenewal(session, now) {
 		return
 	}
 	if err := g.renewPortServingOnce(ctx, session); err != nil && !errors.Is(err, sandboxruntime.ErrSandboxNotFound) && ctx.Err() == nil {
@@ -319,22 +323,27 @@ func (g *Gateway) renewForStream(ctx context.Context, session db.SessionPortTarg
 }
 
 func (g *Gateway) renewIfDue(session db.SessionPortTarget, now time.Time) {
-	if session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused {
-		return
-	}
-	if session.SandboxState == sandboxPaused {
-		g.renewals.forget(session.ProviderSandboxID)
-	}
-	if g.renewals.fresh(session.ProviderSandboxID, now) {
+	if !g.needsRenewal(session, now) {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
 		defer cancel()
-		if err := g.renewPortServingOnce(ctx, session); err != nil && !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			g.logger.WarnContext(ctx, "renew session port sandbox", "session_id", session.SessionExternalID, "error", err)
-		}
+		g.renewForStream(ctx, session, now)
 	}()
+}
+
+func (g *Gateway) startRenewDuring(parent context.Context, resolved target) func() {
+	renewCtx, stopRenew := context.WithCancel(parent)
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		g.renewDuring(renewCtx, resolved)
+	}()
+	return func() {
+		stopRenew()
+		<-renewDone
+	}
 }
 
 func (g *Gateway) callerWriteTimeout(tunnel porttunnel.Tunnel) time.Duration {

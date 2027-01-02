@@ -33,14 +33,10 @@ func (g *Gateway) websocketPongTimeout() time.Duration {
 
 func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel) {
 	ctx, cancel := context.WithCancel(context.Background())
-	renewDone := make(chan struct{})
-	go func() {
-		defer close(renewDone)
-		g.renewDuring(ctx, resolved)
-	}()
+	stopRenew := g.startRenewDuring(ctx, resolved)
 	defer func() {
 		cancel()
-		<-renewDone
+		stopRenew()
 	}()
 
 	open := porttunnel.WebSocketOpen{

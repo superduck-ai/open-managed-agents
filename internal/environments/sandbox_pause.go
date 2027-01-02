@@ -60,26 +60,6 @@ func (r *Runner) sandboxTimeout() time.Duration {
 	return 20 * time.Second
 }
 
-func (r *Runner) publishNotification(subject string, payload []byte, warnMsg, idField, idVal string) bool {
-	if r == nil || r.notifications == nil {
-		return false
-	}
-	if err := r.notifications.Publish(subject, payload); err != nil {
-		if r.logger != nil {
-			r.logger.Warn(warnMsg, idField, idVal, "error", err)
-		}
-		return false
-	}
-	return true
-}
-
-func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) bool {
-	if r == nil || sandboxUUID == "" {
-		return false
-	}
-	return r.publishNotification("oma.sbx."+sandboxUUID+".ready", nil, "sandbox tool call ready notification failed", "sandbox_id", sandboxUUID)
-}
-
 func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession) error {
 	if r == nil || !r.cfg.SandboxLifecycle.IdlePauseEnabled || r.cfg.EnvironmentRunner.AgentMode != "brain" {
 		return nil
@@ -110,10 +90,16 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 	if err != nil || !paused {
 		return err
 	}
-	if r.publishNotification("oma.sbx."+sandbox.UUID+".paused", nil, "sandbox pause notification failed", "sandbox_id", sandbox.UUID) {
-		flushCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-		_ = r.notifications.FlushWithContext(flushCtx)
-		cancel()
+	if r.notifications != nil {
+		if pubErr := r.notifications.Publish("oma.sbx."+sandbox.UUID+".paused", nil); pubErr != nil {
+			if r.logger != nil {
+				r.logger.Warn("sandbox pause notification failed", "sandbox_id", sandbox.UUID, "error", pubErr)
+			}
+		} else {
+			flushCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			_ = r.notifications.FlushWithContext(flushCtx)
+			cancel()
+		}
 	}
 	sandbox.PhaseStartedAt = startedAt
 	confirmed, pauseErr := r.pauseProviderWithRetry(pauseCtx, sandbox, providerID)

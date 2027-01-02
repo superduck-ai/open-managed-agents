@@ -178,23 +178,22 @@ func (d *DB) notifySandboxPhaseDeltas(ctx context.Context, deltas []SandboxPhase
 	}
 }
 
-func transitionIdleSandboxTx(ctx context.Context, executor yourbatis.Executor, params environmentSandboxIdleTransitionParams) (sandboxPhaseSnapshotRow, error) {
-	mapper := NewEnvironmentSandboxMapper(executor)
-	id, found, err := mapper.LockIdleCodeSession(ctx, params)
-	if err != nil {
-		return sandboxPhaseSnapshotRow{}, err
-	}
-	if found {
-		params.CodeSessionUUID = &id
-	}
-	return mapper.TransitionIdleSandboxAtomic(ctx, params)
-}
-
-func (d *DB) transitionIdleSandboxAtomic(ctx context.Context, params environmentSandboxIdleTransitionParams) (sandboxPhaseSnapshotRow, bool, error) {
+func (d *DB) runIdleSandboxTx(
+	ctx context.Context,
+	params environmentSandboxIdleTransitionParams,
+	apply func(EnvironmentSandboxMapper, environmentSandboxIdleTransitionParams) (sandboxPhaseSnapshotRow, error),
+) (sandboxPhaseSnapshotRow, bool, error) {
 	var row sandboxPhaseSnapshotRow
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		var err error
-		row, err = transitionIdleSandboxTx(ctx, executor, params)
+		mapper := NewEnvironmentSandboxMapper(executor)
+		id, found, err := mapper.LockIdleCodeSession(ctx, params)
+		if err != nil {
+			return err
+		}
+		if found {
+			params.CodeSessionUUID = &id
+		}
+		row, err = apply(mapper, params)
 		return err
 	})
 	if errors.Is(err, sql.ErrNoRows) {
@@ -220,9 +219,11 @@ func (d *DB) TransitionSandboxPhase(ctx context.Context, input SandboxPhaseTrans
 }
 
 func (d *DB) TryPauseSandboxIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (time.Time, *time.Time, bool, error) {
-	row, paused, err := d.transitionIdleSandboxAtomic(ctx, environmentSandboxIdleTransitionParams{
+	row, paused, err := d.runIdleSandboxTx(ctx, environmentSandboxIdleTransitionParams{
 		OrganizationUUID: organizationUUID, WorkspaceUUID: workspaceUUID, SandboxUUID: sandboxUUID,
 		AllowedStates: []string{"running"}, NextState: "paused", NextPhase: SandboxPhasePaused,
+	}, func(mapper EnvironmentSandboxMapper, params environmentSandboxIdleTransitionParams) (sandboxPhaseSnapshotRow, error) {
+		return mapper.TransitionIdleSandboxAtomic(ctx, params)
 	})
 	return row.DBNow, row.PrevLeaseExpiresAt, paused, err
 }
@@ -238,31 +239,12 @@ func (d *DB) AbortSandboxPause(ctx context.Context, sandbox EnvironmentSandbox, 
 }
 
 func (d *DB) SettleSandboxToolExecutionIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
-	var row sandboxPhaseSnapshotRow
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		params := environmentSandboxIdleTransitionParams{
-			OrganizationUUID: organizationUUID,
-			WorkspaceUUID:    workspaceUUID,
-			SandboxUUID:      sandboxUUID,
-		}
-		mapper := NewEnvironmentSandboxMapper(executor)
-		id, found, err := mapper.LockIdleCodeSession(ctx, params)
-		if err != nil {
-			return err
-		}
-		if found {
-			params.CodeSessionUUID = &id
-		}
-		row, err = mapper.SettleToolExecutionIfIdle(ctx, params)
-		return err
+	_, settled, err := d.runIdleSandboxTx(ctx, environmentSandboxIdleTransitionParams{
+		OrganizationUUID: organizationUUID, WorkspaceUUID: workspaceUUID, SandboxUUID: sandboxUUID,
+	}, func(mapper EnvironmentSandboxMapper, params environmentSandboxIdleTransitionParams) (sandboxPhaseSnapshotRow, error) {
+		return mapper.SettleToolExecutionIfIdle(ctx, params)
 	})
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err == nil {
-		d.notifySandboxPhaseDelta(ctx, row.delta())
-	}
-	return err == nil, err
+	return settled, err
 }
 
 func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {

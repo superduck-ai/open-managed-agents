@@ -60,36 +60,24 @@ func TestPauseProviderWithRetryTransientFailureDoesNotConfirmPause(t *testing.T)
 	pauseRetryDelays = nil
 	t.Cleanup(func() { pauseRetryDelays = origDelays })
 
-	t.Run("transient error returns unconfirmed", func(t *testing.T) {
-		transientErr := errors.New("provider 503")
-		provider := &pauseStubProvider{pauseErr: transientErr}
-		runner := &Runner{provider: provider}
-		confirmed, err := runner.pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov_1")
-		if confirmed || !errors.Is(err, transientErr) {
-			t.Fatalf("pauseProviderWithRetry() = (%t, %v), want (false, %v)", confirmed, err, transientErr)
-		}
-	})
-
-	t.Run("not found returns unconfirmed immediately", func(t *testing.T) {
-		provider := &pauseStubProvider{pauseErr: sandboxruntime.ErrSandboxNotFound}
-		runner := &Runner{provider: provider}
-		confirmed, err := runner.pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov_404")
-		if confirmed || !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			t.Fatalf("pauseProviderWithRetry() = (%t, %v), want (false, ErrSandboxNotFound)", confirmed, err)
-		}
-		if provider.pauseCalls.Load() != 1 {
-			t.Fatalf("pauseCalls = %d, want 1", provider.pauseCalls.Load())
-		}
-	})
-
-	t.Run("success returns confirmed", func(t *testing.T) {
-		provider := &pauseStubProvider{}
-		runner := &Runner{provider: provider}
-		confirmed, err := runner.pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov_ok")
-		if !confirmed || err != nil {
-			t.Fatalf("pauseProviderWithRetry() = (%t, %v), want (true, nil)", confirmed, err)
-		}
-	})
+	transientErr := errors.New("provider 503")
+	for _, tc := range []struct {
+		name          string
+		pauseErr      error
+		wantConfirmed bool
+	}{
+		{"transient_error", transientErr, false},
+		{"not_found", sandboxruntime.ErrSandboxNotFound, false},
+		{"success", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &pauseStubProvider{pauseErr: tc.pauseErr}
+			confirmed, err := (&Runner{provider: provider}).pauseProviderWithRetry(t.Context(), db.EnvironmentSandbox{}, "prov_"+tc.name)
+			if confirmed != tc.wantConfirmed || !errors.Is(err, tc.pauseErr) || provider.pauseCalls.Load() != 1 {
+				t.Fatalf("got (%t, %v, calls=%d), want (%t, %v, 1)", confirmed, err, provider.pauseCalls.Load(), tc.wantConfirmed, tc.pauseErr)
+			}
+		})
+	}
 }
 
 func TestPreparationLeaseCarryOverUsesLastSuccessfulProviderAnchor(t *testing.T) {

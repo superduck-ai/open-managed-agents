@@ -166,7 +166,7 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sandboxToolDenied())
 		return
 	}
-	if _, err := h.ensureSessionSandboxWithResult(r.Context(), session, true); err != nil {
+	if err := h.ensureSessionSandbox(r.Context(), session, true); err != nil {
 		h.errorAdapter.Write(w, r, sandboxOperationError(err))
 		return
 	}

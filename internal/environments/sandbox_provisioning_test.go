@@ -9,6 +9,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 )
 
 func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
@@ -121,96 +122,90 @@ func TestBrainUpstreamProxyEnabledGuardsSecurityBoundaries(t *testing.T) {
 }
 
 func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *testing.T) {
-	attempts := 0
-	sandbox, renewedAt, err := provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
-		attempts++
-		return db.EnvironmentSandbox{}, time.Time{}, true, nil
-	})
-	if !errors.Is(err, db.ErrInvalidState) {
-		t.Fatalf("two consecutive disappearances err = %v, want ErrInvalidState", err)
-	}
-	if attempts != 2 || sandbox.UUID != "" || !renewedAt.IsZero() {
-		t.Fatalf("attempts=%d sandbox=%+v renewedAt=%v", attempts, sandbox, renewedAt)
-	}
-
 	providerID := "prov_recovered"
 	wantTime := time.Now().UTC()
-	attempts = 0
-	sandbox, renewedAt, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
-		attempts++
-		if attempts == 1 {
-			return db.EnvironmentSandbox{}, time.Time{}, true, nil
-		}
-		return db.EnvironmentSandbox{UUID: "sbx-ok", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
-	})
-	if err != nil || attempts != 2 || sandbox.UUID != "sbx-ok" || !renewedAt.Equal(wantTime) {
-		t.Fatalf("recovery after single disappearance = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
-	}
-
 	fatalErr := errors.New("provider timeout")
-	attempts = 0
-	_, _, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
-		attempts++
-		return db.EnvironmentSandbox{}, time.Time{}, false, fatalErr
-	})
-	if !errors.Is(err, fatalErr) || attempts != 1 {
-		t.Fatalf("fatal error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
-	}
-
-	attempts = 0
-	sandbox, renewedAt, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
-		attempts++
-		if attempts == 1 {
-			return classifyProvisionedSandboxRenewResult(
-				db.EnvironmentSandbox{UUID: "sbx-stopping", State: "running", ProviderSandboxID: &providerID},
-				time.Time{},
-				db.ErrSandboxNotRunning,
-			)
-		}
-		return classifyProvisionedSandboxRenewResult(
-			db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID},
-			wantTime,
-			nil,
-		)
-	})
-	if err != nil || attempts != 2 || sandbox.UUID != "sbx-replaced" || !renewedAt.Equal(wantTime) {
-		t.Fatalf("pause-race replacement = (%+v, %v, %v, attempts=%d)", sandbox, renewedAt, err, attempts)
-	}
-
-	attempts = 0
-	_, _, err = provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
-		attempts++
-		return classifyProvisionedSandboxRenewResult(
-			db.EnvironmentSandbox{UUID: "sbx-err", State: "running", ProviderSandboxID: &providerID},
-			time.Time{},
-			fatalErr,
-		)
-	})
-	if !errors.Is(err, fatalErr) || attempts != 1 {
-		t.Fatalf("non-retryable renew error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
+	for _, tc := range []struct {
+		name         string
+		fn           func(attempt int) (db.EnvironmentSandbox, time.Time, bool, error)
+		wantErr      error
+		wantAttempts int
+		wantUUID     string
+		wantTime     time.Time
+	}{
+		{
+			name: "two_consecutive_disappearances",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return db.EnvironmentSandbox{}, time.Time{}, true, nil
+			},
+			wantErr:      db.ErrInvalidState,
+			wantAttempts: 2,
+		},
+		{
+			name: "recovers_after_single_disappearance",
+			fn: func(n int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				if n == 1 {
+					return db.EnvironmentSandbox{}, time.Time{}, true, nil
+				}
+				return db.EnvironmentSandbox{UUID: "sbx-ok", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
+			},
+			wantAttempts: 2, wantUUID: "sbx-ok", wantTime: wantTime,
+		},
+		{
+			name: "fatal_error_stops_immediately",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return db.EnvironmentSandbox{}, time.Time{}, false, fatalErr
+			},
+			wantErr:      fatalErr,
+			wantAttempts: 1,
+		},
+		{
+			name: "pause_race_not_running_triggers_recreate",
+			fn: func(n int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				if n == 1 {
+					return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-stopping", State: "running", ProviderSandboxID: &providerID}, time.Time{}, db.ErrSandboxNotRunning)
+				}
+				return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID}, wantTime, nil)
+			},
+			wantAttempts: 2, wantUUID: "sbx-replaced", wantTime: wantTime,
+		},
+		{
+			name: "non_retryable_renew_error",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-err", State: "running", ProviderSandboxID: &providerID}, time.Time{}, fatalErr)
+			},
+			wantErr: fatalErr, wantAttempts: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			sandbox, renewedAt, err := provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+				attempts++
+				return tc.fn(attempts)
+			})
+			if !errors.Is(err, tc.wantErr) || attempts != tc.wantAttempts || sandbox.UUID != tc.wantUUID || !renewedAt.Equal(tc.wantTime) {
+				t.Fatalf("got (%q, %v, %v, attempts=%d), want (%q, %v, %v, %d)", sandbox.UUID, renewedAt, err, attempts, tc.wantUUID, tc.wantTime, tc.wantErr, tc.wantAttempts)
+			}
+		})
 	}
 }
 
 func TestFreshRunningSandboxLeaseSkipsRedundantRenewal(t *testing.T) {
 	now := time.Now().UTC()
 	ttl := 30 * time.Second
-	freshExp := now.Add(25 * time.Second)
-	staleExp := now.Add(15 * time.Second)
+	freshExp, staleExp := now.Add(25*time.Second), now.Add(15*time.Second)
 
-	timeoutAt, fresh := freshRunningSandboxLease(db.EnvironmentSandbox{
-		State: "running", LeaseExpiresAt: &freshExp,
-	}, now, ttl)
+	timeoutAt, fresh := sandboxruntime.FreshRunningLease(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &freshExp}, now, ttl)
 	if !fresh || !timeoutAt.Equal(freshExp.Add(-ttl)) {
 		t.Fatalf("fresh running lease = (%v, %t), want (%v, true)", timeoutAt, fresh, freshExp.Add(-ttl))
 	}
-
-	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &staleExp}, now, ttl); ok {
-		t.Fatal("stale running lease must not skip renewal")
-	}
-	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "running", PausePending: true, LeaseExpiresAt: &freshExp}, now, ttl); ok {
-		t.Fatal("pause_pending sandbox must not skip renewal")
-	}
-	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "paused", LeaseExpiresAt: &freshExp}, now, ttl); ok {
-		t.Fatal("paused sandbox must not skip renewal")
+	for _, sbx := range []db.EnvironmentSandbox{
+		{State: "running", LeaseExpiresAt: &staleExp},
+		{State: "running", PausePending: true, LeaseExpiresAt: &freshExp},
+		{State: "paused", LeaseExpiresAt: &freshExp},
+	} {
+		if _, ok := sandboxruntime.FreshRunningLease(sbx, now, ttl); ok {
+			t.Fatalf("unexpected fresh lease for %+v", sbx)
+		}
 	}
 }

@@ -868,16 +868,7 @@ func TestS2PostCreateCommitUncertainAndDeferredKillPostgres(t *testing.T) {
 	t.Run("commit_uncertain_stopping_nil_provider_kills_orphan", func(t *testing.T) {
 		database := preparationTestDatabase(t)
 		work := preparationTestWork(t, database)
-		record, err := database.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
-			UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(),
-			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
-			EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID,
-			WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID,
-			Provider: "e2b", Template: "fixture", State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		record := createPreparationRecord(t, database, work, nil)
 		if _, err := database.SQLDB().ExecContext(ctx, `UPDATE environment_sandboxes SET state='stopping', phase_state='stopping', stop_reason='session_archived' WHERE uuid=$1`, record.UUID); err != nil {
 			t.Fatal(err)
 		}
@@ -895,16 +886,7 @@ func TestS2PostCreateCommitUncertainAndDeferredKillPostgres(t *testing.T) {
 	t.Run("commit_uncertain_db_lock_timeout_kills_orphan", func(t *testing.T) {
 		database := preparationTestDatabase(t)
 		work := preparationTestWork(t, database)
-		record, err := database.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
-			UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(),
-			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
-			EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID,
-			WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID,
-			Provider: "e2b", Template: "fixture", State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC(),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		record := createPreparationRecord(t, database, work, nil)
 		tx, err := database.SQLDB().BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)

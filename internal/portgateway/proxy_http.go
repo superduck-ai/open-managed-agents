@@ -11,16 +11,7 @@ import (
 )
 
 func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel) {
-	renewCtx, stopRenew := context.WithCancel(r.Context())
-	renewDone := make(chan struct{})
-	go func() {
-		defer close(renewDone)
-		g.renewDuring(renewCtx, resolved)
-	}()
-	defer func() {
-		stopRenew()
-		<-renewDone
-	}()
+	defer g.startRenewDuring(r.Context(), resolved)()
 	body, failure := g.readRequestBody(w, r)
 	if failure != nil {
 		g.fail(w, r, failure)

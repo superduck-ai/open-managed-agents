@@ -129,18 +129,18 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 			t.Fatalf("ListCandidates 结果不符合预期：%+v %v", rows, err)
 		}
 	})
-	t.Run("200 回滚到 196 后重新升级", func(t *testing.T) {
+	t.Run("206 回滚到 202 后重新升级", func(t *testing.T) {
 		const pausedID = "f2000000-0000-0000-0000-000000000099"
 		execMapperFixtureSQL(t, ctx, store, `
 			INSERT INTO environment_sandboxes (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, work_uuid, template, provider_sandbox_id, state, phase_state)
 			VALUES ($1::uuid, 'sbx_paused_rb', $2::uuid, $3::uuid, $4::uuid, 'env_1', $5::uuid, 'tpl-rollback', 'prov_paused_rb', 'paused', 'paused')`,
 			pausedID, orgUUID, wsUUID, envUUID, idleID)
-		if _, err := provider.DownTo(ctx, 196); err != nil {
+		if _, err := provider.DownTo(ctx, 202); err != nil {
 			t.Fatal(err)
 		}
 		var downgradedState string
 		if err := database.QueryRowContext(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, pausedID).Scan(&downgradedState); err != nil || downgradedState != "running" {
-			t.Fatalf("回滚到 196 后 paused 沙箱状态 = %q %v, want running", downgradedState, err)
+			t.Fatalf("回滚到 202 后 paused 沙箱状态 = %q %v, want running", downgradedState, err)
 		}
 		for _, name := range []string{
 			"environment_sandboxes_live_state_v1_idx",
@@ -150,7 +150,7 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 		} {
 			var valid bool
 			if err := database.QueryRowContext(ctx, `SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass`, name).Scan(&valid); err != nil || !valid {
-				t.Fatalf("回滚到 196 后旧索引 %s 无效：valid=%t %v", name, valid, err)
+				t.Fatalf("回滚到 202 后旧索引 %s 无效：valid=%t %v", name, valid, err)
 			}
 		}
 		for _, name := range []string{
@@ -160,7 +160,7 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 		} {
 			var removed bool
 			if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NULL`, name).Scan(&removed); err != nil || !removed {
-				t.Fatalf("回滚到 196 未移除索引 %s：removed=%t %v", name, removed, err)
+				t.Fatalf("回滚到 202 未移除索引 %s：removed=%t %v", name, removed, err)
 			}
 		}
 		if _, err := provider.Up(ctx); err != nil {

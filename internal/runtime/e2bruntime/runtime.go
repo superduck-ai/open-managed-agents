@@ -473,21 +473,29 @@ func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	val, err, shared := p.resumes.Do(sandboxID, func() (any, error) {
-		epoch, err := p.invalidateAndDrain(ctx, sandboxID)
+	ch := p.resumes.DoChan(sandboxID, func() (any, error) {
+		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.connectTimeout())
+		defer cancel()
+		epoch, err := p.invalidateAndDrain(flightCtx, sandboxID)
 		if err != nil {
 			return resumeFlightResult{}, err
 		}
-		if err := p.resumeSandbox(ctx, sandboxID, timeout, time.Now(), epoch); err != nil {
+		if err := p.resumeSandbox(flightCtx, sandboxID, timeout, time.Now(), epoch); err != nil {
 			return resumeFlightResult{}, err
 		}
 		return resumeFlightResult{timeout: timeout}, nil
 	})
-	if err != nil {
-		return err
+	var res singleflight.Result
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case res = <-ch:
 	}
-	if shared {
-		if result, ok := val.(resumeFlightResult); ok && timeout > result.timeout {
+	if res.Err != nil {
+		return res.Err
+	}
+	if res.Shared {
+		if result, ok := res.Val.(resumeFlightResult); ok && timeout > result.timeout {
 			return p.SetRunningTimeout(ctx, sandboxID, timeout)
 		}
 	}

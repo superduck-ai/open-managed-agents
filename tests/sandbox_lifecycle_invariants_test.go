@@ -47,18 +47,13 @@ func newFakeE2BControlServer(t *testing.T) *fakeE2BControlServer {
 				_, _ = w.Write([]byte(`{"message":"transient provider error"}`))
 				return
 			}
-			w.WriteHeader(http.StatusNoContent)
-			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(ctrl.server.Close)
-	provider := e2bruntime.NewProvider(config.E2BConfig{
-		APIKey:         "e2b_0000000000000000000000000000000000000000",
-		APIURL:         ctrl.server.URL,
-		SandboxTimeout: 20 * time.Second,
+	ctrl.provider = e2bruntime.NewProvider(config.E2BConfig{
+		APIKey: "e2b_0000000000000000000000000000000000000000", APIURL: ctrl.server.URL, SandboxTimeout: 20 * time.Second,
 	})
-	ctrl.provider = provider
 	return ctrl
 }
 
@@ -74,124 +69,101 @@ func (c *fakeE2BControlServer) killsFor(id string) int {
 	return c.killCalls[id]
 }
 
+func createTestWorkSandbox(t *testing.T, ctx context.Context, app *testApp, agentID, envID, state, providerID string) (string, db.CodeSession, db.EnvironmentSandbox) {
+	t.Helper()
+	sess := createSession(t, app, `{"agent":`+quoteJSON(agentID)+`,"environment_id":`+quoteJSON(envID)+`}`)
+	code, err := getCodeSession(app, ctx, launchLocalCodeSession(t, app, sess.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workUUID, workExternalID string
+	if err := app.pool.QueryRow(ctx, `SELECT uuid, external_id FROM environment_work WHERE session_uuid = $1 ORDER BY created_at DESC LIMIT 1`, code.SessionUUID).Scan(&workUUID, &workExternalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+		UUID: uuid.NewString(), ExternalID: "envsbx_" + uuid.NewString()[:12],
+		OrganizationUUID: code.OrganizationUUID, WorkspaceUUID: code.WorkspaceUUID,
+		EnvironmentUUID: code.EnvironmentUUID, EnvironmentExternalID: code.EnvironmentExternalID,
+		WorkUUID: &workUUID, WorkExternalID: &workExternalID,
+		Provider: "e2b", Template: "test", ProviderSandboxID: &providerID,
+		State: state, Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sess.ID, code, sbx
+}
+
+func querySandboxStateAndReason(t *testing.T, ctx context.Context, app *testApp, sandboxUUID string) (string, string) {
+	t.Helper()
+	var state, reason string
+	if err := app.pool.QueryRow(ctx, `SELECT state, COALESCE(stop_reason, '') FROM environment_sandboxes WHERE uuid = $1`, sandboxUUID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	return state, reason
+}
+
+func addPhaseDelta(dst *db.SandboxPhaseDelta, src db.SandboxPhaseDelta) {
+	dst.PreparingMS += src.PreparingMS
+	dst.ToolExecutingMS += src.ToolExecutingMS
+	dst.PortServingMS += src.PortServingMS
+	dst.IdleRunningMS += src.IdleRunningMS
+	dst.PausedMS += src.PausedMS
+	dst.StoppingMS += src.StoppingMS
+}
+
 func TestSandboxOrphanCounterexamples(t *testing.T) {
 	ctx := t.Context()
 	app := newPayloadIntegrationApp(t, newFakeStore("orphan-counterexamples"))
 	ctrl := newFakeE2BControlServer(t)
-
 	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"orphan-agent"}`)
 	env := createEnvironment(t, app, `{"name":"orphan-env","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
-
-	newWorkAndSandbox := func(state, providerID string) (db.CodeSession, db.EnvironmentWork, db.EnvironmentSandbox) {
-		session := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
-		codeID := launchLocalCodeSession(t, app, session.ID)
-		code, err := getCodeSession(app, ctx, codeID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var workUUID, workExternalID string
-		if err := app.pool.QueryRow(ctx, `SELECT uuid, external_id FROM environment_work WHERE session_uuid = $1 ORDER BY created_at DESC LIMIT 1`, code.SessionUUID).Scan(&workUUID, &workExternalID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
-			t.Fatal(err)
-		}
-		now := time.Now().UTC()
-		sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
-			UUID:                  uuid.NewString(),
-			ExternalID:            "envsbx_" + uuid.NewString()[:12],
-			OrganizationUUID:      code.OrganizationUUID,
-			WorkspaceUUID:         code.WorkspaceUUID,
-			EnvironmentUUID:       code.EnvironmentUUID,
-			EnvironmentExternalID: code.EnvironmentExternalID,
-			WorkUUID:              &workUUID,
-			WorkExternalID:        &workExternalID,
-			Provider:              "e2b",
-			Template:              "test",
-			ProviderSandboxID:     &providerID,
-			State:                 state,
-			Metadata:              []byte(`{}`),
-			CreatedAt:             now,
-			UpdatedAt:             now,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		work := db.EnvironmentWork{
-			UUID:                  workUUID,
-			ExternalID:            workExternalID,
-			OrganizationUUID:      code.OrganizationUUID,
-			WorkspaceUUID:         code.WorkspaceUUID,
-			EnvironmentUUID:       code.EnvironmentUUID,
-			EnvironmentExternalID: code.EnvironmentExternalID,
-			SessionUUID:           code.SessionUUID,
-			SessionExternalID:     code.SessionExternalID,
-		}
-		return code, work, sbx
+	newLifecycle := func(dryRun bool) *environments.SandboxLifecycle {
+		return environments.NewSandboxLifecycle(app.db, ctrl.provider, config.SandboxLifecycleConfig{Enabled: true, DryRun: dryRun, IdleTimeout: 15 * time.Minute}, nil)
 	}
 
 	t.Run("CE1_deleted_session_cannot_transition_to_running", func(t *testing.T) {
-		code, _, sbx := newWorkAndSandbox("creating", "sbx_ce1_deleted")
+		_, code, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "creating", "sbx_ce1_deleted")
 		if _, err := app.pool.Exec(ctx, `UPDATE sessions SET deleted_at = NOW() WHERE uuid = $1`, code.SessionUUID); err != nil {
 			t.Fatal(err)
 		}
-		pid := "sbx_ce1_deleted"
-		if err := app.db.UpdateEnvironmentSandboxState(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "running", &pid, nil, nil); err != nil {
+		if err := app.db.UpdateEnvironmentSandboxState(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "running", sbx.ProviderSandboxID, nil, nil); err != nil {
 			t.Fatal(err)
 		}
-		var state string
-		if err := app.pool.QueryRow(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sbx.UUID).Scan(&state); err != nil {
-			t.Fatal(err)
-		}
-		if state == "running" {
-			t.Fatalf("deleted session sandbox transitioned to running")
+		if state, _ := querySandboxStateAndReason(t, ctx, app, sbx.UUID); state == "running" {
+			t.Fatal("deleted session sandbox transitioned to running")
 		}
 	})
 
 	t.Run("CE2_CE3_failed_kill_stays_stopping_and_sweep_recovers", func(t *testing.T) {
-		_, _, sbx := newWorkAndSandbox("running", "sbx_ce2_fail_kill")
-		pid := "sbx_ce2_fail_kill"
-		if _, err := app.db.MarkEnvironmentSandboxStopping(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "work_stopped", &pid, nil); err != nil {
+		_, _, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "running", "sbx_ce2_fail_kill")
+		if _, err := app.db.MarkEnvironmentSandboxStopping(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "work_stopped", sbx.ProviderSandboxID, nil); err != nil {
 			t.Fatal(err)
 		}
 		ctrl.setFailKill(true)
-		lifecycle := environments.NewSandboxLifecycle(app.db, ctrl.provider, config.SandboxLifecycleConfig{
-			Enabled:     true,
-			DryRun:      false,
-			IdleTimeout: 15 * time.Minute,
-		}, nil)
-		target := db.SandboxReclaimTarget{
-			OrganizationUUID:  sbx.OrganizationUUID,
-			WorkspaceUUID:     sbx.WorkspaceUUID,
-			SandboxUUID:       sbx.UUID,
-			ProviderSandboxID: pid,
-			Reclaiming:        true,
-		}
+		lifecycle := newLifecycle(false)
+		target := db.SandboxReclaimTarget{OrganizationUUID: sbx.OrganizationUUID, WorkspaceUUID: sbx.WorkspaceUUID, SandboxUUID: sbx.UUID, ProviderSandboxID: *sbx.ProviderSandboxID, Reclaiming: true}
 		if err := lifecycle.Reclaim(ctx, target); err == nil {
 			t.Fatal("expected Reclaim to fail while provider Kill returns 500")
 		}
-		var state string
-		if err := app.pool.QueryRow(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sbx.UUID).Scan(&state); err != nil {
-			t.Fatal(err)
+		if state, _ := querySandboxStateAndReason(t, ctx, app, sbx.UUID); state != "stopping" {
+			t.Fatalf("state after failed Kill = %q, want stopping", state)
 		}
-		if state != "stopping" {
-			t.Fatalf("sandbox state after failed Kill = %q, want stopping", state)
-		}
-
 		ctrl.setFailKill(false)
 		if err := lifecycle.Reclaim(ctx, target); err != nil {
 			t.Fatalf("retry Reclaim failed: %v", err)
 		}
-		if err := app.pool.QueryRow(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sbx.UUID).Scan(&state); err != nil {
-			t.Fatal(err)
-		}
-		if state != "stopped" {
-			t.Fatalf("sandbox state after retry Kill = %q, want stopped", state)
+		if state, _ := querySandboxStateAndReason(t, ctx, app, sbx.UUID); state != "stopped" {
+			t.Fatalf("state after retry Kill = %q, want stopped", state)
 		}
 	})
 
 	t.Run("CE4_stale_creating_orphan_reclaimed_even_when_dry_run_true", func(t *testing.T) {
-		_, _, sbx := newWorkAndSandbox("creating", "sbx_ce4_stale_creating")
+		_, _, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "creating", "sbx_ce4_stale_creating")
 		if _, err := app.pool.Exec(ctx, `UPDATE environment_sandboxes SET created_at = NOW() - interval '10 minutes' WHERE uuid = $1`, sbx.UUID); err != nil {
 			t.Fatal(err)
 		}
@@ -209,54 +181,26 @@ func TestSandboxOrphanCounterexamples(t *testing.T) {
 		if matched == nil || !matched.Orphan {
 			t.Fatalf("stale creating sandbox not surfaced as orphan candidate: %+v", candidates)
 		}
-		lifecycle := environments.NewSandboxLifecycle(app.db, ctrl.provider, config.SandboxLifecycleConfig{
-			Enabled:     true,
-			DryRun:      true,
-			IdleTimeout: 15 * time.Minute,
-		}, nil)
-		if err := lifecycle.Reclaim(ctx, *matched); err != nil {
+		if err := newLifecycle(true).Reclaim(ctx, *matched); err != nil {
 			t.Fatalf("orphan reclaim under dry_run failed: %v", err)
 		}
-		if ctrl.killsFor("sbx_ce4_stale_creating") != 1 {
-			t.Fatalf("kills = %d, want 1", ctrl.killsFor("sbx_ce4_stale_creating"))
-		}
-		var state string
-		if err := app.pool.QueryRow(ctx, `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sbx.UUID).Scan(&state); err != nil {
-			t.Fatal(err)
-		}
-		if state != "stopped" {
-			t.Fatalf("stale creating orphan state = %q, want stopped", state)
+		if state, _ := querySandboxStateAndReason(t, ctx, app, sbx.UUID); ctrl.killsFor("sbx_ce4_stale_creating") != 1 || state != "stopped" {
+			t.Fatalf("kills=%d state=%q, want 1/stopped", ctrl.killsFor("sbx_ce4_stale_creating"), state)
 		}
 	})
 
 	t.Run("CE5_code_session_termination_marks_sandbox_stopping_in_same_tx", func(t *testing.T) {
-		code, _, sbx := newWorkAndSandbox("running", "sbx_ce5_terminated")
+		_, code, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "running", "sbx_ce5_terminated")
 		if err := app.db.TerminateManagedAgentCodeSession(ctx, code.OrganizationUUID, code.WorkspaceUUID, code.ExternalID); err != nil {
 			t.Fatal(err)
 		}
-		var state, stopReason string
-		if err := app.pool.QueryRow(ctx, `SELECT state, COALESCE(stop_reason, '') FROM environment_sandboxes WHERE uuid = $1`, sbx.UUID).Scan(&state, &stopReason); err != nil {
-			t.Fatal(err)
+		if state, reason := querySandboxStateAndReason(t, ctx, app, sbx.UUID); state != "stopping" || reason != "code_session_terminated" {
+			t.Fatalf("state=%q stop_reason=%q, want stopping/code_session_terminated", state, reason)
 		}
-		if state != "stopping" || stopReason != "code_session_terminated" {
-			t.Fatalf("state=%q stop_reason=%q, want stopping/code_session_terminated", state, stopReason)
-		}
-		lifecycle := environments.NewSandboxLifecycle(app.db, ctrl.provider, config.SandboxLifecycleConfig{
-			Enabled:     true,
-			DryRun:      false,
-			IdleTimeout: 15 * time.Minute,
-		}, nil)
-		if err := lifecycle.Reclaim(ctx, db.SandboxReclaimTarget{
-			OrganizationUUID:  sbx.OrganizationUUID,
-			WorkspaceUUID:     sbx.WorkspaceUUID,
-			SandboxUUID:       sbx.UUID,
-			ProviderSandboxID: "sbx_ce5_terminated",
-			Reclaiming:        true,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if ctrl.killsFor("sbx_ce5_terminated") != 1 {
-			t.Fatalf("kills = %d, want 1", ctrl.killsFor("sbx_ce5_terminated"))
+		if err := newLifecycle(false).Reclaim(ctx, db.SandboxReclaimTarget{
+			OrganizationUUID: sbx.OrganizationUUID, WorkspaceUUID: sbx.WorkspaceUUID, SandboxUUID: sbx.UUID, ProviderSandboxID: "sbx_ce5_terminated", Reclaiming: true,
+		}); err != nil || ctrl.killsFor("sbx_ce5_terminated") != 1 {
+			t.Fatalf("reclaim err=%v kills=%d", err, ctrl.killsFor("sbx_ce5_terminated"))
 		}
 	})
 }
@@ -309,8 +253,7 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 
 	provisioner := &trackingQuiesceProvisioner{db: app.db}
 	app.cfg.E2B.SandboxTimeout = 150 * time.Millisecond
-	service := newCodeSessionService(app, nil, nil).WithSandboxProvisioner(provisioner)
-	handler := codesessions.NewHandler(app.cfg, service, app.sandboxTimeouts, nil)
+	handler := codesessions.NewHandler(app.cfg, newCodeSessionService(app, nil, nil).WithSandboxProvisioner(provisioner), app.sandboxTimeouts, nil)
 	router := chi.NewRouter()
 	router.Route("/v1", handler.RegisterV1Routes)
 	router.Route("/v2", handler.RegisterV2Routes)
@@ -336,28 +279,19 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 		t.Fatalf("brain worker heartbeat renewed sandbox %d times, want 0", calls)
 	}
 
-	submitEndpoint := "/v2/ccr-sessions/" + worker.ExternalID + "/threads/root/tool-calls"
-	submitResp := doSessionRequest(t, app, http.MethodPost, submitEndpoint, strings.NewReader(`{"call_id":"call_1","tool":"bash","input":{"command":"echo ok"}}`), token, false)
+	submitResp := doSessionRequest(t, app, http.MethodPost, "/v2/ccr-sessions/"+worker.ExternalID+"/threads/root/tool-calls", strings.NewReader(`{"call_id":"call_1","tool":"bash","input":{"command":"echo ok"}}`), token, false)
 	var submitted struct {
 		CallUUID string `json:"call_uuid"`
 	}
 	decodeJSON(t, submitResp.Body, &submitted)
 	submitResp.Body.Close()
-	if submitResp.StatusCode != http.StatusAccepted {
-		t.Fatalf("submit status = %d", submitResp.StatusCode)
-	}
-	if calls := len(app.sandboxTimeouts.calls); calls != 0 {
-		t.Fatalf("duplicate SetTimeout on submit = %d, want 0", calls)
+	if submitResp.StatusCode != http.StatusAccepted || len(app.sandboxTimeouts.calls) != 0 {
+		t.Fatalf("submit status=%d calls=%d, want 202/0", submitResp.StatusCode, len(app.sandboxTimeouts.calls))
 	}
 
 	sandboxToken, err := app.credentials.IssueSandbox(codesessions.SessionCredentialIdentity{
-		SessionID:        worker.ExternalID,
-		PublicSessionID:  worker.SessionExternalID,
-		AgentID:          "agent_test",
-		AgentVersion:     1,
-		OrganizationUUID: worker.OrganizationUUID,
-		WorkspaceUUID:    worker.WorkspaceUUID,
-		AccountEmail:     "sandbox@test.local",
+		SessionID: worker.ExternalID, PublicSessionID: worker.SessionExternalID, AgentID: "agent_test", AgentVersion: 1,
+		OrganizationUUID: worker.OrganizationUUID, WorkspaceUUID: worker.WorkspaceUUID, AccountEmail: "sandbox@test.local",
 	}, sbx.UUID)
 	if err != nil {
 		t.Fatal(err)
@@ -371,18 +305,12 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	eventResp := doSessionRequest(t, app, http.MethodPost, "/v1/code/sandbox/tool-calls/"+submitted.CallUUID+"/events", strings.NewReader(`{"attempt":1,"event":"started"}`), sandboxToken, false)
 	eventResp.Body.Close()
-	if eventResp.StatusCode != http.StatusOK {
-		t.Fatalf("started event status = %d", eventResp.StatusCode)
-	}
-	if calls := len(app.sandboxTimeouts.calls); calls != 1 {
-		t.Fatalf("tool started renewal calls = %d, want 1", calls)
+	if eventResp.StatusCode != http.StatusOK || len(app.sandboxTimeouts.calls) != 1 {
+		t.Fatalf("started status=%d calls=%d, want 200/1", eventResp.StatusCode, len(app.sandboxTimeouts.calls))
 	}
 	latest, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if latest.PhaseState != db.SandboxPhaseToolExecuting || latest.LeaseExpiresAt == nil {
-		t.Fatalf("phase=%q lease=%v, want tool_executing and non-nil lease", latest.PhaseState, latest.LeaseExpiresAt)
+	if err != nil || latest.PhaseState != db.SandboxPhaseToolExecuting || latest.LeaseExpiresAt == nil {
+		t.Fatalf("phase=%q lease=%v err=%v", latest.PhaseState, latest.LeaseExpiresAt, err)
 	}
 
 	resultPayload := []byte(`{"isError":false,"content":[{"type":"text","text":"ok"}]}`)
@@ -403,13 +331,11 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 	if resResp.StatusCode != http.StatusOK {
 		t.Fatalf("result status = %d", resResp.StatusCode)
 	}
-
-	deadline := time.Now().Add(3 * time.Second)
-	for provisioner.quiesce.Load() == 0 && time.Now().Before(deadline) {
+	for deadline := time.Now().Add(3 * time.Second); provisioner.quiesce.Load() == 0 && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if provisioner.quiesce.Load() != 1 {
-		t.Fatalf("QuiesceSessionSandbox calls after final tool completion = %d, want 1", provisioner.quiesce.Load())
+		t.Fatalf("QuiesceSessionSandbox calls = %d, want 1", provisioner.quiesce.Load())
 	}
 }
 
@@ -418,35 +344,11 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 	app := newPayloadIntegrationApp(t, newFakeStore("attribution-identity"))
 	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"attr-agent"}`)
 	env := createEnvironment(t, app, `{"name":"attr-env","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
-	sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
-	codeID := launchLocalCodeSession(t, app, sess.ID)
-	code, err := getCodeSession(app, ctx, codeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var workUUID, workExternalID string
-	if err := app.pool.QueryRow(ctx, `SELECT uuid, external_id FROM environment_work WHERE session_uuid = $1 LIMIT 1`, code.SessionUUID).Scan(&workUUID, &workExternalID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
-		t.Fatal(err)
-	}
+	_, code, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "creating", "sbx_attr_identity")
 
-	now := time.Now().UTC()
-	pid := "sbx_attr_identity"
-	sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
-		UUID: uuid.NewString(), ExternalID: "envsbx_attr_" + uuid.NewString()[:8],
-		OrganizationUUID: code.OrganizationUUID, WorkspaceUUID: code.WorkspaceUUID,
-		EnvironmentUUID: code.EnvironmentUUID, EnvironmentExternalID: code.EnvironmentExternalID,
-		WorkUUID: &workUUID, WorkExternalID: &workExternalID,
-		Provider: "e2b", Template: "test", ProviderSandboxID: &pid,
-		State: "creating", Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	steps := []struct {
+	toolCallUUID := uuid.NewString()
+	var totalDelta db.SandboxPhaseDelta
+	for _, step := range []struct {
 		wait      time.Duration
 		state     string
 		phase     string
@@ -459,11 +361,7 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 		{35 * time.Millisecond, "paused", db.SandboxPhasePaused, false},
 		{35 * time.Millisecond, "stopping", db.SandboxPhaseStopping, false},
 		{35 * time.Millisecond, "stopped", db.SandboxPhaseTerminal, false},
-	}
-
-	toolCallUUID := uuid.NewString()
-	var totalDelta db.SandboxPhaseDelta
-	for _, step := range steps {
+	} {
 		time.Sleep(step.wait)
 		if step.phase == db.SandboxPhaseToolExecuting {
 			if _, err := app.pool.Exec(ctx, `INSERT INTO sandbox_tool_calls (uuid, organization_uuid, workspace_uuid, code_session_uuid, sandbox_uuid, external_id, thread_id, worker_epoch, attempt, tool_name, input, state, deadline_at) VALUES ($1, $2, $3, $4, $5, 'tc_attr_1', 'root', 1, 1, 'bash', '{}'::jsonb, 'running', NOW() + interval '5 minutes')`, toolCallUUID, sbx.OrganizationUUID, sbx.WorkspaceUUID, code.UUID, sbx.UUID); err != nil {
@@ -474,43 +372,28 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		tr := db.SandboxPhaseTransition{
-			OrganizationUUID: sbx.OrganizationUUID,
-			WorkspaceUUID:    sbx.WorkspaceUUID,
-			SandboxUUID:      sbx.UUID,
-			NextState:        step.state,
-			NextPhase:        step.phase,
-		}
+		tr := db.SandboxPhaseTransition{OrganizationUUID: sbx.OrganizationUUID, WorkspaceUUID: sbx.WorkspaceUUID, SandboxUUID: sbx.UUID, NextState: step.state, NextPhase: step.phase}
 		if step.withLease {
 			exp := time.Now().UTC().Add(20 * time.Second)
 			tr.LeaseExpiresAt = &exp
 		}
 		delta, err := app.db.TransitionSandboxPhase(ctx, tr)
 		if err != nil {
-			t.Fatalf("transition to %s/%s failed: %v", step.state, step.phase, err)
+			t.Fatalf("transition %s/%s: %v", step.state, step.phase, err)
 		}
-		totalDelta.PreparingMS += delta.PreparingMS
-		totalDelta.ToolExecutingMS += delta.ToolExecutingMS
-		totalDelta.PortServingMS += delta.PortServingMS
-		totalDelta.IdleRunningMS += delta.IdleRunningMS
-		totalDelta.PausedMS += delta.PausedMS
-		totalDelta.StoppingMS += delta.StoppingMS
+		addPhaseDelta(&totalDelta, delta)
 	}
 
 	latest, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if latest.StoppedAt == nil {
-		t.Fatal("expected stopped_at to be populated on terminal transition")
+	if err != nil || latest.StoppedAt == nil {
+		t.Fatalf("latest=%+v err=%v", latest, err)
 	}
 	if totalDelta.PreparingMS <= 0 || totalDelta.ToolExecutingMS <= 0 || totalDelta.PortServingMS <= 0 || totalDelta.IdleRunningMS <= 0 || totalDelta.PausedMS <= 0 || totalDelta.StoppingMS <= 0 {
 		t.Fatalf("expected all 6 attribution buckets > 0, got %+v", totalDelta)
 	}
 	wallMS := latest.StoppedAt.Sub(latest.CreatedAt).Milliseconds()
-	diff := wallMS - totalDelta.TotalMS()
-	if diff < -10 || diff > 10 {
-		t.Fatalf("attribution identity drift too large: wall_ms=%d attributed_total_ms=%d diff=%d delta=%+v", wallMS, totalDelta.TotalMS(), diff, totalDelta)
+	if diff := wallMS - totalDelta.TotalMS(); diff < -10 || diff > 10 {
+		t.Fatalf("attribution drift: wall_ms=%d total_ms=%d diff=%d delta=%+v", wallMS, totalDelta.TotalMS(), diff, totalDelta)
 	}
 }
 
@@ -526,141 +409,81 @@ func TestSandboxAttributionAllPathsAndObserverParity(t *testing.T) {
 			return
 		}
 		observerMu.Lock()
-		observed.PreparingMS += delta.PreparingMS
-		observed.ToolExecutingMS += delta.ToolExecutingMS
-		observed.PortServingMS += delta.PortServingMS
-		observed.IdleRunningMS += delta.IdleRunningMS
-		observed.PausedMS += delta.PausedMS
-		observed.StoppingMS += delta.StoppingMS
+		addPhaseDelta(&observed, delta)
 		observerMu.Unlock()
 	})
 	defer app.db.SetSandboxPhaseObserver(nil)
 
 	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"attr-all-agent"}`)
 	env := createEnvironment(t, app, `{"name":"attr-all-env","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
-
-	newSandbox := func(tag string, initialState string) (string, db.CodeSession, db.EnvironmentSandbox) {
+	newSandbox := func(tag string, startRunning bool) (string, db.CodeSession, db.EnvironmentSandbox) {
 		ignoreObserver.Store(true)
-		sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
-		codeID := launchLocalCodeSession(t, app, sess.ID)
-		code, err := getCodeSession(app, ctx, codeID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var workUUID, workExternalID string
-		if err := app.pool.QueryRow(ctx, `SELECT uuid, external_id FROM environment_work WHERE session_uuid = $1 LIMIT 1`, code.SessionUUID).Scan(&workUUID, &workExternalID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
-			t.Fatal(err)
-		}
+		sessID, code, sbx := createTestWorkSandbox(t, ctx, app, agent.ID, env.ID, "creating", "sbx_"+tag+"_"+uuid.NewString()[:6])
 		ignoreObserver.Store(false)
-		now := time.Now().UTC()
-		pid := "sbx_" + tag + "_" + uuid.NewString()[:6]
-		sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
-			UUID: uuid.NewString(), ExternalID: "envsbx_" + tag + "_" + uuid.NewString()[:6],
-			OrganizationUUID: code.OrganizationUUID, WorkspaceUUID: code.WorkspaceUUID,
-			EnvironmentUUID: code.EnvironmentUUID, EnvironmentExternalID: code.EnvironmentExternalID,
-			WorkUUID: &workUUID, WorkExternalID: &workExternalID,
-			Provider: "e2b", Template: "test", ProviderSandboxID: &pid,
-			State: "creating", Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if initialState == "running" {
+		if startRunning {
 			time.Sleep(25 * time.Millisecond)
-			if err := app.db.UpdateEnvironmentSandboxState(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "running", &pid, nil, nil); err != nil {
+			if err := app.db.UpdateEnvironmentSandboxState(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "running", sbx.ProviderSandboxID, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
-		return sess.ID, code, sbx
+		return sessID, code, sbx
 	}
-
-	snapshotObserved := func() db.SandboxPhaseDelta {
+	snapshot := func() db.SandboxPhaseDelta {
 		observerMu.Lock()
 		defer observerMu.Unlock()
 		return observed
 	}
 
-	_, _, sbxFail := newSandbox("fail", "creating")
-	beforeFail := snapshotObserved()
+	_, _, sbxFail := newSandbox("fail", false)
+	beforeFail := snapshot()
 	time.Sleep(40 * time.Millisecond)
-	failMsg := "creation timed out"
-	failedAt := time.Now().UTC()
+	failMsg, failedAt := "creation timed out", time.Now().UTC()
 	if err := app.db.UpdateEnvironmentSandboxState(ctx, sbxFail.WorkspaceUUID, sbxFail.ExternalID, "failed", sbxFail.ProviderSandboxID, &failMsg, &failedAt); err != nil {
 		t.Fatal(err)
 	}
 	failRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbxFail.OrganizationUUID, sbxFail.WorkspaceUUID, sbxFail.UUID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || failRow.PhaseState != db.SandboxPhaseTerminal || snapshot().PreparingMS-beforeFail.PreparingMS < 30 {
+		t.Fatalf("creating->failed attribution: phase=%q delta=%d err=%v", failRow.PhaseState, snapshot().PreparingMS-beforeFail.PreparingMS, err)
 	}
-	afterFail := snapshotObserved()
-	if failRow.PhaseState != db.SandboxPhaseTerminal || afterFail.PreparingMS-beforeFail.PreparingMS < 30 {
-		t.Fatalf("creating->failed lost preparing attribution: phase=%q delta=%d", failRow.PhaseState, afterFail.PreparingMS-beforeFail.PreparingMS)
+	wallTotal := failRow.StoppedAt.Sub(failRow.CreatedAt).Milliseconds()
+
+	for _, tc := range []struct {
+		tag    string
+		action func(sessID string, code db.CodeSession, sbx db.EnvironmentSandbox) error
+	}{
+		{"del", func(sessID string, _ db.CodeSession, sbx db.EnvironmentSandbox) error {
+			_, err := app.db.DeleteSession(ctx, sbx.WorkspaceUUID, sessID)
+			return err
+		}},
+		{"term", func(_ string, code db.CodeSession, _ db.EnvironmentSandbox) error {
+			return app.db.TerminateManagedAgentCodeSession(ctx, code.OrganizationUUID, code.WorkspaceUUID, code.ExternalID)
+		}},
+	} {
+		sessID, code, sbx := newSandbox(tc.tag, true)
+		before := snapshot()
+		time.Sleep(40 * time.Millisecond)
+		if err := tc.action(sessID, code, sbx); err != nil {
+			t.Fatal(err)
+		}
+		midRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID)
+		midObs := snapshot()
+		if err != nil || midRow.PhaseState != db.SandboxPhaseStopping || midObs.IdleRunningMS-before.IdleRunningMS < 30 {
+			t.Fatalf("%s stop attribution: phase=%q idle=%d err=%v", tc.tag, midRow.PhaseState, midObs.IdleRunningMS-before.IdleRunningMS, err)
+		}
+		time.Sleep(35 * time.Millisecond)
+		if completed, err := app.db.CompleteSandboxReclamation(ctx, db.SandboxReclaimTarget{
+			OrganizationUUID: sbx.OrganizationUUID, WorkspaceUUID: sbx.WorkspaceUUID, SandboxUUID: sbx.UUID,
+		}); err != nil || !completed {
+			t.Fatalf("%s CompleteSandboxReclamation: completed=%v err=%v", tc.tag, completed, err)
+		}
+		finalRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID)
+		if err != nil || finalRow.PhaseState != db.SandboxPhaseTerminal || snapshot().StoppingMS-midObs.StoppingMS < 25 {
+			t.Fatalf("%s finish attribution: phase=%q stopping=%d err=%v", tc.tag, finalRow.PhaseState, snapshot().StoppingMS-midObs.StoppingMS, err)
+		}
+		wallTotal += finalRow.StoppedAt.Sub(finalRow.CreatedAt).Milliseconds()
 	}
 
-	sessDelID, _, sbxDel := newSandbox("del", "running")
-	beforeDel := snapshotObserved()
-	time.Sleep(40 * time.Millisecond)
-	if _, err := app.db.DeleteSession(ctx, sbxDel.WorkspaceUUID, sessDelID); err != nil {
-		t.Fatal(err)
-	}
-	midDelRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbxDel.OrganizationUUID, sbxDel.WorkspaceUUID, sbxDel.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	midDelObserved := snapshotObserved()
-	if midDelRow.PhaseState != db.SandboxPhaseStopping || midDelObserved.IdleRunningMS-beforeDel.IdleRunningMS < 30 {
-		t.Fatalf("DeleteSession BeginRemovalStop must settle prior phase and enter stopping: phase=%q idle_delta=%d", midDelRow.PhaseState, midDelObserved.IdleRunningMS-beforeDel.IdleRunningMS)
-	}
-	time.Sleep(35 * time.Millisecond)
-	if completed, err := app.db.CompleteSandboxReclamation(ctx, db.SandboxReclaimTarget{
-		OrganizationUUID: sbxDel.OrganizationUUID, WorkspaceUUID: sbxDel.WorkspaceUUID, SandboxUUID: sbxDel.UUID,
-	}); err != nil || !completed {
-		t.Fatalf("CompleteSandboxReclamation del: completed=%v err=%v", completed, err)
-	}
-	delRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbxDel.OrganizationUUID, sbxDel.WorkspaceUUID, sbxDel.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterDel := snapshotObserved()
-	if delRow.PhaseState != db.SandboxPhaseTerminal || afterDel.StoppingMS-midDelObserved.StoppingMS < 25 {
-		t.Fatalf("DeleteSession->FinishStop lost stopping attribution: phase=%q stopping_delta=%d", delRow.PhaseState, afterDel.StoppingMS-midDelObserved.StoppingMS)
-	}
-
-	_, codeTerm, sbxTerm := newSandbox("term", "running")
-	beforeTerm := snapshotObserved()
-	time.Sleep(40 * time.Millisecond)
-	if err := app.db.TerminateManagedAgentCodeSession(ctx, codeTerm.OrganizationUUID, codeTerm.WorkspaceUUID, codeTerm.ExternalID); err != nil {
-		t.Fatal(err)
-	}
-	midTermRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbxTerm.OrganizationUUID, sbxTerm.WorkspaceUUID, sbxTerm.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	midTermObserved := snapshotObserved()
-	if midTermRow.PhaseState != db.SandboxPhaseStopping || midTermObserved.IdleRunningMS-beforeTerm.IdleRunningMS < 30 {
-		t.Fatalf("TerminateManagedAgentCodeSession must settle prior phase and enter stopping: phase=%q idle_delta=%d", midTermRow.PhaseState, midTermObserved.IdleRunningMS-beforeTerm.IdleRunningMS)
-	}
-	time.Sleep(35 * time.Millisecond)
-	if completed, err := app.db.CompleteSandboxReclamation(ctx, db.SandboxReclaimTarget{
-		OrganizationUUID: sbxTerm.OrganizationUUID, WorkspaceUUID: sbxTerm.WorkspaceUUID, SandboxUUID: sbxTerm.UUID,
-	}); err != nil || !completed {
-		t.Fatalf("CompleteSandboxReclamation term: completed=%v err=%v", completed, err)
-	}
-	termRow, err := app.db.GetEnvironmentSandboxByUUID(ctx, sbxTerm.OrganizationUUID, sbxTerm.WorkspaceUUID, sbxTerm.UUID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	afterTerm := snapshotObserved()
-	if termRow.PhaseState != db.SandboxPhaseTerminal || afterTerm.StoppingMS-midTermObserved.StoppingMS < 25 {
-		t.Fatalf("Terminate->FinishStop lost stopping attribution: phase=%q stopping_delta=%d", termRow.PhaseState, afterTerm.StoppingMS-midTermObserved.StoppingMS)
-	}
-
-	wallTotal := failRow.StoppedAt.Sub(failRow.CreatedAt).Milliseconds() + delRow.StoppedAt.Sub(delRow.CreatedAt).Milliseconds() + termRow.StoppedAt.Sub(termRow.CreatedAt).Milliseconds()
-	observedTotal := afterTerm.TotalMS()
-	if diff := wallTotal - observedTotal; diff < -30 || diff > 30 {
-		t.Fatalf("OTel observer total (%d ms) drifted from wall total (%d ms, diff=%d): observed=%+v", observedTotal, wallTotal, diff, afterTerm)
+	if obs := snapshot(); wallTotal-obs.TotalMS() < -30 || wallTotal-obs.TotalMS() > 30 {
+		t.Fatalf("OTel observer total (%d ms) drifted from wall total (%d ms): observed=%+v", obs.TotalMS(), wallTotal, obs)
 	}
 }

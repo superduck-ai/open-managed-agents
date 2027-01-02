@@ -606,7 +606,10 @@ func (h *Handler) extendCodeSessionSandboxTimeout(ctx context.Context, codeSessi
 }
 
 func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) error {
-	return h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseIdleRunning)
+	if h.sandboxTimeoutExtender == nil {
+		return errors.New("sandbox timeout extender is not configured")
+	}
+	return h.sandboxRenewals.renew(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, db.SandboxPhaseIdleRunning)
 }
 
 func (h *Handler) leaseStore() sandboxruntime.LeaseStore {
@@ -616,55 +619,38 @@ func (h *Handler) leaseStore() sandboxruntime.LeaseStore {
 	return h.db
 }
 
-func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) error {
-	if h.sandboxTimeoutExtender == nil {
-		return errors.New("sandbox timeout extender is not configured")
-	}
-	return h.sandboxRenewals.renew(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
-}
-
-func (h *Handler) renewRunningSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) error {
-	if h.sandboxTimeoutExtender == nil {
-		return errors.New("sandbox timeout extender is not configured")
-	}
-	return h.sandboxRenewals.renewRunning(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
-}
-
 func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {
+	return h.renewStaleTimeout(ctx, sandbox, db.SandboxPhaseIdleRunning, false)
+}
+
+func (h *Handler) renewStaleRunningSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) (bool, error) {
+	return h.renewStaleTimeout(ctx, sandbox, phase, true)
+}
+
+func (h *Handler) renewStaleTimeout(ctx context.Context, sandbox db.EnvironmentSandbox, phase string, runningOnly bool) (bool, error) {
+	if runningOnly && (sandbox.State != "running" || sandbox.PausePending) {
+		return false, db.ErrSandboxNotRunning
+	}
 	now := time.Now()
-	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
+	if timeoutAt, fresh := sandboxruntime.FreshRunningLease(sandbox, now, h.cfg.E2B.SandboxTimeout); fresh {
 		if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
-			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, timeoutAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 		}
 		return false, nil
 	}
 	if sandbox.State != "paused" && sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
 		return false, nil
 	}
-	if err := h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseIdleRunning); err != nil {
-		return false, err
+	if h.sandboxTimeoutExtender == nil {
+		return false, errors.New("sandbox timeout extender is not configured")
 	}
-	return true, nil
-}
-
-func (h *Handler) renewStaleRunningSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox, phase string) (bool, error) {
-	if sandbox.State != "running" || sandbox.PausePending {
-		return false, db.ErrSandboxNotRunning
+	var err error
+	if runningOnly {
+		err = h.sandboxRenewals.renewRunning(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
+	} else {
+		err = h.sandboxRenewals.renew(ctx, h.leaseStore(), h.sandboxTimeoutExtender, sandbox, h.cfg.E2B.SandboxTimeout, phase)
 	}
-	now := time.Now()
-	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
-		if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
-			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
-		}
-		return false, nil
-	}
-	if sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
-		return false, nil
-	}
-	if err := h.renewRunningSandboxTimeoutWithPhase(ctx, sandbox, phase); err != nil {
-		return false, err
-	}
-	return true, nil
+	return err == nil, err
 }
 
 func (h *Handler) handleSessionIngressEvents(w http.ResponseWriter, r *http.Request) {

@@ -27,13 +27,8 @@ func (s *Service) WithSandboxProvisioner(provisioner SandboxProvisioner) *Servic
 }
 
 func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSession, renew bool) error {
-	_, err := h.ensureSessionSandboxWithResult(ctx, session, renew)
-	return err
-}
-
-func (h *Handler) ensureSessionSandboxWithResult(ctx context.Context, session db.CodeSession, renew bool) (db.EnvironmentSandbox, error) {
 	if h.service.sandboxProvisioner == nil {
-		return db.EnvironmentSandbox{}, errSandboxUnavailable
+		return errSandboxUnavailable
 	}
 	provisioning := h.sandboxEnsures.DoChan(session.UUID, func() (any, error) {
 		sandbox, timeoutAt, err := h.service.sandboxProvisioner.EnsureSessionSandbox(context.WithoutCancel(ctx), session)
@@ -55,11 +50,11 @@ func (h *Handler) ensureSessionSandboxWithResult(ctx context.Context, session db
 				})
 			}()
 		}
-		return db.EnvironmentSandbox{}, errors.Join(errSandboxUnavailable, ctx.Err())
+		return errors.Join(errSandboxUnavailable, ctx.Err())
 	case outcome = <-provisioning:
 	}
 	if outcome.Err != nil {
-		return db.EnvironmentSandbox{}, errors.Join(errSandboxUnavailable, outcome.Err)
+		return errors.Join(errSandboxUnavailable, outcome.Err)
 	}
 	ensured, _ := outcome.Val.(ensuredSandbox)
 	sandbox := ensured.sandbox
@@ -68,10 +63,10 @@ func (h *Handler) ensureSessionSandboxWithResult(ctx context.Context, session db
 	}
 	if renew {
 		if _, err := h.renewStaleSandboxTimeout(ctx, sandbox); err != nil {
-			return db.EnvironmentSandbox{}, err
+			return err
 		}
 	}
-	return sandbox, nil
+	return nil
 }
 
 func sandboxHasUnexpiredLease(sandbox db.EnvironmentSandbox, now time.Time) bool {
@@ -122,7 +117,7 @@ func (h *Handler) ensureSandboxForPendingToolCall(ctx context.Context, scope db.
 	if loaded != nil {
 		session = *loaded
 	} else {
-		foundSession, found, err := h.db.GetScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
+		foundSession, found, err := h.loadScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
 		if err != nil {
 			return err
 		}
@@ -131,15 +126,11 @@ func (h *Handler) ensureSandboxForPendingToolCall(ctx context.Context, scope db.
 		}
 		session = foundSession
 	}
-	_, err := h.ensureSessionSandboxWithResult(ctx, session, false)
+	err := h.ensureSessionSandbox(ctx, session, false)
 	if err != nil && h.logger != nil {
 		h.logger.WarnContext(ctx, "re-ensure sandbox for pending tool call", "code_session_id", session.ExternalID, "error", err)
 	}
 	return err
-}
-
-func sandboxLeaseFresh(sandbox db.EnvironmentSandbox, now time.Time, timeout time.Duration) bool {
-	return sandbox.State == "running" && sandbox.LeaseExpiresAt != nil && timeout > 0 && sandbox.LeaseExpiresAt.Sub(now) > timeout-sandboxRenewalWindow(timeout)
 }
 
 func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.SandboxToolCallScope) {

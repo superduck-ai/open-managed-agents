@@ -25,6 +25,16 @@ type runningTimeoutExtender interface {
 	SetRunningTimeout(context.Context, string, time.Duration) error
 }
 
+func FreshRunningLease(sandbox db.EnvironmentSandbox, now time.Time, ttl time.Duration) (time.Time, bool) {
+	if sandbox.State != "running" || sandbox.PausePending || sandbox.LeaseExpiresAt == nil || ttl <= 0 {
+		return time.Time{}, false
+	}
+	if sandbox.LeaseExpiresAt.Sub(now) <= ttl-ttl/3 {
+		return time.Time{}, false
+	}
+	return sandbox.LeaseExpiresAt.Add(-ttl), true
+}
+
 func RenewLease(ctx context.Context, store LeaseStore, provider TimeoutExtender, sandbox db.EnvironmentSandbox, ttl time.Duration, phase string) (time.Time, error) {
 	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" {
 		return time.Time{}, db.ErrSandboxNotRunning

@@ -41,10 +41,7 @@ type messageInlineFileSource struct {
 	Data      string `json:"data"`
 }
 
-var (
-	errDuplicateJSONKey   = errors.New("duplicate JSON key")
-	errExpectedJSONObject = errors.New("expected JSON object")
-)
+var errExpectedJSONObject = errors.New("expected JSON object")
 
 type byteSpanReplacement struct {
 	start int
@@ -94,9 +91,6 @@ func spliceMessagesFileReferences(raw []byte, load messageFileLoader) ([]byte, b
 		itemEnd := int(decoder.InputOffset())
 		contentStart, contentEnd, hasContent, spanErr := locateTopLevelFieldSpan(raw[itemStart:itemEnd], "content")
 		if spanErr != nil {
-			if errors.Is(spanErr, errDuplicateJSONKey) {
-				return nil, false, fileReferenceInvalidRequestError()
-			}
 			if errors.Is(spanErr, errExpectedJSONObject) {
 				return raw, false, nil
 			}
@@ -154,7 +148,7 @@ func locateTopLevelFieldSpan(body []byte, targetKey string) (int, int, bool, err
 		valEnd := int(decoder.InputOffset())
 		if key == targetKey {
 			if found {
-				return 0, 0, false, errDuplicateJSONKey
+				return 0, 0, false, errors.New("duplicate JSON key")
 			}
 			found = true
 			start = valStart

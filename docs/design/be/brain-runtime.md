@@ -646,7 +646,7 @@ Brain 在 `oma-brain-dsh/src/tool-search/` 提供默认关闭（`OMA_BRAIN_TOOL_
 ```mermaid
 flowchart LR
   UserInput["User Input"] --> Constraints["constraints.ts (Negation & Meta Guard)"]
-  Catalog["ScopedCatalogStore (Skills + MCP)"] --> IndexB["LocalCapabilityIndex (Flat TypedArray BM25F + Concept Lists)"]
+  Catalog["CatalogSnapshot (Skills + MCP)"] --> IndexB["LocalCapabilityIndex (Flat TypedArray BM25F + Concept Lists)"]
   Constraints --> IndexB
   IndexB -->|"Verified Output DTO"| Controller["ToolSearchController"]
   Controller -->|"FrozenPlan (UTF-8 Byte Order)"| Projection["llm-ai-sdk/prompt.ts (deferLoading + Static cacheControl + Trusted tool-reference)"]

@@ -196,17 +196,15 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 		return nil, errRuntimeSkillsUnavailable
 	}
 	if len(uncached) == 1 {
-		item := uncached[0]
-		doc, err := s.readCachedSkillFrontmatter(ctx, record, item.directory, item.cacheKey)
+		doc, err := s.readCachedSkillFrontmatter(ctx, record, uncached[0].directory, uncached[0].cacheKey)
 		if err != nil {
 			return nil, err
 		}
-		documents[item.index] = runtimeSkillDocument{item.skill, doc}
+		documents[uncached[0].index] = runtimeSkillDocument{uncached[0].skill, doc}
 		return documents, nil
 	}
 	readCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	workers := min(maxConcurrentSkillCatalogReads, len(uncached))
 	jobs := make(chan uncachedSkill, len(uncached))
 	for _, item := range uncached {
 		jobs <- item
@@ -215,8 +213,8 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 	var firstErr error
 	var errOnce sync.Once
 	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
+	for range min(maxConcurrentSkillCatalogReads, len(uncached)) {
+		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for item := range jobs {
@@ -236,10 +234,7 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return documents, nil
+	return documents, firstErr
 }
 
 func (s *Service) readCachedSkillFrontmatter(ctx context.Context, record db.CodeSession, directory string, cacheKey skillFrontmatterCacheKey) (string, error) {

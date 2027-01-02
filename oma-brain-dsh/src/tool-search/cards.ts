@@ -1,24 +1,10 @@
 import { createHash } from "node:crypto";
 import type { CapabilityRisk, ToolSearchKind } from "./contracts.ts";
 import {
-  ACTION_CONCEPTS,
-  ACTION_INDEX,
-  ACTION_LIST,
-  ACTION_MATCHER,
-  OBJECT_CONCEPTS,
-  OBJECT_INDEX,
-  OBJECT_LIST,
-  OBJECT_MATCHER,
-  READ_ONLY_ACTIONS,
-  SERVER_CONCEPTS,
-  SERVER_INDEX,
-  SERVER_LIST,
-  SERVER_MATCHER,
-  detectConceptScores,
-  isAsciiAlnum,
-  isCjkCharCode,
-  normalizeQueryFast,
-  stemAsciiWord,
+  ACTION_CONCEPTS, ACTION_INDEX, ACTION_LIST, ACTION_MATCHER,
+  OBJECT_CONCEPTS, OBJECT_INDEX, OBJECT_LIST, OBJECT_MATCHER,
+  READ_ONLY_ACTIONS, SERVER_CONCEPTS, SERVER_INDEX, SERVER_LIST, SERVER_MATCHER,
+  detectConceptScores, isAsciiAlnum, isCjkCharCode, normalizeQueryFast, stemAsciiWord,
   type FastConceptMatcher,
 } from "./lexicon.ts";
 
@@ -29,8 +15,6 @@ export interface CapabilitySource {
   server?: string;
   description: string;
   inputSchema?: Record<string, unknown>;
-  version?: string;
-  directory?: string;
   enabled?: boolean;
   modelInvocable?: boolean;
 }
@@ -42,48 +26,67 @@ export interface CapabilityCard {
   readonly bareName: string;
   readonly server: string;
   readonly description: string;
-  readonly parametersText: string;
   readonly actionIds: readonly number[];
   readonly objectIds: readonly number[];
   readonly serverId: number;
   readonly actionMask: number;
   readonly objectMaskLo: number;
   readonly objectMaskHi: number;
-  readonly aliasesText: string;
-  readonly examplesText: string;
   readonly risk: CapabilityRisk;
   readonly enabled: boolean;
   readonly modelInvocable: boolean;
 }
 
-const MAX_PARAM_TEXT_LEN = 1024;
 const ACTION_SCRATCH = new Float32Array(ACTION_LIST.length);
 const OBJECT_SCRATCH = new Float32Array(OBJECT_LIST.length);
 const SERVER_SCRATCH = new Float32Array(SERVER_LIST.length);
 
-export function sha256Hex(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
+export function sha256Hex(data: Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+export function compareUtf8Bytes(left: string, right: string): number {
+  return left === right ? 0 : Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8"));
 }
 
 export function extractParameterText(inputSchema?: Record<string, unknown>): string {
-  const properties = inputSchema?.properties;
-  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return "";
+  const props = inputSchema?.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return "";
   const parts: string[] = [];
   let length = 0;
-  for (const [key, value] of Object.entries(properties as Record<string, unknown>)) {
-    const desc = value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>).description
-      : undefined;
+  for (const [key, value] of Object.entries(props as Record<string, unknown>)) {
+    const desc = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>).description : undefined;
     const segment = typeof desc === "string" && desc.trim() ? `${key} ${desc.trim()}` : key;
-    if (length + segment.length > MAX_PARAM_TEXT_LEN) {
-      const remaining = MAX_PARAM_TEXT_LEN - length;
-      if (remaining > 0) parts.push(segment.slice(0, remaining));
+    if (length + segment.length > 1024) {
+      if (1024 - length > 0) parts.push(segment.slice(0, 1024 - length));
       break;
     }
     parts.push(segment);
     length += segment.length + 1;
   }
   return parts.join(" ");
+}
+
+export function cardIndexTexts(card: CapabilityCard, inputSchema?: Record<string, unknown>): readonly string[] {
+  const aliases: string[] = [];
+  for (const aid of card.actionIds) aliases.push(ACTION_LIST[aid]!, ...ACTION_CONCEPTS[ACTION_LIST[aid]!]!);
+  for (const oid of card.objectIds) aliases.push(OBJECT_LIST[oid]!, ...OBJECT_CONCEPTS[OBJECT_LIST[oid]!]!);
+  if (card.serverId >= 0) aliases.push(SERVER_LIST[card.serverId]!, ...SERVER_CONCEPTS[SERVER_LIST[card.serverId]!]!);
+  else if (card.server) aliases.push(card.server);
+
+  const examples: string[] = [];
+  if (card.actionIds.length > 0 && card.objectIds.length > 0) {
+    const aKey = ACTION_LIST[card.actionIds[0]!]!;
+    const oKey = OBJECT_LIST[card.objectIds[0]!]!;
+    const aTerms = ACTION_CONCEPTS[aKey]!;
+    const oTerms = OBJECT_CONCEPTS[oKey]!;
+    examples.push(
+      `${aTerms[0] ?? aKey}${oTerms[0] ?? oKey}`,
+      `${aTerms[1] ?? aKey} ${oTerms[1] ?? oKey}`,
+      `${aKey} ${oKey}${card.server ? ` ${card.server}` : ""}`,
+    );
+  }
+  return [card.name, card.description, extractParameterText(inputSchema), aliases.join(" "), examples.join(" ")];
 }
 
 function pushTerm(term: string, out: string[], seen?: Set<string>): void {
@@ -94,23 +97,16 @@ function pushTerm(term: string, out: string[], seen?: Set<string>): void {
   out.push(term);
 }
 
-export function scanTermsInto(
-  text: string,
-  includeSubwords: boolean,
-  out: string[],
-  seen?: Set<string>,
-): void {
+export function scanTermsInto(text: string, includeSubwords: boolean, out: string[], seen?: Set<string>): void {
   seen?.clear();
   out.length = 0;
-  const normalized = normalizeQueryFast(text);
-  const len = normalized.length;
-  let i = 0;
-  while (i < len) {
-    const code = normalized.charCodeAt(i);
+  const norm = normalizeQueryFast(text);
+  for (let i = 0, len = norm.length; i < len; ) {
+    const code = norm.charCodeAt(i);
     if (isAsciiAlnum(code)) {
       const start = i++;
-      while (i < len && isAsciiAlnum(normalized.charCodeAt(i))) i++;
-      const word = normalized.slice(start, i);
+      while (i < len && isAsciiAlnum(norm.charCodeAt(i))) i++;
+      const word = norm.slice(start, i);
       pushTerm(word, out, seen);
       const stemmed = stemAsciiWord(word);
       if (stemmed !== word && stemmed.length >= 3) pushTerm(stemmed, out, seen);
@@ -119,82 +115,50 @@ export function scanTermsInto(
       }
     } else if (isCjkCharCode(code)) {
       const start = i++;
-      while (i < len && isCjkCharCode(normalized.charCodeAt(i))) i++;
-      for (let pos = start; pos < i; pos++) pushTerm(normalized[pos]!, out, seen);
-      for (let pos = start; pos < i - 1; pos++) pushTerm(normalized.slice(pos, pos + 2), out, seen);
+      while (i < len && isCjkCharCode(norm.charCodeAt(i))) i++;
+      for (let pos = start; pos < i; pos++) pushTerm(norm[pos]!, out, seen);
+      for (let pos = start; pos < i - 1; pos++) pushTerm(norm.slice(pos, pos + 2), out, seen);
     } else {
       i++;
     }
   }
 }
 
-function collectTopConceptIdsOnce(
-  text: string,
-  matcher: FastConceptMatcher,
-  scratch: Float32Array,
-  limit: number,
-): number[] {
+function scanTopConcepts(text: string, matcher: FastConceptMatcher, scratch: Float32Array, limit: number): number[] {
   detectConceptScores(text, matcher, scratch);
   const entries: { id: number; w: number }[] = [];
-  for (let i = 0; i < scratch.length; i++) {
-    if (scratch[i]! > 0) entries.push({ id: i, w: scratch[i]! });
-  }
+  for (let i = 0; i < scratch.length; i++) if (scratch[i]! > 0) entries.push({ id: i, w: scratch[i]! });
   entries.sort((a, b) => b.w - a.w || a.id - b.id);
   return entries.slice(0, limit).map(entry => entry.id);
 }
 
-function collectTopConceptIds(
-  primaryText: string,
-  fallbackText: string,
-  matcher: FastConceptMatcher,
-  scratch: Float32Array,
-  limit: number,
-): number[] {
-  const matched = collectTopConceptIdsOnce(primaryText, matcher, scratch, limit);
-  return matched.length > 0 || !fallbackText ? matched : collectTopConceptIdsOnce(fallbackText, matcher, scratch, limit);
-}
-
-function inferRisk(actionIds: readonly number[]): CapabilityRisk {
-  if (actionIds.length === 0) return "unknown";
-  for (const id of actionIds) {
-    if (!READ_ONLY_ACTIONS.has(ACTION_LIST[id]!)) return "write";
-  }
-  return "read";
+function topConcepts(primary: string, fallback: string, matcher: FastConceptMatcher, scratch: Float32Array, limit: number): number[] {
+  const matched = scanTopConcepts(primary, matcher, scratch, limit);
+  return matched.length > 0 || !fallback ? matched : scanTopConcepts(fallback, matcher, scratch, limit);
 }
 
 export function buildCapabilityCard(source: CapabilitySource, id: number): CapabilityCard {
   const server = source.server ?? "";
   const bareName = source.bareName ?? source.name;
-  const parametersText = extractParameterText(source.inputSchema);
   const nameNorm = normalizeQueryFast(`${bareName} ${source.name}`);
   const descNorm = normalizeQueryFast(source.description);
-  const structuredTokens = bareName.toLowerCase().split(/[-_]+/).filter(Boolean);
-  const structuredAction = structuredTokens.length >= 2 ? ACTION_INDEX.get(structuredTokens[0]!) : undefined;
+  const tokens = bareName.toLowerCase().split(/[-_]+/).filter(Boolean);
+  const structuredAction = tokens.length >= 2 ? ACTION_INDEX.get(tokens[0]!) : undefined;
 
   const actionIds = structuredAction !== undefined
     ? [structuredAction]
-    : collectTopConceptIds(nameNorm, descNorm, ACTION_MATCHER, ACTION_SCRATCH, 2);
+    : topConcepts(nameNorm, descNorm, ACTION_MATCHER, ACTION_SCRATCH, 2);
 
-  let objectIds: number[];
-  if (structuredAction !== undefined) {
-    const directObj = OBJECT_INDEX.get(structuredTokens.slice(1).join("-"));
-    objectIds = directObj !== undefined
-      ? [directObj]
-      : collectTopConceptIds(normalizeQueryFast(structuredTokens.slice(1).join(" ")), "", OBJECT_MATCHER, OBJECT_SCRATCH, 2);
-  } else {
-    objectIds = collectTopConceptIds(nameNorm, descNorm, OBJECT_MATCHER, OBJECT_SCRATCH, 2);
-  }
+  const directObj = structuredAction !== undefined ? OBJECT_INDEX.get(tokens.slice(1).join("-")) : undefined;
+  const objectIds = directObj !== undefined
+    ? [directObj]
+    : structuredAction !== undefined
+      ? topConcepts(normalizeQueryFast(tokens.slice(1).join(" ")), "", OBJECT_MATCHER, OBJECT_SCRATCH, 2)
+      : topConcepts(nameNorm, descNorm, OBJECT_MATCHER, OBJECT_SCRATCH, 2);
 
-  let serverId = -1;
-  if (server) {
-    const known = SERVER_INDEX.get(server.toLowerCase());
-    if (known !== undefined) {
-      serverId = known;
-    } else {
-      const matched = collectTopConceptIds(normalizeQueryFast(server), "", SERVER_MATCHER, SERVER_SCRATCH, 1);
-      if (matched.length > 0) serverId = matched[0]!;
-    }
-  }
+  const serverId = !server
+    ? -1
+    : (SERVER_INDEX.get(server.toLowerCase()) ?? topConcepts(normalizeQueryFast(server), "", SERVER_MATCHER, SERVER_SCRATCH, 1)[0] ?? -1);
 
   let actionMask = 0;
   for (const aid of actionIds) actionMask |= 1 << aid;
@@ -204,25 +168,9 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
     if (oid < 30) objectMaskLo |= 1 << oid;
     else objectMaskHi |= 1 << (oid - 30);
   }
-
-  const aliasParts: string[] = [];
-  for (const aid of actionIds) aliasParts.push(ACTION_LIST[aid]!, ...ACTION_CONCEPTS[ACTION_LIST[aid]!]!);
-  for (const oid of objectIds) aliasParts.push(OBJECT_LIST[oid]!, ...OBJECT_CONCEPTS[OBJECT_LIST[oid]!]!);
-  if (serverId >= 0) aliasParts.push(SERVER_LIST[serverId]!, ...SERVER_CONCEPTS[SERVER_LIST[serverId]!]!);
-  else if (server) aliasParts.push(server);
-
-  const exampleParts: string[] = [];
-  if (actionIds.length > 0 && objectIds.length > 0) {
-    const aKey = ACTION_LIST[actionIds[0]!]!;
-    const oKey = OBJECT_LIST[objectIds[0]!]!;
-    const aTerms = ACTION_CONCEPTS[aKey]!;
-    const oTerms = OBJECT_CONCEPTS[oKey]!;
-    exampleParts.push(
-      `${aTerms[0] ?? aKey}${oTerms[0] ?? oKey}`,
-      `${aTerms[1] ?? aKey} ${oTerms[1] ?? oKey}`,
-      `${aKey} ${oKey}${server ? ` ${server}` : ""}`,
-    );
-  }
+  const risk: CapabilityRisk = actionIds.length === 0
+    ? "unknown"
+    : actionIds.some(aid => !READ_ONLY_ACTIONS.has(ACTION_LIST[aid]!)) ? "write" : "read";
 
   return {
     id,
@@ -231,16 +179,13 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
     bareName,
     server,
     description: source.description,
-    parametersText,
     actionIds,
     objectIds,
     serverId,
     actionMask,
     objectMaskLo,
     objectMaskHi,
-    aliasesText: aliasParts.join(" "),
-    examplesText: exampleParts.join(" "),
-    risk: inferRisk(actionIds),
+    risk,
     enabled: source.enabled ?? true,
     modelInvocable: source.modelInvocable ?? true,
   };

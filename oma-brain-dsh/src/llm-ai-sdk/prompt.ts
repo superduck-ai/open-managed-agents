@@ -98,32 +98,21 @@ export async function callOptions(
 }
 
 function estimateSerializedBytes(value: unknown): number {
-  if (value === null || value === undefined) return 4;
-  const kind = typeof value;
-  if (kind === "string") return Buffer.byteLength(value as string, "utf8") + 2;
-  if (kind === "number" || kind === "boolean") return String(value).length;
+  if (value == null) return 4;
+  if (typeof value === "string") return Buffer.byteLength(value, "utf8") + 2;
+  if (typeof value === "number" || typeof value === "boolean") return String(value).length;
   if (value instanceof Uint8Array) return 4 * Math.ceil(value.byteLength / 3) + 2;
   if (value instanceof URL) return Buffer.byteLength(value.href, "utf8") + 2;
-  if (Array.isArray(value)) {
-    let total = 2;
-    for (let i = 0; i < value.length; i++) {
-      if (i > 0) total += 1;
-      total += estimateSerializedBytes(value[i]);
-    }
-    return total;
+  if (Array.isArray(value)) return value.reduce((sum, item, i) => sum + (i > 0 ? 1 : 0) + estimateSerializedBytes(item), 2);
+  if (typeof value !== "object") return 0;
+  let total = 2;
+  let sep = 0;
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (item === undefined) continue;
+    total += sep + Buffer.byteLength(key, "utf8") + 3 + estimateSerializedBytes(item);
+    sep = 1;
   }
-  if (kind === "object") {
-    let total = 2;
-    let first = true;
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      if (item === undefined) continue;
-      if (!first) total += 1;
-      first = false;
-      total += Buffer.byteLength(key, "utf8") + 3 + estimateSerializedBytes(item);
-    }
-    return total;
-  }
-  return 0;
+  return total;
 }
 
 function providerOptionsFor(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "providerOptions"> {
@@ -235,28 +224,14 @@ function toolResult(
 ): Extract<LanguageModelV4Message, { role: "tool" }>["content"][number] {
   const value = content.filter(part => part.type === "text").map(part => part.text).join("\n");
   const toolName = toolNames.get(message.toolCallId) ?? "";
-  const trustedSearchName = projection?.searchToolName ?? "tool_search";
-  if (
-    !message.isError &&
-    route.replayFormat === "oma-messages-v1" &&
-    toolName === trustedSearchName &&
-    projection?.toolResultOverrides
-  ) {
-    const refs = projection.toolResultOverrides.get(message.toolCallId);
-    if (refs && refs.length > 0) {
-      return {
-        type: "tool-result",
-        toolCallId: message.toolCallId,
-        toolName,
-        output: {
-          type: "content",
-          value: refs.map(ref => ({
-            type: "custom" as const,
-            providerOptions: { anthropic: { type: "tool-reference", toolName: ref.toolName } },
-          })),
-        },
-      };
-    }
+  const refs = !message.isError && route.replayFormat === "oma-messages-v1" && toolName === (projection?.searchToolName ?? "tool_search")
+    ? projection?.toolResultOverrides?.get(message.toolCallId)
+    : undefined;
+  if (refs?.length) {
+    return {
+      type: "tool-result", toolCallId: message.toolCallId, toolName,
+      output: { type: "content", value: refs.map(ref => ({ type: "custom" as const, providerOptions: { anthropic: { type: "tool-reference", toolName: ref.toolName } } })) },
+    };
   }
   return { type: "tool-result", toolCallId: message.toolCallId, toolName,
     output: message.isError ? { type: "error-text", value }

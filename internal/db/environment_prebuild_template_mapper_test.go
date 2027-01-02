@@ -176,7 +176,7 @@ func TestEnvironmentPrebuildTemplateMapperReclamationContracts(t *testing.T) {
 			bound:     buildEnvironmentPrebuildTemplateMapperExistsBlockingSandbox(yourbatis.DialectPostgres, "tpl-a", now),
 			wantID:    "EnvironmentPrebuildTemplateMapper.ExistsBlockingSandbox", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"templateID", "creatingAfter"},
-			wantSQLFragments: []string{"s.template = $1", "AND s.state IN ('creating', 'running', 'stopping')",
+			wantSQLFragments: []string{"s.template = $1", "AND s.state IN ('creating', 'running', 'paused', 'stopping')",
 				"s.state = 'creating' AND s.created_at > $2", "w.uuid = s.work_uuid", "w.deleted_at IS NULL AND w.state <> 'stopped'"},
 		}},
 		{"restore", mapperBuilderContract{

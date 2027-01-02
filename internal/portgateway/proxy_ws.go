@@ -13,9 +13,32 @@ import (
 const (
 	maxWebSocketMessageBytes = 1 << 20
 	closeWriteTimeout        = time.Second
+	defaultWSPingInterval    = 30 * time.Second
+	defaultWSPongTimeout     = 60 * time.Second
 )
 
+func (g *Gateway) websocketPingInterval() time.Duration {
+	if g.wsPingInterval > 0 {
+		return g.wsPingInterval
+	}
+	return defaultWSPingInterval
+}
+
+func (g *Gateway) websocketPongTimeout() time.Duration {
+	if g.wsPongTimeout > 0 {
+		return g.wsPongTimeout
+	}
+	return defaultWSPongTimeout
+}
+
 func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stopRenew := g.startRenewDuring(ctx, resolved)
+	defer func() {
+		cancel()
+		stopRenew()
+	}()
+
 	open := porttunnel.WebSocketOpen{
 		Port:      resolved.address.Port,
 		Path:      requestPath(r),
@@ -42,20 +65,45 @@ func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolve
 		return
 	}
 	caller.SetReadLimit(maxWebSocketMessageBytes)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go g.renewDuring(ctx, resolved)
+	pongTimeout := g.websocketPongTimeout()
+	_ = caller.SetReadDeadline(time.Now().Add(pongTimeout))
+	caller.SetPongHandler(func(string) error {
+		return caller.SetReadDeadline(time.Now().Add(pongTimeout))
+	})
 	go func() {
 		defer cancel()
-		pumpCallerToTunnel(ctx, caller, stream)
+		pumpCallerToTunnel(ctx, caller, stream, pongTimeout)
+	}()
+	go func() {
+		pingCaller(ctx, caller, g.websocketPingInterval(), cancel)
 	}()
 	pumpTunnelToCaller(ctx, caller, stream, g.callerWriteTimeout(tunnel))
 	cancel()
 	_ = caller.Close()
 }
 
+func pingCaller(ctx context.Context, caller *websocket.Conn, interval time.Duration, cancel context.CancelFunc) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := caller.WriteControl(websocket.PingMessage, nil, time.Now().Add(closeWriteTimeout)); err != nil {
+				cancel()
+				_ = caller.Close()
+				return
+			}
+		}
+	}
+}
+
 func (g *Gateway) renewDuring(ctx context.Context, resolved target) {
-	interval := max(g.sandboxTimeout/3, time.Second)
+	interval := time.Second
+	if g.sandboxTimeout > 0 {
+		interval = max(g.sandboxTimeout/3, 10*time.Millisecond)
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -63,12 +111,12 @@ func (g *Gateway) renewDuring(ctx context.Context, resolved target) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			g.renewIfDue(resolved.session, now)
+			g.renewForStream(ctx, resolved.session, now)
 		}
 	}
 }
 
-func pumpCallerToTunnel(ctx context.Context, caller *websocket.Conn, stream porttunnel.WebSocketStream) {
+func pumpCallerToTunnel(ctx context.Context, caller *websocket.Conn, stream porttunnel.WebSocketStream, pongTimeout time.Duration) {
 	for {
 		kind, data, err := caller.ReadMessage()
 		if err != nil {
@@ -76,6 +124,7 @@ func pumpCallerToTunnel(ctx context.Context, caller *websocket.Conn, stream port
 			stream.Close(code, reason)
 			return
 		}
+		_ = caller.SetReadDeadline(time.Now().Add(pongTimeout))
 		message := porttunnel.WebSocketMessage{Data: data, Binary: kind == websocket.BinaryMessage}
 		if err := stream.Send(ctx, message); err != nil {
 			return

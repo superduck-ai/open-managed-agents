@@ -37,6 +37,18 @@ func TestManagedAgentRuntimeMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"params.MetadataPatch"},
 			wantSQLFragments:           []string{"UPDATE environment_work", "CAST($1 AS jsonb)", "environment_uuid = $4"},
 		}},
+		{"lock code session for termination", mapperBuilderContract{
+			statement: codeSessionMapperLockForTerminationStatement,
+			bound: buildCodeSessionMapperLockForTermination(
+				yourbatis.DialectPostgres,
+				sessionParams.OrganizationUUID,
+				sessionParams.WorkspaceUUID,
+				"codeses_test",
+			),
+			wantID: "CodeSessionMapper.LockForTermination", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionExternalID", "organizationUUID", "workspaceUUID", "codeSessionExternalID"},
+			wantSQLFragments:  []string{"locked_session AS MATERIALIZED", "FOR NO KEY UPDATE OF s", "FOR UPDATE OF cs", "external_id = $3"},
+		}},
 		{"terminate code session", mapperBuilderContract{
 			statement: codeSessionMapperTerminateByExternalIDStatement,
 			bound: buildCodeSessionMapperTerminateByExternalID(
@@ -47,7 +59,7 @@ func TestManagedAgentRuntimeMapperBuilderContracts(t *testing.T) {
 			),
 			wantID: "CodeSessionMapper.TerminateByExternalID", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionExternalID"},
-			wantSQLFragments:  []string{"UPDATE code_sessions", "oauth_access_token_hash = NULL", "external_id = $3"},
+			wantSQLFragments:  []string{"UPDATE code_sessions", "oauth_access_token_hash = NULL", "current_worker_epoch = current_worker_epoch + 1", "status <> 'terminated'", "external_id = $3"},
 		}},
 		{"rotate code session credentials", mapperBuilderContract{
 			statement: codeSessionMapperRotateCredentialsStatement,

@@ -209,7 +209,7 @@
         SELECT EXISTS (
             SELECT 1 FROM environment_sandboxes s
             WHERE s.template = #{templateID}
-            AND s.state IN ('creating', 'running', 'stopping')
+            AND s.state IN ('creating', 'running', 'paused', 'stopping')
             AND ((s.state = 'creating' AND s.created_at &gt; #{creatingAfter})
                 OR EXISTS (
                     SELECT 1 FROM environment_work w

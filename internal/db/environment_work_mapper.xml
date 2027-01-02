@@ -224,6 +224,13 @@
                     )
                 ))
                 AND (claim_expires_at IS NULL OR claim_expires_at &lt;= NOW())
+                AND NOT EXISTS (
+                    SELECT 1 FROM environment_sandboxes sbx
+                    WHERE sbx.organization_uuid = environment_work.organization_uuid
+                        AND sbx.workspace_uuid = environment_work.workspace_uuid
+                        AND sbx.work_uuid = environment_work.uuid
+                        AND sbx.state = 'stopping'
+                )
                 ORDER BY created_at ASC, uuid ASC
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED

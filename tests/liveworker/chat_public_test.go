@@ -56,6 +56,7 @@ func (p *chatDockerProvider) Create(ctx context.Context, _ db.Environment, _ *db
 	}
 	return e2bruntime.Sandbox{ID: name}, err
 }
+func (p *chatDockerProvider) Pause(context.Context, string) error { return nil }
 func (p *chatDockerProvider) Kill(ctx context.Context, id string) error {
 	return exec.CommandContext(ctx, "docker", "rm", "-f", id).Run()
 }

@@ -3,6 +3,8 @@ package environments
 import (
 	"context"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -10,37 +12,54 @@ import (
 
 const sandboxPreparationMaxAge = 3 * time.Minute
 
-func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) (context.Context, func(), sandboxBindState, error) {
+func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, createStartedAt time.Time) (context.Context, func(), func() time.Time, sandboxBindState, error) {
 	attemptedCommit, err := r.db.BindEnvironmentSandboxProvider(ctx, record.WorkspaceUUID, record.ExternalID, providerID)
 	if err != nil {
 		if !attemptedCommit {
-			return nil, nil, sandboxBindConfirmedUnbound, err
+			return nil, nil, nil, sandboxBindConfirmedUnbound, err
 		}
-		return nil, nil, sandboxBindCommitUncertain, err
+		return nil, nil, nil, sandboxBindCommitUncertain, err
 	}
-	preparationCtx, cancelPreparation := context.WithDeadline(ctx, record.CreatedAt.Add(sandboxPreparationMaxAge))
-	ttl := r.cfg.E2B.SandboxTimeout
-	if ttl <= 0 {
-		ttl = 30 * time.Second
+	acquiredAt := time.Now()
+	if createStartedAt.IsZero() {
+		createStartedAt = acquiredAt
 	}
+	leaseAnchor := record.CreatedAt
+	if leaseAnchor.IsZero() {
+		leaseAnchor = createStartedAt
+	}
+	var lastRenewedNano atomic.Int64
+	lastRenewedNano.Store(createStartedAt.UTC().UnixNano())
+	preparationDeadline := leaseAnchor.Add(sandboxPreparationMaxAge)
+	preparationCtx, cancelPreparation := context.WithDeadline(ctx, preparationDeadline)
+	ttl := r.sandboxTimeout()
 	leaseStarted := false
-	leaseCtx, stopLease, err := keepSandboxPreparationLease(preparationCtx, ttl, func(renewCtx context.Context) error {
+	leaseCtx, stopTicker, stopAll, err := startSandboxPreparationLeaseLoop(preparationCtx, ttl, func(renewCtx context.Context) error {
 		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {
 			return err
 		}
 		if !leaseStarted {
 			leaseStarted = true
-			if time.Since(record.CreatedAt) < ttl/3 {
+			if time.Since(leaseAnchor) < ttl/3 {
 				return nil
 			}
 		}
-		return r.provider.SetTimeout(renewCtx, providerID, ttl)
+		renewStarted := time.Now().UTC()
+		if err := r.provider.SetTimeout(renewCtx, providerID, ttl); err != nil {
+			return err
+		}
+		lastRenewedNano.Store(renewStarted.UnixNano())
+		return nil
 	})
 	if err != nil {
 		cancelPreparation()
-		return nil, nil, sandboxBindUnknown, err
+		return nil, nil, nil, sandboxBindUnknown, err
 	}
-	return leaseCtx, func() { stopLease(); cancelPreparation() }, sandboxBindUnknown, nil
+	lastLeaseAt := func() time.Time {
+		stopTicker()
+		return time.Unix(0, lastRenewedNano.Load()).UTC()
+	}
+	return leaseCtx, func() { stopAll(); cancelPreparation() }, lastLeaseAt, sandboxBindUnknown, nil
 }
 
 func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) error {
@@ -69,6 +88,11 @@ func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.Environm
 }
 
 func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), error) {
+	leaseCtx, _, stopAll, err := startSandboxPreparationLeaseLoop(ctx, ttl, renew)
+	return leaseCtx, stopAll, err
+}
+
+func startSandboxPreparationLeaseLoop(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), func(), error) {
 	interval := max(ttl/3, time.Nanosecond)
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	refresh := func() error {
@@ -81,8 +105,9 @@ func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew f
 	}
 	if err := refresh(); err != nil {
 		cancel(err)
-		return nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
+		return nil, nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
 	}
+	stopTimer := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -92,6 +117,8 @@ func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew f
 			select {
 			case <-leaseCtx.Done():
 				return
+			case <-stopTimer:
+				return
 			case <-ticker.C:
 				if err := refresh(); err != nil {
 					cancel(fmt.Errorf("renew sandbox preparation lease: %w", err))
@@ -100,7 +127,16 @@ func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew f
 			}
 		}
 	}()
-	return leaseCtx, func() { cancel(nil); <-done }, nil
+	var stopTimerOnce sync.Once
+	stopTicker := func() {
+		stopTimerOnce.Do(func() { close(stopTimer) })
+		<-done
+	}
+	stopAll := func() {
+		cancel(nil)
+		stopTicker()
+	}
+	return leaseCtx, stopTicker, stopAll, nil
 }
 
 func sandboxPreparationBackgroundContext(parent, preparation context.Context) (context.Context, func(bool) error) {

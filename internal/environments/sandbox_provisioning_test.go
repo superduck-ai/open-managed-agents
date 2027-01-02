@@ -2,19 +2,22 @@ package environments
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 )
 
 func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	launch, err := brainSandboxManagerCommand("cse_test", "/workspace/project", cfg, map[string]string{
+	launch, err := brainSandboxManagerCommandWithOptions("cse_test", "/workspace/project", cfg, map[string]string{
 		"APP_ID": "app", "TOKEN": "configured", "CLAUDE_CODE_REMOTE": "false",
-	}, map[string]string{"TOKEN": "oma_ph_test"}, "ingress-test", nil)
+	}, map[string]string{"TOKEN": "oma_ph_test"}, "ingress-test", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,8 +25,13 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	if !strings.Contains(shellCommand, "export ENVRUNNER_SKIP_CLAUDE_CODE=true") ||
 		!strings.Contains(shellCommand, "export MCP_ALLOWED_HOSTS=") ||
 		!strings.Contains(shellCommand, "'/usr/local/bin/environment-manager' task-run") ||
+		strings.Contains(shellCommand, "export SKIP_GIT_CONFIG=true") ||
 		strings.Contains(shellCommand, "mcp-server") {
 		t.Fatalf("unexpected launch command: %q", shellCommand)
+	}
+	skipGitShellCommand := environmentManagerShellCommand("cse_test", cfg, nil, true)
+	if !strings.Contains(skipGitShellCommand, "export SKIP_GIT_CONFIG=true") {
+		t.Fatalf("expected SKIP_GIT_CONFIG=true in launch command: %q", skipGitShellCommand)
 	}
 	var payload struct {
 		Auth           []AuthConfig `json:"auth"`
@@ -59,7 +67,7 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := brainSandboxManagerCommand("cse_owned", resolved.workDir, config.Config{}, nil, nil, "ingress-test", resolved.sources)
+	launch, err := brainSandboxManagerCommandWithOptions("cse_owned", resolved.workDir, config.Config{}, nil, nil, "ingress-test", resolved.sources, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,5 +88,124 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	}
 	if strings.Contains(string(launch.Payload), "private-test-material") {
 		t.Fatal("repository secret forwarded to sandbox")
+	}
+}
+
+func TestBrainUpstreamProxyEnabledGuardsSecurityBoundaries(t *testing.T) {
+	unrestricted := json.RawMessage(`{"type":"cloud","networking":{"type":"unrestricted"}}`)
+	limited := json.RawMessage(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":["example.com"]}}`)
+	malformed := json.RawMessage(`{"type":"cloud","networking":{"type":"unknown"}}`)
+	cfg := config.Config{
+		EnvironmentRunner: config.EnvironmentRunnerConfig{AgentMode: "brain"},
+		CodeSession:       config.CodeSessionConfig{UpstreamProxyDisableSSRFProtection: true},
+	}
+	if brainUpstreamProxyEnabled(cfg, unrestricted, nil, nil) {
+		t.Fatal("expected unrestricted brain sandbox with SSRF disabled and no credentials to skip upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, limited, nil, nil) {
+		t.Fatal("limited networking must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, malformed, nil, nil) {
+		t.Fatal("malformed networking config must fail closed and enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, map[string]string{"KEY": "ph"}, nil) {
+		t.Fatal("vault placeholders must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, nil, []json.RawMessage{json.RawMessage(`{}`)}) {
+		t.Fatal("repository sources must enable upstream proxy")
+	}
+	ssrfCfg := cfg
+	ssrfCfg.CodeSession.UpstreamProxyDisableSSRFProtection = false
+	if !brainUpstreamProxyEnabled(ssrfCfg, unrestricted, nil, nil) {
+		t.Fatal("SSRF protection enabled must keep upstream proxy enabled")
+	}
+}
+
+func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *testing.T) {
+	providerID := "prov_recovered"
+	wantTime := time.Now().UTC()
+	fatalErr := errors.New("provider timeout")
+	for _, tc := range []struct {
+		name         string
+		fn           func(attempt int) (db.EnvironmentSandbox, time.Time, bool, error)
+		wantErr      error
+		wantAttempts int
+		wantUUID     string
+		wantTime     time.Time
+	}{
+		{
+			name: "two_consecutive_disappearances",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return db.EnvironmentSandbox{}, time.Time{}, true, nil
+			},
+			wantErr:      db.ErrInvalidState,
+			wantAttempts: 2,
+		},
+		{
+			name: "recovers_after_single_disappearance",
+			fn: func(n int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				if n == 1 {
+					return db.EnvironmentSandbox{}, time.Time{}, true, nil
+				}
+				return db.EnvironmentSandbox{UUID: "sbx-ok", State: "running", ProviderSandboxID: &providerID}, wantTime, false, nil
+			},
+			wantAttempts: 2, wantUUID: "sbx-ok", wantTime: wantTime,
+		},
+		{
+			name: "fatal_error_stops_immediately",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return db.EnvironmentSandbox{}, time.Time{}, false, fatalErr
+			},
+			wantErr:      fatalErr,
+			wantAttempts: 1,
+		},
+		{
+			name: "pause_race_not_running_triggers_recreate",
+			fn: func(n int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				if n == 1 {
+					return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-stopping", State: "running", ProviderSandboxID: &providerID}, time.Time{}, db.ErrSandboxNotRunning)
+				}
+				return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-replaced", State: "running", ProviderSandboxID: &providerID}, wantTime, nil)
+			},
+			wantAttempts: 2, wantUUID: "sbx-replaced", wantTime: wantTime,
+		},
+		{
+			name: "non_retryable_renew_error",
+			fn: func(int) (db.EnvironmentSandbox, time.Time, bool, error) {
+				return classifyProvisionedSandboxRenewResult(db.EnvironmentSandbox{UUID: "sbx-err", State: "running", ProviderSandboxID: &providerID}, time.Time{}, fatalErr)
+			},
+			wantErr: fatalErr, wantAttempts: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			sandbox, renewedAt, err := provisionSessionSandboxWithRetry(2, func() (db.EnvironmentSandbox, time.Time, bool, error) {
+				attempts++
+				return tc.fn(attempts)
+			})
+			if !errors.Is(err, tc.wantErr) || attempts != tc.wantAttempts || sandbox.UUID != tc.wantUUID || !renewedAt.Equal(tc.wantTime) {
+				t.Fatalf("got (%q, %v, %v, attempts=%d), want (%q, %v, %v, %d)", sandbox.UUID, renewedAt, err, attempts, tc.wantUUID, tc.wantTime, tc.wantErr, tc.wantAttempts)
+			}
+		})
+	}
+}
+
+func TestFreshRunningSandboxLeaseSkipsRedundantRenewal(t *testing.T) {
+	now := time.Now().UTC()
+	ttl := 30 * time.Second
+	freshExp, staleExp := now.Add(25*time.Second), now.Add(15*time.Second)
+
+	timeoutAt, fresh := sandboxruntime.FreshRunningLease(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &freshExp}, now, ttl)
+	if !fresh || !timeoutAt.Equal(freshExp.Add(-ttl)) {
+		t.Fatalf("fresh running lease = (%v, %t), want (%v, true)", timeoutAt, fresh, freshExp.Add(-ttl))
+	}
+	for _, sbx := range []db.EnvironmentSandbox{
+		{State: "running", LeaseExpiresAt: &staleExp},
+		{State: "running", PausePending: true, LeaseExpiresAt: &freshExp},
+		{State: "paused", LeaseExpiresAt: &freshExp},
+	} {
+		if _, ok := sandboxruntime.FreshRunningLease(sbx, now, ttl); ok {
+			t.Fatalf("unexpected fresh lease for %+v", sbx)
+		}
 	}
 }

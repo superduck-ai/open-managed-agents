@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -53,9 +54,10 @@ var (
 )
 
 type DB struct {
-	pool              *pgxpool.Pool
-	mapperDB          *yourbatis.DB
-	runtimeUSDPerHour *big.Rat
+	pool                 *pgxpool.Pool
+	mapperDB             *yourbatis.DB
+	runtimeUSDPerHour    *big.Rat
+	sandboxPhaseObserver atomic.Pointer[func(context.Context, SandboxPhaseDelta)]
 }
 
 type APIKey struct {

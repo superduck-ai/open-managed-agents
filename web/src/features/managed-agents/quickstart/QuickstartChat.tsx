@@ -14,7 +14,7 @@ import {
 import { ManagedErrorAlert } from '../components/common';
 import { errorMessage } from '../utils';
 import { FollowSentSessionMessage } from '../sessions/FollowSentSessionMessage';
-import { SessionDetailDeltaFramesContext } from '../sessions/sessionDetailData';
+import { SessionDeltaStoreContext } from '../sessions/sessionDetailData';
 import { SessionTranscriptView } from '../sessions/SessionTranscriptView';
 import { SessionOutputFiles } from '../sessions/SessionOutputFiles';
 import { SessionRequiresActionCard } from '../sessions/SessionRequiresActionCard';
@@ -67,7 +67,7 @@ export function QuickstartChat({
           </ButtonLink>
         )}
       </div>
-      <SessionDetailDeltaFramesContext.Provider value={conversation.data.deltaFrames}>
+      <SessionDeltaStoreContext.Provider value={conversation.data.deltaStore}>
         <MessageScrollerProvider key={conversation.sessionID || 'new'} autoScroll defaultScrollPosition="end">
           <FollowSentSessionMessage version={conversation.sentVersion} />
           <MessageScroller className="min-h-0 flex-1">
@@ -117,7 +117,7 @@ export function QuickstartChat({
             </MessageScrollerButton>
           </MessageScroller>
         </MessageScrollerProvider>
-      </SessionDetailDeltaFramesContext.Provider>
+      </SessionDeltaStoreContext.Provider>
       <QuickstartComposer conversation={conversation} />
     </div>
   );

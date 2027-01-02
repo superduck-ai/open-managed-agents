@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { QueryClient } from '@tanstack/react-query';
-import '../../../test/setup';
+import { createElement, StrictMode } from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { resetTestDom } from '../../../test/setup';
 import {
   mergeSessionEventCache,
   mergeSessionStreamFrame,
@@ -12,20 +13,32 @@ import {
   sessionIncompleteStreamEventIds,
   syncSessionEventHistory,
 } from '../api';
-import { type QuickstartSessionEvent, type SessionTimelineLane } from '../types';
-import { createSessionDeltaStore } from './sessionDeltaStore';
-import { runSessionEventStreamLoop } from './sessionDetailData';
+import { type QuickstartSessionEvent, type SessionTimelineItem, type SessionTimelineLane } from '../types';
+import { createSessionDeltaStore, SessionDeltaStoreContext, useSessionDeltaFrame } from './sessionDeltaStore';
+import { runSessionEventStreamLoop, useSessionDetailEventData } from './sessionDetailData';
+import {
+  registerSessionScrollToEntry,
+  scrollSessionEntryIntoView,
+  sessionDetailEventCopyPayload,
+} from './sessionDetailModel';
 import {
   buildSessionTimelineIdleWindows,
   buildSessionTimelineMessageLinks,
   buildTimelineTicks,
+  pickTimelineTickAtClientX,
+  scrollSessionEntryToOffset,
+  visibleSessionEntryIds,
 } from './sessionTimeline';
+import { SessionTimelineTickCanvas, shouldUseTimelineCanvas } from './sessionTimelineCanvas';
 import { buildSessionEventEntries } from './sessionTraceModel';
 import { buildSessionTranscriptBlocks } from './sessionTranscriptModel';
+
+const { act, cleanup, render, waitFor } = await import('@testing-library/react');
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
+  cleanup();
   globalThis.fetch = originalFetch;
 });
 
@@ -84,6 +97,26 @@ function buildHistoryFixture(count: number, baseMs = Date.parse('2026-10-14T06:0
     t += 1_000;
   }
   return events.slice(0, count);
+}
+
+function timelineItem(
+  id: string,
+  type: SessionTimelineItem['type'],
+  processedAtMs: number,
+  durationMs = 0,
+  extra: Partial<SessionTimelineItem> = {},
+): SessionTimelineItem {
+  return {
+    id,
+    rowId: `r_${id}`,
+    type,
+    label: id,
+    preview: id,
+    relativeTime: '0s',
+    processedAtMs,
+    durationMs,
+    ...extra,
+  };
 }
 
 function bruteForceTimelineTicks(lanes: SessionTimelineLane[], nowMs: number, trackWidthPx: number) {
@@ -318,112 +351,51 @@ describe('session streaming performance and algorithmic invariants', () => {
     expect(frame!.frames.length).toBe(102);
   });
 
-  test('sweep-line buildTimelineTicks matches brute-force geometry across overlapping, zero-duration, and multi-lane intervals', () => {
+  test('sweep-line buildTimelineTicks matches brute-force geometry across edge cases and message links', () => {
     const baseMs = Date.parse('2026-10-14T06:00:00Z');
+    expect(buildTimelineTicks([], baseMs, 1_000)).toEqual([]);
+
+    const singleZero: SessionTimelineLane[] = [
+      { id: '', label: 'Main', isMain: true, items: [timelineItem('z1', 'user', baseMs, 0)] },
+    ];
+    const singleActual = buildTimelineTicks(singleZero, baseMs, 1_000);
+    const singleExpected = bruteForceTimelineTicks(singleZero, baseMs, 1_000);
+    expect(singleActual.length).toBe(1);
+    expect(singleActual[0].leftPct).toBeCloseTo(singleExpected[0].leftPct, 9);
+    expect(singleActual[0].widthPct).toBeCloseTo(singleExpected[0].widthPct, 9);
+
     const lanes: SessionTimelineLane[] = [
       {
         id: '',
         label: 'Orchestrator',
         isMain: true,
         items: [
-          {
-            id: 'a1',
-            rowId: 'r1',
-            type: 'user',
-            label: 'u1',
-            preview: 'u1',
-            relativeTime: '0s',
-            processedAtMs: baseMs,
-            durationMs: 0,
-          },
-          {
-            id: 'a2',
-            rowId: 'r2',
-            type: 'agent',
-            label: 'm1',
-            preview: 'm1',
-            relativeTime: '1s',
-            processedAtMs: baseMs + 1_000,
-            durationMs: 4_000,
-          },
-          {
-            id: 'idle1',
-            rowId: 'ri1',
-            type: 'status_idle',
-            label: '',
-            preview: '',
-            relativeTime: '5s',
-            processedAtMs: baseMs + 5_000,
-            durationMs: 60_000,
-          },
-          {
-            id: 'a3',
-            rowId: 'r3',
-            type: 'tool_use',
-            label: 't1',
-            preview: 't1',
-            relativeTime: '65s',
-            processedAtMs: baseMs + 65_000,
-            durationMs: 2_000,
-          },
-          {
-            id: 'idle2',
-            rowId: 'ri2',
-            type: 'status_idle',
-            label: '',
-            preview: '',
-            relativeTime: '67s',
-            processedAtMs: baseMs + 67_000,
-            durationMs: 45_000,
-          },
-          {
-            id: 'open1',
-            rowId: 'ro1',
-            type: 'agent',
-            label: 'open',
-            preview: 'open',
-            relativeTime: '112s',
-            processedAtMs: baseMs + 112_000,
-            durationMs: 0,
-            open: true,
-          },
+          timelineItem('open1', 'agent', baseMs + 112_000, 0, { open: true }),
+          timelineItem('idle2', 'status_idle', baseMs + 67_000, 45_000),
+          timelineItem('a3', 'tool_use', baseMs + 65_000, 2_000),
+          timelineItem('a3_same', 'agent', baseMs + 65_000, 0),
+          timelineItem('idle1', 'status_idle', baseMs + 5_000, 60_000),
+          timelineItem('a2', 'agent', baseMs + 1_000, 4_000, {
+            threadMessage: { direction: 'sent', laneId: 'thread-1' },
+          }),
+          timelineItem('a2_same', 'agent', baseMs + 1_000, 0, {
+            threadMessage: { direction: 'sent', laneId: 'thread-1' },
+          }),
+          timelineItem('a1', 'user', baseMs, 0),
         ],
       },
       {
         id: 'thread-1',
         label: 'Worker',
         items: [
-          {
-            id: 'b1',
-            rowId: 'rb1',
-            type: 'agent',
-            label: 'overlap-idle',
-            preview: 'overlap-idle',
-            relativeTime: '15s',
-            processedAtMs: baseMs + 15_000,
-            durationMs: 20_000,
+          timelineItem('b3', 'status_running', baseMs + 80_000, 0),
+          timelineItem('b2', 'status_idle', baseMs + 35_000, 0),
+          timelineItem('b1_b', 'agent', baseMs + 15_000, 0, {
             threadMessage: { direction: 'received', laneId: '' },
-          },
-          {
-            id: 'b2',
-            rowId: 'rb2',
-            type: 'status_idle',
-            label: '',
-            preview: '',
-            relativeTime: '35s',
-            processedAtMs: baseMs + 35_000,
-            durationMs: 0,
-          },
-          {
-            id: 'b3',
-            rowId: 'rb3',
-            type: 'status_running',
-            label: '',
-            preview: '',
-            relativeTime: '80s',
-            processedAtMs: baseMs + 80_000,
-            durationMs: 0,
-          },
+          }),
+          timelineItem('b1', 'agent', baseMs + 15_000, 20_000, {
+            threadMessage: { direction: 'received', laneId: '' },
+          }),
         ],
       },
     ];
@@ -441,7 +413,7 @@ describe('session streaming performance and algorithmic invariants', () => {
     const idleWindows = buildSessionTimelineIdleWindows(actual);
     expect(idleWindows.map((w) => w.id)).toEqual(['idle1', 'idle2', 'b2:b3']);
     const links = buildSessionTimelineMessageLinks(actual, lanes, 0);
-    expect(links).toEqual([]);
+    expect(links.map((link) => link.id)).toEqual(['b1_b:a2', 'b1:a2_same']);
   });
 
   test('O(N) buildSessionTranscriptBlocks assigns thinking brackets identically across boundaries', () => {
@@ -527,5 +499,335 @@ describe('session streaming performance and algorithmic invariants', () => {
     expect(merged.length).toBe(501);
     expect(merged.slice(0, 500).map((event) => event.id)).toEqual(all.map((event) => event.id));
     expect(merged[500].id).toBe('sevt_live_tail');
+  });
+
+  test('SessionDeltaStore isolates rapid session switches, StrictMode remounts, and offscreen unsubscribed deltas', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_a');
+    globalThis.fetch = async () => new Promise<Response>(() => undefined);
+    const queryClient = new QueryClient();
+    const workspaceId = 'ws_switch';
+
+    mergeSessionStreamFrame(queryClient, workspaceId, 'sesn_a', '', {
+      type: 'event_start',
+      event: { id: 'shared_evt', type: 'agent.message', content: [] },
+    });
+    mergeSessionStreamFrame(queryClient, workspaceId, 'sesn_a', '', {
+      type: 'event_delta',
+      event_id: 'shared_evt',
+      delta: { index: 0, content: { type: 'text', text: 'from A' } },
+    });
+    mergeSessionStreamFrame(queryClient, workspaceId, 'sesn_b', '', {
+      type: 'event_start',
+      event: { id: 'shared_evt', type: 'agent.message', content: [] },
+    });
+    mergeSessionStreamFrame(queryClient, workspaceId, 'sesn_b', '', {
+      type: 'event_delta',
+      event_id: 'shared_evt',
+      delta: { index: 0, content: { type: 'text', text: 'from B' } },
+    });
+
+    function Leaf({ eventId }: { eventId: string }) {
+      const frame = useSessionDeltaFrame(eventId);
+      const text =
+        Array.isArray(frame?.message.content) && frame.message.content[0] && 'text' in frame.message.content[0]
+          ? String(frame.message.content[0].text)
+          : '';
+      return createElement('span', { 'data-testid': 'leaf-text' }, text);
+    }
+
+    function Harness({ sessionId }: { sessionId: string }) {
+      const data = useSessionDetailEventData({
+        sessionId,
+        workspaceId,
+        threads: [],
+        includeArchivedThreads: false,
+        live: false,
+        refreshKey: 0,
+      });
+      return createElement(
+        SessionDeltaStoreContext.Provider,
+        { value: data.deltaStore },
+        createElement(Leaf, { eventId: 'shared_evt' }),
+      );
+    }
+
+    const view = render(
+      createElement(
+        StrictMode,
+        null,
+        createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { sessionId: 'sesn_a' })),
+      ),
+    );
+    expect(view.getByTestId('leaf-text').textContent).toBe('from A');
+
+    view.rerender(
+      createElement(
+        StrictMode,
+        null,
+        createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { sessionId: 'sesn_b' })),
+      ),
+    );
+    expect(view.getByTestId('leaf-text').textContent).toBe('from B');
+
+    view.rerender(
+      createElement(
+        StrictMode,
+        null,
+        createElement(QueryClientProvider, { client: queryClient }, createElement(Harness, { sessionId: 'sesn_a' })),
+      ),
+    );
+    expect(view.getByTestId('leaf-text').textContent).toBe('from A');
+    view.unmount();
+
+    let rafRequests = 0;
+    let rafCancels = 0;
+    const origRaf = window.requestAnimationFrame;
+    const origCancel = window.cancelAnimationFrame;
+    window.requestAnimationFrame = () => {
+      rafRequests += 1;
+      return rafRequests;
+    };
+    window.cancelAnimationFrame = () => {
+      rafCancels += 1;
+    };
+    try {
+      const store = createSessionDeltaStore((eventId) =>
+        sessionDetailDeltaFrameById(queryClient, workspaceId, 'sesn_a', [''], eventId),
+      );
+      store.markDirty('unsubscribed_evt');
+      expect(rafRequests).toBe(0);
+      const unsub = store.subscribe('shared_evt', () => {});
+      const snapBefore = store.getSnapshot('shared_evt');
+      expect(sessionDeltaFrameDeltaCount(snapBefore!)).toBe(1);
+      mergeSessionStreamFrame(queryClient, workspaceId, 'sesn_a', '', {
+        type: 'event_delta',
+        event_id: 'shared_evt',
+        delta: { index: 0, content: { type: 'text', text: ' more' } },
+      });
+      store.markDirty('shared_evt');
+      expect(rafRequests).toBe(1);
+      store.dispose();
+      expect(rafCancels).toBe(1);
+      unsub();
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCancel;
+    }
+  });
+
+  test('sessionDeltaFrameDeltaCount tracks snapshots, deduplicates repeat finals, and detects external mutation', () => {
+    const queryClient = new QueryClient();
+    const workspaceId = 'ws_delta';
+    const sessionId = 'sesn_delta';
+    const store = createSessionDeltaStore((eventId) =>
+      sessionDetailDeltaFrameById(queryClient, workspaceId, sessionId, [''], eventId),
+    );
+    const unsub = store.subscribe('sevt_1', () => {});
+    mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', {
+      type: 'event_start',
+      event: { id: 'sevt_1', type: 'agent.message', content: [] },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', {
+        type: 'event_delta',
+        event_id: 'sevt_1',
+        delta: { index: 0, content: { type: 'text', text: `p${i}` } },
+      });
+    }
+    store.flushAll();
+    const snap = store.getSnapshot('sevt_1')!;
+    expect(sessionDeltaFrameDeltaCount(snap)).toBe(3);
+
+    const finalEvent: QuickstartSessionEvent = {
+      id: 'sevt_1',
+      type: 'agent.message',
+      processed_at: '2026-10-14T07:00:00Z',
+      content: [{ type: 'text', text: 'committed final' }],
+    };
+    mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', finalEvent);
+    mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', finalEvent);
+    expect(
+      mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', {
+        type: 'event_start',
+        event: { id: 'sevt_1', type: 'agent.message', content: [] },
+      }),
+    ).toEqual({ kind: 'none' });
+    store.flushAll();
+    const finalSnap = store.getSnapshot('sevt_1')!;
+    expect(finalSnap.frames.length).toBe(5);
+    expect(sessionDeltaFrameDeltaCount(finalSnap)).toBe(3);
+    expect(finalSnap.message.content).toEqual([{ type: 'text', text: 'committed final' }]);
+
+    const externalFrame = {
+      message: finalEvent,
+      frames: [{ type: 'event_delta', event_id: 'sevt_ext' }] as QuickstartSessionEvent[],
+    };
+    expect(sessionDeltaFrameDeltaCount(externalFrame)).toBe(1);
+    externalFrame.frames.push({ type: 'event_delta', event_id: 'sevt_ext' });
+    expect(sessionDeltaFrameDeltaCount(externalFrame)).toBe(2);
+    unsub();
+    store.dispose();
+  });
+
+  test('canvas minimap thresholds, DPR sizing, ResizeObserver redraw, and hit-testing parity', () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_canvas');
+    expect(shouldUseTimelineCanvas(0)).toBe(false);
+    expect(shouldUseTimelineCanvas(1)).toBe(false);
+    expect(shouldUseTimelineCanvas(120)).toBe(false);
+    expect(shouldUseTimelineCanvas(121)).toBe(true);
+
+    const baseMs = Date.parse('2026-10-14T06:00:00Z');
+    const items = Array.from({ length: 121 }, (_, idx) => timelineItem(`t_${idx}`, 'agent', baseMs + idx * 1_000, 400));
+    const ticks = buildTimelineTicks([{ id: '', label: 'Main', isMain: true, items }], baseMs + 130_000, 1_000);
+    const track = document.createElement('div');
+    track.getBoundingClientRect = () =>
+      ({
+        left: 100,
+        right: 1100,
+        top: 0,
+        bottom: 28,
+        width: 1000,
+        height: 28,
+        x: 100,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const midTick = ticks[60];
+    const hitX = 100 + ((midTick.leftPct + midTick.widthPct / 2) / 100) * 1000;
+    expect(pickTimelineTickAtClientX(hitX, track, ticks, { laneId: '' })?.id).toBe(midTick.id);
+
+    let fillCalls = 0;
+    let resizeCallback: ResizeObserverCallback | null = null;
+    const OrigRO = globalThis.ResizeObserver;
+    const canvasProto = Object.getPrototypeOf(document.createElement('canvas')) as HTMLCanvasElement;
+    const origGetContext = canvasProto.getContext;
+    const origDpr = window.devicePixelRatio;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    canvasProto.getContext = (() => ({
+      setTransform() {},
+      clearRect() {},
+      fillRect() {
+        fillCalls += 1;
+      },
+      globalAlpha: 1,
+      fillStyle: '',
+    })) as unknown as typeof canvasProto.getContext;
+    try {
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
+      const view = render(
+        createElement(SessionTimelineTickCanvas, {
+          ticks,
+          selectedEntryId: null,
+          pointedTickId: null,
+          trackWidthPx: 500,
+        }),
+      );
+      const canvas = view.getByTestId('session-timeline-canvas') as HTMLCanvasElement;
+      expect(canvas.width).toBe(1000);
+      expect(canvas.height).toBe(56);
+      expect(fillCalls).toBe(121);
+
+      Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 600 });
+      Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 20 });
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 1 });
+      act(() => {
+        resizeCallback?.([], {} as ResizeObserver);
+      });
+      expect(canvas.width).toBe(600);
+      expect(canvas.height).toBe(20);
+      expect(fillCalls).toBe(242);
+      view.unmount();
+    } finally {
+      globalThis.ResizeObserver = OrigRO;
+      canvasProto.getContext = origGetContext;
+      Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: origDpr });
+    }
+  });
+
+  test('virtualized scroll offset accounts for CSS transforms and cleans up offscreen scroll handlers', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_virt');
+    const scroller = document.createElement('div');
+    Object.defineProperties(scroller, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 30000 },
+    });
+    scroller.scrollTop = 15000;
+    scroller.getBoundingClientRect = () =>
+      ({
+        top: 100,
+        bottom: 700,
+        left: 0,
+        right: 800,
+        width: 800,
+        height: 600,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const makeVirtualRow = (id: string, virtualY: number) => {
+      const row = document.createElement('div');
+      row.setAttribute('data-event-id', id);
+      Object.defineProperties(row, {
+        offsetTop: { configurable: true, value: 0 },
+        offsetHeight: { configurable: true, value: 80 },
+      });
+      row.getBoundingClientRect = () => {
+        const top = 100 + (virtualY - scroller.scrollTop);
+        return {
+          top,
+          bottom: top + 80,
+          left: 0,
+          right: 800,
+          width: 800,
+          height: 80,
+          x: 0,
+          y: top,
+          toJSON: () => ({}),
+        } as DOMRect;
+      };
+      return row;
+    };
+
+    const visibleRow = makeVirtualRow('row_500', 15200);
+    const offscreenRow = makeVirtualRow('row_900', 22000);
+    scroller.appendChild(visibleRow);
+    expect([...visibleSessionEntryIds(scroller)]).toEqual(['row_500']);
+
+    scrollSessionEntryToOffset(scroller, 'row_500');
+    expect(scroller.scrollTop).toBe(15184);
+
+    let virtualJumpCount = 0;
+    registerSessionScrollToEntry(scroller, (entryId) => {
+      if (entryId !== 'row_900') return false;
+      virtualJumpCount += 1;
+      scroller.scrollTop = 21900;
+      scroller.appendChild(offscreenRow);
+      return true;
+    });
+    scrollSessionEntryToOffset(scroller, 'row_900');
+    expect(virtualJumpCount).toBe(1);
+    await waitFor(() => expect(scroller.scrollTop).toBe(21984));
+
+    registerSessionScrollToEntry(scroller, null);
+    let scrolledIntoView = false;
+    offscreenRow.scrollIntoView = () => {
+      scrolledIntoView = true;
+    };
+    scrollSessionEntryIntoView(scroller, 'row_900');
+    expect(scrolledIntoView).toBe(true);
+    scrollSessionEntryIntoView(scroller, 'row_missing');
+    expect(virtualJumpCount).toBe(1);
+
+    const history = buildHistoryFixture(21);
+    const entries = buildSessionEventEntries(history, 'transcript', Date.parse('2026-10-14T06:00:00Z'));
+    expect(sessionDetailEventCopyPayload(entries)).toBe(sessionDetailEventCopyPayload([...entries]));
   });
 });

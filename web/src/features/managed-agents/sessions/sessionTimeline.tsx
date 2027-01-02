@@ -39,8 +39,9 @@ import { createPortal } from 'react-dom';
 import {
   formatCompactTokenCount,
   formatSessionDuration,
+  scrollToSessionEntry,
+  sessionEntryOffsetInScroller,
   sessionTokenUsageTitle,
-  triggerSessionVirtualScrollToEntry,
   truncateLaneLabel,
 } from './sessionDetailModel';
 import { SessionTimelineTickCanvas, shouldUseTimelineCanvas } from './sessionTimelineCanvas';
@@ -219,16 +220,7 @@ export const EventsMinimap = memo(function EventsMinimap({
   const [hoveredLaneId, setHoveredLaneId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [windowRange, setWindowRange] = useState({ leftPct: 1, widthPct: 98 });
-  const ticksByLane = useMemo(() => {
-    const map = new Map<string, SessionTimelineTick[]>();
-    for (let index = 0; index < ticks.length; index += 1) {
-      const tick = ticks[index];
-      const existing = map.get(tick.lane.id);
-      if (existing) existing.push(tick);
-      else map.set(tick.lane.id, [tick]);
-    }
-    return map;
-  }, [ticks]);
+  const ticksByLane = useMemo(() => groupTimelineTicksByLane(ticks), [ticks]);
   const hoveredTick = useMemo(
     () => (hoveredTickId ? ticks.find((tick) => tick.id === hoveredTickId) : undefined),
     [hoveredTickId, ticks],
@@ -891,34 +883,25 @@ function SessionTimelineLaneTicks({
   visibleIds?: Set<string>;
   trackWidthPx: number;
 }) {
-  if (!shouldUseTimelineCanvas(ticks.length)) {
-    return (
-      <>
-        {ticks.map((tick) => (
-          <SessionTimelineTickMark
-            key={tick.id}
-            tick={tick}
-            selected={tick.id === selectedEntryId}
-            hovered={tick.id === pointedTickId}
-            hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
-          />
-        ))}
-      </>
-    );
-  }
-  const overlayTicks = ticks.filter(
-    (tick) => tick.type !== 'status_idle' && (tick.open || tick.id === selectedEntryId || tick.id === pointedTickId),
-  );
+  const useCanvas = shouldUseTimelineCanvas(ticks.length);
+  const domTicks = useCanvas
+    ? ticks.filter(
+        (tick) =>
+          tick.type !== 'status_idle' && (tick.open || tick.id === selectedEntryId || tick.id === pointedTickId),
+      )
+    : ticks;
   return (
     <>
-      <SessionTimelineTickCanvas
-        ticks={ticks}
-        selectedEntryId={selectedEntryId}
-        pointedTickId={pointedTickId}
-        visibleIds={visibleIds}
-        trackWidthPx={trackWidthPx}
-      />
-      {overlayTicks.map((tick) => (
+      {useCanvas ? (
+        <SessionTimelineTickCanvas
+          ticks={ticks}
+          selectedEntryId={selectedEntryId}
+          pointedTickId={pointedTickId}
+          visibleIds={visibleIds}
+          trackWidthPx={trackWidthPx}
+        />
+      ) : null}
+      {domTicks.map((tick) => (
         <SessionTimelineTickMark
           key={tick.id}
           tick={tick}
@@ -979,7 +962,7 @@ type SessionTimelineIdleWindow = {
   widthPct: number;
 };
 
-export function buildSessionTimelineIdleWindows(ticks: SessionTimelineTick[]): SessionTimelineIdleWindow[] {
+function groupTimelineTicksByLane(ticks: SessionTimelineTick[]) {
   const byLane = new Map<string, SessionTimelineTick[]>();
   for (let index = 0; index < ticks.length; index += 1) {
     const tick = ticks[index];
@@ -987,6 +970,11 @@ export function buildSessionTimelineIdleWindows(ticks: SessionTimelineTick[]): S
     if (list) list.push(tick);
     else byLane.set(tick.lane.id, [tick]);
   }
+  return byLane;
+}
+
+export function buildSessionTimelineIdleWindows(ticks: SessionTimelineTick[]): SessionTimelineIdleWindow[] {
+  const byLane = groupTimelineTicksByLane(ticks);
   const windows: SessionTimelineIdleWindow[] = [];
   byLane.forEach((laneTicks, laneId) => {
     laneTicks.sort((left, right) => left.ms - right.ms);
@@ -1300,9 +1288,10 @@ export function visibleSessionEntryIds(scroller: HTMLDivElement) {
   const ids = new Set<string>();
   const top = scroller.scrollTop;
   const bottom = top + scroller.clientHeight;
+  const scrollerRect = scroller.getBoundingClientRect();
   scroller.querySelectorAll<HTMLElement>('[data-event-id]').forEach((node) => {
-    const nodeTop = node.offsetTop;
-    const nodeBottom = nodeTop + Math.max(node.offsetHeight, 1);
+    const { top: nodeTop, height } = sessionEntryOffsetInScroller(scroller, node, scrollerRect);
+    const nodeBottom = nodeTop + height;
     if (nodeBottom >= top && nodeTop <= bottom) {
       const id = node.getAttribute('data-event-id');
       if (id) {
@@ -1314,26 +1303,10 @@ export function visibleSessionEntryIds(scroller: HTMLDivElement) {
 }
 
 export function scrollSessionEntryToOffset(scroller: HTMLDivElement | null, entryId: string) {
-  if (!scroller) {
-    return;
-  }
-  const findTarget = () =>
-    Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
-      (node) => node.getAttribute('data-event-id') === entryId,
-    );
-  const target = findTarget();
-  if (target) {
-    scroller.scrollTop = Math.max(0, target.offsetTop - 16);
-    return;
-  }
-  if (triggerSessionVirtualScrollToEntry(scroller, entryId) && typeof window !== 'undefined') {
-    window.requestAnimationFrame(() => {
-      const nextTarget = findTarget();
-      if (nextTarget) {
-        scroller.scrollTop = Math.max(0, nextTarget.offsetTop - 16);
-      }
-    });
-  }
+  scrollToSessionEntry(scroller, entryId, (target, container) => {
+    const { top } = sessionEntryOffsetInScroller(container, target);
+    container.scrollTop = Math.max(0, top - 16);
+  });
 }
 
 export function sessionTimelineNow() {

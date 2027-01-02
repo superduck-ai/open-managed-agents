@@ -13,45 +13,39 @@ export type SessionDeltaStore = {
 export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaFrames>({});
 export const SessionDeltaStoreContext = createContext<SessionDeltaStore | null>(null);
 
-function deltaFrameVersion(frame: SessionDetailDeltaFrame | undefined) {
-  if (!frame) return '';
-  return `${frame.frames.length}`;
-}
-
 export function createSessionDeltaStore(
   readFrame: (eventId: string) => SessionDetailDeltaFrame | undefined,
 ): SessionDeltaStore {
   const listenersById = new Map<string, Set<() => void>>();
-  const snapshotsById = new Map<string, SessionDetailDeltaFrame | undefined>();
-  const snapshotSignatureById = new Map<string, { message: unknown; count: number }>();
+  const snapshotsById = new Map<string, { frame: SessionDetailDeltaFrame; count: number }>();
   const dirtyIds = new Set<string>();
   let rafId: number | null = null;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
   const refreshSnapshot = (eventId: string) => {
     const raw = readFrame(eventId);
-    const prevSig = snapshotSignatureById.get(eventId);
+    const prev = snapshotsById.get(eventId);
     if (!raw) {
-      if (prevSig === undefined) return false;
-      snapshotSignatureById.delete(eventId);
-      snapshotsById.set(eventId, undefined);
+      if (!prev) return false;
+      snapshotsById.delete(eventId);
       return true;
     }
     const nextCount = raw.frames.length;
-    if (prevSig && prevSig.message === raw.message && prevSig.count === nextCount) {
+    if (prev && prev.frame.message === raw.message && prev.count === nextCount) {
       return false;
     }
-    snapshotSignatureById.set(eventId, { message: raw.message, count: nextCount });
-    snapshotsById.set(eventId, { message: raw.message, frames: raw.frames });
+    snapshotsById.set(eventId, { frame: { message: raw.message, frames: raw.frames }, count: nextCount });
     return true;
   };
 
   const notifyIds = (ids: Iterable<string>) => {
     for (const eventId of ids) {
-      const changed = refreshSnapshot(eventId);
-      if (!changed) continue;
       const listeners = listenersById.get(eventId);
-      if (!listeners?.size) continue;
+      if (!listeners?.size) {
+        snapshotsById.delete(eventId);
+        continue;
+      }
+      if (!refreshSnapshot(eventId)) continue;
       listeners.forEach((listener) => listener());
     }
   };
@@ -105,7 +99,7 @@ export function createSessionDeltaStore(
         if (!current.size) {
           listenersById.delete(eventId);
           snapshotsById.delete(eventId);
-          snapshotSignatureById.delete(eventId);
+          dirtyIds.delete(eventId);
         }
       };
     },
@@ -114,27 +108,28 @@ export function createSessionDeltaStore(
       if (!snapshotsById.has(eventId)) {
         refreshSnapshot(eventId);
       }
-      return snapshotsById.get(eventId);
+      return snapshotsById.get(eventId)?.frame;
     },
     markDirty(eventId: string) {
       if (!eventId) return;
+      if (!listenersById.has(eventId)) {
+        snapshotsById.delete(eventId);
+        return;
+      }
       dirtyIds.add(eventId);
       scheduleFlush();
     },
     flush,
     flushAll() {
       cancelScheduled();
-      const ids = new Set<string>(dirtyIds);
       dirtyIds.clear();
-      listenersById.forEach((_listeners, eventId) => ids.add(eventId));
-      notifyIds(ids);
+      notifyIds([...listenersById.keys()]);
     },
     dispose() {
       cancelScheduled();
       dirtyIds.clear();
       listenersById.clear();
       snapshotsById.clear();
-      snapshotSignatureById.clear();
     },
   };
 }
@@ -158,8 +153,4 @@ export function useSessionDeltaFrame(eventId: string): SessionDetailDeltaFrame |
     return subscribedFrame;
   }
   return eventId ? fallbackFrames[eventId] : undefined;
-}
-
-export function sessionDeltaFrameSignature(frame: SessionDetailDeltaFrame | undefined) {
-  return deltaFrameVersion(frame);
 }

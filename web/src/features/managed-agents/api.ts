@@ -1006,7 +1006,10 @@ export function sessionDetailDeltaFramesKey(workspaceId: string, sessionId: stri
 const sessionEventArrayIndexCache = new WeakMap<QuickstartSessionEvent[], Map<string, number>>();
 const sessionCacheIncompleteIdsCache = new WeakMap<SessionDetailEventCache, Set<string>>();
 const sessionCacheEndedEventIdsCache = new WeakMap<SessionDetailEventCache, Set<string>>();
-const sessionDeltaFrameMetaCache = new WeakMap<SessionDetailDeltaFrame, { completed: boolean; deltaCount: number }>();
+const sessionDeltaFrameMetaCache = new WeakMap<
+  QuickstartSessionEvent[],
+  { completed: boolean; deltaCount: number; length: number }
+>();
 
 function sessionEventIndexMap(events: QuickstartSessionEvent[]) {
   let indexById = sessionEventArrayIndexCache.get(events);
@@ -1040,16 +1043,16 @@ function sessionCacheEndedEventIds(cache: SessionDetailEventCache) {
 }
 
 function sessionDeltaFrameMeta(frame: SessionDetailDeltaFrame) {
-  let meta = sessionDeltaFrameMetaCache.get(frame);
-  if (!meta) {
+  let meta = sessionDeltaFrameMetaCache.get(frame.frames);
+  if (!meta || meta.length !== frame.frames.length) {
     let completed = false;
     let deltaCount = 0;
     for (const item of frame.frames) {
       if (sessionFinalAgentEventId(item) !== null) completed = true;
       if (sessionEventType(item) === 'event_delta') deltaCount += 1;
     }
-    meta = { completed, deltaCount };
-    sessionDeltaFrameMetaCache.set(frame, meta);
+    meta = { completed, deltaCount, length: frame.frames.length };
+    sessionDeltaFrameMetaCache.set(frame.frames, meta);
   }
   return meta;
 }
@@ -1326,7 +1329,11 @@ function reconcileSessionDeltaFrame(
         message: completed,
         frames: nextFrames,
       };
-      sessionDeltaFrameMetaCache.set(nextFrame, { completed: true, deltaCount: meta.deltaCount });
+      sessionDeltaFrameMetaCache.set(nextFrames, {
+        completed: true,
+        deltaCount: meta.deltaCount,
+        length: nextFrames.length,
+      });
       return {
         ...cache,
         [eventId]: nextFrame,
@@ -1365,7 +1372,7 @@ export function mergeSessionDeltaFrame(
       }
     }
     const nextFrame: SessionDetailDeltaFrame = { message: started, frames: [event] };
-    sessionDeltaFrameMetaCache.set(nextFrame, { completed: false, deltaCount: 0 });
+    sessionDeltaFrameMetaCache.set(nextFrame.frames, { completed: false, deltaCount: 0, length: 1 });
     queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => ({
       ...(cache ?? {}),
       [id]: nextFrame,
@@ -1392,6 +1399,7 @@ export function mergeSessionDeltaFrame(
   current.message = sessionStreamingMessageFromDelta(current.message, event);
   current.frames.push(event);
   meta.deltaCount += 1;
+  meta.length = current.frames.length;
   return { kind: 'delta', eventId };
 }
 
@@ -1488,7 +1496,7 @@ export function sessionIncompleteStreamEventIds(
   workspaceId: string,
   sessionId: string,
   threadId = '',
-) {
+): ReadonlySet<string> {
   const cache = queryClient.getQueryData<SessionDetailEventCache>(
     sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
   );

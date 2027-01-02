@@ -36,6 +36,7 @@ const TRANSCRIPT_VIRTUALIZE_THRESHOLD = 40;
 const TRANSCRIPT_VIRTUAL_ESTIMATE_PX = 140;
 const TRANSCRIPT_VIRTUAL_OVERSCAN = 6;
 const EMPTY_FILES: SessionOutputFile[] = [];
+const NOOP_HOVER = () => {};
 
 function blockMatchesId(block: SessionTranscriptBlock, targetId: string | null) {
   if (!targetId) return false;
@@ -69,7 +70,7 @@ function indexBlockEventIds(block: SessionTranscriptBlock, blockIndex: number, m
 }
 
 function useScrollerViewportHeight(scrollerRef?: RefObject<HTMLDivElement | null>) {
-  const [height, setHeight] = useState(0);
+  const [height, setHeight] = useState(() => scrollerRef?.current?.clientHeight ?? 0);
   useLayoutEffect(() => {
     const scroller = scrollerRef?.current;
     if (!scroller) {
@@ -94,7 +95,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
   visibleEntries = entries,
   hoveredEventId = null,
   selectedEntryId,
-  onHoverEvent = () => {},
+  onHoverEvent = NOOP_HOVER,
   onSelectEntry,
   threadNameById,
   onThreadClick,
@@ -140,6 +141,11 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
   const scrollerHeight = useScrollerViewportHeight(scrollerRef);
   const shouldVirtualize =
     blocks.length > TRANSCRIPT_VIRTUALIZE_THRESHOLD && scrollerHeight > 0 && Boolean(scrollerRef);
+  const prevRenderedBlocksRef = useRef(0);
+  const alignEndOnMount = prevRenderedBlocksRef.current === 0;
+  useEffect(() => {
+    prevRenderedBlocksRef.current = blocks.length;
+  }, [blocks.length]);
   const workspaceId = sessionFiles?.workspaceId ?? '';
   const activeFilesByMessage = sessionFiles && filesByMessage.size > 0 ? filesByMessage : undefined;
   const openTurn = showEmptyOpenTurn ? (
@@ -156,21 +162,26 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
     </MessageScrollerItem>
   ) : null;
 
+  const sharedBlockProps: TranscriptBlockSharedProps = {
+    filesByMessage: activeFilesByMessage,
+    workspaceId,
+    onHoverEvent,
+    onSelectEntry,
+    threadNameById,
+    onThreadClick,
+    generatingLabel,
+  };
+
   if (shouldVirtualize && scrollerRef) {
     return (
       <>
         <VirtualizedTranscriptBlocks
+          alignEndOnMount={alignEndOnMount}
           blocks={blocks}
           scrollerRef={scrollerRef}
           selectedEntryId={selectedEntryId}
           hoveredEventId={hoveredEventId}
-          filesByMessage={activeFilesByMessage}
-          workspaceId={workspaceId}
-          onHoverEvent={onHoverEvent}
-          onSelectEntry={onSelectEntry}
-          threadNameById={threadNameById}
-          onThreadClick={onThreadClick}
-          generatingLabel={generatingLabel}
+          {...sharedBlockProps}
         />
         {openTurn}
       </>
@@ -186,13 +197,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
           isFirst={index === 0}
           selectedEntryId={blockMatchesId(block, selectedEntryId) ? selectedEntryId : null}
           hoveredEventId={blockMatchesId(block, hoveredEventId) ? hoveredEventId : null}
-          filesByMessage={activeFilesByMessage}
-          workspaceId={workspaceId}
-          onHoverEvent={onHoverEvent}
-          onSelectEntry={onSelectEntry}
-          threadNameById={threadNameById}
-          onThreadClick={onThreadClick}
-          generatingLabel={generatingLabel}
+          {...sharedBlockProps}
         />
       ))}
       {openTurn}
@@ -200,23 +205,7 @@ export const SessionTranscriptView = memo(function SessionTranscriptView({
   );
 });
 
-const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
-  blocks,
-  scrollerRef,
-  selectedEntryId,
-  hoveredEventId,
-  filesByMessage,
-  workspaceId,
-  onHoverEvent,
-  onSelectEntry,
-  threadNameById,
-  onThreadClick,
-  generatingLabel,
-}: {
-  blocks: SessionTranscriptBlock[];
-  scrollerRef: RefObject<HTMLDivElement | null>;
-  selectedEntryId: string | null;
-  hoveredEventId: string | null;
+type TranscriptBlockSharedProps = {
   filesByMessage?: Map<string, SessionOutputFile[]>;
   workspaceId: string;
   onHoverEvent: (entryId: string | null) => void;
@@ -224,6 +213,21 @@ const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
   threadNameById: Map<string, string>;
   onThreadClick: (threadId: string, processedAtMs: number, eventType: string) => void;
   generatingLabel: string;
+};
+
+const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
+  alignEndOnMount,
+  blocks,
+  scrollerRef,
+  selectedEntryId,
+  hoveredEventId,
+  ...sharedBlockProps
+}: TranscriptBlockSharedProps & {
+  alignEndOnMount: boolean;
+  blocks: SessionTranscriptBlock[];
+  scrollerRef: RefObject<HTMLDivElement | null>;
+  selectedEntryId: string | null;
+  hoveredEventId: string | null;
 }) {
   const blockIndexByEventId = useMemo(() => {
     const map = new Map<string, number>();
@@ -241,7 +245,7 @@ const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
     getItemKey: (index) => blocks[index]?.id ?? index,
   });
 
-  const initialEndAlignedRef = useRef(false);
+  const initialEndAlignedRef = useRef(!alignEndOnMount);
   useLayoutEffect(() => {
     if (!initialEndAlignedRef.current && blocks.length > 0) {
       initialEndAlignedRef.current = true;
@@ -288,13 +292,7 @@ const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
               isFirst={virtualItem.index === 0}
               selectedEntryId={blockMatchesId(block, selectedEntryId) ? selectedEntryId : null}
               hoveredEventId={blockMatchesId(block, hoveredEventId) ? hoveredEventId : null}
-              filesByMessage={filesByMessage}
-              workspaceId={workspaceId}
-              onHoverEvent={onHoverEvent}
-              onSelectEntry={onSelectEntry}
-              threadNameById={threadNameById}
-              onThreadClick={onThreadClick}
-              generatingLabel={generatingLabel}
+              {...sharedBlockProps}
             />
           </div>
         );
@@ -315,18 +313,11 @@ const SessionTranscriptBlockItem = memo(function SessionTranscriptBlockItem({
   threadNameById,
   onThreadClick,
   generatingLabel,
-}: {
+}: TranscriptBlockSharedProps & {
   block: SessionTranscriptBlock;
   isFirst: boolean;
   selectedEntryId: string | null;
   hoveredEventId: string | null;
-  filesByMessage?: Map<string, SessionOutputFile[]>;
-  workspaceId: string;
-  onHoverEvent: (entryId: string | null) => void;
-  onSelectEntry: (entryId: string | null) => void;
-  threadNameById: Map<string, string>;
-  onThreadClick: (threadId: string, processedAtMs: number, eventType: string) => void;
-  generatingLabel: string;
 }) {
   const renderEntry = (entry: SessionEventListEntry, presentation: 'standalone' | 'iteration') => {
     const entryId = sessionEventEntrySelectionId(entry);

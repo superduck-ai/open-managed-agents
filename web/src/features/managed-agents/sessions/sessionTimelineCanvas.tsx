@@ -1,4 +1,4 @@
-import { type DisplayEventType, type SessionTimelineTick } from '../types';
+import { type SessionTimelineTick } from '../types';
 import { memo, useEffect, useRef } from 'react';
 
 const TIMELINE_CANVAS_THRESHOLD = 120;
@@ -30,10 +30,6 @@ function resolveTickPalette(element: HTMLElement): TickPalette {
   };
 }
 
-function tickColorForType(palette: TickPalette, type: DisplayEventType) {
-  return palette[type] ?? palette.default;
-}
-
 export function shouldUseTimelineCanvas(tickCount: number) {
   return tickCount > TIMELINE_CANVAS_THRESHOLD && typeof document !== 'undefined';
 }
@@ -56,43 +52,50 @@ export const SessionTimelineTickCanvas = memo(function SessionTimelineTickCanvas
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const context = canvas.getContext('2d');
-    if (!context) return;
-    const width = canvas.clientWidth || trackWidthPx || 1_000;
-    const height = canvas.clientHeight || 28;
-    if (width <= 0 || height <= 0) return;
-    const dpr = typeof window !== 'undefined' && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 2) : 1;
-    const pixelWidth = Math.max(1, Math.round(width * dpr));
-    const pixelHeight = Math.max(1, Math.round(height * dpr));
-    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-      canvas.width = pixelWidth;
-      canvas.height = pixelHeight;
-    }
-    context.setTransform(dpr, 0, 0, dpr, 0, 0);
-    context.clearRect(0, 0, width, height);
-
-    const palette = resolveTickPalette(canvas);
-    const barTop = 2;
-    const barHeight = Math.max(1, height - 4);
-    for (let index = 0; index < ticks.length; index += 1) {
-      const tick = ticks[index];
-      if (
-        tick.type === 'status_idle' ||
-        tick.open ||
-        tick.id === selectedEntryId ||
-        tick.id === pointedTickId ||
-        (visibleIds && !visibleIds.has(tick.id))
-      ) {
-        continue;
+    const draw = () => {
+      const context = canvas.getContext('2d');
+      if (!context) return;
+      const width = canvas.clientWidth || trackWidthPx || 1_000;
+      const height = canvas.clientHeight || 28;
+      if (width <= 0 || height <= 0) return;
+      const dpr = typeof window !== 'undefined' && window.devicePixelRatio ? Math.min(window.devicePixelRatio, 2) : 1;
+      const pixelWidth = Math.max(1, Math.round(width * dpr));
+      const pixelHeight = Math.max(1, Math.round(height * dpr));
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
       }
-      const x = (tick.leftPct / 100) * width;
-      const w = Math.max(3, (tick.widthPct / 100) * width);
-      const paint = tickColorForType(palette, tick.type);
-      context.globalAlpha = paint.alpha;
-      context.fillStyle = paint.color;
-      context.fillRect(x, barTop, w, barHeight);
-    }
-    context.globalAlpha = 1;
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      context.clearRect(0, 0, width, height);
+
+      const palette = resolveTickPalette(canvas);
+      const barTop = 2;
+      const barHeight = Math.max(1, height - 4);
+      for (let index = 0; index < ticks.length; index += 1) {
+        const tick = ticks[index];
+        if (
+          tick.type === 'status_idle' ||
+          tick.open ||
+          tick.id === selectedEntryId ||
+          tick.id === pointedTickId ||
+          (visibleIds && !visibleIds.has(tick.id))
+        ) {
+          continue;
+        }
+        const x = (tick.leftPct / 100) * width;
+        const w = Math.max(3, (tick.widthPct / 100) * width);
+        const paint = palette[tick.type] ?? palette.default;
+        context.globalAlpha = paint.alpha;
+        context.fillStyle = paint.color;
+        context.fillRect(x, barTop, w, barHeight);
+      }
+      context.globalAlpha = 1;
+    };
+    draw();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(draw);
+    observer.observe(canvas);
+    return () => observer.disconnect();
   }, [pointedTickId, selectedEntryId, ticks, trackWidthPx, visibleIds]);
 
   return (

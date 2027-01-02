@@ -4,7 +4,6 @@ import {
   reconcileIncompleteSessionStreamEvents,
   sessionDetailDeltaFrameById,
   sessionDetailEventCacheKey,
-  sessionDetailDeltaFrames,
   sessionDetailScopeEvents,
   sessionIncompleteStreamEventIds,
   sessionStreamBackoff,
@@ -284,14 +283,9 @@ export function useSessionDetailEventData({
     () => (sessionId ? sessionDetailScopeEvents(queryClient, workspaceId, sessionId, scopeThreadIds) : []),
     [queryClient, scopeKey, sessionId, version, workspaceId],
   );
-  const deltaFrames = useMemo(
-    () => (sessionId ? sessionDetailDeltaFrames(queryClient, workspaceId, sessionId, scopeThreadIds) : {}),
-    [queryClient, scopeKey, sessionId, version, workspaceId],
-  );
 
   return {
     events,
-    deltaFrames,
     deltaStore,
     loading,
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),

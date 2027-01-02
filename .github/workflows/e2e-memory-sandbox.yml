@@ -169,7 +169,10 @@ jobs:
                 version: 1
                 kek: "rFF/9K42dW9xtX3zvE3rm6HzJshGCVntS62F2884M78="
           EOF
+          bridge_ip="$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true)"
+          bridge_ip="${bridge_ip:-172.17.0.1}"
           echo "CONFIG_FILE=$runtime_dir/config.yaml" >> "$GITHUB_ENV"
+          echo "OMA_SANDBOX_INGRESS_HOST=$bridge_ip" >> "$GITHUB_ENV"
 
       - name: Materialize hosted E2B configuration
         if: env.E2E_MODE == 'hosted'
@@ -192,6 +195,12 @@ jobs:
             --require-test TestMemorySandboxCrossSessionLifetime \
             --require-package github.com/superduck-ai/open-managed-agents/tests \
             -- go test -json ./tests -tags e2e -count=1 -timeout 25m -run '^TestMemorySandboxCrossSessionLifetime$'
+
+      - name: Dump local E2B diagnostics on failure
+        if: failure() && env.E2E_MODE == 'local'
+        run: |
+          docker ps -a || true
+          docker logs --tail 80 oma-e2e-e2b || true
 
       - name: Clean up local E2B runtime containers
         if: always() && env.E2E_MODE == 'local'

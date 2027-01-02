@@ -33,8 +33,25 @@ globalScope.requestAnimationFrame = testWindow.requestAnimationFrame.bind(testWi
 globalScope.cancelAnimationFrame = testWindow.cancelAnimationFrame.bind(testWindow);
 globalScope.getComputedStyle = testWindow.getComputedStyle.bind(testWindow);
 
-const { configure } = await import('@testing-library/react');
-configure({ asyncUtilTimeout: 5000 });
+const nativeSetTimeout = globalThis.setTimeout.bind(globalThis);
+const { act, configure, getConfig } = await import('@testing-library/react');
+const defaultAsyncWrapper = getConfig().asyncWrapper;
+configure({
+  asyncUtilTimeout: 5000,
+  asyncWrapper: async (callback) => {
+    const result = await defaultAsyncWrapper(callback);
+    for (
+      let attempt = 0;
+      attempt < 10 && testWindow.document.querySelector('[aria-haspopup="menu"]:not([aria-expanded])');
+      attempt += 1
+    ) {
+      await act(async () => {
+        await new Promise<void>((resolve) => nativeSetTimeout(resolve, 0));
+      });
+    }
+    return result;
+  },
+});
 
 Object.defineProperty(testWindow.Node.prototype, Symbol.for('nodejs.util.inspect.custom'), {
   configurable: true,

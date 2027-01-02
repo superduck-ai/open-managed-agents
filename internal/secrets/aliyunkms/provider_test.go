@@ -284,17 +284,14 @@ func TestInvokeStopsWithoutRetry(t *testing.T) {
 			}
 		})
 	}
-	t.Run("attempt timeout", func(t *testing.T) {
+	t.Run("attempt timeout exhausts retries cleanly", func(t *testing.T) {
 		fake := &fakeClient{}
 		fake.decrypt = func(context.Context, *kms.DecryptRequest) (*kms.DecryptResponse, error) {
-			if fake.calls == 1 {
-				return nil, transient
-			}
 			return nil, &url.Error{Op: "Post", URL: "https://kms.example", Err: timeoutError{}}
 		}
 		_, err := retryingProvider(fake, 0).UnwrapDEK(t.Context(), secrets.WrappedKey{KeyVersion: 1, Ciphertext: []byte("opaque")})
 		var failure *KMSError
-		if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &failure) || failure.Code != "NetworkError.Timeout" || failure.Attempts != 2 || fake.calls != 2 {
+		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, secrets.ErrKeyManagementUnavailable) || !errors.As(err, &failure) || failure.Code != "NetworkError.Timeout" || failure.Attempts != 3 || fake.calls != 3 {
 			t.Fatalf("calls = %d, err = %v", fake.calls, err)
 		}
 	})
@@ -355,6 +352,19 @@ func TestInvokeRetriesTransientFailure(t *testing.T) {
 	if err != nil || !bytes.Equal(got, dek) || decrypts.calls != 3 {
 		t.Fatalf("calls = %d, err = %v", decrypts.calls, err)
 	}
+	t.Run("transient timeout retries and succeeds", func(t *testing.T) {
+		timedOut := &fakeClient{}
+		timedOut.decrypt = func(context.Context, *kms.DecryptRequest) (*kms.DecryptResponse, error) {
+			if timedOut.calls <= 2 {
+				return nil, &url.Error{Op: "Post", URL: "https://kms.example", Err: timeoutError{}}
+			}
+			return &kms.DecryptResponse{Body: &kms.DecryptResponseBody{KeyId: dara.String("test-key"), Plaintext: dara.String(base64.StdEncoding.EncodeToString(dek))}}, nil
+		}
+		got, err := retryingProvider(timedOut, 0).UnwrapDEK(t.Context(), secrets.WrappedKey{KeyVersion: 1, Ciphertext: []byte("opaque")})
+		if err != nil || !bytes.Equal(got, dek) || timedOut.calls != 3 {
+			t.Fatalf("calls = %d, err = %v", timedOut.calls, err)
+		}
+	})
 	encrypts := &fakeClient{}
 	encrypts.encrypt = func(context.Context, *kms.EncryptRequest) (*kms.EncryptResponse, error) {
 		if encrypts.calls == 1 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/riverqueue/river"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -34,6 +35,11 @@ func checkpointLedgerTransition(env db.Environment, found bool, task prebuildTas
 }
 
 func (svc *Prebuilds) recordCheckpointTemplate(ctx context.Context, tx *yourbatis.Tx, env db.Environment, found bool, task prebuildTask) error {
+	if task.retiredTemplateRef != "" {
+		if err := svc.recordRetiredTemplate(ctx, tx, env, found, task.job, task.retiredTemplateRef); err != nil {
+			return err
+		}
+	}
 	templateID, remoteJobID := svc.templates.TemplateID(task.output.TemplateJobRef)
 	if templateID == "" {
 		return nil
@@ -62,6 +68,27 @@ func (svc *Prebuilds) recordCheckpointTemplate(ctx context.Context, tx *yourbati
 	default:
 		return svc.db.UpsertBuildingPrebuildTemplateTx(ctx, tx, record, now)
 	}
+}
+
+func (svc *Prebuilds) recordRetiredTemplate(
+	ctx context.Context,
+	tx *yourbatis.Tx,
+	env db.Environment,
+	found bool,
+	job *river.Job[prebuildJobArgs],
+	ref buildJobRef,
+) error {
+	templateID, remoteJobID := svc.templates.TemplateID(ref)
+	if templateID == "" || !found {
+		return nil
+	}
+	now := time.Now().UTC()
+	jobID := job.ID
+	record := db.PrebuildTemplateRecord{
+		OrganizationUUID: env.OrganizationUUID, WorkspaceUUID: env.WorkspaceUUID, EnvironmentUUID: env.UUID,
+		BuildJobID: &jobID, APIURL: svc.apiURL, TemplateID: templateID, RemoteJobID: remoteJobID,
+	}
+	return svc.db.UpsertPendingDeletePrebuildTemplateTx(ctx, tx, record, "distribution_retry", now)
 }
 
 func (svc *Prebuilds) releaseResolvedTemplate(ctx context.Context, tx *yourbatis.Tx, previous db.Environment, keepTemplateID, reason string, now time.Time) error {

@@ -577,6 +577,9 @@ func (h *Handler) updateCredentialRoute(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		return mapUpdateCredentialError(err, credentialID)
 	}
+	if current.SecretEnvelope != nil && len(request.Auth) > 0 {
+		h.secretSvc.Invalidate(*current.SecretEnvelope)
+	}
 	return h.writeCredentialResponse(w, updated)
 }
 
@@ -593,6 +596,9 @@ func (h *Handler) archiveCredentialRoute(w http.ResponseWriter, r *http.Request)
 			return credentialNotFound(credentialID, err)
 		}
 		return internalError("Could not archive credential", fmt.Errorf("archive credential %q: %w", credentialID, err))
+	}
+	if record.SecretEnvelope != nil {
+		h.secretSvc.Invalidate(*record.SecretEnvelope)
 	}
 	parentVaultID := record.VaultExternalID
 	if changed {

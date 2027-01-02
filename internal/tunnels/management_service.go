@@ -146,7 +146,7 @@ func (s *Service) RevealToken(ctx context.Context, scope tunnelScope, tunnelID s
 	}
 	plaintext, err := s.secretSvc.OpenTunnel(ctx, tokenBinding(scope, tunnelID, token.ExternalID), *token.Envelope)
 	if err != nil {
-		return db.MCPTunnelTokenVersion{}, nil, internalError("Could not reveal tunnel token", fmt.Errorf("open tunnel token: %w", err))
+		return db.MCPTunnelTokenVersion{}, nil, tunnelSecretError("Could not reveal tunnel token", fmt.Errorf("open tunnel token: %w", err))
 	}
 	return token, plaintext, nil
 }
@@ -190,6 +190,9 @@ func (s *Service) RotateToken(ctx context.Context, scope tunnelScope, tunnelID s
 	if err != nil {
 		clear(plaintext)
 		return db.MCPTunnelTokenVersion{}, nil, mapTunnelLookupError(err, tunnelID, "rotate token for")
+	}
+	if current.Envelope != nil {
+		s.secretSvc.Invalidate(*current.Envelope)
 	}
 	return created, plaintext, nil
 }

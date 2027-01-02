@@ -7,6 +7,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 const (
@@ -109,6 +110,15 @@ func certificateNotFound(certificateID string, cause error) error {
 
 func archivedTunnel(tunnelID string) error {
 	return apperr.New(apperr.InvalidArgument, "Tunnel is archived: "+tunnelID, nil)
+}
+
+func tunnelSecretError(message string, cause error) error {
+	if errors.Is(cause, secrets.ErrKeyManagementUnavailable) {
+		appErr := apperr.New(apperr.Unavailable, "Key management service is temporarily unavailable; retry shortly", cause)
+		appErr.Code = "kms_unavailable"
+		return appErr
+	}
+	return internalError(message, cause)
 }
 
 func internalError(message string, cause error) error {

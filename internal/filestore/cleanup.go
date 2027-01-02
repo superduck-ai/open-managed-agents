@@ -79,14 +79,20 @@ func (w *CleanupWorker) runLoop(ctx context.Context, workerID string) {
 	}
 }
 
+const filestoreCleanupStepTimeout = 15 * time.Second
+
 func (w *CleanupWorker) runFilesystemCleanupAndLog(ctx context.Context, workerID string) {
-	if err := w.RunFilesystemCleanupOnce(ctx, workerID); err != nil {
+	stepCtx, cancel := context.WithTimeout(ctx, filestoreCleanupStepTimeout)
+	defer cancel()
+	if err := w.RunFilesystemCleanupOnce(stepCtx, workerID); err != nil {
 		w.logger.ErrorContext(ctx, "filestore filesystem cleanup worker", "error", err)
 	}
 }
 
 func (w *CleanupWorker) runCleanupAndLog(ctx context.Context, workerID string) {
-	if err := w.RunCleanupOnce(ctx, workerID); err != nil {
+	stepCtx, cancel := context.WithTimeout(ctx, filestoreCleanupStepTimeout)
+	defer cancel()
+	if err := w.RunCleanupOnce(stepCtx, workerID); err != nil {
 		w.logger.ErrorContext(ctx, "filestore cleanup worker", "error", err)
 	}
 }

@@ -10,5 +10,6 @@ var (
 	// ErrIncompleteBinding is returned when any AAD binding field is empty.
 	// Sealing with an incomplete binding would produce ciphertext that cannot
 	// be opened once the real identity fields are filled in.
-	ErrIncompleteBinding = errors.New("secrets: binding fields must be non-empty")
+	ErrIncompleteBinding        = errors.New("secrets: binding fields must be non-empty")
+	ErrKeyManagementUnavailable = errors.New("secrets: key management service unavailable")
 )

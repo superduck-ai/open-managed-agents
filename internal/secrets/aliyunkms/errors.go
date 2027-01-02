@@ -15,6 +15,7 @@ import (
 
 	"github.com/alibabacloud-go/tea/dara"
 	"github.com/alibabacloud-go/tea/tea"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 // KMSError retains diagnostic metadata, never the original SDK error, URL or
@@ -30,6 +31,23 @@ type KMSError struct {
 
 func (e *KMSError) Unwrap() error {
 	return e.cause
+}
+
+func (e *KMSError) Is(target error) bool {
+	if target == secrets.ErrKeyManagementUnavailable {
+		return e.isUnavailable()
+	}
+	return false
+}
+
+func (e *KMSError) isUnavailable() bool {
+	if e == nil {
+		return false
+	}
+	if e.StatusCode >= 500 || strings.Contains(e.Code, "Throttling") || e.Code == "UnexpectedResponse" {
+		return true
+	}
+	return e.Code == "NetworkError" || (strings.HasPrefix(e.Code, "NetworkError.") && e.Code != "NetworkError.TLSCertificate")
 }
 
 type responseStatusError struct {
@@ -63,13 +81,17 @@ func (e *KMSError) LogValue() slog.Value {
 }
 
 func operationError(ctx context.Context, operation string, err error, attempts int) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("aliyun_kms: %s: %w", operation, ctx.Err())
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("aliyun_kms: %s: %w", operation, context.Canceled)
 	}
-	for _, sentinel := range []error{context.Canceled, context.DeadlineExceeded} {
-		if errors.Is(err, sentinel) {
-			return fmt.Errorf("aliyun_kms: %s: %w", operation, sentinel)
-		}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &KMSError{Operation: operation, Code: "NetworkError.Timeout", Attempts: attempts, cause: context.DeadlineExceeded}
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("aliyun_kms: %s: %w", operation, context.Canceled)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &KMSError{Operation: operation, Code: "NetworkError.Timeout", Attempts: attempts, cause: context.DeadlineExceeded}
 	}
 	failure, _ := classifyFailure(err)
 	failure.Operation = operation
@@ -111,7 +133,7 @@ func transportFailure(err error) (string, bool) {
 	case certificateFailure(err):
 		return "NetworkError.TLSCertificate", false
 	case errors.As(err, &networkError) && networkError.Timeout():
-		return "NetworkError.Timeout", false
+		return "NetworkError.Timeout", true
 	case errors.As(err, &dnsError):
 		return "NetworkError.DNS", true
 	case errors.Is(err, syscall.ECONNREFUSED):

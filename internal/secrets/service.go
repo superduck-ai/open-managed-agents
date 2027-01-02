@@ -50,18 +50,55 @@ type Envelope struct {
 // Service seals and opens credential secrets using envelope encryption. It
 // holds no plaintext or DEK between calls; Seal/Open materialize a DEK only for
 // the duration of one operation and wipe it before returning.
+type ServiceOption func(*Service)
+
+func WithDEKCache(cfg DEKCacheConfig) ServiceOption {
+	return func(s *Service) {
+		s.dekCache = newDEKCache(cfg)
+	}
+}
+
 type Service struct {
 	writeProvider KeyProvider
 	readProviders map[string]KeyProvider
+	dekCache      *dekCache
 }
 
 func NewService(writer KeyProvider, readers ...KeyProvider) *Service {
+	return NewServiceWithOptions(writer, nil, readers...)
+}
+
+func NewServiceWithOptions(writer KeyProvider, opts []ServiceOption, readers ...KeyProvider) *Service {
 	providers := make(map[string]KeyProvider, len(readers)+1)
 	for _, reader := range readers {
 		providers[reader.Name()] = reader
 	}
 	providers[writer.Name()] = writer
-	return &Service{writeProvider: writer, readProviders: providers}
+	service := &Service{writeProvider: writer, readProviders: providers}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(service)
+		}
+	}
+	return service
+}
+
+func (s *Service) Invalidate(envelope Envelope) {
+	if s == nil || s.dekCache == nil || len(envelope.WrappedDEK) == 0 {
+		return
+	}
+	provider, ok := s.readProviders[envelope.KeyProvider]
+	if !ok {
+		return
+	}
+	s.dekCache.invalidate(provider, WrappedKey{Ciphertext: envelope.WrappedDEK, KeyVersion: envelope.KeyVersion})
+}
+
+func (s *Service) ClearCache() {
+	if s == nil || s.dekCache == nil {
+		return
+	}
+	s.dekCache.clearAll()
 }
 
 // Seal encrypts plaintext under a fresh one-time DEK and returns the envelope.
@@ -136,7 +173,14 @@ func (s *Service) openWithAAD(ctx context.Context, envelope Envelope, aad []byte
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrKeyProviderUnavailable, envelope.KeyProvider)
 	}
-	dek, err := provider.UnwrapDEK(ctx, WrappedKey{Ciphertext: envelope.WrappedDEK, KeyVersion: envelope.KeyVersion})
+	wrapped := WrappedKey{Ciphertext: envelope.WrappedDEK, KeyVersion: envelope.KeyVersion}
+	var dek []byte
+	var err error
+	if s.dekCache != nil && envelope.KeyProvider != "local" {
+		dek, err = s.dekCache.unwrap(ctx, provider, wrapped)
+	} else {
+		dek, err = provider.UnwrapDEK(ctx, wrapped)
+	}
 	defer clear(dek)
 	if err != nil {
 		return nil, err

@@ -26,15 +26,17 @@ const PrebuildQueue = "environment_prebuild"
 
 // River owns execution and retention; Environment owns the resulting template.
 type Prebuilds struct {
-	db          *db.DB
-	cfg         config.EnvironmentPrebuildConfig
-	packages    config.EnvironmentPackageConfig
-	providerKey string
-	apiURL      string
-	logger      *slog.Logger
-	images      imageBuilder
-	templates   templateBuilder
-	client      *river.Client[*sql.Tx]
+	db                   *db.DB
+	cfg                  config.EnvironmentPrebuildConfig
+	packages             config.EnvironmentPackageConfig
+	providerKey          string
+	apiURL               string
+	logger               *slog.Logger
+	images               imageBuilder
+	templates            templateBuilder
+	client               *river.Client[*sql.Tx]
+	checkpointWriter     func(context.Context, *prebuildTask) (bool, error)
+	templateRetryBackoff func(int) time.Duration
 }
 
 func NewPrebuilds(database *db.DB, cfg config.Config, logger *slog.Logger) *Prebuilds {
@@ -52,13 +54,14 @@ func (svc *Prebuilds) Register(workers *river.Workers) {
 func (svc *Prebuilds) Configure(client *river.Client[*sql.Tx]) { svc.client = client }
 
 type prebuildJobArgs struct {
-	WorkspaceUUID   string               `json:"workspace_uuid"`
-	EnvironmentUUID string               `json:"environment_uuid"`
-	ProviderKey     string               `json:"provider_key"`
-	Dockerfile      string               `json:"dockerfile"`
-	BaseImage       string               `json:"base_image,omitempty"`
-	Template        *templateBuildInput  `json:"template,omitempty"`
-	Packages        *environmentPackages `json:"packages,omitempty"`
+	WorkspaceUUID    string               `json:"workspace_uuid"`
+	EnvironmentUUID  string               `json:"environment_uuid"`
+	ProviderKey      string               `json:"provider_key"`
+	Dockerfile       string               `json:"dockerfile"`
+	BaseImage        string               `json:"base_image,omitempty"`
+	ReusableImageRef string               `json:"reusable_image_ref,omitempty"`
+	Template         *templateBuildInput  `json:"template,omitempty"`
+	Packages         *environmentPackages `json:"packages,omitempty"`
 }
 
 func (prebuildJobArgs) Kind() string { return PrebuildQueue }
@@ -72,6 +75,7 @@ type prebuildJobOutput struct {
 	TemplateJobRef   buildJobRef `json:"template_job_ref,omitempty"`
 	ImageRef         string      `json:"image_ref,omitempty"`
 	TemplateID       string      `json:"template_id,omitempty"`
+	TemplateRetries  int         `json:"template_retries,omitempty"`
 	Submitting       bool        `json:"submitting,omitempty"`
 	OutcomeUncertain bool        `json:"unknown,omitempty"`
 	CancelRequested  bool        `json:"cancel_requested,omitempty"`
@@ -79,9 +83,10 @@ type prebuildJobOutput struct {
 	Message          string      `json:"message,omitempty"`
 }
 type prebuildTask struct {
-	job    *river.Job[prebuildJobArgs]
-	output prebuildJobOutput
-	failed bool
+	job                *river.Job[prebuildJobArgs]
+	output             prebuildJobOutput
+	failed             bool
+	retiredTemplateRef buildJobRef
 }
 
 func (task prebuildTask) stage() string {
@@ -118,7 +123,7 @@ func (task prebuildTask) state() string {
 	if task.output.CancelRequested {
 		return "canceling"
 	}
-	if task.ref() != "" {
+	if task.ref() != "" || task.output.TemplateRetries > 0 {
 		return "running"
 	}
 	return "queued"
@@ -175,8 +180,12 @@ func decodePrebuildTask(row *rivertype.JobRow) (prebuildTask, error) {
 	}
 	err := json.Unmarshal(row.Metadata, &metadata)
 	task.output = metadata.Output
-	if task.job.Args.Dockerfile == "" && task.output.ImageRef == "" {
-		task.output.ImageRef = task.job.Args.BaseImage
+	if task.output.ImageRef == "" {
+		if task.job.Args.ReusableImageRef != "" {
+			task.output.ImageRef = task.job.Args.ReusableImageRef
+		} else if task.job.Args.Dockerfile == "" {
+			task.output.ImageRef = task.job.Args.BaseImage
+		}
 	}
 	return task, err
 }
@@ -184,16 +193,21 @@ func decodePrebuildTask(row *rivertype.JobRow) (prebuildTask, error) {
 // The environment update and job insertion commit together. Each job owns
 // an immutable Dockerfile and a unique image tag, even for identical packages.
 func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Environment, spec *environmentBuildSpec) error {
+	return svc.enqueueWithReusableImage(ctx, tx, env, spec, "")
+}
+
+func (svc *Prebuilds) enqueueWithReusableImage(ctx context.Context, tx *yourbatis.Tx, env *db.Environment, spec *environmentBuildSpec, reusableImageRef string) error {
 	if svc.client == nil {
 		return errPrebuildUnavailable
 	}
 	template := svc.templateInput(spec.Resources)
 	args := prebuildJobArgs{
-		WorkspaceUUID:   env.WorkspaceUUID,
-		EnvironmentUUID: env.UUID,
-		ProviderKey:     svc.providerKey,
-		Template:        &template,
-		Packages:        resolvedPackagesArg(spec.Packages),
+		WorkspaceUUID:    env.WorkspaceUUID,
+		EnvironmentUUID:  env.UUID,
+		ProviderKey:      svc.providerKey,
+		ReusableImageRef: reusableImageRef,
+		Template:         &template,
+		Packages:         resolvedPackagesArg(spec.Packages),
 	}
 	if spec.needsImage() {
 		args.Dockerfile = templateDockerfile(svc.cfg.Image.BaseImage, spec, svc.packages)
@@ -209,6 +223,19 @@ func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Env
 		env.ResolvedTemplate = ""
 	}
 	return nil
+}
+
+func (svc *Prebuilds) reusableImageRefForRetry(previous prebuildTask, spec *environmentBuildSpec) string {
+	if previous.job == nil || spec == nil || !spec.needsImage() {
+		return ""
+	}
+	if previous.job.Args.ProviderKey != svc.providerKey || previous.output.ImageRef == "" || previous.output.TemplateID != "" {
+		return ""
+	}
+	if previous.job.Args.Dockerfile != templateDockerfile(svc.cfg.Image.BaseImage, spec, svc.packages) {
+		return ""
+	}
+	return previous.output.ImageRef
 }
 
 func (svc *Prebuilds) reconcilePrebuild(ctx context.Context, tx *yourbatis.Tx, current *db.Environment, next *db.Environment) error {
@@ -269,16 +296,21 @@ func copyResolution(next *db.Environment, active db.Environment) {
 // The environment row serializes API mutations and worker checkpoints. A stale
 // job cannot overwrite a new configuration, retry, or cancellation.
 func (svc *Prebuilds) saveCheckpoint(ctx context.Context, task *prebuildTask) error {
-	superseded, err := svc.persistCheckpoint(ctx, task)
+	superseded, err := svc.writeCheckpoint(ctx, task)
 	if err != nil {
-		// Do not discard a job before its uncertain remote outcome is recorded.
-		// A later attempt can persist that state once the database recovers.
 		return river.JobSnooze(prebuildPollInterval)
 	}
 	if superseded {
 		return svc.cancelSuperseded(ctx, *task)
 	}
 	return nil
+}
+
+func (svc *Prebuilds) writeCheckpoint(ctx context.Context, task *prebuildTask) (bool, error) {
+	if svc.checkpointWriter != nil {
+		return svc.checkpointWriter(ctx, task)
+	}
+	return svc.persistCheckpoint(ctx, task)
 }
 
 func (svc *Prebuilds) persistCheckpoint(ctx context.Context, task *prebuildTask) (bool, error) {
@@ -342,7 +374,8 @@ func (svc *Prebuilds) StartOrRetryPrebuild(ctx context.Context, env db.Environme
 			return errPrebuildConflict
 		}
 		previousBuildJobID := current.BuildJobID
-		if err := svc.enqueue(ctx, tx, &current, spec); err != nil {
+		reusableImageRef := svc.reusableImageRefForRetry(task, spec)
+		if err := svc.enqueueWithReusableImage(ctx, tx, &current, spec, reusableImageRef); err != nil {
 			return err
 		}
 		current.UpdatedAt = time.Now().UTC()

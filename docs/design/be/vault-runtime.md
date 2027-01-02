@@ -251,7 +251,7 @@ vault:
 
 ### 故障、内存与日志
 
-阿里云 KMS 每次操作继承调用方 context，并设置包含全部重试在内的 10 秒整体兜底预算。应用层只按上文规则重试即时传输层失败、5xx 与限流，KMS SDK 自动重试关闭，不缓存明文 DEK。重试用尽或不可重试的网络失败、限流、服务端错误，以及身份权限错误、CMK 禁用/不存在、篡改、返回错误 CMK、非 32 字节 DEK 均返回错误；不落明文、不使用本地 KEK 兜底。SDK 的身份刷新遵循其自身有界网络超时。共享的 SDK Credential 在 `GetCredential` 边界使用互斥锁串行获取和刷新，避免 ECS/ACK 角色凭据缓存的数据竞争；取得凭据后，KMS HTTP 请求仍可并发执行。
+阿里云 KMS 每次操作继承调用方 context，并设置包含全部重试在内的 10 秒整体兜底预算，单次网络阶段超时 3 秒，连接池保留 `MaxIdleConnsPerHost=32`。应用层在预算内对即时传输层失败（含单次 3 秒 `NetworkError.Timeout`）、5xx 与限流做有限抖动退避重试（默认 `100ms`、`400ms`），KMS SDK 自动重试关闭。为消除高频热路径（LLM Provider、Vault/MITM、MCP Tunnel、Channels 等）的重复跨网 KMS 解密，`secrets.Service` 在配置远程 Provider（`aliyun_kms` / `hashicorp_vault`）时启用进程内有界 LRU + 短 TTL DEK 缓存（默认上限 1024 条、TTL 5 分钟）与 `singleflight` 并发合并：缓存键由 `provider`、密钥指纹、`key_version` 与不可变 `wrapped_dek` 密文共同计算 SHA-256（任何凭据更新、重加密或密钥轮换产生新密文即自动未命中），每次读取仍执行完整 AES-GCM 与 AAD 校验，并在更新/归档/轮换时主动 `Invalidate`，淘汰、过期、失效与调用退出路径均显式 `clear(dek)`，绝不将明文写入日志或磁盘。重试用尽或不可重试的网络失败、限流、服务端错误，以及身份权限错误、CMK 禁用/不存在、篡改、返回错误 CMK、非 32 字节 DEK 均返回错误；不落明文、不使用本地 KEK 兜底；持久 KMS 不可用/超时通过 `secrets.ErrKeyManagementUnavailable` 向上传递，在模型代理、Vault 与 Tunnel HTTP 边界映射为结构化 `503 Service Unavailable`（错误码 `kms_unavailable`）。SDK 的身份刷新遵循其自身有界网络超时。共享的 SDK Credential 在 `GetCredential` 边界使用互斥锁串行获取和刷新，避免 ECS/ACK 角色凭据缓存的数据竞争；取得凭据后，KMS HTTP 请求仍可并发执行。
 
 业务写入发生在 Seal 成功之后；部分 auth 更新先 Open 再 merge/Seal。无秘密变更的元数据读取/更新和归档不要求 KMS 可用；归档仍可清除密文。匹配凭证需要解密而失败时，沿用 MITM 的 fail-closed 错误出口，不转发没有凭据的请求。
 

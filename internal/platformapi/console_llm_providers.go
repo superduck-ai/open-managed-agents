@@ -210,7 +210,9 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, c
 		}
 		current.Models = llmproviders.ApplyNewModelDefaults(models, current.Models, capabilities)
 		current.UpdatedAt = time.Now().UTC()
+		var previousEnvelope *secrets.Envelope
 		if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
+			previousEnvelope = current.SecretEnvelope
 			apiKey := strings.TrimSpace(*body.APIKey)
 			current.APIKeyLast4 = lastFour(apiKey)
 			if !sealLLMProviderAPIKey(w, r, secretService, &current, apiKey) {
@@ -225,6 +227,9 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, c
 		if err != nil {
 			internalError(w, "failed to update LLM provider")
 			return
+		}
+		if previousEnvelope != nil {
+			secretService.Invalidate(*previousEnvelope)
 		}
 		writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
 	}

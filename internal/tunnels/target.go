@@ -2,11 +2,15 @@ package tunnels
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 )
+
+var ErrInvalidTarget = errors.New("invalid tunnel MCP URL")
 
 // TargetReference is the lookup key and channel encoded by a canonical Tunnel
 // MCP URL. Domain is set only for hostname-alias targets; otherwise TunnelID is
@@ -26,8 +30,11 @@ func RecognizeTarget(target *url.URL, cfg config.TunnelConfig) (TargetReference,
 		return TargetReference{}, false, nil
 	}
 	segments := splitTunnelPath(target.Path)
-	if len(segments) >= 2 && segments[0] == "v1" && segments[1] == "mcp" {
+	if isCanonicalTunnelPrefix(segments) {
 		return recognizeCanonicalTarget(target, cfg, segments)
+	}
+	if tunnelTargetUsesPublicOrigin(target, cfg) && isCanonicalTunnelPrefix(splitTunnelPath(path.Clean(target.Path))) {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL path is invalid", ErrInvalidTarget)
 	}
 	return recognizeHostnameTarget(target, cfg, segments)
 }
@@ -40,21 +47,24 @@ func recognizeCanonicalTarget(
 	if !tunnelTargetUsesPublicOrigin(target, cfg) {
 		return TargetReference{}, false, nil
 	}
-	if target.RawQuery != "" || target.Fragment != "" {
-		return TargetReference{}, true, errors.New("tunnel MCP URL must not include a query or fragment")
+	if hasQueryOrFragment(target) {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL must not include a query or fragment", ErrInvalidTarget)
+	}
+	if hasEncodedTunnelPath(target) || strings.Contains(target.Path, "//") {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL path is invalid", ErrInvalidTarget)
 	}
 	if len(segments) < 3 || len(segments) > 4 {
-		return TargetReference{}, true, errors.New("tunnel MCP URL path is invalid")
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL path is invalid", ErrInvalidTarget)
 	}
 	if !tunnelIDPattern.MatchString(segments[2]) {
-		return TargetReference{}, true, errors.New("tunnel MCP URL tunnel ID is invalid")
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL tunnel ID is invalid", ErrInvalidTarget)
 	}
 	channel := "main"
 	if len(segments) == 4 {
 		channel = segments[3]
 	}
 	if !channelNamePattern.MatchString(channel) {
-		return TargetReference{}, true, errors.New("tunnel MCP URL channel is invalid")
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel MCP URL channel is invalid", ErrInvalidTarget)
 	}
 	return TargetReference{TunnelID: segments[2], Channel: channel}, true, nil
 }
@@ -65,23 +75,38 @@ func recognizeHostnameTarget(
 	segments []string,
 ) (TargetReference, bool, error) {
 	host := strings.ToLower(target.Hostname())
-	if host == "" || !strings.HasSuffix(host, "."+cfg.DomainSuffix) {
+	if cfg.DomainSuffix == "" || host == "" || !strings.HasSuffix(host, "."+cfg.DomainSuffix) {
 		return TargetReference{}, false, nil
 	}
-	if len(segments) > 1 {
-		return TargetReference{}, true, errors.New("tunnel hostname URL path is invalid")
+	if hasEncodedTunnelPath(target) || strings.Contains(target.Path, "//") {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel hostname URL path is invalid", ErrInvalidTarget)
 	}
-	if target.RawQuery != "" || target.Fragment != "" {
-		return TargetReference{}, true, errors.New("tunnel hostname URL must not include a query or fragment")
+	if len(segments) > 1 {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel hostname URL path is invalid", ErrInvalidTarget)
+	}
+	if hasQueryOrFragment(target) {
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel hostname URL must not include a query or fragment", ErrInvalidTarget)
 	}
 	channel := "main"
 	if len(segments) == 1 {
 		channel = segments[0]
 	}
 	if !channelNamePattern.MatchString(channel) {
-		return TargetReference{}, true, errors.New("tunnel hostname URL channel is invalid")
+		return TargetReference{}, true, fmt.Errorf("%w: tunnel hostname URL channel is invalid", ErrInvalidTarget)
 	}
 	return TargetReference{Domain: host, Channel: channel}, true, nil
+}
+
+func isCanonicalTunnelPrefix(segments []string) bool {
+	return len(segments) >= 2 && segments[0] == "v1" && segments[1] == "mcp"
+}
+
+func hasQueryOrFragment(target *url.URL) bool {
+	return target.ForceQuery || target.RawQuery != "" || target.Fragment != "" || target.RawFragment != ""
+}
+
+func hasEncodedTunnelPath(target *url.URL) bool {
+	return target.RawPath != "" || strings.Contains(target.EscapedPath(), "%")
 }
 
 func splitTunnelPath(path string) []string {

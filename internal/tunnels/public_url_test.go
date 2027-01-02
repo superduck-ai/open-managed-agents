@@ -1,6 +1,7 @@
 package tunnels
 
 import (
+	"errors"
 	"net/http/httptest"
 	"net/url"
 	"testing"
@@ -75,6 +76,60 @@ func TestRecognizeTargetUsesCanonicalOriginAndHostnameAlias(t *testing.T) {
 			wantError:  true,
 		},
 		{
+			name:       "failure encoded slash in canonical target",
+			rawURL:     "https://mcp.example.com/v1/mcp/tunnel_0123456789abcdef0123456789abcdef%2fmain",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure encoded prefix slash in canonical target",
+			rawURL:     "https://mcp.example.com/v1%2fmcp/tunnel_0123456789abcdef0123456789abcdef",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure encoded char in canonical tunnel ID",
+			rawURL:     "https://mcp.example.com/v1/mcp/%74unnel_0123456789abcdef0123456789abcdef",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure leading double slash in canonical target",
+			rawURL:     "https://mcp.example.com//v1/mcp/tunnel_0123456789abcdef0123456789abcdef",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure encoded char in hostname alias",
+			rawURL:     "https://private.tunnel.example/%6dain",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure bare query in canonical target",
+			rawURL:     "https://mcp.example.com/v1/mcp/tunnel_0123456789abcdef0123456789abcdef?",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure bare query in hostname alias",
+			rawURL:     "https://private.tunnel.example/main?",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure dot-segment prefix traversal to canonical target",
+			rawURL:     "https://mcp.example.com/foo/../v1/mcp/tunnel_0123456789abcdef0123456789abcdef",
+			recognized: true,
+			wantError:  true,
+		},
+		{
+			name:       "failure dot-segment inside canonical prefix",
+			rawURL:     "https://mcp.example.com/v1/./mcp/tunnel_0123456789abcdef0123456789abcdef",
+			recognized: true,
+			wantError:  true,
+		},
+		{
 			name:       "success canonical channel",
 			rawURL:     "https://mcp.example.com/v1/mcp/tunnel_0123456789abcdef0123456789abcdef/secondary",
 			recognized: true,
@@ -103,10 +158,20 @@ func TestRecognizeTargetUsesCanonicalOriginAndHostnameAlias(t *testing.T) {
 			if (err != nil) != test.wantError {
 				t.Fatalf("RecognizeTarget() error = %v, wantError %v", err, test.wantError)
 			}
+			if test.wantError && !errors.Is(err, ErrInvalidTarget) {
+				t.Fatalf("RecognizeTarget() error = %v, want errors.Is(_, ErrInvalidTarget)", err)
+			}
 			if recognized != test.recognized || got != test.want {
 				t.Fatalf("RecognizeTarget() = (%+v, %v), want (%+v, %v)", got, recognized, test.want, test.recognized)
 			}
 		})
+	}
+	fqdnTarget, err := url.Parse("https://example.com./mcp")
+	if err != nil {
+		t.Fatalf("parse fqdn target: %v", err)
+	}
+	if got, recognized, err := RecognizeTarget(fqdnTarget, config.TunnelConfig{}); err != nil || recognized || got != (TargetReference{}) {
+		t.Fatalf("empty tunnel config recognized trailing-dot host: got=%+v recognized=%v err=%v", got, recognized, err)
 	}
 }
 

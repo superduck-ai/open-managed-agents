@@ -260,7 +260,7 @@ func NewServer(deps ServerDeps) *Server {
 			telemetrydestinations.NewService(deps.DB, deps.VaultSecrets, telemetryexport.NewTester(deps.VaultSecrets, telemetryexport.Config{AllowInsecure: deps.Config.TelemetryExport.AllowInsecure, Timeout: deps.Config.TelemetryExport.Timeout}), deps.Config.TelemetryExport.AllowInsecure),
 			componentLogger("telemetry_destinations"),
 		)),
-		agents:            agents.NewHandler(deps.DB, deps.Deployments, componentLogger("agents")).WithModelCapabilities(deps.ModelCapabilities).WithWebhooks(webhookEnqueuer).WithChannels(agentChannels),
+		agents:            agents.NewHandler(deps.DB, deps.Deployments, componentLogger("agents")).WithModelCapabilities(deps.ModelCapabilities).WithTunnelConfig(deps.Config.Tunnel).WithWebhooks(webhookEnqueuer).WithChannels(agentChannels),
 		workspaceChannels: workspaceChannels,
 		channelService:    channelService,
 		batch:             batches.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("batches")),
@@ -372,7 +372,6 @@ func (s *Server) registerVersionedAPIRoutes(router chi.Router) {
 	router.Route("/v1", func(r chi.Router) {
 		// code-session runtime、worker 与旧版 ingress 各自执行协议鉴权，因此注册在 workspace/service 通用鉴权组之外。
 		s.codeSessions.RegisterV1Routes(r)
-		platformapi.RegisterPlatformPrivacyConsentRoutes(r)
 		// 整个 Filestore 命名空间使用专用鉴权和错误外观；具体协议操作由资源 Handler 校验。
 		r.Route("/filestore", func(r chi.Router) {
 			r.Use(s.filestoreAuthMiddleware)

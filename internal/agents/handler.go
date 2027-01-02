@@ -18,6 +18,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/common/jsonx"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/deployments"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
@@ -28,6 +29,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
+	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
@@ -49,6 +51,7 @@ type Handler struct {
 	db                *db.DB
 	deployments       *deployments.Store
 	modelCapabilities *modelcaps.Store
+	tunnelConfig      config.TunnelConfig
 	errorAdapter      *httpapi.ErrorAdapter
 	router            chi.Router
 }
@@ -133,6 +136,11 @@ func NewHandler(database *db.DB, deploymentStore *deployments.Store, logger *slo
 
 func (h *Handler) WithModelCapabilities(capabilities *modelcaps.Store) *Handler {
 	h.modelCapabilities = capabilities
+	return h
+}
+
+func (h *Handler) WithTunnelConfig(cfg config.TunnelConfig) *Handler {
+	h.tunnelConfig = cfg
 	return h
 }
 
@@ -467,7 +475,7 @@ func (h *Handler) stateFromCreate(r *http.Request, principal auth.Principal, age
 			return agentState{}, err
 		}
 	}
-	if state.MCPServers, err = normalizeMCPServers(rawOrDefault(body.MCPServers, `[]`)); err != nil {
+	if state.MCPServers, err = normalizeMCPServers(rawOrDefault(body.MCPServers, `[]`), h.tunnelConfig); err != nil {
 		return agentState{}, err
 	}
 	if state.Metadata, err = httpapi.NormalizeMetadata(rawOrDefault(body.Metadata, `{}`), validateMetadata); err != nil {
@@ -535,7 +543,7 @@ func (h *Handler) stateFromUpdate(r *http.Request, principal auth.Principal, cur
 		state.System = system
 	}
 	if len(body.MCPServers) > 0 {
-		mcpServers, err := normalizeMCPServers(clearableArray(body.MCPServers))
+		mcpServers, err := normalizeMCPServers(clearableArray(body.MCPServers), h.tunnelConfig)
 		if err != nil {
 			return agentState{}, err
 		}
@@ -858,7 +866,7 @@ func (h *Handler) normalizeConfiguredModel(
 	return model, nil
 }
 
-func normalizeMCPServers(raw json.RawMessage) (json.RawMessage, error) {
+func normalizeMCPServers(raw json.RawMessage, tunnelCfg config.TunnelConfig) (json.RawMessage, error) {
 	if httpapi.IsJSONNull(raw) {
 		return json.RawMessage(`[]`), nil
 	}
@@ -890,26 +898,32 @@ func normalizeMCPServers(raw json.RawMessage) (json.RawMessage, error) {
 		if serverType != "url" {
 			return nil, errors.New("mcp_servers.type must be url")
 		}
-		url, err := requiredRawString(server["url"], "mcp_servers.url")
+		serverURL, err := requiredRawString(server["url"], "mcp_servers.url")
 		if err != nil {
 			return nil, err
 		}
-		if len(url) > 2048 {
+		if len(serverURL) > 2048 {
 			return nil, errors.New("mcp_servers.url must be at most 2048 characters")
 		}
-		if !validMCPServerURL(url) {
+		parsedURL, ok := parseValidMCPServerURL(serverURL)
+		if !ok {
 			return nil, errors.New("mcp_servers.url must be an HTTP or HTTPS absolute URL without credentials or fragment")
 		}
-		normalized = append(normalized, map[string]string{"name": name, "type": "url", "url": url})
+		if _, recognized, err := tunnels.RecognizeTarget(parsedURL, tunnelCfg); recognized && err != nil {
+			return nil, err
+		}
+		normalized = append(normalized, map[string]string{"name": name, "type": "url", "url": serverURL})
 	}
 	return jsonx.Encode(normalized)
 }
 
-func validMCPServerURL(value string) bool {
+func parseValidMCPServerURL(value string) (*url.URL, bool) {
 	parsed, err := url.Parse(value)
-	return err == nil &&
+	ok := err == nil &&
 		(parsed.Scheme == "http" || parsed.Scheme == "https") &&
-		parsed.IsAbs() && parsed.Hostname() != "" && parsed.User == nil && parsed.Fragment == ""
+		parsed.IsAbs() && parsed.Hostname() != "" && parsed.User == nil &&
+		parsed.Fragment == "" && !strings.Contains(value, "#")
+	return parsed, ok
 }
 
 func validateMetadata(metadata map[string]string) error {

@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 
 	"github.com/superduck-ai/open-managed-agents/internal/agents"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-func applySessionToolConfigurationOverrides(agent db.Agent, tools, servers json.RawMessage) (db.Agent, error) {
+func applySessionToolConfigurationOverrides(agent db.Agent, tools, servers json.RawMessage, tunnelCfg config.TunnelConfig) (db.Agent, error) {
 	if len(servers) > 0 {
-		normalized, err := agents.NormalizeSessionMCPServersOverride(servers)
+		normalized, err := agents.NormalizeSessionMCPServersOverride(servers, tunnelCfg)
 		if err != nil {
 			return db.Agent{}, err
 		}

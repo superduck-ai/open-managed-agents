@@ -166,7 +166,7 @@ Compose healthcheck 调用 `/readyz`，只有 PostgreSQL 与 Tunnel NATS 都可�
 ```go
 if auth.ExtractAPIKey(req) != ""       → service 路由
 if auth.ExtractPlatformSessionKey(req) != "" → platform 路由
-default                                → platform 路由（保留开放路由如 /v1/privacy-consents）
+default                                → platform 路由（由各路由组自身执行鉴权策略）
 ```
 
 PR: https://github.com/superduck-ai/open-managed-agents/pull/6

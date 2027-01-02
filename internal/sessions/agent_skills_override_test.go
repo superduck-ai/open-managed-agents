@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -40,7 +41,7 @@ func TestSessionSkillsFinalConfigurationAndSourceIsolation(t *testing.T) {
 		{"bad-version", "", `[{"type":"custom","skill_id":"new","version":3}]`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			effective, err := applySessionConfigurationOverrides(source, json.RawMessage(tc.tools), nil, json.RawMessage(tc.skills))
+			effective, err := applySessionConfigurationOverrides(source, json.RawMessage(tc.tools), nil, json.RawMessage(tc.skills), config.TunnelConfig{})
 			if (err != nil) != tc.fail {
 				t.Fatalf("unexpected outcome: %v", err)
 			}
@@ -66,7 +67,7 @@ func TestSessionSkillsFinalConfigurationAndSourceIsolation(t *testing.T) {
 	noRead := source
 	noRead.Tools = json.RawMessage(`[]`)
 	noRead.Skills = json.RawMessage(`[]`)
-	if _, err := applySessionConfigurationOverrides(noRead, nil, nil, json.RawMessage(`[{"type":"custom","skill_id":"new"}]`)); err == nil {
+	if _, err := applySessionConfigurationOverrides(noRead, nil, nil, json.RawMessage(`[{"type":"custom","skill_id":"new"}]`), config.TunnelConfig{}); err == nil {
 		t.Fatal("adding skills without inherited Read accepted")
 	}
 }

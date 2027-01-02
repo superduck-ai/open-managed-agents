@@ -90,7 +90,7 @@ Filestore 是显式例外：`/v1/filestore` 通过独立中间件验证 `Authori
 | ✓ | — | service | SDK/CLI 调用，token 鉴权 |
 | ✓ | ✓ | **service** | API key 优先，明确的服务调用意图 |
 | — | ✓ | platform | 浏览器控制台，session 鉴权 |
-| — | — | platform | 默认走 platform，保留 `/v1/privacy-consents` 等无需鉴权的开放路由 |
+| — | — | platform | 默认走 platform，由对应路由组决定是否要求鉴权 |
 
 ### 2.4 向后兼容分析
 

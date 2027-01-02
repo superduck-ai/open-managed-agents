@@ -87,7 +87,7 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	if err != nil {
 		return db.Agent{}, nil, err
 	}
-	effective, err = applySessionConfigurationOverrides(effective, toolsOverride, mcpServersOverride, skillsOverride)
+	effective, err = applySessionConfigurationOverrides(effective, toolsOverride, mcpServersOverride, skillsOverride, h.cfg.Tunnel)
 	if err != nil {
 		return db.Agent{}, nil, err
 	}

@@ -184,11 +184,15 @@ export type RuntimeDiagnostic =
   | { kind: "model-retry"; failure: LlmFailure; attempt: number; delayMs: number }
   | { kind: "input-failed"; error: unknown };
 
+export interface ExternalMcpConnectionFailure {
+  reason: "connection" | "invalid_catalog";
+}
+
 export interface SessionRuntimeHooks {
   onDiagnostic?(diagnostic: RuntimeDiagnostic): void;
   onOpen?(session: Session): Promise<void>;
   afterFlushLog?(session: Session): Promise<void>;
-  onExternalMcpConnectionFailure?(serverName: string): Promise<void>;
+  onExternalMcpConnectionFailure?(serverName: string, failure?: ExternalMcpConnectionFailure): Promise<void>;
   onExternalMcpAuthenticationFailure?(serverName: string, phase?: "discovery" | "tool_call"): Promise<void>;
   setupTools?(scope: Context): void | Promise<void>;
   beforeRequest?(): Promise<void>;

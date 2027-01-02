@@ -32,14 +32,17 @@ func TestV1FallbacksRequireAuthentication(t *testing.T) {
 		name   string
 		method string
 		path   string
+		body   string
 	}{
 		{name: "unknown path", method: http.MethodGet, path: "/v1/not-existing"},
 		{name: "unsupported method", method: http.MethodDelete, path: "/v1/messages"},
+		{name: "removed privacy consents get anonymous", method: http.MethodGet, path: "/v1/privacy-consents"},
+		{name: "removed privacy consents put anonymous", method: http.MethodPut, path: "/v1/privacy-consents", body: `{"consent_type":""}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			request := httptest.NewRequest(test.method, test.path, nil)
+			request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))
 			response := httptest.NewRecorder()
 			server.ServeHTTP(response, request)
 

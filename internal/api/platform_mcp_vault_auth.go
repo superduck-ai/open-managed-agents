@@ -24,6 +24,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	vaultsapi "github.com/superduck-ai/open-managed-agents/internal/vaults"
+	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -138,22 +139,8 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 		return
 	}
 
-	workspaceID := req.WorkspaceID
-	if workspaceID == "default" {
-		workspaceID = principal.WorkspaceExternalID
-	}
-	workspace, err := s.db.GetAdminWorkspace(r.Context(), principal.OrganizationUUID, workspaceID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			writePlatformMCPVaultAuthError(w, http.StatusNotFound, platformMCPVaultAuthVerificationRequestFailed, "")
-			return
-		}
-		s.logger.ErrorContext(r.Context(), "load mcp vault auth workspace", "error", err)
-		writePlatformMCPVaultAuthError(w, http.StatusInternalServerError, platformMCPVaultAuthVerificationRequestFailed, "")
-		return
-	}
-	if workspace.ArchivedAt != nil {
-		writePlatformMCPVaultAuthError(w, http.StatusNotFound, platformMCPVaultAuthVerificationRequestFailed, "")
+	workspace, ok := s.resolvePlatformMCPVaultAuthWorkspace(w, r, principal, req.WorkspaceID)
+	if !ok {
 		return
 	}
 
@@ -199,6 +186,27 @@ func (s *Server) handlePlatformMCPVaultAuthStart(w http.ResponseWriter, r *http.
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
+}
+
+func (s *Server) resolvePlatformMCPVaultAuthWorkspace(w http.ResponseWriter, r *http.Request, principal auth.Principal, workspaceID string) (db.AdminWorkspace, bool) {
+	if workspaceID == "default" && principal.WorkspaceExternalID != "" {
+		workspaceID = principal.WorkspaceExternalID
+	}
+	workspace, access, err := s.workspaceAccess.ResolvePrincipal(r.Context(), principal, workspaceID)
+	if err != nil {
+		if errors.Is(err, workspaceaccess.ErrDenied) {
+			writePlatformMCPVaultAuthError(w, http.StatusForbidden, platformMCPVaultAuthVerificationRequestFailed, "")
+			return db.AdminWorkspace{}, false
+		}
+		s.logger.ErrorContext(r.Context(), "load mcp vault auth workspace", "error", err)
+		writePlatformMCPVaultAuthError(w, http.StatusInternalServerError, platformMCPVaultAuthVerificationRequestFailed, "")
+		return db.AdminWorkspace{}, false
+	}
+	if !access.UseResources() || workspace.ArchivedAt != nil {
+		writePlatformMCPVaultAuthError(w, http.StatusForbidden, platformMCPVaultAuthVerificationRequestFailed, "")
+		return db.AdminWorkspace{}, false
+	}
+	return workspace, true
 }
 
 func (s *Server) handlePlatformMCPVaultAuthCallback(w http.ResponseWriter, r *http.Request) {

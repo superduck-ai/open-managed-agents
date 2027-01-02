@@ -1,8 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
-import { HttpError } from "../src/api.ts";
+import { HttpError, OmaApi } from "../src/api.ts";
 import { SessionCapacity, type CapacityMember } from "../src/capacity.ts";
 import { CapacityExhaustedError, PermanentAdmissionError, claimTasks, type ClaimClient, type ClaimedTask, type ReleaseReason } from "../src/claim.ts";
 import { ConfigurationError } from "../src/config.ts";
+import { registerWorkerTask } from "../src/worker-registration.ts";
 import { eventually } from "./backend.ts";
 
 class FakeClaims implements ClaimClient {
@@ -259,5 +260,30 @@ test("claiming slot stays held across async retire before capacity.reserve so co
     retireGate.resolve();
     openGate.resolve();
     await running;
+  }
+});
+
+test("registerWorkerTask treats 400 and 422 session context rejections as permanent while keeping other errors retryable", async () => {
+  const makeApi = (contextStatus: number) => new OmaApi("http://oma.test", (async (input: URL | RequestInfo) => {
+    const url = String(input);
+    if (url.endsWith("/worker/register")) {
+      return new Response(JSON.stringify({ worker_epoch: 2 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ error: { message: "bad context" } }), { status: contextStatus });
+  }) as typeof fetch);
+
+  for (const status of [400, 422]) {
+    await expect(registerWorkerTask(makeApi(status), task(`s-${status}`))).rejects.toBeInstanceOf(PermanentAdmissionError);
+  }
+  for (const status of [401, 404, 409, 429, 500, 503]) {
+    let caught: unknown;
+    try {
+      await registerWorkerTask(makeApi(status), task(`s-${status}`));
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(HttpError);
+    expect(caught).not.toBeInstanceOf(PermanentAdmissionError);
+    expect((caught as HttpError).status).toBe(status);
   }
 });

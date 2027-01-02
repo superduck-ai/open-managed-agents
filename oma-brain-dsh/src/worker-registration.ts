@@ -1,5 +1,5 @@
 import { validateAssignment, type Assignment } from "./assignment.ts";
-import type { OmaApi } from "./api.ts";
+import { HttpError, type OmaApi } from "./api.ts";
 import { PermanentAdmissionError } from "./claim.ts";
 import { canonicalTraceParent, traceHeaders } from "./observability/trace-context.ts";
 
@@ -32,7 +32,7 @@ export async function registerWorkerTask(api: OmaApi, claimed: BrainTask, signal
     task.ingress_token, "POST", {}, trace, signal);
   if (Number(registered.worker_epoch) !== task.worker_epoch)
     throw new Error("Registered epoch does not match dispatched task");
-  const response = await api.request(`/v2/sessions/${id}`, task.ingress_token, "GET", undefined, trace, signal);
+  const response = await loadSessionContext(api, id, task.ingress_token, trace, signal);
   const context = response.session_context;
   if (!context || typeof context !== "object" || Array.isArray(context))
     throw new PermanentAdmissionError("Invalid session_context");
@@ -64,4 +64,20 @@ export async function registerWorkerTask(api: OmaApi, claimed: BrainTask, signal
     throw new PermanentAdmissionError(error instanceof Error ? error.message : "Invalid assignment");
   }
   return assignment;
+}
+
+async function loadSessionContext(
+  api: OmaApi,
+  id: string,
+  token: string,
+  trace: Record<string, string>,
+  signal?: AbortSignal,
+) {
+  try {
+    return await api.request(`/v2/sessions/${id}`, token, "GET", undefined, trace, signal);
+  } catch (error) {
+    if (error instanceof HttpError && (error.status === 400 || error.status === 422))
+      throw new PermanentAdmissionError(`Session context rejected with HTTP ${error.status}`);
+    throw error;
+  }
 }

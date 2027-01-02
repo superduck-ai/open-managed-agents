@@ -250,11 +250,17 @@ func TestEnvironmentsAPI(t *testing.T) {
 		if stats.Type != "work_queue_stats" || stats.Pending != 1 || stats.WorkersPolling == nil || *stats.WorkersPolling != 1 {
 			t.Fatalf("unexpected work stats: %+v", stats)
 		}
+		stopping := postEnvironmentWork(t, app, configured.ID, workID, "stop", strings.NewReader(`{"force":false}`), envKey)
+		if stopping.State != "stopping" || stopping.StopRequestedAt == nil {
+			t.Fatalf("unexpected stopping work: %+v", stopping)
+		}
+		assertStopStateHeartbeatNoWrite(t, app, record.WorkspaceUUID, configured.ID, workID, "stopping", heartbeat.LastHeartbeat, envKey)
 		stopped := postEnvironmentWork(t, app, configured.ID, workID, "stop", strings.NewReader(`{"force":true}`), envKey)
 		if stopped.State != "stopped" || stopped.StoppedAt == nil {
 			t.Fatalf("unexpected stopped work: %+v", stopped)
 		}
 		assertEnvironmentSessionWorkData(t, stopped, workSessionID)
+		assertStopStateHeartbeatNoWrite(t, app, record.WorkspaceUUID, configured.ID, workID, "stopped", heartbeat.LastHeartbeat, envKey)
 
 		deleteEnvironment(t, app, configured.ID)
 	})
@@ -555,6 +561,37 @@ func heartbeatEnvironmentWork(t *testing.T, app *testApp, envID, workID, expecte
 	var heartbeat environmentHeartbeatAPIResponse
 	decodeJSON(t, resp.Body, &heartbeat)
 	return heartbeat
+}
+
+func assertStopStateHeartbeatNoWrite(t *testing.T, app *testApp, workspaceUUID, envID, workID, wantState, matchingHeartbeat, envKey string) {
+	t.Helper()
+	before, err := app.db.GetEnvironmentWork(context.Background(), workspaceUUID, envID, workID)
+	if err != nil {
+		t.Fatalf("get %s work before heartbeat: %v", wantState, err)
+	}
+	for _, expected := range []string{matchingHeartbeat, "wrong-heartbeat"} {
+		resp := doEnvironmentBearerRequest(t, app, http.MethodPost, "/v1/environments/"+envID+"/work/"+workID+"/heartbeat?beta=true&expected_last_heartbeat="+url.QueryEscape(expected)+"&desired_ttl_seconds=120", nil, envKey, true)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s heartbeat (%s) status = %d, want 200: %s", wantState, expected, resp.StatusCode, readAll(t, resp.Body))
+		}
+		var hb environmentHeartbeatAPIResponse
+		decodeJSON(t, resp.Body, &hb)
+		_ = resp.Body.Close()
+		if hb.Type != "work_heartbeat" || hb.State != wantState || hb.LeaseExtended || hb.LastHeartbeat != matchingHeartbeat || hb.TTLSeconds != 60 {
+			t.Fatalf("%s heartbeat (%s) = %+v, want state=%s lease_extended=false last_heartbeat=%s ttl=60", wantState, expected, hb, wantState, matchingHeartbeat)
+		}
+		after, err := app.db.GetEnvironmentWork(context.Background(), workspaceUUID, envID, workID)
+		if err != nil {
+			t.Fatalf("get %s work after heartbeat: %v", wantState, err)
+		}
+		if after.LatestHeartbeatAt == nil || before.LatestHeartbeatAt == nil || !after.LatestHeartbeatAt.Equal(*before.LatestHeartbeatAt) ||
+			after.HeartbeatTTLSeconds == nil || before.HeartbeatTTLSeconds == nil || *after.HeartbeatTTLSeconds != *before.HeartbeatTTLSeconds ||
+			!after.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("%s heartbeat (%s) mutated DB row: before=(hb=%v ttl=%v upd=%v) after=(hb=%v ttl=%v upd=%v)",
+				wantState, expected, before.LatestHeartbeatAt, before.HeartbeatTTLSeconds, before.UpdatedAt,
+				after.LatestHeartbeatAt, after.HeartbeatTTLSeconds, after.UpdatedAt)
+		}
+	}
 }
 
 func updateEnvironmentWork(t *testing.T, app *testApp, envID, workID, body, envKey string) environmentWorkAPIResponse {

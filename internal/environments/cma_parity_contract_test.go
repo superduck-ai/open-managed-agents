@@ -22,6 +22,7 @@ type parityEnvStubConn struct {
 	now               time.Time
 	workState         string
 	latestHeartbeatAt *time.Time
+	workUpdates       int
 }
 
 func (c *parityEnvStubConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
@@ -64,6 +65,7 @@ func (c *parityEnvStubConn) QueryContext(_ context.Context, query string, _ []dr
 	case strings.Contains(query, "FROM environment_work") && strings.Contains(query, "LIMIT"):
 		return &multiAttemptStubRows{columns: stubWorkCols}, nil
 	case strings.Contains(query, "UPDATE environment_work"):
+		c.workUpdates++
 		return workRow(c.now), nil
 	case strings.Contains(query, "FROM environment_work"):
 		var latest driver.Value
@@ -128,17 +130,22 @@ func TestEnvironmentWorkHeartbeatStopStateSkipsPrecondition(t *testing.T) {
 	now := time.Date(2026, time.December, 31, 0, 0, 0, 0, time.UTC)
 	prev := now.Add(-10 * time.Second)
 	for _, state := range []string{"stopping", "stopped"} {
-		handler := newParityEnvHandler(t, &parityEnvStubConn{now: now, workState: state, latestHeartbeatAt: &prev})
-		rec := doParityEnvRequest(handler, http.MethodPost, "/env_parity/work/work_parity/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", "")
-		var decoded heartbeatResponse
-		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &decoded) != nil ||
-			decoded.Type != "work_heartbeat" || decoded.State != state || decoded.LeaseExtended {
-			t.Fatalf("heartbeat state=%s = (%d, %s), want 200 lease_extended=false", state, rec.Code, rec.Body.String())
+		for _, expected := range []string{"NO_HEARTBEAT", prev.Format(time.RFC3339)} {
+			conn := &parityEnvStubConn{now: now, workState: state, latestHeartbeatAt: &prev}
+			handler := newParityEnvHandler(t, conn)
+			rec := doParityEnvRequest(handler, http.MethodPost, "/env_parity/work/work_parity/heartbeat?desired_ttl_seconds=120&expected_last_heartbeat="+expected, "")
+			var decoded heartbeatResponse
+			if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &decoded) != nil ||
+				decoded.Type != "work_heartbeat" || decoded.State != state || decoded.LeaseExtended ||
+				decoded.LastHeartbeat != prev.Format(time.RFC3339) || decoded.TTLSeconds != 60 || conn.workUpdates != 0 {
+				t.Fatalf("heartbeat state=%s expected=%s = (%d, %s, updates=%d), want 200 lease_extended=false 0 updates", state, expected, rec.Code, rec.Body.String(), conn.workUpdates)
+			}
 		}
 	}
-	handler := newParityEnvHandler(t, &parityEnvStubConn{now: now, workState: "active", latestHeartbeatAt: &prev})
-	if rec := doParityEnvRequest(handler, http.MethodPost, "/env_parity/work/work_parity/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", ""); rec.Code != http.StatusPreconditionFailed {
-		t.Fatalf("active stale heartbeat = (%d, %s), want 412", rec.Code, rec.Body.String())
+	conn := &parityEnvStubConn{now: now, workState: "active", latestHeartbeatAt: &prev}
+	handler := newParityEnvHandler(t, conn)
+	if rec := doParityEnvRequest(handler, http.MethodPost, "/env_parity/work/work_parity/heartbeat?expected_last_heartbeat=NO_HEARTBEAT", ""); rec.Code != http.StatusPreconditionFailed || conn.workUpdates != 0 {
+		t.Fatalf("active stale heartbeat = (%d, %s, updates=%d), want 412 0 updates", rec.Code, rec.Body.String(), conn.workUpdates)
 	}
 }
 

@@ -13,8 +13,11 @@ import (
 
 type heartbeatStubConn struct {
 	now               time.Time
+	updatedAt         time.Time
 	state             string
 	latestHeartbeatAt *time.Time
+	heartbeatTTL      *int
+	updateCalls       int
 }
 
 func (c *heartbeatStubConn) Connect(context.Context) (driver.Conn, error) { return c, nil }
@@ -39,47 +42,92 @@ func (c *heartbeatStubConn) QueryContext(_ context.Context, query string, _ []dr
 		orgID, wsID, envID, workID, sesID = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003", "00000000-0000-0000-0000-000000000004", "00000000-0000-0000-0000-000000000005"
 	)
 	var latest driver.Value
+	var ttl driver.Value
+	rowState := c.state
+	updatedAt := c.updatedAt
 	switch {
 	case strings.Contains(query, "UPDATE environment_work"):
+		c.updateCalls++
 		latest = c.now
+		ttl = int64(120)
+		updatedAt = c.now
+		if rowState == "queued" || rowState == "starting" {
+			rowState = "active"
+		}
 	case strings.Contains(query, "FROM environment_work"):
 		if c.latestHeartbeatAt != nil {
 			latest = *c.latestHeartbeatAt
+		}
+		if c.heartbeatTTL != nil {
+			ttl = int64(*c.heartbeatTTL)
 		}
 	default:
 		return nil, fmt.Errorf("unexpected query: %s", query)
 	}
 	return &mapperTestRows{columns: heartbeatWorkCols, rows: [][]driver.Value{{
 		workID, "work_hb", orgID, wsID, envID, "env_hb", sesID, "sesn_hb",
-		[]byte(`{}`), nil, c.state, nil, nil, c.now, c.now, latest, int64(60),
-		c.now, nil, c.now, c.now, nil, c.now, nil,
+		[]byte(`{}`), nil, rowState, nil, nil, c.now, c.now, latest, ttl,
+		c.now, nil, c.now, updatedAt, nil, c.now, nil,
 	}}}, nil
 }
 
 func TestHeartbeatEnvironmentWorkStopStatePreconditionContract(t *testing.T) {
 	now := time.Date(2026, time.December, 31, 0, 0, 0, 0, time.UTC)
 	prev := now.Add(-5 * time.Second)
+	prevTTL := 45
 	format := func(ts time.Time) string { return ts.UTC().Format(time.RFC3339) }
 
 	for _, tc := range []struct {
-		state   string
-		wantErr error
+		name      string
+		state     string
+		expected  string
+		latest    *time.Time
+		ttl       *int
+		wantErr   error
+		wantTTL   int
+		wantLease bool
+		wantUpd   int
+		wantState string
+		wantLast  string
 	}{
-		{state: "stopping"},
-		{state: "stopped"},
-		{state: "active", wantErr: ErrPreconditionFailed},
-		{state: "queued", wantErr: ErrPreconditionFailed},
-		{state: "starting", wantErr: ErrPreconditionFailed},
+		{name: "stopping_mismatched", state: "stopping", expected: "NO_HEARTBEAT", latest: &prev, ttl: &prevTTL, wantTTL: prevTTL, wantState: "stopping", wantLast: format(prev)},
+		{name: "stopping_matching", state: "stopping", expected: format(prev), latest: &prev, ttl: &prevTTL, wantTTL: prevTTL, wantState: "stopping", wantLast: format(prev)},
+		{name: "stopped_mismatched", state: "stopped", expected: "NO_HEARTBEAT", latest: &prev, ttl: &prevTTL, wantTTL: prevTTL, wantState: "stopped", wantLast: format(prev)},
+		{name: "stopped_matching", state: "stopped", expected: format(prev), latest: &prev, ttl: &prevTTL, wantTTL: prevTTL, wantState: "stopped", wantLast: format(prev)},
+		{name: "stopped_no_prior_heartbeat", state: "stopped", expected: "", wantTTL: 0, wantState: "stopped", wantLast: ""},
+		{name: "active_mismatched", state: "active", expected: "NO_HEARTBEAT", latest: &prev, ttl: &prevTTL, wantErr: ErrPreconditionFailed},
+		{name: "queued_mismatched", state: "queued", expected: "NO_HEARTBEAT", latest: &prev, ttl: &prevTTL, wantErr: ErrPreconditionFailed},
+		{name: "starting_mismatched", state: "starting", expected: "NO_HEARTBEAT", latest: &prev, ttl: &prevTTL, wantErr: ErrPreconditionFailed},
+		{name: "active_matching", state: "active", expected: format(prev), latest: &prev, ttl: &prevTTL, wantTTL: 120, wantLease: true, wantUpd: 1, wantState: "active", wantLast: format(now)},
 	} {
-		t.Run(tc.state, func(t *testing.T) {
-			store := NewWithSQLDB(sql.OpenDB(&heartbeatStubConn{now: now, state: tc.state, latestHeartbeatAt: &prev}), nil)
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &heartbeatStubConn{now: now, updatedAt: prev, state: tc.state, latestHeartbeatAt: tc.latest, heartbeatTTL: tc.ttl}
+			store := NewWithSQLDB(sql.OpenDB(conn), nil)
 			t.Cleanup(store.Close)
-			res, err := store.HeartbeatEnvironmentWork(t.Context(), "ws", "env_hb", "work_hb", "NO_HEARTBEAT", 60, format)
+			res, err := store.HeartbeatEnvironmentWork(t.Context(), "ws", "env_hb", "work_hb", tc.expected, 120, format)
 			if !errors.Is(err, tc.wantErr) {
-				t.Fatalf("state=%s err = %v, want %v", tc.state, err, tc.wantErr)
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}
-			if tc.wantErr == nil && (res.Work.State != tc.state || res.LeaseExtended) {
-				t.Fatalf("state=%s got (%s, leaseExtended=%v), want (%s, false)", tc.state, res.Work.State, res.LeaseExtended, tc.state)
+			if conn.updateCalls != tc.wantUpd {
+				t.Fatalf("updateCalls = %d, want %d", conn.updateCalls, tc.wantUpd)
+			}
+			if tc.wantErr != nil {
+				return
+			}
+			if res.Work.State != tc.wantState || res.LeaseExtended != tc.wantLease || res.TTLSeconds != tc.wantTTL || res.LastHeartbeat != tc.wantLast {
+				t.Fatalf("got (state=%s, leaseExtended=%v, ttl=%d, last=%q), want (%s, %v, %d, %q)",
+					res.Work.State, res.LeaseExtended, res.TTLSeconds, res.LastHeartbeat, tc.wantState, tc.wantLease, tc.wantTTL, tc.wantLast)
+			}
+			if !tc.wantLease {
+				if !res.Work.UpdatedAt.Equal(prev) {
+					t.Fatalf("UpdatedAt = %v, want unchanged %v", res.Work.UpdatedAt, prev)
+				}
+				if tc.latest != nil && (res.Work.LatestHeartbeatAt == nil || !res.Work.LatestHeartbeatAt.Equal(*tc.latest)) {
+					t.Fatalf("LatestHeartbeatAt = %v, want unchanged %v", res.Work.LatestHeartbeatAt, *tc.latest)
+				}
+				if tc.ttl != nil && (res.Work.HeartbeatTTLSeconds == nil || *res.Work.HeartbeatTTLSeconds != *tc.ttl) {
+					t.Fatalf("HeartbeatTTLSeconds = %v, want unchanged %d", res.Work.HeartbeatTTLSeconds, *tc.ttl)
+				}
 			}
 		})
 	}

@@ -8,20 +8,52 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 )
 
+var defaultExecutionIdentityJSON = json.RawMessage(`{"type":"service_account"}`)
+
+func DefaultExecutionIdentity() json.RawMessage {
+	return append(json.RawMessage(nil), defaultExecutionIdentityJSON...)
+}
+
+func EnsureExecutionIdentity(snapshot json.RawMessage) json.RawMessage {
+	if len(snapshot) == 0 || httpapi.IsJSONNull(snapshot) {
+		return json.RawMessage(`{}`)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(snapshot, &fields); err != nil || len(fields) == 0 {
+		return httpapi.RawOr(snapshot, `{}`)
+	}
+	if rawIdentity, ok := fields["execution_identity"]; ok && !httpapi.IsJSONNull(rawIdentity) {
+		return snapshot
+	}
+	if rawType, ok := fields["type"]; ok {
+		var snapshotType string
+		if err := json.Unmarshal(rawType, &snapshotType); err == nil && snapshotType == "inline" {
+			return snapshot
+		}
+	}
+	fields["execution_identity"] = DefaultExecutionIdentity()
+	encoded, err := httpapi.MarshalRaw(fields)
+	if err != nil {
+		return snapshot
+	}
+	return encoded
+}
+
 func FromAgent(agent db.Agent) (json.RawMessage, error) {
 	return httpapi.MarshalRaw(map[string]any{
-		"id":          agent.ExternalID,
-		"description": agent.Description,
-		"mcp_servers": RawJSONValue(agent.MCPServers, []any{}),
-		"metadata":    RawJSONValue(agent.Metadata, map[string]any{}),
-		"model":       RawJSONValue(agent.Model, map[string]any{}),
-		"multiagent":  RawJSONValue(agent.Multiagent, nil),
-		"name":        agent.Name,
-		"skills":      RawJSONValue(agent.Skills, []any{}),
-		"system":      agent.System,
-		"tools":       RawJSONValue(agent.Tools, []any{}),
-		"type":        "agent",
-		"version":     agent.CurrentVersion,
+		"id":                 agent.ExternalID,
+		"description":        agent.Description,
+		"execution_identity": map[string]any{"type": "service_account"},
+		"mcp_servers":        RawJSONValue(agent.MCPServers, []any{}),
+		"metadata":           RawJSONValue(agent.Metadata, map[string]any{}),
+		"model":              RawJSONValue(agent.Model, map[string]any{}),
+		"multiagent":         RawJSONValue(agent.Multiagent, nil),
+		"name":               agent.Name,
+		"skills":             RawJSONValue(agent.Skills, []any{}),
+		"system":             agent.System,
+		"tools":              RawJSONValue(agent.Tools, []any{}),
+		"type":               "agent",
+		"version":            agent.CurrentVersion,
 	})
 }
 

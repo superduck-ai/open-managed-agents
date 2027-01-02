@@ -64,3 +64,12 @@ Issue #386 提到的“空闲立即接纳、繁忙排队”来自 PR #379；截�
 ## 登录与 Skills 分页 fixture 隔离
 
 `TestPlatformEmailLoginRoutes` 和 `newSkillsPaginationTestApp` 复用独立 PostgreSQL schema fixture。登录测试使用固定邮箱，但每次运行都在空 schema 中注册，避免历史 Default 成员记录被误认为本次注册副作用。分页测试的内置和自定义技能都在独立 schema 中创建，最后一页断言不再受其他测试留下的自定义技能影响，也不清理共享库的内置技能。产品合同保持不变：新 Default 工作区不创建显式成员，分页仅在仍有结果时提供下一页。
+
+## CMA SDK 公开协议对齐（M7–M12）
+
+- **M7 (`execution_identity`)**：Agent 响应与 Session/Thread Agent 快照统一输出 `execution_identity: {"type":"service_account"}`（历史行与旧快照在读取边界自动补齐，inline thread 快照保持无资源身份）；创建与更新显式校验 `execution_identity`，缺省或 `null` 归回 `service_account`，显式传入未支持的非默认类型或多余字段直接返回 `400 invalid_request_error`。
+- **M8（三处 DELETE 具名 ID 回执）**：`DELETE /v1/environments/{environment_id}` 返回 `id` + `environment_id`、`DELETE /v1/sessions/{session_id}/resources/{resource_id}` 返回 `id` + `session_resource_id`、`DELETE /v1/vaults/{vault_id}` 返回 `id` + `vault_id`；Session、Vault Credential、File、Memory 等其他删除回执维持原有合同不变。
+- **M9（Environment / Work 分页上限）**：`GET /v1/environments` 与 `GET /v1/environments/{environment_id}/work` 的 `limit` 范围调整为 `1..1000`（默认 `20`），Agent、Memory、Vault 保持 `1..100`。
+- **M10（停止态 Work 心跳）**：`DB.HeartbeatEnvironmentWork` 在锁内仅对可续租状态（非 `stopping`/`stopped`）比对 `expected_last_heartbeat`；`stopping`/`stopped` 状态下跳过比对并返回 `200` 及 `lease_extended: false`，活跃态不匹配仍返回 `412`。
+- **M11（元数据与名称 Unicode 码点计数）**：Agent、Environment、Memory Store、Vault/Credential 元数据键值长度（64/512）及 Vault `display_name`（255）按 `utf8.RuneCountInString` 计数；字节限额字段（如 Memory 正文 102400 字节、Agent `quickstart_environment_packages` 1 MiB）保持按字节校验。
+- **M12（可空请求字段三态语义）**：Memory 创建允许 `content: null`（省略仍报 `400`），Memory 更新在边界区分缺省、`null` 与字符串值（`content: null` 保留原正文、`path: null` 保留原路径），Memory Store 更新与 Environment 更新允许 `name: null` 保留原名称（空字符串仍报 `400`，创建仍拒绝 `name: null`）。

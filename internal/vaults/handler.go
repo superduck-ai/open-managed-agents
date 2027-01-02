@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -103,6 +104,12 @@ type credentialPageResponse struct {
 type deleteResponse struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
+}
+
+type deleteVaultResponse struct {
+	ID      string `json:"id"`
+	VaultID string `json:"vault_id"`
+	Type    string `json:"type"`
 }
 
 type validationResponse struct {
@@ -372,7 +379,7 @@ func (h *Handler) deleteVaultRoute(w http.ResponseWriter, r *http.Request) error
 		parentVaultID := vaultID
 		h.enqueueWebhookWithOptions(r, principal, "vault_credential.deleted", credentialID, webhooks.EventOptions{VaultID: &parentVaultID}, occurredAt)
 	}
-	httpapi.WriteJSON(w, http.StatusOK, deleteResponse{ID: vaultID, Type: "vault_deleted"})
+	httpapi.WriteJSON(w, http.StatusOK, deleteVaultResponse{ID: vaultID, VaultID: vaultID, Type: "vault_deleted"})
 	return nil
 }
 
@@ -798,22 +805,11 @@ func patchMetadata(current json.RawMessage, raw json.RawMessage) (json.RawMessag
 }
 
 func validateMetadata(metadata map[string]string) error {
-	if len(metadata) > 16 {
-		return errors.New("metadata may contain at most 16 entries")
-	}
-	for key, value := range metadata {
-		if key == "" || len(key) > 64 {
-			return errors.New("metadata keys must be between 1 and 64 characters")
-		}
-		if len(value) > 512 {
-			return errors.New("metadata values must be at most 512 characters")
-		}
-	}
-	return nil
+	return httpapi.ValidateMetadataRuneLimits(metadata, 16, "metadata may contain at most 16 entries")
 }
 
 func validateDisplayName(displayName string) error {
-	if len(displayName) > 255 {
+	if utf8.RuneCountInString(displayName) > 255 {
 		return errors.New("display_name must be at most 255 characters")
 	}
 	return nil

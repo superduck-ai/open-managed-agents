@@ -121,6 +121,12 @@ type deleteResponse struct {
 	Type string `json:"type"`
 }
 
+type deleteResourceResponse struct {
+	ID                string `json:"id"`
+	SessionResourceID string `json:"session_resource_id"`
+	Type              string `json:"type"`
+}
+
 type sendEventsResponse struct {
 	Data []json.RawMessage `json:"data,omitempty"`
 }

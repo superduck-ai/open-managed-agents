@@ -362,12 +362,11 @@ func (d *DB) HeartbeatEnvironmentWork(ctx context.Context, workspaceUUID string,
 			return mapNoRows(err)
 		}
 		current := currentRow.work()
-		if !matchesExpectedHeartbeat(current.LatestHeartbeatAt, expectedLastHeartbeat, format) {
-			return ErrPreconditionFailed
-		}
-
 		nextState := current.State
 		leaseExtended := nextState != "stopping" && nextState != "stopped"
+		if leaseExtended && !matchesExpectedHeartbeat(current.LatestHeartbeatAt, expectedLastHeartbeat, format) {
+			return ErrPreconditionFailed
+		}
 		if nextState == "queued" || nextState == "starting" {
 			nextState = "active"
 		}

@@ -90,6 +90,44 @@ func TestResetKeepsBindingWhenRemoteStopIsUnconfirmed(t *testing.T) {
 	}
 }
 
+func TestResetUnbindsArchivedTerminatedOrMissingSession(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		postStatus   int
+		getStatus    int
+		getBody      string
+		expectUnbind bool
+	}{
+		{name: "会话不存在404", postStatus: http.StatusNotFound, expectUnbind: true},
+		{name: "会话已归档400", postStatus: http.StatusBadRequest, getStatus: http.StatusOK, getBody: `{"id":"sesn_1","status":"idle","archived_at":"2026-12-31T00:00:00Z"}`, expectUnbind: true},
+		{name: "会话已终止400", postStatus: http.StatusBadRequest, getStatus: http.StatusOK, getBody: `{"id":"sesn_1","status":"terminated"}`, expectUnbind: true},
+		{name: "凭据失效401保留绑定", postStatus: http.StatusUnauthorized, getStatus: http.StatusUnauthorized, expectUnbind: false},
+		{name: "服务异常503保留绑定", postStatus: http.StatusServiceUnavailable, expectUnbind: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					w.WriteHeader(tc.postStatus)
+					return
+				}
+				w.WriteHeader(tc.getStatus)
+				_, _ = w.Write([]byte(tc.getBody))
+			}))
+			t.Cleanup(server.Close)
+			store := &fakeRuntimeStore{bindings: map[string]string{"chat:oc_1": "sesn_1"}}
+			worker, fake := testWorker(t, store, server.URL)
+			worker.runCommand(t.Context(), "chat:oc_1", feishuMessage(&channeltypes.NormalizedMessage{ChatID: "oc_1", UserID: "ou_1"}), "/new")
+			gotBinding := worker.currentSession(t.Context(), "chat:oc_1")
+			if tc.expectUnbind && (gotBinding != "" || !strings.Contains(strings.Join(fake.text(), ""), "已开启新会话")) {
+				t.Fatalf("已终结或不存在的会话应允许重置: binding=%q replies=%v", gotBinding, fake.text())
+			}
+			if !tc.expectUnbind && (gotBinding != "sesn_1" || !strings.Contains(strings.Join(fake.text(), ""), "未确认")) {
+				t.Fatalf("未知错误不应解除绑定: binding=%q replies=%v", gotBinding, fake.text())
+			}
+		})
+	}
+}
+
 func TestHistoryPaginatesAndDoesNotLeakOtherScopes(t *testing.T) {
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

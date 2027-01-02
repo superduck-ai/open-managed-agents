@@ -81,22 +81,37 @@ func (w *channelWorker) runScoped(ctx context.Context, ticket *scopeTicket, msg 
 	}
 	if err != nil {
 		w.supervisor.logger.WarnContext(ctx, "open channel session", "channel_id", w.record.ExternalID, "error", err)
+		notice := "OMA 会话创建失败，请稍后重试。"
 		if errors.Is(err, errChannelSessionUnconfirmed) {
-			_ = w.replyText(ctx, msg, "原会话状态尚未确认，本轮未提交，也未创建替代会话；请稍后重试或使用 /status 核对。")
+			notice = "原会话状态尚未确认，本轮未提交，也未创建替代会话；请稍后重试或使用 /status 核对。"
 		} else if errors.Is(err, db.ErrNotFound) {
-			_ = w.replyText(ctx, msg, "当前渠道尚未配置执行环境，请在 OMA 渠道设置中完成配置。")
-		} else {
-			_ = w.replyText(ctx, msg, "OMA 会话创建失败，请稍后重试。")
+			notice = "当前渠道尚未配置执行环境，请在 OMA 渠道设置中完成配置。"
 		}
+		w.failInput(ctx, msg, notice)
 		return
 	}
 	apiKey, err := w.supervisor.apiKey(ctx, w.record)
 	if err != nil {
+		w.supervisor.logger.WarnContext(ctx, "load channel api key", "channel_id", w.record.ExternalID, "error", err)
+		w.failInput(ctx, msg, "无法读取会话凭据，请稍后重试。")
 		return
 	}
 	w.stopListeners(ticket.scopeKey, sessionID)
 	task := w.startReplyTask(ctx, ticket.scopeKey, sessionID)
 	w.deliver(task, msg, apiKey)
+}
+
+func (w *channelWorker) failInput(ctx context.Context, msg *channelMessage, text string) {
+	if msg.Input != nil && msg.Input.State == "accepted" {
+		return
+	}
+	if err := w.replyText(ctx, msg, text); err != nil {
+		w.supervisor.logger.WarnContext(ctx, "reply channel input failure", "channel_id", w.record.ExternalID, "error", err)
+		return
+	}
+	if err := w.completeInput(ctx, msg); err != nil {
+		w.supervisor.logger.WarnContext(ctx, "complete failed channel input", "channel_id", w.record.ExternalID, "error", err)
+	}
 }
 
 func isChannelCommand(text string) bool {
@@ -192,23 +207,22 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	}
 	foreign, err := w.checkInputHistory(task.ctx, apiKey, task.sessionID, msg.ChatID)
 	if err != nil {
-		_ = w.replyText(task.ctx, msg, "读取会话事件失败，本轮尚未提交，请稍后重试。")
+		w.failInput(task.ctx, msg, "读取会话事件失败，本轮尚未提交，请稍后重试。")
 		return
 	}
 	if foreign {
-		_ = w.replyText(task.ctx, msg, channelForeignInputMessage)
-		_ = w.completeInput(task.ctx, msg)
+		w.failInput(task.ctx, msg, channelForeignInputMessage)
 		return
 	}
 	baseline, err := w.resourceBaseline(task.ctx, apiKey, task.sessionID)
 	if err != nil {
 		w.supervisor.logger.WarnContext(task.ctx, "snapshot channel resources", "channel_id", w.record.ExternalID, "session_id", task.sessionID, "error", err)
-		_ = w.replyText(task.ctx, msg, "会话资源读取失败，本轮尚未提交，请稍后重试。")
+		w.failInput(task.ctx, msg, "会话资源读取失败，本轮尚未提交，请稍后重试。")
 		return
 	}
 	baseline, err = w.captureArtifactBaseline(task.ctx, msg, task.sessionID, baseline)
 	if err != nil {
-		w.notify(task.ctx, msg, "保存文件交付基线失败，本轮尚未提交。")
+		w.failInput(task.ctx, msg, "保存文件交付基线失败，本轮尚未提交。")
 		return
 	}
 	task.artifactBaseline = baseline
@@ -219,8 +233,7 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	}
 	task.inbound = mounted
 	if len(content) == 0 {
-		_ = w.replyText(task.ctx, msg, "未取得可提交的消息内容，请重新发送。")
-		_ = w.completeInput(task.ctx, msg)
+		w.failInput(task.ctx, msg, "未取得可提交的消息内容，请重新发送。")
 		return
 	}
 	if !w.sessionBound(task.ctx, task) {
@@ -245,11 +258,11 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 			return
 		}
 		w.supervisor.logger.WarnContext(task.ctx, "send channel message", "channel_id", w.record.ExternalID, "error", err)
+		notice := "消息发送失败，请稍后重试。"
 		if errors.Is(err, errChannelInputUnconfirmed) {
-			_ = w.replyText(task.ctx, msg, "消息提交结果尚未确认，已保留原会话，不会自动重发；请在 OMA 会话中核对。")
-		} else {
-			_ = w.replyText(task.ctx, msg, "消息发送失败，请稍后重试。")
+			notice = "消息提交结果尚未确认，已保留原会话，不会自动重发；请在 OMA 会话中核对。"
 		}
+		w.failInput(task.ctx, msg, notice)
 		return
 	}
 	if inputID := lastEventID(ids); inputID != "" {

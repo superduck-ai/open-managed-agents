@@ -70,7 +70,7 @@ func (b *persistentPathBackend) readFile(
 	filesystem db.FilestoreFilesystem,
 	request readFileRequest,
 ) (readFileResult, *apiError) {
-	entry, err := b.db.GetSessionResourceFile(ctx, principal.WorkspaceUUID, filesystem.UUID, request.Path)
+	entry, err := b.db.GetSessionResourceFileForFilesystem(ctx, filesystem, request.Path)
 	if err != nil {
 		return readFileResult{}, mapDatabaseError("read file metadata", err)
 	}
@@ -104,7 +104,7 @@ func (b *persistentPathBackend) readMetadata(
 	filesystem db.FilestoreFilesystem,
 	entryPath string,
 ) (entryPayload, *apiError) {
-	entry, err := b.db.GetSessionResourceFile(ctx, principal.WorkspaceUUID, filesystem.UUID, entryPath)
+	entry, err := b.db.GetSessionResourceFileForFilesystem(ctx, filesystem, entryPath)
 	if err != nil {
 		return entryPayload{}, mapDatabaseError("read metadata", err)
 	}

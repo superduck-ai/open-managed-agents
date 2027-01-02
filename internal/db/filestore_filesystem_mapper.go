@@ -70,15 +70,20 @@ type filestoreFilesystemRow struct {
 }
 
 type filestoreTokenScopeRow struct {
-	OrganizationUUID     string `db:"organization_uuid"`
-	WorkspaceUUID        string `db:"workspace_uuid"`
-	WorkspaceExternalID  string `db:"workspace_external_id"`
-	AccountUUID          string `db:"account_uuid"`
-	AccountExternalID    string `db:"account_external_id"`
-	FilesystemUUID       string `db:"filesystem_uuid"`
-	FilesystemExternalID string `db:"filesystem_external_id"`
-	OrgTaintsJSON        []byte `db:"org_taints_json"`
-	WorkspaceCMEKEnabled bool   `db:"workspace_cmek_enabled"`
+	OrganizationUUID     string    `db:"organization_uuid"`
+	WorkspaceUUID        string    `db:"workspace_uuid"`
+	WorkspaceExternalID  string    `db:"workspace_external_id"`
+	AccountUUID          string    `db:"account_uuid"`
+	AccountExternalID    string    `db:"account_external_id"`
+	FilesystemUUID       string    `db:"filesystem_uuid"`
+	FilesystemExternalID string    `db:"filesystem_external_id"`
+	SessionUUID          string    `db:"session_uuid"`
+	CodeSessionUUID      *string   `db:"code_session_uuid"`
+	CreatedByAPIKeyUUID  *string   `db:"created_by_api_key_uuid"`
+	FilesystemCreatedAt  time.Time `db:"filesystem_created_at"`
+	FilesystemUpdatedAt  time.Time `db:"filesystem_updated_at"`
+	OrgTaintsJSON        []byte    `db:"org_taints_json"`
+	WorkspaceCMEKEnabled bool      `db:"workspace_cmek_enabled"`
 }
 
 func filestoreFilesystemFromMapperRow(
@@ -143,6 +148,11 @@ func (row filestoreTokenScopeRow) scope() (FilestoreTokenScope, error) {
 		AccountExternalID:    row.AccountExternalID,
 		FilesystemUUID:       row.FilesystemUUID,
 		FilesystemExternalID: row.FilesystemExternalID,
+		SessionUUID:          row.SessionUUID,
+		CodeSessionUUID:      row.CodeSessionUUID,
+		CreatedByAPIKeyUUID:  row.CreatedByAPIKeyUUID,
+		FilesystemCreatedAt:  row.FilesystemCreatedAt,
+		FilesystemUpdatedAt:  row.FilesystemUpdatedAt,
 		OrgTaints:            orgTaints,
 		WorkspaceCMEKEnabled: row.WorkspaceCMEKEnabled,
 	}, nil

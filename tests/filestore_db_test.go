@@ -604,6 +604,8 @@ func TestFilestoreObjectCleanupJobMapperLifecycle(t *testing.T) {
 		EntryExternalID: "file_mapper",
 		Bucket:          "filestore-mapper-cleanup",
 		Key:             "objects/mapper",
+		ETag:            "etag-mapper",
+		VersionID:       "version-mapper",
 		Reason:          "mapper_test",
 		RunAfter:        time.Now().UTC().Add(-time.Second),
 	})
@@ -634,16 +636,6 @@ func TestFilestoreObjectCleanupJobMapperLifecycle(t *testing.T) {
 			payloadWorkspaceUUID, payloadFilesystemUUID,
 			hasWorkspaceID, hasFilesystemID, hasFilesystemExternalID)
 	}
-	if err := app.db.AttachFilestoreObjectCleanupJobVersion(
-		ctx,
-		workspaceUUID,
-		job.ExternalID,
-		"etag-mapper",
-		"version-mapper",
-	); err != nil {
-		t.Fatalf("AttachFilestoreObjectCleanupJobVersion() error = %v", err)
-	}
-
 	const workerID = "filestore-mapper-worker"
 	leasedJobs, err := app.db.LeaseFilestoreObjectCleanupJobs(ctx, workerID, 100, 10)
 	if err != nil {

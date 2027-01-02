@@ -15,11 +15,27 @@ import (
 type SessionResourceFileMapper interface {
 	FindResourceFile(ctx context.Context, params sessionResourcePathParams) (sessionResourceFileRow, bool, error)
 	FindActiveResourceFile(ctx context.Context, params sessionResourcePathParams) (sessionResourceFileRow, bool, error)
+	FindActiveResourceFileForFilesystem(ctx context.Context, params sessionResourceFilesystemPathParams) (sessionResourceFileRow, bool, error)
+	FindResourceFileWithParent(ctx context.Context, params sessionResourceWriteLookupParams) ([]sessionResourceFileRow, error)
 	GetResourceFileByUUID(ctx context.Context, params sessionResourceIdentityParams) (sessionResourceFileRow, error)
-	GetResourceFileForMoveResult(ctx context.Context, params sessionResourceIdentityParams) (sessionResourceFileRow, error)
 	GetMovedDirectory(ctx context.Context, params sessionResourceMoveParams) (sessionResourceFileRow, error)
 	ListResourceFilesPage(ctx context.Context, params sessionResourceFilePageMapperParams) ([]sessionResourceFileRow, error)
 	ListSkillArchiveResources(ctx context.Context, workspaceUUID, filesystemUUID string) ([]sessionResourceFileRow, error)
+}
+
+type sessionResourceFilesystemPathParams struct {
+	WorkspaceUUID  string
+	FilesystemUUID string
+	SessionUUID    string
+	EntryPath      string
+}
+
+type sessionResourceWriteLookupParams struct {
+	WorkspaceUUID string
+	SessionUUID   string
+	EntryPath     string
+	ParentPath    string
+	HasParent     bool
 }
 
 type sessionResourceIdentityParams struct {

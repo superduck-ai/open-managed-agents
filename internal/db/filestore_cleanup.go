@@ -276,33 +276,6 @@ func insertFilestoreObjectCleanupJob(
 	return jobRow.job(), nil
 }
 
-// AttachFilestoreObjectCleanupJobVersion 在文件元数据提交前记录刚上传对象的精确版本。
-// 若进程随后崩溃，遗留任务仍能删除该版本，而不是在版本化桶中仅新增一个删除标记。
-func (d *DB) AttachFilestoreObjectCleanupJobVersion(ctx context.Context, workspaceUUID string, jobExternalID, etag, versionID string) error {
-	jobExternalID = strings.TrimSpace(jobExternalID)
-	if workspaceUUID == "" || jobExternalID == "" {
-		return ErrPreconditionFailed
-	}
-	mapper := NewFilestoreCleanupMapper(d.mapperDB)
-	rowsAffected, err := mapper.AttachObjectVersion(
-		ctx,
-		filestoreCleanupJobMutationParams{
-			JobExternalID: jobExternalID,
-			WorkspaceUUID: workspaceUUID,
-			ETag:          etag,
-			VersionID:     versionID,
-			JobType:       filestoreCleanupJobType,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if rowsAffected > 0 {
-		return nil
-	}
-	return d.filestoreCleanupJobMutationMiss(ctx, workspaceUUID, jobExternalID)
-}
-
 // LeaseFilestoreObjectCleanupJobs 以 SKIP LOCKED 租约一批到期任务，允许多个 worker 并行消费。
 func (d *DB) LeaseFilestoreObjectCleanupJobs(ctx context.Context, workerID string, limit, maxLeaseAttempts int) ([]FilestoreObjectCleanupJob, error) {
 	params := normalizeFilestoreCleanupJobLeaseParams(
@@ -635,7 +608,6 @@ func filestoreSubtreeMapperParameters(filesystem FilestoreFilesystem, rootPath s
 }
 
 func cancelAttachedFilestoreObjectCleanupJobTx(ctx context.Context, tx yourbatis.Executor, workspaceUUID string, jobExternalID string, blob FilestoreFileBlob) error {
-	// 将哨兵取消与文件条目提交置于同一事务；任一失败都会保留可重试的清理路径。
 	mapper := NewFilestoreCleanupMapper(tx)
 	rowsAffected, err := mapper.CancelAttachedObjectJob(
 		ctx,
@@ -645,7 +617,6 @@ func cancelAttachedFilestoreObjectCleanupJobTx(ctx context.Context, tx yourbatis
 			JobType:       filestoreCleanupJobType,
 			Bucket:        blob.S3Bucket,
 			Key:           blob.S3Key,
-			VersionID:     blob.S3VersionID,
 		},
 	)
 	if err != nil {

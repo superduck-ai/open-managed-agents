@@ -45,17 +45,16 @@ func (s *Service) PutSessionAttachment(ctx context.Context, target SessionAttach
 	mediaType = normalizeMediaType(mediaType)
 	principal := Principal{WorkspaceUUID: target.WorkspaceUUID}
 	var upload storage.UploadResult
-	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (objectWriteResult, *apiError) {
+	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (string, *apiError) {
 		var uploadErr error
 		upload, uploadErr = s.store.Upload(ctx, objectKey, hashedReader, storage.UploadOptions{Size: -1, ContentType: mediaType})
-		result := objectWriteResult{ETag: upload.ETag, VersionID: upload.VersionID}
 		if uploadErr != nil {
-			return result, mapBlobstoreError("upload attachment", uploadErr)
+			return upload.VersionID, mapBlobstoreError("upload attachment", uploadErr)
 		}
 		if s.cfg.Storage.MaxFileBytes > 0 && upload.Size > s.cfg.Storage.MaxFileBytes {
-			return result, fileTooLargeError(ErrSessionAttachmentRejected)
+			return upload.VersionID, fileTooLargeError(ErrSessionAttachmentRejected)
 		}
-		return result, nil
+		return upload.VersionID, nil
 	})
 	if apiErr != nil {
 		return apiErr
@@ -79,10 +78,13 @@ func (s *Service) PutSessionAttachment(ctx context.Context, target SessionAttach
 		OrphanCleanupJobExternalID: staged.CleanupJob.ExternalID,
 		Now:                        now,
 	})
-	if errors.Is(err, db.ErrFilestorePathExists) {
-		return nil
-	}
 	if err != nil {
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
+		if errors.Is(err, db.ErrFilestorePathExists) {
+			return nil
+		}
 		return fmt.Errorf("record attachment: %w", err)
 	}
 	return nil

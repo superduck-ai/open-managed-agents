@@ -192,9 +192,8 @@ sequenceDiagram
 观测策略按 chi 路由模板决定，而不是按请求路径做前后缀匹配。`internal/api/telemetry_http.go` 的
 `routeTelemetry` 以完整路由模板为键；`observeRequests` 是唯一的 HTTP 观测中间件，同时负责 span、HTTP 耗时与访问日志，
 每个请求只包装一次 ResponseWriter、只做一次 `chi.Routes.Find`。它在调用处理器前解析当前请求的模板，未声明的
-路由默认建 span 并记录 HTTP 耗时；不建 span、不记指标的路由仍写访问日志。`sessions.Handler.Router()` 返回内部
-`chi.Router` 供 `Mount`，挂载后其内部路由对 `Find` 可见；
-filestore 与 connector 以挂载点 `/*` 整体声明。`TestRequestTelemetryPolicyFollowsServerRoutes` 用真实服务路由
+路由默认建 span 并记录 HTTP 耗时；不建 span、不记指标的路由仍写访问日志。`sessions.Handler.Router()` 与 `filestore.Handler.Router()` 返回内部 `chi.Router` 供 `Mount`，挂载后其内部路由对 `Find` 可见；
+connector 以挂载点 `/*` 整体声明，filestore 仅对 `createFile`/`moveFile`/`removeFile` 声明 `measuredRequest`，其余 `/v1/filestore/fs/*` 路由默认按 `unobservedRequest` 处理。`TestRequestTelemetryPolicyFollowsServerRoutes` 用真实服务路由
 校验每个声明模板都已注册、示例请求解析到预期策略，路由改名会使测试失败。
 
 | 路由模板 | 策略 | 原因 |
@@ -203,7 +202,8 @@ filestore 与 connector 以挂载点 `/*` 整体声明。`TestRequestTelemetryPo
 | `/v1/sessions/{session_id}/events/stream`、`/v1/sessions/{session_id}/threads/{thread_id}/stream`、`/web-api/sessions/{sessionId}/stream`、`/v1/code/sessions/{code_session_id}/worker/events/stream` | 不观测 | SSE 可能持续 10 分钟，由 `oma.sse.*` 的连接数和时长覆盖 |
 | `/v1/code/upstreamproxy/ws` | 不观测 | 被 hijack 的长连接 |
 | `/v1/code/sessions/{code_session_id}/worker/otlp/{metrics,logs,v1/logs,v1/traces}` | 不观测 | worker 遥测转发，避免放大 |
-| `/v1/filestore/fs/*` | 不观测 | rclone 高频读写 |
+| `/v1/filestore/fs/createFile`、`/v1/filestore/fs/moveFile`、`/v1/filestore/fs/removeFile` | 只记 HTTP 耗时 | 保留写路径延迟直方图观测，避免高频小文件写入的全量 span 开销 |
+| 其余 `/v1/filestore/fs/*` | 不观测 | rclone 高频读写与元数据查询 |
 | `/connector/*` | 不观测 | tunnel 长轮询 |
 | `/v1/code/sessions/{code_session_id}/worker/heartbeat` | 只记 HTTP 耗时 | 按状态码观察拒绝，不另建专用计数器 |
 | `/v1/code/brain/claims` | 长轮询 | 最长 30 秒，不建 span、不记 HTTP 耗时，访问日志不适用慢响应规则；由 `oma.brain_claim.poll.duration` 覆盖，领取成功另建 `oma.brain_claim.issue` |

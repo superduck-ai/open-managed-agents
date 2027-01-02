@@ -180,7 +180,6 @@ type fakeServiceDatabase struct {
 	removeFileFn              func(context.Context, db.RemoveSessionResourceFileInput) (db.FilestoreMutationResult, error)
 	removeDirectoryFn         func(context.Context, db.RemoveFilestoreDirectoryInput) (db.FilestoreMutationResult, error)
 	enqueueCleanupFn          func(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error)
-	attachCleanupFn           func(context.Context, string, string, string, string) error
 	completeCleanupFn         func(context.Context, string) error
 }
 
@@ -205,11 +204,11 @@ func (f *fakeServiceDatabase) GetFilestoreFilesystemBySession(ctx context.Contex
 	return f.getSessionFilesystemFn(ctx, workspaceUUID, sessionExternalID)
 }
 
-func (f *fakeServiceDatabase) GetSessionResourceFile(ctx context.Context, workspaceUUID, filesystemUUID string, entryPath string) (db.SessionResourceFile, error) {
+func (f *fakeServiceDatabase) GetSessionResourceFileForFilesystem(ctx context.Context, filesystem db.FilestoreFilesystem, entryPath string) (db.SessionResourceFile, error) {
 	if f.getEntryFn == nil {
-		panic("unexpected GetSessionResourceFile call")
+		panic("unexpected GetSessionResourceFileForFilesystem call")
 	}
-	return f.getEntryFn(ctx, workspaceUUID, filesystemUUID, entryPath)
+	return f.getEntryFn(ctx, filesystem.WorkspaceUUID, filesystem.UUID, entryPath)
 }
 
 func (f *fakeServiceDatabase) ListSessionResourceFilesPage(ctx context.Context, input db.ListSessionResourceFilesPageParams) (db.SessionResourceFilePage, error) {
@@ -273,13 +272,6 @@ func (f *fakeServiceDatabase) EnqueueFilestoreObjectCleanupJob(ctx context.Conte
 		panic("unexpected EnqueueFilestoreObjectCleanupJob call")
 	}
 	return f.enqueueCleanupFn(ctx, input)
-}
-
-func (f *fakeServiceDatabase) AttachFilestoreObjectCleanupJobVersion(ctx context.Context, workspaceUUID string, jobExternalID, etag, versionID string) error {
-	if f.attachCleanupFn == nil {
-		panic("unexpected AttachFilestoreObjectCleanupJobVersion call")
-	}
-	return f.attachCleanupFn(ctx, workspaceUUID, jobExternalID, etag, versionID)
 }
 
 func (f *fakeServiceDatabase) CompleteFilestoreObjectCleanupJob(ctx context.Context, jobUUID string) error {

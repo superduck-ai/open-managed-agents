@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"path"
 	"strings"
 
 	"github.com/superduck-ai/yourbatis"
@@ -211,18 +212,11 @@ func (d *DB) MoveFilestoreFile(ctx context.Context, input MoveFilestoreFileInput
 				SourcePath:            input.SourcePath,
 				DestinationPath:       input.DestinationPath,
 				DestinationParentPath: filestoreParentPath(input.DestinationPath),
+				DestinationFilename:   path.Base(input.DestinationPath),
 				Now:                   input.Now,
 			}
 			resourceMapper := NewSessionResourceMapper(tx)
-			if err := resourceMapper.MoveResourceFile(ctx, moveParams); err != nil {
-				return FilestoreMutationResult{}, err
-			}
-			fileMapper := NewSessionResourceFileMapper(tx)
-			row, err := fileMapper.GetResourceFileForMoveResult(ctx, sessionResourceIdentityParams{
-				WorkspaceUUID: moveParams.WorkspaceUUID,
-				SessionUUID:   moveParams.SessionUUID,
-				ResourceUUID:  moveParams.ResourceUUID,
-			})
+			row, err := resourceMapper.MoveResourceFile(ctx, moveParams)
 			if err != nil {
 				return FilestoreMutationResult{}, err
 			}

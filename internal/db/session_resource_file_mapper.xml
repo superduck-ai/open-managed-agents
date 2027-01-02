@@ -67,6 +67,45 @@
         AND (expires_at IS NULL OR expires_at &gt; now())
     </select>
 
+    <select id="FindActiveResourceFileForFilesystem" result="optional" resultType="sessionResourceFileRow">
+        SELECT
+        <include refid="resourceFileColumns"/>
+        FROM (<include refid="resourceFileSource"/>) session_resource_files
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+        AND session_uuid = #{params.SessionUUID}
+        AND path = #{params.EntryPath}
+        AND deleted_at IS NULL
+        AND (expires_at IS NULL OR expires_at &gt; now())
+        AND EXISTS (
+            SELECT 1
+            FROM filestore_filesystems filesystem
+            WHERE filesystem.uuid = #{params.FilesystemUUID}
+            AND filesystem.workspace_uuid = #{params.WorkspaceUUID}
+            AND filesystem.session_uuid = #{params.SessionUUID}
+            AND filesystem.deleted_at IS NULL
+        )
+    </select>
+
+    <select id="FindResourceFileWithParent" resultType="sessionResourceFileRow">
+        SELECT
+        <include refid="resourceFileColumns"/>
+        FROM (<include refid="resourceFileSource"/>) session_resource_files
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+        AND session_uuid = #{params.SessionUUID}
+        AND deleted_at IS NULL
+        <choose>
+            <when test="params.HasParent">
+                AND (
+                    path = #{params.EntryPath}
+                    OR (path = #{params.ParentPath} AND (expires_at IS NULL OR expires_at &gt; now()))
+                )
+            </when>
+            <otherwise>
+                AND path = #{params.EntryPath}
+            </otherwise>
+        </choose>
+    </select>
+
     <select id="GetResourceFileByUUID" resultType="sessionResourceFileRow">
         SELECT
         <include refid="resourceFileColumns"/>
@@ -74,16 +113,6 @@
         WHERE uuid = #{params.ResourceUUID}
         AND workspace_uuid = #{params.WorkspaceUUID}
         AND session_uuid = #{params.SessionUUID}
-        AND deleted_at IS NULL
-    </select>
-
-    <select id="GetResourceFileForMoveResult" resultType="sessionResourceFileRow">
-        SELECT
-        <include refid="resourceFileColumns"/>
-        FROM (<include refid="resourceFileSource"/>) session_resource_files
-        WHERE workspace_uuid = #{params.WorkspaceUUID}
-        AND session_uuid = #{params.SessionUUID}
-        AND uuid = #{params.ResourceUUID}
         AND deleted_at IS NULL
     </select>
 

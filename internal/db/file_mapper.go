@@ -27,7 +27,6 @@ type FileMapper interface {
 	HasMountedSourceReference(ctx context.Context, workspaceUUID, resourceUUID string) (bool, error)
 	HasActiveReference(ctx context.Context, workspaceUUID, fileUUID string) (bool, error)
 	SoftDeleteFile(ctx context.Context, workspaceUUID, fileUUID string) error
-	UpdateOwnedFile(ctx context.Context, params sessionResourceFileWriteParams) error
 	RetireOwnedFile(ctx context.Context, params sessionResourceRetireParams) error
 	RetireOwnedFilesInSubtree(ctx context.Context, params sessionResourceSubtreeParams) error
 	RetireSkillArchiveFiles(ctx context.Context, params sessionSkillArchiveRetireParams) error

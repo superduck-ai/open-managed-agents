@@ -29,7 +29,7 @@ const (
 type filestoreDatabase interface {
 	GetFilestoreFilesystem(context.Context, string, string) (db.FilestoreFilesystem, error)
 	GetFilestoreFilesystemBySession(context.Context, string, string) (db.FilestoreFilesystem, error)
-	GetSessionResourceFile(context.Context, string, string, string) (db.SessionResourceFile, error)
+	GetSessionResourceFileForFilesystem(context.Context, db.FilestoreFilesystem, string) (db.SessionResourceFile, error)
 	ListSessionResourceFilesPage(context.Context, db.ListSessionResourceFilesPageParams) (db.SessionResourceFilePage, error)
 	ListSessionSkillArchiveResources(context.Context, string, string) ([]db.SessionResourceFile, error)
 	MakeFilestoreDirectory(context.Context, db.MakeFilestoreDirectoryInput) (db.SessionResourceFile, error)
@@ -40,7 +40,6 @@ type filestoreDatabase interface {
 	RemoveFilestoreFile(context.Context, db.RemoveSessionResourceFileInput) (db.FilestoreMutationResult, error)
 	RemoveFilestoreDirectory(context.Context, db.RemoveFilestoreDirectoryInput) (db.FilestoreMutationResult, error)
 	EnqueueFilestoreObjectCleanupJob(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error)
-	AttachFilestoreObjectCleanupJobVersion(context.Context, string, string, string, string) error
 	CompleteFilestoreObjectCleanupJob(context.Context, string) error
 }
 
@@ -189,8 +188,10 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 	if backend != nil {
 		return backend.createFile(ctx, principal, filesystem, params, body)
 	}
-	if apiErr := s.requireParentDirectory(ctx, principal.WorkspaceUUID, filesystem.UUID, params.Path); apiErr != nil {
-		return fileResponse{}, apiErr
+	if parentPath(params.Path) != "/outputs" {
+		if apiErr := s.requireParentDirectory(ctx, filesystem, params.Path); apiErr != nil {
+			return fileResponse{}, apiErr
+		}
 	}
 	now := s.now().UTC()
 	expiresAt, apiErr := filestoreExpiry(now, int64(params.TTLSeconds))
@@ -208,17 +209,16 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 	hashedReader := io.TeeReader(uploadReader, io.MultiWriter(md5Hash, sha256Hash))
 	mediaType := normalizeMediaType(params.MediaType)
 	var upload storage.UploadResult
-	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (objectWriteResult, *apiError) {
+	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (string, *apiError) {
 		var err error
 		upload, err = s.store.Upload(ctx, objectKey, hashedReader, storage.UploadOptions{Size: -1, ContentType: mediaType})
-		result := objectWriteResult{ETag: upload.ETag, VersionID: upload.VersionID}
 		if err != nil {
-			return result, mapBlobstoreError("upload file", err)
+			return upload.VersionID, mapBlobstoreError("upload file", err)
 		}
 		if s.cfg.Storage.MaxFileBytes > 0 && upload.Size > s.cfg.Storage.MaxFileBytes {
-			return result, fileTooLargeError(nil)
+			return upload.VersionID, fileTooLargeError(nil)
 		}
-		return result, nil
+		return upload.VersionID, nil
 	})
 	if apiErr != nil {
 		return fileResponse{}, apiErr
@@ -249,8 +249,9 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 		Now:                        now,
 	})
 	if err != nil {
-		// Commit 报错时事务结果可能未知：保留延迟清理哨兵，而不立即删除可能已被有效记录引用的对象。
-		// 若提交其实成功，事务已原子取消该哨兵；否则后台清理会在宽限期后回收对象。
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
 		return fileResponse{}, mapDatabaseError("create file", err)
 	}
 	payload, err := filePayloadFromEntry(result.Node, filesystem.ExternalID)
@@ -279,7 +280,7 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 	if backend != nil {
 		return backend.copyFile(ctx, principal, filesystem, request)
 	}
-	source, err := s.db.GetSessionResourceFile(ctx, principal.WorkspaceUUID, filesystem.UUID, request.Source)
+	source, err := s.db.GetSessionResourceFileForFilesystem(ctx, filesystem, request.Source)
 	if err != nil {
 		return fileResponse{}, mapDatabaseError("read copy source", err)
 	}
@@ -287,28 +288,20 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 		return fileResponse{}, failedPrecondition("source is not a file")
 	}
 	if !source.OwnsFile() {
-		// 这里拒绝的是 Filestore 协议里的 copyFile：它表示“在对象存储端做
-		// 服务端复制（server-side copy），把一个由 Filestore 自己拥有的对象
-		// 复制成新对象，再把该副本绑定到目标路径”，而不是客户端先把源文件
-		// 读出来，再调用 createFile 生成一个新文件。
-		// Session /uploads 中的 Input Resource 只是对 Source File 的引用；
-		// Sandbox 内的普通 cp 仍然可以通过 read + create/write 完成复制，但
-		// 不能在这个控制面接口里被隐式转换成新的 Filestore-owned file。
 		return fileResponse{}, failedPrecondition("attached input files cannot be copied")
 	}
-	if apiErr := s.requireParentDirectory(ctx, principal.WorkspaceUUID, filesystem.UUID, request.Destination); apiErr != nil {
+	if apiErr := s.requireParentDirectory(ctx, filesystem, request.Destination); apiErr != nil {
 		return fileResponse{}, apiErr
 	}
 	now := s.now().UTC()
 	var copyResult storage.CopyResult
-	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(destinationKey string) (objectWriteResult, *apiError) {
+	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(destinationKey string) (string, *apiError) {
 		var err error
 		copyResult, err = s.store.Copy(ctx, *source.S3Key, destinationKey)
-		result := objectWriteResult{ETag: copyResult.ETag, VersionID: copyResult.VersionID}
 		if err != nil {
-			return result, mapBlobstoreError("copy file", err)
+			return copyResult.VersionID, mapBlobstoreError("copy file", err)
 		}
-		return result, nil
+		return copyResult.VersionID, nil
 	})
 	if apiErr != nil {
 		return fileResponse{}, apiErr
@@ -330,7 +323,9 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 		Now:                        now,
 	})
 	if err != nil {
-		// 与 CreateFile 相同，提交结果未知时由延迟哨兵裁决，避免误删已提交的新副本。
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
 		return fileResponse{}, mapDatabaseError("copy file", err)
 	}
 	payload, err := filePayloadFromEntry(result.Node, filesystem.ExternalID)
@@ -463,11 +458,22 @@ func (s *Service) resolveFilesystem(ctx context.Context, principal Principal, fi
 	if principal.WorkspaceUUID == "" {
 		return db.FilestoreFilesystem{}, &apiError{Status: http.StatusUnauthorized, Code: "unauthenticated", Message: "Invalid principal"}
 	}
-	// 数据库回查已把 claim 解析成规范的 external ID 与 UUID。请求可任选其一，
-	// 但不能借此访问同工作区内的其他 filesystem。
 	if principal.FilesystemUUID == "" ||
 		(filesystemID != principal.FilesystemExternalID && !strings.EqualFold(filesystemID, principal.FilesystemUUID)) {
 		return db.FilestoreFilesystem{}, permissionDenied("Filestore token does not grant access to this filesystem")
+	}
+	if principal.SessionUUID != "" {
+		return db.FilestoreFilesystem{
+			UUID:                principal.FilesystemUUID,
+			ExternalID:          principal.FilesystemExternalID,
+			OrganizationUUID:    principal.OrganizationUUID,
+			WorkspaceUUID:       principal.WorkspaceUUID,
+			SessionUUID:         principal.SessionUUID,
+			CodeSessionUUID:     principal.CodeSessionUUID,
+			CreatedByAPIKeyUUID: principal.CreatedByAPIKeyUUID,
+			CreatedAt:           principal.FilesystemCreatedAt,
+			UpdatedAt:           principal.FilesystemUpdatedAt,
+		}, nil
 	}
 	filesystem, err := s.db.GetFilestoreFilesystem(ctx, principal.WorkspaceUUID, filesystemID)
 	if err != nil {
@@ -479,9 +485,9 @@ func (s *Service) resolveFilesystem(ctx context.Context, principal Principal, fi
 	return filesystem, nil
 }
 
-func (s *Service) requireParentDirectory(ctx context.Context, workspaceUUID, filesystemUUID string, entryPath string) *apiError {
+func (s *Service) requireParentDirectory(ctx context.Context, filesystem db.FilestoreFilesystem, entryPath string) *apiError {
 	parent := parentPath(entryPath)
-	entry, err := s.db.GetSessionResourceFile(ctx, workspaceUUID, filesystemUUID, parent)
+	entry, err := s.db.GetSessionResourceFileForFilesystem(ctx, filesystem, parent)
 	if errors.Is(err, db.ErrNotFound) {
 		return failedPrecondition("parent directory does not exist")
 	}
@@ -518,24 +524,18 @@ func (s *Service) enqueueOrphanCleanup(
 	return job, nil
 }
 
-type objectWriteResult struct {
-	ETag      string
-	VersionID string
-}
-
 type stagedFilestoreObject struct {
+	BlobUUID   string
 	Key        string
 	CleanupJob db.FilestoreObjectCleanupJob
 }
 
-// stageFilestoreObject 统一保护“先写对象、后提交元数据”的非原子窗口。
-// 写入或版本登记失败时立即尝试回收；数据库提交结果未知时则由调用方保留哨兵等待后台裁决。
 func (s *Service) stageFilestoreObject(
 	ctx context.Context,
 	principal Principal,
 	filesystem db.FilestoreFilesystem,
 	now time.Time,
-	write func(string) (objectWriteResult, *apiError),
+	write func(string) (string, *apiError),
 ) (stagedFilestoreObject, *apiError) {
 	blobUUID := uuid.NewV4().String()
 	key := filestoreObjectKey(principal.WorkspaceUUID, filesystem.UUID, blobUUID)
@@ -543,40 +543,38 @@ func (s *Service) stageFilestoreObject(
 	if apiErr != nil {
 		return stagedFilestoreObject{}, apiErr
 	}
-	result, apiErr := write(key)
+	staged := stagedFilestoreObject{BlobUUID: blobUUID, Key: key, CleanupJob: cleanupJob}
+	versionID, apiErr := write(key)
 	if apiErr != nil {
-		s.discardOrphan(ctx, cleanupJob, key, result.VersionID)
+		s.discardOrphan(ctx, principal, filesystem, staged, versionID)
 		return stagedFilestoreObject{}, apiErr
 	}
-	if apiErr := s.attachOrphanVersion(ctx, principal.WorkspaceUUID, cleanupJob, result.ETag, result.VersionID); apiErr != nil {
-		s.discardOrphan(ctx, cleanupJob, key, result.VersionID)
-		return stagedFilestoreObject{}, apiErr
-	}
-	return stagedFilestoreObject{Key: key, CleanupJob: cleanupJob}, nil
+	return staged, nil
 }
 
-func (s *Service) discardOrphan(ctx context.Context, job db.FilestoreObjectCleanupJob, key, versionID string) {
-	// 客户端取消请求后仍给补偿动作一个短暂独立窗口；删除失败则保留任务交由后台重试。
+func (s *Service) discardOrphan(
+	ctx context.Context,
+	principal Principal,
+	filesystem db.FilestoreFilesystem,
+	staged stagedFilestoreObject,
+	versionID string,
+) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	deleteOptions := storage.DeleteOptions{VersionID: versionID, AllVersions: versionID == ""}
-	if err := s.store.Delete(cleanupCtx, key, deleteOptions); err != nil && !errors.Is(err, storage.ErrNotFound) {
+	if err := s.store.Delete(cleanupCtx, staged.Key, deleteOptions); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		_, _ = s.db.EnqueueFilestoreObjectCleanupJob(cleanupCtx, db.EnqueueFilestoreObjectCleanupJobInput{
+			WorkspaceUUID:   principal.WorkspaceUUID,
+			FilesystemUUID:  filesystem.UUID,
+			EntryExternalID: staged.BlobUUID,
+			Bucket:          s.store.Name(),
+			Key:             staged.Key,
+			Reason:          "orphan_guard_recovery",
+			RunAfter:        s.now().UTC(),
+		})
 		return
 	}
-	_ = s.db.CompleteFilestoreObjectCleanupJob(cleanupCtx, job.UUID)
-}
-
-func (s *Service) attachOrphanVersion(
-	ctx context.Context,
-	workspaceUUID string,
-	job db.FilestoreObjectCleanupJob,
-	etag string,
-	versionID string,
-) *apiError {
-	if err := s.db.AttachFilestoreObjectCleanupJobVersion(ctx, workspaceUUID, job.ExternalID, etag, versionID); err != nil {
-		return internalError("record uploaded object version", err)
-	}
-	return nil
+	_ = s.db.CompleteFilestoreObjectCleanupJob(cleanupCtx, staged.CleanupJob.UUID)
 }
 
 func validateFilesystemAndPath(filesystemID, value string, allowRoot bool) *apiError {

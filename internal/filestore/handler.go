@@ -52,13 +52,13 @@ func NewHandler(cfg config.Config, service serviceAPI, logger *slog.Logger) *Han
 	logger = logging.LoggerOrDefault(logger)
 	h := &Handler{cfg: cfg, service: service, logger: logger}
 	router := chi.NewRouter()
+	router.Use(h.recoverMiddleware)
 	router.NotFound(h.notFound)
 	router.MethodNotAllowed(h.notFound)
 	router.Post("/listDirectory", h.listDirectory)
 	router.Post("/readFile", h.readFile)
 	router.Post("/readMetadata", h.readMetadata)
 	router.Group(func(r chi.Router) {
-		// 只把写保护挂到已知的变更操作；未知路径仍稳定返回 not_found。
 		r.Use(h.requireWritableToken)
 		r.Post("/makeDirectory", h.makeDirectory)
 		r.Post("/removeDirectory", h.removeDirectory)
@@ -87,21 +87,30 @@ func (h *Handler) requireWritableToken(next http.Handler) http.Handler {
 	})
 }
 
-// ServeHTTP 实现 http.Handler，并将未预期的 panic 收敛为稳定的协议错误。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			h.logger.ErrorContext(
-				r.Context(),
-				"filestore panic recovered",
-				"request_id", httpapi.RequestID(r.Context()),
-				"panic", recovered,
-				"stack", string(debug.Stack()),
-			)
-			writeFilestoreError(w, &apiError{Status: http.StatusInternalServerError, Code: "internal", Message: "Internal server error"})
-		}
-	}()
 	h.router.ServeHTTP(w, r)
+}
+
+func (h *Handler) Router() chi.Router {
+	return h.router
+}
+
+func (h *Handler) recoverMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				h.logger.ErrorContext(
+					r.Context(),
+					"filestore panic recovered",
+					"request_id", httpapi.RequestID(r.Context()),
+					"panic", recovered,
+					"stack", string(debug.Stack()),
+				)
+				writeFilestoreError(w, &apiError{Status: http.StatusInternalServerError, Code: "internal", Message: "Internal server error"})
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *Handler) listDirectory(w http.ResponseWriter, r *http.Request) {

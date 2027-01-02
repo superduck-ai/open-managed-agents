@@ -13,6 +13,11 @@
         u.external_id AS account_external_id,
         fs.uuid AS filesystem_uuid,
         fs.external_id AS filesystem_external_id,
+        fs.session_uuid AS session_uuid,
+        fs.code_session_uuid AS code_session_uuid,
+        fs.created_by_api_key_uuid AS created_by_api_key_uuid,
+        fs.created_at AS filesystem_created_at,
+        fs.updated_at AS filesystem_updated_at,
         COALESCE(o.settings-&gt;'org_taints', CAST('[]' AS jsonb)) AS org_taints_json,
         (NULLIF(trim(w.external_key_id), '') IS NOT NULL) AS workspace_cmek_enabled
     </sql>

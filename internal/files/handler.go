@@ -149,7 +149,7 @@ func (h *Handler) upload(w http.ResponseWriter, r *http.Request) {
 		S3Key:               objectKey,
 		Downloadable:        false,
 		CreatedByAPIKeyUUID: principal.APIKeyUUID,
-		CreatedAt:           time.Now().UTC(),
+		CreatedAt:           time.Now().UTC().Truncate(time.Microsecond),
 	}
 	if err := h.db.CreateFileIfWithinLimit(r.Context(), record, h.cfg.Storage.WorkspaceLimitBytes); err != nil {
 		h.cleanupUploadedObjectAfterMetadataFailure(r.Context(), record)
@@ -506,7 +506,7 @@ func metadataFromRecord(record db.FileRecord) fileMetadata {
 		Filename:     record.Filename,
 		MimeType:     record.MimeType,
 		SizeBytes:    record.SizeBytes,
-		CreatedAt:    record.CreatedAt.UTC().Format(time.RFC3339),
+		CreatedAt:    record.CreatedAt.UTC().Format(time.RFC3339Nano),
 		Downloadable: record.Downloadable,
 		Scope:        scope,
 	}

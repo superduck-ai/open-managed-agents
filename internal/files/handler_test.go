@@ -6,6 +6,9 @@ import (
 	"mime/multipart"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestPreviewableImage(t *testing.T) {
@@ -70,5 +73,32 @@ func TestMultipartQuotedFilename(t *testing.T) {
 	}
 	if key := sanitizeForKey(parsed); key != "quote_name.txt" {
 		t.Fatalf("object key filename = %q, want quote_name.txt", key)
+	}
+}
+
+func TestMetadataFromRecordUsesRFC3339Nano(t *testing.T) {
+	createdAt := time.Date(2027, time.January, 2, 3, 4, 5, 678912345, time.FixedZone("CST", 8*3600))
+	scopeType := "session"
+	scopeID := "sesn_test"
+	metadata := metadataFromRecord(db.FileRecord{
+		ExternalID:   "file_nano",
+		Filename:     "report.html",
+		MimeType:     "text/html",
+		SizeBytes:    3016,
+		CreatedAt:    createdAt,
+		Downloadable: true,
+		ScopeType:    &scopeType,
+		ScopeID:      &scopeID,
+	})
+	want := createdAt.UTC().Format(time.RFC3339Nano)
+	if metadata.CreatedAt != want {
+		t.Fatalf("created_at = %q, want %q", metadata.CreatedAt, want)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, metadata.CreatedAt)
+	if err != nil {
+		t.Fatalf("parse created_at %q: %v", metadata.CreatedAt, err)
+	}
+	if !parsed.Equal(createdAt) {
+		t.Fatalf("parsed created_at = %v, want %v", parsed, createdAt)
 	}
 }

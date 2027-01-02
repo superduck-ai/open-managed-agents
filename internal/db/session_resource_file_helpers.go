@@ -25,10 +25,10 @@ func withFilestoreNamespaceMutation[T any](
 	fn func(yourbatis.Executor, FilestoreFilesystem) (T, error),
 ) (T, error) {
 	var result T
+	commitAttempted := false
 	err := database.Transaction(ctx, func(executor yourbatis.Executor) error {
 		storageMapper := NewWorkspaceStorageUsageMapper(executor)
-		// 即使目录操作通常不改变容量，也可能替换到期文件；统一锁序比事后升级锁更安全。
-		if err := storageMapper.LockWorkspace(ctx, workspaceUUID); err != nil {
+		if err := storageMapper.LockWorkspaceShared(ctx, workspaceUUID); err != nil {
 			return err
 		}
 		filesystemMapper := NewFilestoreFilesystemMapper(executor)
@@ -47,10 +47,17 @@ func withFilestoreNamespaceMutation[T any](
 			return err
 		}
 		result, err = fn(executor, filesystem)
-		return err
+		if err != nil {
+			return err
+		}
+		commitAttempted = true
+		return nil
 	})
 	if err != nil {
 		var zero T
+		if !commitAttempted {
+			return zero, wrapFilestoreMutationRolledBack(err)
+		}
 		return zero, err
 	}
 	return result, nil
@@ -238,11 +245,52 @@ type putFilestoreFileTxInput struct {
 	Now                        time.Time
 }
 
-func putFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem FilestoreFilesystem, input putFilestoreFileTxInput) (FilestoreMutationResult, error) {
-	if err := requireFilestoreDirectoryTx(ctx, tx, filesystem, filestoreParentPath(input.Path)); err != nil {
-		return FilestoreMutationResult{}, err
+func findPutFilestoreFileTargetsTx(
+	ctx context.Context,
+	tx yourbatis.Executor,
+	filesystem FilestoreFilesystem,
+	entryPath string,
+) (SessionResourceFile, bool, error) {
+	parentPath := filestoreParentPath(entryPath)
+	mapper := NewSessionResourceFileMapper(tx)
+	rows, err := mapper.FindResourceFileWithParent(ctx, sessionResourceWriteLookupParams{
+		WorkspaceUUID: filesystem.WorkspaceUUID,
+		SessionUUID:   filesystem.SessionUUID,
+		EntryPath:     entryPath,
+		ParentPath:    parentPath,
+		HasParent:     parentPath != "/",
+	})
+	if err != nil {
+		return SessionResourceFile{}, false, err
 	}
-	existing, found, err := getSessionResourceFileForMutation(ctx, tx, filesystem, input.Path)
+	parentFound := parentPath == "/"
+	var existing SessionResourceFile
+	existingFound := false
+	for _, row := range rows {
+		if parentPath != "/" && row.Path == parentPath {
+			if row.Kind != SessionResourceFileKindDirectory {
+				return SessionResourceFile{}, false, ErrFilestoreNotDirectory
+			}
+			parentFound = true
+			continue
+		}
+		if row.Path == entryPath {
+			entry, err := row.entry()
+			if err != nil {
+				return SessionResourceFile{}, false, err
+			}
+			existing = entry
+			existingFound = true
+		}
+	}
+	if !parentFound {
+		return SessionResourceFile{}, false, ErrFilestoreParentMissing
+	}
+	return existing, existingFound, nil
+}
+
+func putFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem FilestoreFilesystem, input putFilestoreFileTxInput) (FilestoreMutationResult, error) {
+	existing, found, err := findPutFilestoreFileTargetsTx(ctx, tx, filesystem, input.Path)
 	if err != nil {
 		return FilestoreMutationResult{}, err
 	}
@@ -260,12 +308,6 @@ func putFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem F
 		if !input.OverwriteExisting {
 			return FilestoreMutationResult{}, ErrFilestorePathExists
 		}
-	}
-	storageDelta := input.Blob.SizeBytes - oldSize
-	if err := applyWorkspaceStorageDeltaTx(
-		ctx, tx, input.WorkspaceUUID, 0, storageDelta, input.WorkspaceStorageLimitBytes,
-	); err != nil {
-		return FilestoreMutationResult{}, err
 	}
 
 	var cleanupJobs []FilestoreObjectCleanupJob
@@ -285,32 +327,25 @@ func putFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem F
 		return FilestoreMutationResult{}, err
 	}
 	if input.OrphanCleanupJobExternalID != "" {
-		// 只有桶、键、版本均与待落库对象吻合时才取消哨兵，防止错绑任务掩盖孤儿。
 		if err := cancelAttachedFilestoreObjectCleanupJobTx(ctx, tx, input.WorkspaceUUID, input.OrphanCleanupJobExternalID, input.Blob); err != nil {
 			return FilestoreMutationResult{}, err
 		}
+	}
+	storageDelta := input.Blob.SizeBytes - oldSize
+	if err := applyWorkspaceStorageDeltaTx(
+		ctx, tx, input.WorkspaceUUID, 0, storageDelta, input.WorkspaceStorageLimitBytes,
+	); err != nil {
+		return FilestoreMutationResult{}, err
 	}
 	return FilestoreMutationResult{Node: entry, CleanupJobs: cleanupJobs}, nil
 }
 
 func writeFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem FilestoreFilesystem, existing SessionResourceFile, found bool, input putFilestoreFileTxInput) (SessionResourceFile, error) {
 	params := filestoreFileWriteMapperParams(filesystem, input)
-	fileMapper := NewFileMapper(tx)
 	resourceMapper := NewSessionResourceMapper(tx)
-	viewMapper := NewSessionResourceFileMapper(tx)
 	if found {
 		params.ResourceUUID = existing.UUID
-		if err := fileMapper.UpdateOwnedFile(ctx, params); err != nil {
-			return SessionResourceFile{}, err
-		}
-		if err := resourceMapper.UpdateResourceFile(ctx, params); err != nil {
-			return SessionResourceFile{}, err
-		}
-		row, err := viewMapper.GetResourceFileByUUID(ctx, sessionResourceIdentityParams{
-			WorkspaceUUID: params.WorkspaceUUID,
-			SessionUUID:   params.SessionUUID,
-			ResourceUUID:  params.ResourceUUID,
-		})
+		row, err := resourceMapper.UpdateOwnedFileAndResource(ctx, params)
 		if err != nil {
 			return SessionResourceFile{}, err
 		}
@@ -328,16 +363,8 @@ func writeFilestoreFileTx(ctx context.Context, tx yourbatis.Executor, filesystem
 	params.FileExternalID = fileExternalID
 	params.ResourceUUID = resourceUUID
 	params.ResourceExternalID = resourceExternalID
-	_, err = resourceMapper.InsertOwnedFileAndResource(ctx, params)
+	row, err := resourceMapper.InsertOwnedFileAndResource(ctx, params)
 	if err := mapSessionNamespaceInsertError(err); err != nil {
-		return SessionResourceFile{}, err
-	}
-	row, err := viewMapper.GetResourceFileByUUID(ctx, sessionResourceIdentityParams{
-		WorkspaceUUID: params.WorkspaceUUID,
-		SessionUUID:   params.SessionUUID,
-		ResourceUUID:  params.ResourceUUID,
-	})
-	if err != nil {
 		return SessionResourceFile{}, err
 	}
 	return row.entry()

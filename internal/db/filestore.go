@@ -35,6 +35,45 @@ var (
 	ErrFilestoreCleanupJobNotCancelable = errors.New("filestore cleanup job is not cancelable")
 )
 
+type filestoreMutationRolledBackError struct {
+	err error
+}
+
+func (e *filestoreMutationRolledBackError) Error() string {
+	return e.err.Error()
+}
+
+func (e *filestoreMutationRolledBackError) Unwrap() error {
+	return e.err
+}
+
+func wrapFilestoreMutationRolledBack(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &filestoreMutationRolledBackError{err: err}
+}
+
+func IsFilestoreMutationRolledBack(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rolledBack *filestoreMutationRolledBackError
+	if errors.As(err, &rolledBack) {
+		return true
+	}
+	return errors.Is(err, ErrFilestoreCleanupJobNotCancelable) ||
+		errors.Is(err, ErrFilestorePathExists) ||
+		errors.Is(err, ErrFilestoreParentMissing) ||
+		errors.Is(err, ErrFilestoreNotDirectory) ||
+		errors.Is(err, ErrFilestoreNotFile) ||
+		errors.Is(err, ErrNotFound) ||
+		errors.Is(err, ErrPreconditionFailed) ||
+		errors.Is(err, ErrFileInUse) ||
+		errors.Is(err, ErrVersionConflict) ||
+		errors.Is(err, ErrStorageLimitExceeded)
+}
+
 // FilestoreFilesystem 是文件系统命名空间及其稳定租户、会话归属。
 // 组织、工作区与会话都使用 UUID 持久化，不能仅凭 ExternalID 全局查找。
 type FilestoreFilesystem struct {
@@ -60,10 +99,12 @@ type FilestoreTokenScope struct {
 	AccountExternalID    string
 	FilesystemUUID       string
 	FilesystemExternalID string
-	// OrgTaints 是 organizations.settings 中的当前组织策略标签。
-	OrgTaints []string
-	// WorkspaceCMEKEnabled 由 workspace.external_key_id 是否非空推导，
-	// 表示工作区的 CMEK 配置状态，不负责对对象存储执行加密。
+	SessionUUID          string
+	CodeSessionUUID      *string
+	CreatedByAPIKeyUUID  *string
+	FilesystemCreatedAt  time.Time
+	FilesystemUpdatedAt  time.Time
+	OrgTaints            []string
 	WorkspaceCMEKEnabled bool
 }
 

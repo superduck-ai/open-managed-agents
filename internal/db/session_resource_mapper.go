@@ -26,10 +26,10 @@ type SessionResourceMapper interface {
 	SoftDeleteSessionResource(ctx context.Context, workspaceUUID, sessionExternalID, resourceExternalID string) (int64, error)
 
 	InsertDirectory(ctx context.Context, params sessionResourceDirectoryInsertParams) (int64, error)
-	UpdateResourceFile(ctx context.Context, params sessionResourceFileWriteParams) error
-	InsertOwnedFileAndResource(ctx context.Context, params sessionResourceFileWriteParams) (int64, error)
+	UpdateOwnedFileAndResource(ctx context.Context, params sessionResourceFileWriteParams) (sessionResourceFileRow, error)
+	InsertOwnedFileAndResource(ctx context.Context, params sessionResourceFileWriteParams) (sessionResourceFileRow, error)
 	RetireResource(ctx context.Context, params sessionResourceRetireParams) error
-	MoveResourceFile(ctx context.Context, params sessionResourceMoveParams) error
+	MoveResourceFile(ctx context.Context, params sessionResourceMoveParams) (sessionResourceFileRow, error)
 	MaxMovedPathBytes(ctx context.Context, params sessionResourceMoveParams) (int, error)
 	SubtreeContainsInput(ctx context.Context, params sessionResourceMoveParams) (bool, error)
 	FindMoveConflict(ctx context.Context, params sessionResourceMoveParams) (int64, bool, error)
@@ -176,6 +176,7 @@ type sessionResourceMoveParams struct {
 	SourcePath            string
 	DestinationPath       string
 	DestinationParentPath string
+	DestinationFilename   string
 	Now                   time.Time
 }
 

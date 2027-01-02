@@ -29,3 +29,8 @@ FILE-API-010 的原上传 ID 排除断言继续保留。2026-10-16 补齐 FILE-M
 对象与容量遵循 [Filestore 输入实例合同](./filestore.md#session-输入实例升级)：复用源对象而不额外计费，源 Output 在被引用期间阻止覆盖和物理删除。迁移回填既有活动挂载，不依赖新建 Session 才生效。该修复不把 FILE-MNT-006 的 blocked 旧证据改判为 pass，真实模型复测仍需独立运行。
 
 `tests/files_session_scope_test.go` 在真实 PostgreSQL 上覆盖 Input-only 独立实例列表、账户 Source 可见性、挂载输入和多个输出共存时的正式 SDK 分页、未分页读取、上传 ID 游标隔离及原 metadata 不变。`internal/db/file_mapper_test.go` 覆盖三个查询共用的租户绑定和可见性 SQL。`internal/db/session_input_file_migration_postgres_test.go` 在隔离 PostgreSQL schema 内验证旧挂载回填及回滚。现有 Session 输入测试同步改为检查账户上传不进入 Session Catalog，保留挂载身份、只读、配额及活动引用保护检查。
+
+## 元数据时间戳精度与 Output 重命名同步
+
+- `/v1/files` 返回的 `created_at` 统一使用 UTC `time.RFC3339Nano` 格式化（与平台文件接口、Session 事件载荷及 Filestore 协议一致），保留数据库 `timestamptz` 亚秒精度，消除整秒截断造成的可见性延迟观测误差。`internal/files/handler_test.go` 覆盖纳秒级 `created_at` 回归测试。
+- 通过 Filestore `moveFile` 重命名或移动 `/outputs` 下的 Owned File 时，数据库事务在同一 CTE 内同步更新 `session_resources.path` 与 `files.filename`（取目标路径 basename），使 `GET /v1/files?scope_id=<sessionId>` 立即返回新文件名；referenced 上传文件拒绝移动且不修改 `files.filename`。

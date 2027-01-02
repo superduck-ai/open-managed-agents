@@ -17,10 +17,10 @@ import (
 
 type s1ExpiryBroker struct {
 	workerevents.Broker
-	mu         sync.Mutex
-	events     []workerevents.ExpiredEvent
-	purged     []string
-	purgeErr   error
+	mu       sync.Mutex
+	events   []workerevents.ExpiredEvent
+	purged   []string
+	purgeErr error
 }
 
 func (b *s1ExpiryBroker) ScanExpired(context.Context, uint64, int, time.Time) ([]workerevents.ExpiredEvent, uint64, error) {
@@ -39,10 +39,10 @@ func (b *s1ExpiryBroker) PurgeSession(_ context.Context, codeSessionID string) e
 }
 
 type s1ExpiryStubState struct {
-	mu           sync.Mutex
-	status       string
-	txStarted    int
-	execQueries  []string
+	mu          sync.Mutex
+	status      string
+	txStarted   int
+	execQueries []string
 }
 
 type s1ExpiryStubConnector struct {

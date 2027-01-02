@@ -51,9 +51,9 @@ type preparationTestProvider struct {
 	expired    bool
 	renewals   int
 	kills      []string
-	killErr  error
-	onCreate func()
-	onKill   func(context.Context, string) error
+	killErr    error
+	onCreate   func()
+	onKill     func(context.Context, string) error
 }
 
 func (p *preparationTestProvider) Resolve(db.Environment, *db.EnvironmentWork) (e2bruntime.Resolution, error) {

@@ -34,14 +34,16 @@ pg_exec() {
 }
 
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/oma-pg-integration.XXXXXX")"
-cleanup() {
-  rm -rf "$tmp_dir"
-}
+cleanup() { rm -rf "$tmp_dir"; }
 trap cleanup EXIT
 
 "$repo_root/scripts/generate-upstream-proxy-ca-key.sh" "$tmp_dir/proxy-ca.pem" >/dev/null
 
 shard_name="${PG_SHARD_DB:-oma_ci_shard_$$}"
+if [[ ! "$shard_name" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+  echo "invalid PG_SHARD_DB identifier: $shard_name" >&2
+  exit 2
+fi
 pg_exec "$admin_db" "DROP DATABASE IF EXISTS ${shard_name};"
 pg_exec "$admin_db" "CREATE DATABASE ${shard_name};"
 pg_exec "$shard_name" "CREATE EXTENSION IF NOT EXISTS pgcrypto;"

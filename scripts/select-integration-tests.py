@@ -15,9 +15,8 @@ def parse_args(argv):
     parser.add_argument("--package", required=True)
     parser.add_argument("--shard", default="1/1")
     parser.add_argument("--exclude-file", action="append", default=[])
-    parser.add_argument("--exclude-test", action="append", default=[])
     parser.add_argument("--exclude-list-file", action="append", default=[])
-    parser.add_argument("--format", choices=("regex", "count", "list"), default="regex")
+    parser.add_argument("--format", choices=("regex", "count", "list", "tsv"), default="regex")
     return parser.parse_args(argv)
 
 
@@ -28,12 +27,11 @@ def go_list_test_files(pkg, tags=None, quiet=False):
     cmd.append(pkg)
     raw = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL if quiet else None)
     data = json.loads(raw)
-    directory = data["Dir"]
     files = list(data.get("TestGoFiles", [])) + list(data.get("XTestGoFiles", []))
-    return directory, sorted(set(files))
+    return data["Dir"], sorted(set(files))
 
 
-def discover_tagged_tests(pkg, exclude_files, exclude_tests):
+def discover_tagged_tests(pkg, exclude_files, excluded_names):
     directory, tagged_files = go_list_test_files(pkg, tags="integration")
     try:
         _, default_files = go_list_test_files(pkg, tags=None, quiet=True)
@@ -41,25 +39,20 @@ def discover_tagged_tests(pkg, exclude_files, exclude_tests):
         default_files = []
     default_set = set(default_files)
     exclude_file_patterns = [re.compile(p) for p in exclude_files]
-    exclude_test_patterns = [re.compile(p) for p in exclude_tests]
 
-    tests = []
+    tests = set()
     for name in tagged_files:
-        if name in default_set:
+        if name in default_set or any(p.search(name) for p in exclude_file_patterns):
             continue
-        if any(p.search(name) for p in exclude_file_patterns):
-            continue
-        path = os.path.join(directory, name)
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(os.path.join(directory, name), "r", encoding="utf-8") as fh:
             body = fh.read()
         tag_match = BUILD_TAG_RE.search(body)
         if not tag_match or "integration" not in tag_match.group(1):
             continue
         for fn in TEST_FUNC_RE.findall(body):
-            if any(p.search(fn) for p in exclude_test_patterns):
-                continue
-            tests.append(fn)
-    return sorted(set(tests))
+            if fn not in excluded_names:
+                tests.add(fn)
+    return sorted(tests)
 
 
 def shard_slice(items, shard_spec):
@@ -85,21 +78,20 @@ def load_exclude_list(paths):
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    exclude_tests = list(args.exclude_test)
-    for name in sorted(load_exclude_list(args.exclude_list_file)):
-        exclude_tests.append(f"^{re.escape(name)}$")
-    tests = discover_tagged_tests(args.package, args.exclude_file, exclude_tests)
+    tests = discover_tagged_tests(args.package, args.exclude_file, load_exclude_list(args.exclude_list_file))
     selected = shard_slice(tests, args.shard)
     if not selected:
         print(f"no tagged integration tests selected for {args.package} shard {args.shard}", file=sys.stderr)
         return 1
+    regex = "^(" + "|".join(re.escape(name) for name in selected) + ")$"
     if args.format == "count":
         print(len(selected))
     elif args.format == "list":
-        for name in selected:
-            print(name)
+        print("\n".join(selected))
+    elif args.format == "tsv":
+        print(f"{len(selected)}\t{regex}")
     else:
-        print("^(" + "|".join(re.escape(name) for name in selected) + ")$")
+        print(regex)
     return 0
 
 

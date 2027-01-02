@@ -87,6 +87,20 @@ class VerifyGoTestJSONTests(unittest.TestCase):
         res = self.run_verifier(lines, ["--require-test", "TestMemorySandboxCrossSessionLifetime"], exit_code=1)
         self.assertNotEqual(res.returncode, 0)
 
+    def test_subtests_cannot_satisfy_min_top_level_tests(self):
+        lines = [
+            '{"Action":"run","Package":"example/tests","Test":"TestParent"}',
+            '{"Action":"run","Package":"example/tests","Test":"TestParent/sub1"}',
+            '{"Action":"pass","Package":"example/tests","Test":"TestParent/sub1","Elapsed":0.1}',
+            '{"Action":"run","Package":"example/tests","Test":"TestParent/sub2"}',
+            '{"Action":"pass","Package":"example/tests","Test":"TestParent/sub2","Elapsed":0.1}',
+            '{"Action":"pass","Package":"example/tests","Test":"TestParent","Elapsed":0.2}',
+            '{"Action":"pass","Package":"example/tests","Elapsed":0.2}',
+        ]
+        res = self.run_verifier(lines, ["--min-tests", "2"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("passed top-level tests 1 < required minimum 2", res.stderr)
+
 
 class VerifyBunTestJUnitTests(unittest.TestCase):
     def run_verifier(self, xml_body, extra_args=None, exit_code=0):
@@ -120,6 +134,18 @@ class VerifyBunTestJUnitTests(unittest.TestCase):
         res = self.run_verifier(xml)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("executed tests 0", res.stderr)
+
+    def test_malformed_junit_with_nonzero_exit_reports_both(self):
+        res = self.run_verifier("<testsuites><broken", exit_code=2)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("exited with status 2", res.stderr)
+        self.assertIn("malformed JUnit XML", res.stderr)
+
+    def test_nested_testsuites_not_double_counted(self):
+        xml = '<testsuites tests="2" failures="0" skipped="0" time="0.5"><testsuite name="f" tests="2"><testsuite name="d" tests="2"><testcase name="a"/><testcase name="b"/></testsuite></testsuite></testsuites>'
+        res = self.run_verifier(xml, ["--min-tests", "3"])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("executed tests 2 < required minimum 3", res.stderr)
 
 
 if __name__ == "__main__":

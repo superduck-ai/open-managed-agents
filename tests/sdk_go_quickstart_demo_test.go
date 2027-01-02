@@ -201,7 +201,7 @@ func quickstartHostDockerBaseURLFromAddr(addr string) string {
 			port = strings.TrimPrefix(addr, ":")
 		}
 	}
-	return "http://host.docker.internal:" + port
+	return "http://" + net.JoinHostPort(quickstartSandboxIngressHost(), port)
 }
 
 func quickstartSandboxIngressHost() string {

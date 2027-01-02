@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 import argparse
 import json
-import re
 import subprocess
 import sys
 from collections import defaultdict
 
 
 def parse_args(argv):
-    parser = argparse.ArgumentParser(description="Strict go test -json verifier")
+    parser = argparse.ArgumentParser(description="Strict zero-skip go test -json verifier")
     parser.add_argument("--require-test", action="append", default=[])
     parser.add_argument("--require-package", action="append", default=[])
-    parser.add_argument("--allow-skip-test", action="append", default=[])
     parser.add_argument("--min-tests", type=int, default=1)
-    parser.add_argument("--min-packages", type=int, default=1)
-    parser.add_argument("--allow-no-test-packages", action="store_true")
     parser.add_argument("--input", default=None)
     parser.add_argument("--exit-code", type=int, default=0)
     parser.add_argument("command", nargs=argparse.REMAINDER)
@@ -24,13 +20,11 @@ def parse_args(argv):
     return args
 
 
-def verify_stream(lines, exit_code, args):
-    allow_skip_patterns = [re.compile(p) for p in args.allow_skip_test]
+def verify_stream(lines, exit_code, args, echo_progress=False):
     ran_tests = set()
     passed_tests = set()
     failed_tests = set()
     skipped_tests = set()
-    allowed_skips = set()
     passed_packages = set()
     failed_packages = set()
     skipped_packages = set()
@@ -47,11 +41,18 @@ def verify_stream(lines, exit_code, args):
             event = json.loads(line)
         except json.JSONDecodeError:
             non_json_lines.append(line)
+            if echo_progress:
+                print(raw, end="", flush=True)
             continue
         action = event.get("Action", "")
         pkg = event.get("Package", "")
         test = event.get("Test", "")
         out = event.get("Output", "")
+        if echo_progress:
+            if action in ("fail", "skip") and test:
+                print(f"[{action.upper()}] {pkg} :: {test}", flush=True)
+            elif action in ("pass", "fail") and not test and pkg:
+                print(f"[{action.upper()}] {pkg} ({event.get('Elapsed', 0):.2f}s)", flush=True)
         if action == "output" and out:
             outputs[(pkg, test)].append(out)
         elif action == "build-output" and out:
@@ -68,10 +69,7 @@ def verify_stream(lines, exit_code, args):
             elif action == "fail":
                 failed_tests.add(key)
             elif action == "skip":
-                if any(p.search(test) for p in allow_skip_patterns) and test not in args.require_test:
-                    allowed_skips.add(key)
-                else:
-                    skipped_tests.add(key)
+                skipped_tests.add(key)
         elif pkg:
             if action == "pass":
                 passed_packages.add(pkg)
@@ -80,9 +78,10 @@ def verify_stream(lines, exit_code, args):
             elif action == "skip":
                 skipped_packages.add(pkg)
 
+    code = exit_code() if callable(exit_code) else exit_code
     errors = []
-    if exit_code != 0:
-        errors.append(f"go test exited with status {exit_code}")
+    if code != 0:
+        errors.append(f"go test exited with status {code}")
     if build_failures:
         errors.append(f"build failures: {sorted(set(build_failures))}")
     if non_json_lines:
@@ -93,40 +92,32 @@ def verify_stream(lines, exit_code, args):
         errors.append(f"failed packages ({len(failed_packages)}): {sorted(failed_packages)[:10]}")
     if skipped_tests:
         errors.append(f"unexpected skipped tests ({len(skipped_tests)}): {sorted(skipped_tests)[:10]}")
-    if not args.allow_no_test_packages and skipped_packages:
+    if skipped_packages:
         errors.append(f"skipped packages ({len(skipped_packages)}): {sorted(skipped_packages)[:10]}")
 
     clean_passed_tests = passed_tests - failed_tests - skipped_tests
+    top_level_passed = {key for key in clean_passed_tests if "/" not in key[1]}
     clean_passed_packages = passed_packages - failed_packages
-    if len(clean_passed_tests) < args.min_tests:
-        errors.append(f"passed tests {len(clean_passed_tests)} < required minimum {args.min_tests}")
-    if len(clean_passed_packages) < args.min_packages:
-        errors.append(f"passed packages {len(clean_passed_packages)} < required minimum {args.min_packages}")
-
-    passed_by_name = defaultdict(set)
-    ran_by_name = defaultdict(set)
-    failed_by_name = defaultdict(set)
-    skipped_by_name = defaultdict(set)
-    for pkg, test in clean_passed_tests:
-        passed_by_name[test].add(pkg)
-    for pkg, test in ran_tests:
-        ran_by_name[test].add(pkg)
-    for pkg, test in failed_tests:
-        failed_by_name[test].add(pkg)
-    for pkg, test in skipped_tests:
-        skipped_by_name[test].add(pkg)
+    if len(top_level_passed) < args.min_tests:
+        errors.append(
+            f"passed top-level tests {len(top_level_passed)} < required minimum {args.min_tests}"
+        )
+    if len(clean_passed_packages) < 1:
+        errors.append("passed packages 0 < required minimum 1")
 
     for required in args.require_test:
-        if required in skipped_by_name:
-            errors.append(f"required test {required} was SKIPPED in {sorted(skipped_by_name[required])}")
-        elif required in failed_by_name:
-            errors.append(f"required test {required} FAILED in {sorted(failed_by_name[required])}")
-        elif required not in ran_by_name or required not in passed_by_name:
+        skipped_pkgs = sorted({p for p, t in skipped_tests if t == required})
+        failed_pkgs = sorted({p for p, t in failed_tests if t == required})
+        passed_pkgs = {p for p, t in clean_passed_tests if t == required}
+        ran_pkgs = {p for p, t in ran_tests if t == required}
+        if skipped_pkgs:
+            errors.append(f"required test {required} was SKIPPED in {skipped_pkgs}")
+        elif failed_pkgs:
+            errors.append(f"required test {required} FAILED in {failed_pkgs}")
+        elif not (ran_pkgs and passed_pkgs):
             errors.append(f"required test {required} did not run and pass")
-        else:
-            pkgs = passed_by_name[required]
-            if not (pkgs & clean_passed_packages):
-                errors.append(f"required test {required} passed but package did not pass: {sorted(pkgs)}")
+        elif not (passed_pkgs & clean_passed_packages):
+            errors.append(f"required test {required} passed but package did not pass: {sorted(passed_pkgs)}")
 
     for required_pkg in args.require_package:
         matched = [p for p in clean_passed_packages if p == required_pkg or p.endswith("/" + required_pkg)]
@@ -150,7 +141,8 @@ def verify_stream(lines, exit_code, args):
 
     print(
         f"VERIFY-GO-TEST-JSON OK: packages_passed={len(clean_passed_packages)} "
-        f"tests_passed={len(clean_passed_tests)} tests_skipped=0 allowed_skips={len(allowed_skips)} tests_failed=0"
+        f"top_level_passed={len(top_level_passed)} tests_passed={len(clean_passed_tests)} "
+        f"tests_skipped=0 tests_failed=0"
     )
     return 0
 
@@ -171,20 +163,8 @@ def main(argv=None):
         encoding="utf-8",
         errors="replace",
     )
-    captured = []
     assert proc.stdout is not None
-    for line in proc.stdout:
-        captured.append(line)
-        try:
-            ev = json.loads(line)
-            if ev.get("Action") in ("fail", "skip") and ev.get("Test"):
-                print(f"[{ev['Action'].upper()}] {ev.get('Package', '')} :: {ev['Test']}", flush=True)
-            elif ev.get("Action") in ("pass", "fail") and not ev.get("Test") and ev.get("Package"):
-                print(f"[{ev['Action'].upper()}] {ev['Package']} ({ev.get('Elapsed', 0):.2f}s)", flush=True)
-        except json.JSONDecodeError:
-            print(line, end="", flush=True)
-    exit_code = proc.wait()
-    return verify_stream(captured, exit_code, args)
+    return verify_stream(proc.stdout, proc.wait, args, echo_progress=True)
 
 
 if __name__ == "__main__":

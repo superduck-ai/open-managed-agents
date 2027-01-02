@@ -109,27 +109,20 @@ jobs:
             -v "$envd_dir:$envd_dir:ro" \
             "$OMA_E2B_LOCAL_IMAGE"
 
-          for i in $(seq 1 40); do
-            if docker exec oma-e2e-pg pg_isready -h 127.0.0.1 -p 5432 -U oma_e2e -d oma_e2e >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
+          wait_for() {
+            local label="$1"; shift
+            for _ in $(seq 1 40); do
+              if "$@" >/dev/null 2>&1; then return 0; fi
+              sleep 0.5
+            done
+            echo "Timed out waiting for $label" >&2
+            return 1
+          }
+
+          wait_for "PostgreSQL 17" docker exec oma-e2e-pg pg_isready -h 127.0.0.1 -p 5432 -U oma_e2e -d oma_e2e
           docker exec oma-e2e-pg psql -h 127.0.0.1 -p 5432 -U oma_e2e -d oma_e2e -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
-
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:19000/minio/health/live >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
-
-          for i in $(seq 1 40); do
-            if curl -sS http://127.0.0.1:3099/ >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
+          wait_for "MinIO" curl -fsS http://127.0.0.1:19000/minio/health/live
+          wait_for "e2b-local" curl -sS http://127.0.0.1:3099/
 
           ./scripts/generate-upstream-proxy-ca-key.sh "$runtime_dir/proxy-ca.pem" >/dev/null
 

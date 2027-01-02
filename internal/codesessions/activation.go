@@ -16,9 +16,6 @@ type activationSnapshot struct {
 	events      []db.SessionEvent
 }
 
-// ActivateManagedAgentCodeSession 在锁外准备对象，在重新锁定并核对完整历史后发布。
-// 准备期间新增的历史会触发重试；发布与 active 切换仍在同一个 Session/Code Session
-// 行锁事务中，不允许 realtime cutover 或 termination 插入其中。
 func (s *Service) ActivateManagedAgentCodeSession(ctx context.Context, codeSession db.CodeSession) (err error) {
 	if s == nil || s.db == nil {
 		return db.ErrNotFound
@@ -98,9 +95,7 @@ func (s *Service) activateSnapshot(ctx context.Context, codeSession db.CodeSessi
 		return nil
 	})
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
-		if s.workerEvents != nil {
-			_ = s.workerEvents.PurgeSession(ctx, codeSession.ExternalID)
-		}
+		s.purgeRetiredWorkerEvents(ctx, codeSession.ExternalID)
 	}
 	return err
 }

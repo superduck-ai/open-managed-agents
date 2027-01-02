@@ -76,9 +76,6 @@ func (d *DB) ClaimNextCodeSession(ctx context.Context, input ClaimCodeSessionInp
 }
 
 func (d *DB) ReapClaimableCodeSessions(ctx context.Context, leaseGrace time.Duration, limit int) ([]string, error) {
-	if limit <= 0 {
-		limit = 100
-	}
 	return NewCodeSessionClaimMapper(d.mapperDB).RequeueRecoverable(ctx, leaseGrace.Seconds(), limit)
 }
 

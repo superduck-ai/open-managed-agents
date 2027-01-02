@@ -13,116 +13,138 @@ import (
 
 func (d *DB) EnsureChannelWorkspaceCredential(ctx context.Context, input platform.CreateConsoleAPIKeyInput, cipher *secrets.Service) (string, error) {
 	readMapper := NewChannelCredentialMapper(d.mapperDB)
-	if _, err := readMapper.FindWorkspace(ctx, input.OrgUUID, input.WorkspaceUUID); err != nil {
-		return "", mapNoRows(err)
-	}
-	row, found, err := readMapper.Find(ctx, input.OrgUUID, input.WorkspaceUUID)
-	if err != nil {
-		return "", err
-	}
-	if found {
-		if row.Status != "active" {
-			return "", ErrChannelCredentialInactive
+	for range 3 {
+		wsRow, err := readMapper.FindWorkspaceCredential(ctx, input.OrgUUID, input.WorkspaceUUID)
+		if err != nil {
+			return "", mapNoRows(err)
 		}
-		if row.RuntimeUserUUID == "" {
-			if input.RuntimeUserUUID == "" {
-				return "", ErrChannelCredentialUserRequired
-			}
-			row, err = d.bindChannelCredentialRuntimeUser(ctx, input)
+		if row, found := wsRow.credential(); found {
+			plaintext, retry, err := d.openAndBindChannelCredential(ctx, input, row, cipher)
 			if err != nil {
 				return "", err
 			}
+			if !retry {
+				return plaintext, nil
+			}
+			continue
 		}
-		return openChannelCredentialEnvelope(ctx, input, row, cipher)
+		if input.RuntimeUserUUID == "" {
+			return "", ErrChannelCredentialUserRequired
+		}
+		rawKey, created, err := d.createChannelCredential(ctx, input, cipher)
+		if err != nil {
+			return "", err
+		}
+		if created {
+			return rawKey, nil
+		}
 	}
-	if input.RuntimeUserUUID == "" {
-		return "", ErrChannelCredentialUserRequired
+	return "", ErrVersionConflict
+}
+
+func (d *DB) openAndBindChannelCredential(ctx context.Context, input platform.CreateConsoleAPIKeyInput, row channelCredentialRow, cipher *secrets.Service) (string, bool, error) {
+	if row.Status != "active" {
+		return "", false, ErrChannelCredentialInactive
 	}
-	externalID, keyUUID := consolePrefixedID("apikey", 18), uuid.NewV4().String()
-	binding := channelCredentialBinding(input, externalID)
-	rawKey := "sk-ant-api03-" + consoleRandomToken(32)
-	envelope, err := cipher.Seal(ctx, binding, []byte(rawKey))
+	if row.RuntimeUserUUID == "" && input.RuntimeUserUUID == "" {
+		return "", false, ErrChannelCredentialUserRequired
+	}
+	plaintext, err := openChannelCredentialEnvelope(ctx, input, row, cipher)
 	if err != nil {
-		return "", err
+		return "", false, err
+	}
+	if row.RuntimeUserUUID != "" {
+		return plaintext, false, nil
+	}
+	recheck, err := d.bindChannelCredentialRuntimeUser(ctx, input, row)
+	if err != nil {
+		return "", false, err
+	}
+	if recheck {
+		return "", true, nil
+	}
+	return plaintext, false, nil
+}
+
+func (d *DB) createChannelCredential(ctx context.Context, input platform.CreateConsoleAPIKeyInput, cipher *secrets.Service) (string, bool, error) {
+	externalID, keyUUID := consolePrefixedID("apikey", 18), uuid.NewV4().String()
+	rawKey := "sk-ant-api03-" + consoleRandomToken(32)
+	envelope, err := cipher.Seal(ctx, channelCredentialBinding(input, externalID), []byte(rawKey))
+	if err != nil {
+		return "", false, err
 	}
 	encoded, err := json.Marshal(envelope)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	var existingRow *channelCredentialRow
+	created := false
 	err = d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewChannelCredentialMapper(executor)
-		displayID, err := mapper.LockWorkspace(ctx, input.OrgUUID, input.WorkspaceUUID)
-		if err != nil {
-			return mapNoRows(err)
-		}
-		existing, found, err := mapper.Find(ctx, input.OrgUUID, input.WorkspaceUUID)
-		if err != nil {
+		displayID, _, found, err := lockWorkspaceChannelCredentialTx(ctx, executor, input.OrgUUID, input.WorkspaceUUID)
+		if err != nil || found {
 			return err
-		}
-		if found {
-			if err := ensureExistingChannelCredentialActiveAndBoundTx(ctx, executor, input, existing); err != nil {
-				return err
-			}
-			existingRow = &existing
-			return nil
 		}
 		input.Name, input.WorkspaceDisplayID = "飞书渠道专用", displayID
 		if _, err := insertConsoleAPIKey(ctx, executor, input, externalID, keyUUID, rawKey); err != nil {
 			return err
 		}
-		return mapper.Insert(ctx, insertChannelCredentialParams{ExternalID: externalID, OrganizationUUID: input.OrgUUID, WorkspaceUUID: input.WorkspaceUUID, APIKeyUUID: keyUUID, Envelope: string(encoded)})
+		if err := NewChannelCredentialMapper(executor).Insert(ctx, insertChannelCredentialParams{
+			ExternalID:       externalID,
+			OrganizationUUID: input.OrgUUID,
+			WorkspaceUUID:    input.WorkspaceUUID,
+			APIKeyUUID:       keyUUID,
+			Envelope:         string(encoded),
+		}); err != nil {
+			return err
+		}
+		created = true
+		return nil
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	if existingRow != nil {
-		return openChannelCredentialEnvelope(ctx, input, *existingRow, cipher)
-	}
-	return rawKey, nil
+	return rawKey, created, nil
 }
 
-func (d *DB) bindChannelCredentialRuntimeUser(ctx context.Context, input platform.CreateConsoleAPIKeyInput) (channelCredentialRow, error) {
-	var current channelCredentialRow
+func (d *DB) bindChannelCredentialRuntimeUser(ctx context.Context, input platform.CreateConsoleAPIKeyInput, expected channelCredentialRow) (bool, error) {
+	recheck := false
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewChannelCredentialMapper(executor)
-		if _, err := mapper.LockWorkspace(ctx, input.OrgUUID, input.WorkspaceUUID); err != nil {
-			return mapNoRows(err)
-		}
-		row, found, err := mapper.Find(ctx, input.OrgUUID, input.WorkspaceUUID)
+		_, current, found, err := lockWorkspaceChannelCredentialTx(ctx, executor, input.OrgUUID, input.WorkspaceUUID)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrNotFound
 		}
-		if err := ensureExistingChannelCredentialActiveAndBoundTx(ctx, executor, input, row); err != nil {
+		if current.Status != "active" {
+			return ErrChannelCredentialInactive
+		}
+		if current.ExternalID != expected.ExternalID || current.Envelope != expected.Envelope {
+			recheck = true
+			return nil
+		}
+		if current.RuntimeUserUUID != "" {
+			return nil
+		}
+		rows, err := NewAdminAPIKeyMapper(executor).BindEmptyRuntimeUser(ctx, input.OrgUUID, input.WorkspaceUUID, current.ExternalID, input.RuntimeUserUUID)
+		if err != nil {
 			return err
 		}
-		current = row
+		if rows != 1 {
+			return ErrNotFound
+		}
 		return nil
 	})
-	return current, err
+	return recheck, err
 }
 
-func ensureExistingChannelCredentialActiveAndBoundTx(ctx context.Context, executor yourbatis.Executor, input platform.CreateConsoleAPIKeyInput, row channelCredentialRow) error {
-	if row.Status != "active" {
-		return ErrChannelCredentialInactive
-	}
-	if row.RuntimeUserUUID != "" {
-		return nil
-	}
-	if input.RuntimeUserUUID == "" {
-		return ErrChannelCredentialUserRequired
-	}
-	rows, err := NewAdminAPIKeyMapper(executor).BindEmptyRuntimeUser(ctx, input.OrgUUID, input.WorkspaceUUID, row.ExternalID, input.RuntimeUserUUID)
+func lockWorkspaceChannelCredentialTx(ctx context.Context, executor yourbatis.Executor, orgUUID, workspaceUUID string) (string, channelCredentialRow, bool, error) {
+	mapper := NewChannelCredentialMapper(executor)
+	displayID, err := mapper.LockWorkspace(ctx, orgUUID, workspaceUUID)
 	if err != nil {
-		return err
+		return "", channelCredentialRow{}, false, mapNoRows(err)
 	}
-	if rows != 1 {
-		return ErrNotFound
-	}
-	return nil
+	row, found, err := mapper.Find(ctx, orgUUID, workspaceUUID)
+	return displayID, row, found, err
 }
 
 func channelCredentialBinding(input platform.CreateConsoleAPIKeyInput, credentialExternalID string) secrets.Binding {

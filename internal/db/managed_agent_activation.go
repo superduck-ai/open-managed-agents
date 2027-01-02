@@ -22,15 +22,14 @@ type CodeSessionHandoffOptions struct {
 	PrimaryThreadID       string
 	Interrupts            []CodeSessionInterruptScope
 	BatchMessageIDs       []string
+	TrackedInputEventIDs  []string
 	WorkerTraceParent     *string
 	WakeWithoutInterrupts bool
 }
 
 type ActiveCodeSessionHandoffPlan struct {
 	CodeSession          CodeSession
-	ActiveInterrupts     []CodeSessionInterruptScope
 	SupersededInterrupts map[string]bool
-	ShouldWake           bool
 }
 
 type ManagedAgentActivationTx struct {
@@ -52,6 +51,23 @@ func (d *DB) WithManagedAgentActivationTx(
 	})
 }
 
+func (d *DB) IsInterruptSuperseded(
+	ctx context.Context,
+	workspaceUUID string,
+	sessionUUID string,
+	interruptEventID string,
+	threadID string,
+	excludeExternalIDs []string,
+) (bool, error) {
+	if interruptEventID == "" {
+		return false, nil
+	}
+	_, stale, err := NewSessionEventMapper(d.mapperDB).HasNewerTurnAfterInterrupt(
+		ctx, workspaceUUID, sessionUUID, interruptEventID, threadID, excludeExternalIDs,
+	)
+	return stale, err
+}
+
 func (d *DB) PrepareActiveCodeSessionHandoff(
 	ctx context.Context,
 	codeSessionExternalID string,
@@ -67,16 +83,13 @@ func (d *DB) PrepareActiveCodeSessionHandoff(
 	if row.Status != "active" {
 		return ActiveCodeSessionHandoffPlan{}, ErrInvalidState
 	}
-	activeInterrupts, superseded, err := filterActiveInterruptsTx(ctx, d.mapperDB, row, options.Interrupts, options.BatchMessageIDs)
+	_, superseded, err := filterActiveInterruptsTx(ctx, d.mapperDB, row, options.Interrupts, options.BatchMessageIDs)
 	if err != nil {
 		return ActiveCodeSessionHandoffPlan{}, err
 	}
-	shouldWake := options.WorkerTraceParent != nil && (options.WakeWithoutInterrupts || len(options.Interrupts) == 0 || len(activeInterrupts) > 0)
 	return ActiveCodeSessionHandoffPlan{
 		CodeSession:          row.session(),
-		ActiveInterrupts:     activeInterrupts,
 		SupersededInterrupts: superseded,
-		ShouldWake:           shouldWake,
 	}, nil
 }
 
@@ -114,6 +127,13 @@ func (d *DB) CompleteActiveCodeSessionHandoff(
 			}
 		}
 		shouldWake := options.WorkerTraceParent != nil && (options.WakeWithoutInterrupts || len(options.Interrupts) == 0 || len(activeInterrupts) > 0)
+		if shouldWake && len(activeInterrupts) == 0 && len(options.TrackedInputEventIDs) > 0 {
+			unprocessed, err := hasUnprocessedTrackedInputsTx(ctx, executor, row.WorkspaceUUID, row.SessionUUID, options.TrackedInputEventIDs)
+			if err != nil {
+				return err
+			}
+			shouldWake = unprocessed
+		}
 		if shouldWake {
 			if err := requestCodeSessionWorker(ctx, executor, row.OrganizationUUID, row.WorkspaceUUID, row.ExternalID, *options.WorkerTraceParent); err != nil {
 				return err
@@ -124,6 +144,23 @@ func (d *DB) CompleteActiveCodeSessionHandoff(
 		return nil
 	})
 	return locked, woke, err
+}
+
+func hasUnprocessedTrackedInputsTx(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionUUID string, trackedIDs []string) (bool, error) {
+	uniqueIDs := make([]string, 0, len(trackedIDs))
+	for _, id := range trackedIDs {
+		if id != "" && !slices.Contains(uniqueIDs, id) {
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return true, nil
+	}
+	processedCount, err := NewSessionEventMapper(executor).CountProcessedTrackedInputs(ctx, workspaceUUID, sessionUUID, uniqueIDs)
+	if err != nil {
+		return false, err
+	}
+	return processedCount < int64(len(uniqueIDs)), nil
 }
 
 func filterActiveInterruptsTx(

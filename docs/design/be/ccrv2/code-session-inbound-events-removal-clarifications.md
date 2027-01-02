@@ -17,10 +17,11 @@
 ```mermaid
 flowchart LR
     Producer["入站生产方"] --> Prepare["锁外准备 payload / cleanup job / S3"]
-    Prepare --> Lock["锁定 active Code Session"]
-    Lock -->|直接 Publish，等待 PubAck| JS["共享 JetStream Stream"]
+    Prepare --> Plan["无锁读取状态与控制校验"]
+    Plan -->|锁外 Publish，等待 PubAck| JS["共享 JetStream Stream"]
+    JS --> Commit["短行锁提交完成态/清理待审批/按需唤醒"]
     JS --> Durable["每 Code Session 任务与回应两个 durable consumer"]
-    Durable --> SSE["worker SSE"]
+    Durable --> SSE["worker SSE（投递前校验 ControlGuard，丢弃过期控制）"]
     SSE -->|ACK subject，TTL 20 分钟| Redis["Redis 临时定位"]
     Worker["worker"] -->|received / processing / processed| Delivery["delivery API"]
     Delivery --> Redis
@@ -30,9 +31,14 @@ flowchart LR
 
 ## PostgreSQL 现在提交什么
 
-普通 Send Events 仍先把公开事件提交到 `session_events`。如果 Code Session 已 active，提交后的业务
-层在 Code Session 行锁内直接向 JetStream 发布，并等待 PubAck。该事务只用行锁与 lifecycle 状态
-做并发 fence，不写入站消息或 sequence。
+普通 Send Events 仍先把公开事件提交到 `session_events`。如果 Code Session 已 active，业务层采用
+「无锁准备（`PrepareActiveCodeSessionHandoff`）→ 锁外 JetStream Publish（等待 PubAck）→ 短行锁提交
+（`CompleteActiveCodeSessionHandoff`）」三段式交接，发布网络等待不再占用 PostgreSQL 行锁或连接。
+完成锁内校验待审批请求/中断状态、清除已答复的工具请求、核对本批跟踪输入是否已被快 worker 消费完毕后再决定
+是否置位 `worker_claim_requested_at`；对于在准备与发布之间可能过期的控制消息（`user.interrupt`、工具控制回应
+或 epoch 级回应），envelope 携带 `ControlGuard`，在 SSE 投递给 worker 前复核状态并直接 `DoubleAck` 丢弃过期控制。
+若完成锁返回 `ErrNotFound`/`ErrInvalidState`，业务层先无条件查询确认已不存在或已 `terminated`，再统一调用
+`PurgeWorkerEvents` 清理残留 subject。
 
 因此，PostgreSQL 与 JetStream 之间不再有原子提交：
 
@@ -51,13 +57,13 @@ Activation 是 Code Session 从 `initializing` 切到 `active` 的启动交接�
 它分为三个阶段：
 
 1. 在短 Yourbatis 事务中依次锁定公开 Session 和 `initializing` Code Session，读取完整历史快照后释放锁；
-2. 在事务外准备 initialize 和历史 envelope，提交 cleanup job、上传大 payload；
-3. 重新按相同顺序锁定并读取快照。若 metadata 或历史改变，释放锁、清理未发布对象并重新准备；
-   若未改变，则按顺序发布、逐条等待 PubAck，全部成功后更新 `active` 并提交。
+2. 在事务外准备 initialize 和历史 envelope，提交 cleanup job、上传大 payload，并按顺序向 JetStream Publish、逐条等待 PubAck；
+3. 重新按相同顺序（`sessions -> code_sessions`）锁定并核对快照。若 metadata 或历史改变，释放锁、重新准备并重试（旧前缀依赖稳定 `Nats-Msg-Id` 去重）；
+   若未改变，则更新 `active` 并提交。
 
-只有 PubAck 网络等待仍持有两条行锁，保证 activation 与 realtime cutover 不交叉。大对象准备
-不得在持锁事务内借用第二条 PG 连接，否则并发请求可能耗尽连接池。整个 activation（含快照重试）
-最多 1 分钟；超时返回失败，保留 initializing。它不等待 worker received、processing 或 processed。
+JetStream PubAck 等待完全位于 PostgreSQL 事务之外，不持有行锁或额外连接。若最终提交阶段因并发终止或删除失败，
+服务端无条件确认 Code Session 已不存在或已 `terminated` 后调用 `PurgeWorkerEvents` 清理 subject（不会误删已被其他并发激活置为 `active` 的胜者）。
+整个 activation（含快照重试）最多 1 分钟；超时返回失败，保留 initializing。它不等待 worker received、processing 或 processed。
 
 如果只发布了部分消息、PubAck 丢失或 PostgreSQL 最终提交失败，Code Session 保持
 `initializing`。重试使用由 Code Session、initialize 标识或 `session_event` UUID 派生的稳定 message
@@ -111,7 +117,7 @@ response 也先在锁外准备对象，再锁定 active Code Session 发布。�
 - Redis 丢失：只导致重投，不永久丢消息；
 - S3 缺失、读取失败或摘要不匹配：不发送、不 ACK，同 Session 同通道后续消息被阻塞；
 - 事件 30 天仍未 processed：终止 Code Session、撤销凭证、删除 consumer 和 subject 消息，并加速对象清理；
-- Code Session 终止：与直接 Publish 通过同一行锁串行，状态更新后清空该 Session 的 consumer 和消息。
+- Code Session 终止：按全局锁序（`sessions -> code_sessions ORDER BY uuid -> environment_work -> environment_sandboxes`）提交终止后清空该 Session 的 consumer 和消息；与并发锁外 Publish 竞态的迟到消息在完成阶段通过无条件状态确认 + `PurgeWorkerEvents` 补偿清理。
 
 过期处置必须先成功提交 PG 终止与凭证撤销，再删除 consumer、purge subject，最后加速对象清理；
 不能提前 TERM/ACK。PG 或队列清理失败时保留扫描游标以重试。PG 记录已不存在时直接清理队列，

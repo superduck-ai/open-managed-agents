@@ -57,16 +57,16 @@ outcome evaluations 随 Session 一起保存。事件写入失败会回滚整个
 ## Activation 事务
 
 activation 先用短 Yourbatis 事务锁定 Session 与 `initializing` Code Session，读取完整
-`session_events` 快照。释放事务后准备 initialize 与可转发历史，提交 cleanup jobs 并上传大对象。
-然后重新按相同顺序加锁，核对 metadata 和历史快照；若改变，退出事务并重新准备，不能漏掉上传期间
-到达的输入。快照未变时才按历史顺序直接 Publish，每条消息必须获得 PubAck；全部成功后更新
-`status=active` 并提交。整个流程含快照重试最多 1 分钟。这里不等待 worker 消费或 ACK。
+`session_events` 快照后立即提交并释放行锁。随后在事务外准备 initialize 与可转发历史（提交 cleanup jobs、
+上传大对象），并在**不持有任何 PostgreSQL 行锁与连接**的情况下按历史顺序向 JetStream Publish、等待每条
+消息获得 PubAck。全部 Publish 成功后，再进入短 Yourbatis 事务按相同顺序（`sessions -> code_sessions`）
+重新加锁并核对 metadata 和历史快照：若快照改变，退出事务并重新准备与发布（旧前缀依赖稳定 `Nats-Msg-Id`
+去重）；若快照未变，则更新 `status=active` 并提交。整个流程含快照重试最多 1 分钟。这里不等待 worker 消费或 ACK。
 
-PubAck 等待发生在最终事务内，因此发布期间会持有两条行锁；S3 和 cleanup job 准备必须在事务外，
-不能持有一条 PG 连接又借第二条连接，以免耗尽连接池。这样做使 activation 与 Send Events 的 Session
-写入互斥，并让 active 状态成为明确 cutover。若历史转换失败，尚未发布任何消息；若中途 PubAck
-失败或最后 PG commit 失败，已发布的部分消息可能留在 JetStream，但 Code Session 仍是
-`initializing`，worker 鉴权不能进入消费路径。
+由于 JetStream PubAck 等待完全移出 PostgreSQL 事务，网络抖动不会阻塞 Session 或 Code Session 行锁；
+若激活提交阶段因并发终止/删除返回 `ErrNotFound`/`ErrInvalidState`，服务端先通过无条件 `GetCodeSession`
+确认记录已不存在或状态为 `terminated`（绝不误清空已激活的竞争胜者），再调用 `PurgeWorkerEvents` 清理残留
+subject。若中途 PubAck 失败或最终 PG 提交失败，Code Session 仍为 `initializing`，worker 鉴权不能进入消费路径。
 
 initialize 的 ID、request ID 以及每条历史消息的 `Nats-Msg-Id` 都由稳定输入派生。activation 重试在
 24 小时 duplicate window 内不会制造第二条消息；窗口外仍依赖 worker 对稳定 `event_id` 幂等。

@@ -9,12 +9,11 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
+	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
 const workerPublicationTimeout = time.Minute
 
-// attempted 划分已尝试发布（PubAck 可能丢失）与确定未发布的对象。
-// 清理必须在调用方退出行锁事务之后执行；已尝试的对象依赖原定到期任务兜底。
 type inboundPublicationBatch struct {
 	service           *Service
 	events            []preparedInboundEvent
@@ -85,11 +84,22 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 	if err != nil {
 		return err
 	}
+	if expectedRequest != nil {
+		prepared.envelope.ControlGuard = &workerevents.ControlGuard{
+			ToolPublicEventID: expectedRequest.PublicEventID,
+			ToolRequestID:     expectedRequest.RequestID,
+			ToolUseID:         expectedRequest.ToolUseID,
+			ThreadID:          normalizedToolPermissionOwner(expectedRequest.SessionThreadID, primaryThreadID),
+			InputEventID:      inputEventID,
+		}
+	} else if workerEpoch > 0 {
+		prepared.envelope.ControlGuard = &workerevents.ControlGuard{WorkerEpoch: workerEpoch}
+	}
 	batch := &inboundPublicationBatch{service: s, events: []preparedInboundEvent{prepared}}
 	defer batch.cleanupUnpublished(ctx)
 	options := db.CodeSessionHandoffOptions{CompletedToolID: completedToolID, WakeWithoutInterrupts: wake}
-	if wake && usesBrainClaimTransport(codeSession) {
-		options.WorkerTraceParent = new(telemetry.TraceParent(ctx))
+	if inputEventID != "" && source == "tool-confirmation" {
+		options.TrackedInputEventIDs = []string{inputEventID}
 	}
 	validateControl := func(currentCodeSession db.CodeSession) error {
 		if expectedRequest != nil {
@@ -123,17 +133,7 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 		}
 		return err
 	}
-	plan, err := s.db.PrepareActiveCodeSessionHandoff(ctx, codeSession.ExternalID, options)
-	if err != nil {
-		return err
-	}
-	if err := validateControl(plan.CodeSession); err != nil {
-		return handleMissingRequest(err)
-	}
-	if err := batch.publish(ctx); err != nil {
-		return err
-	}
-	locked, woke, err := s.db.CompleteActiveCodeSessionHandoff(ctx, codeSession.ExternalID, options, validateControl)
+	locked, err := s.handoffActiveCodeSession(ctx, codeSession, options, wake, batch, validateControl)
 	if err != nil {
 		return handleMissingRequest(err)
 	}
@@ -141,9 +141,6 @@ func (s *Service) publishControlResponse(ctx context.Context, codeSessionID stri
 		if syncErr := s.syncRunningSessionAfterToolClear(ctx, locked); syncErr != nil {
 			return syncErr
 		}
-	}
-	if woke {
-		s.notifyBrainWork(ctx, codeSession.ExternalID)
 	}
 	return nil
 }
@@ -203,28 +200,99 @@ func pendingToolRequestChangedError(expected toolPermissionRequest) error {
 	return db.ErrSessionToolUseNotPending
 }
 
-func (s *Service) publishInboundHandoff(ctx context.Context, code db.CodeSession, options db.CodeSessionHandoffOptions, wake bool, publish func(db.CodeSession, map[string]bool) error) error {
+func (s *Service) handoffActiveCodeSession(
+	ctx context.Context,
+	code db.CodeSession,
+	options db.CodeSessionHandoffOptions,
+	wake bool,
+	batch *inboundPublicationBatch,
+	validate func(db.CodeSession) error,
+) (db.CodeSession, error) {
 	if wake && usesBrainClaimTransport(code) {
 		options.WorkerTraceParent = new(telemetry.TraceParent(ctx))
 	}
-	if publish != nil {
+	if batch != nil {
 		plan, err := s.db.PrepareActiveCodeSessionHandoff(ctx, code.ExternalID, options)
 		if err != nil {
-			return err
+			return db.CodeSession{}, err
 		}
-		if err := publish(plan.CodeSession, plan.SupersededInterrupts); err != nil {
-			return err
+		if validate != nil {
+			if err := validate(plan.CodeSession); err != nil {
+				return db.CodeSession{}, err
+			}
+		}
+		if err := batch.publishSkipping(ctx, plan.SupersededInterrupts); err != nil {
+			return db.CodeSession{}, err
 		}
 	}
-	_, woke, err := s.db.CompleteActiveCodeSessionHandoff(ctx, code.ExternalID, options, nil)
+	locked, woke, err := s.db.CompleteActiveCodeSessionHandoff(ctx, code.ExternalID, options, validate)
 	if err != nil {
-		if publish != nil && (errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState)) && s.workerEvents != nil {
-			_ = s.workerEvents.PurgeSession(ctx, code.ExternalID)
+		if batch != nil && (errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState)) {
+			s.purgeRetiredWorkerEvents(ctx, code.ExternalID)
 		}
-		return err
+		return db.CodeSession{}, err
 	}
 	if woke {
 		s.notifyBrainWork(ctx, code.ExternalID)
 	}
-	return nil
+	return locked, nil
+}
+
+func (s *Service) purgeRetiredWorkerEvents(ctx context.Context, codeSessionID string) {
+	if s == nil || s.db == nil || codeSessionID == "" {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	current, found, err := s.db.GetCodeSession(lookupCtx, codeSessionID)
+	if err != nil {
+		s.logger.WarnContext(lookupCtx, "check retired code session before worker event purge", "code_session_id", codeSessionID, "error", err)
+		return
+	}
+	if !found || current.Status == "terminated" {
+		s.PurgeWorkerEvents(lookupCtx, []string{codeSessionID})
+	}
+}
+
+func (s *Service) shouldDiscardWorkerControl(ctx context.Context, codeSession db.CodeSession, epoch int64, envelope workerevents.EnvelopeV1) (bool, error) {
+	guard := envelope.ControlGuard
+	if guard == nil {
+		return false, nil
+	}
+	if guard.InterruptEventID != "" {
+		superseded, err := s.db.IsInterruptSuperseded(ctx, codeSession.WorkspaceUUID, codeSession.SessionUUID, guard.InterruptEventID, guard.ThreadID, guard.BatchMessageIDs)
+		if err != nil || superseded {
+			return superseded, err
+		}
+	}
+	if guard.WorkerEpoch > 0 && guard.WorkerEpoch != epoch {
+		return true, nil
+	}
+	if guard.ToolPublicEventID != "" {
+		current, found, err := s.db.GetCodeSession(ctx, codeSession.ExternalID)
+		if err != nil {
+			return false, err
+		}
+		if !found || current.Status != "active" {
+			return true, nil
+		}
+		pendingReq, reqErr := toolPermissionRequestFromMetadata(current.WorkerExternalMetadata, current.ExternalID, guard.ToolPublicEventID)
+		if reqErr == nil {
+			return pendingReq.RequestID != guard.ToolRequestID, nil
+		}
+		if !errors.Is(reqErr, db.ErrNotFound) {
+			return false, reqErr
+		}
+		if guard.InputEventID != "" {
+			altToolRef := ""
+			if guard.ToolUseID != "" {
+				altToolRef = maevents.ToolUseEventID(current.ExternalID, guard.ToolUseID, guard.ThreadID)
+			}
+			settled, settledErr := s.db.HasSettledToolControlInput(ctx, current.WorkspaceUUID, current.SessionUUID, guard.InputEventID, guard.ToolPublicEventID, altToolRef, guard.ThreadID)
+			if settledErr != nil || settled {
+				return settled, settledErr
+			}
+		}
+	}
+	return false, nil
 }

@@ -147,9 +147,9 @@ type DatabaseConfig struct {
 	URL                             string        `yaml:"url"`
 	AutoMigrate                     bool          `yaml:"auto_migrate"`
 	MaxConns                        int32         `yaml:"max_conns"`
-	MinConns                        int32         `yaml:"min_conns"`
+	MinConns                        *int32        `yaml:"min_conns,omitempty"`
 	RiverMaxConns                   int32         `yaml:"river_max_conns"`
-	RiverMinConns                   int32         `yaml:"river_min_conns"`
+	RiverMinConns                   *int32        `yaml:"river_min_conns,omitempty"`
 	ListenerMaxConns                int32         `yaml:"listener_max_conns"`
 	StatementTimeout                time.Duration `yaml:"statement_timeout"`
 	LockTimeout                     time.Duration `yaml:"lock_timeout"`

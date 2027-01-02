@@ -20,41 +20,44 @@ type channelMigrationTarget struct{ secrets.KeyProvider }
 
 func (p channelMigrationTarget) Name() string { return "hashicorp_vault" }
 
-type blockingKeyProvider struct {
+type phaseKeyProvider struct {
 	secrets.KeyProvider
-	mu            sync.Mutex
-	blockWrap     bool
-	blockUnwrap   bool
-	wrapEntered   chan struct{}
-	wrapRelease   chan struct{}
-	unwrapEntered chan struct{}
-	unwrapRelease chan struct{}
+	phase     string
+	entered   chan struct{}
+	release   <-chan struct{}
+	unwrapErr error
 }
 
-func (p *blockingKeyProvider) WrapDEK(ctx context.Context, dek []byte) (secrets.WrappedKey, error) {
-	p.mu.Lock()
-	shouldBlock := p.blockWrap
-	p.blockWrap = false
-	entered, release := p.wrapEntered, p.wrapRelease
-	p.mu.Unlock()
-	if shouldBlock {
-		close(entered)
-		<-release
+func (p *phaseKeyProvider) WrapDEK(ctx context.Context, dek []byte) (secrets.WrappedKey, error) {
+	if p.phase == "wrap" {
+		p.entered <- struct{}{}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return secrets.WrappedKey{}, ctx.Err()
+		}
 	}
 	return p.KeyProvider.WrapDEK(ctx, dek)
 }
 
-func (p *blockingKeyProvider) UnwrapDEK(ctx context.Context, wrapped secrets.WrappedKey) ([]byte, error) {
-	p.mu.Lock()
-	shouldBlock := p.blockUnwrap
-	p.blockUnwrap = false
-	entered, release := p.unwrapEntered, p.unwrapRelease
-	p.mu.Unlock()
-	if shouldBlock {
-		close(entered)
-		<-release
+func (p *phaseKeyProvider) UnwrapDEK(ctx context.Context, wrapped secrets.WrappedKey) ([]byte, error) {
+	if p.unwrapErr != nil {
+		return nil, p.unwrapErr
+	}
+	if p.phase == "unwrap" {
+		p.entered <- struct{}{}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return p.KeyProvider.UnwrapDEK(ctx, wrapped)
+}
+
+type channelCredentialResult struct {
+	key string
+	err error
 }
 
 func TestChannelWorkspaceCredentialKMSOutsideWorkspaceLockPostgres(t *testing.T) {
@@ -90,55 +93,87 @@ func TestChannelWorkspaceCredentialKMSOutsideWorkspaceLockPostgres(t *testing.T)
 		}
 	}
 
-	blocking := &blockingKeyProvider{
-		KeyProvider: baseProvider,
-		blockWrap:   true,
-		wrapEntered: make(chan struct{}),
-		wrapRelease: make(chan struct{}),
-	}
-	cipher := secrets.NewService(blocking)
-	createdCh := make(chan struct {
-		key string
-		err error
-	}, 1)
-	go func() {
-		key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
-		createdCh <- struct {
-			key string
-			err error
-		}{key: key, err: err}
-	}()
-	<-blocking.wrapEntered
-	assertWorkspaceUnlocked(t, "cold creation Seal")
-	close(blocking.wrapRelease)
-	created := <-createdCh
-	if created.err != nil || !strings.HasPrefix(created.key, "sk-ant-api03-") {
-		t.Fatalf("cold create failed: %v", created.err)
+	runBlocked := func(t *testing.T, phase string, count int) []channelCredentialResult {
+		t.Helper()
+		entered := make(chan struct{}, count)
+		release := make(chan struct{})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		provider := &phaseKeyProvider{KeyProvider: baseProvider, phase: phase, entered: entered, release: release}
+		cipher := secrets.NewService(provider)
+		results := make(chan channelCredentialResult, count)
+		for range count {
+			go func() {
+				key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
+				results <- channelCredentialResult{key: key, err: err}
+			}()
+		}
+		for range count {
+			select {
+			case <-entered:
+			case early := <-results:
+				t.Fatalf("%s exited before reaching KMS provider: err=%v", phase, early.err)
+			case <-ctx.Done():
+				t.Fatalf("%s timed out waiting for KMS provider: %v", phase, ctx.Err())
+			}
+		}
+		assertWorkspaceUnlocked(t, phase)
+		close(release)
+		collected := make([]channelCredentialResult, 0, count)
+		for range count {
+			select {
+			case res := <-results:
+				collected = append(collected, res)
+			case <-ctx.Done():
+				t.Fatalf("%s timed out waiting for result: %v", phase, ctx.Err())
+			}
+		}
+		return collected
 	}
 
-	blocking.mu.Lock()
-	blocking.blockUnwrap = true
-	blocking.unwrapEntered = make(chan struct{})
-	blocking.unwrapRelease = make(chan struct{})
-	blocking.mu.Unlock()
-	openedCh := make(chan struct {
-		key string
-		err error
-	}, 1)
-	go func() {
-		key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
-		openedCh <- struct {
-			key string
-			err error
-		}{key: key, err: err}
-	}()
-	<-blocking.unwrapEntered
-	assertWorkspaceUnlocked(t, "steady-state Open")
-	close(blocking.unwrapRelease)
-	opened := <-openedCh
-	if opened.err != nil || opened.key != created.key {
-		t.Fatalf("steady-state open = (%q, %v), want %q", opened.key, opened.err, created.key)
+	coldResults := runBlocked(t, "wrap", 2)
+	for i, res := range coldResults {
+		if res.err != nil || !strings.HasPrefix(res.key, "sk-ant-api03-") {
+			t.Fatalf("cold create[%d] failed: err=%v validPrefix=%t", i, res.err, strings.HasPrefix(res.key, "sk-ant-api03-"))
+		}
 	}
+	if coldResults[0].key != coldResults[1].key {
+		t.Fatalf("concurrent cold Seal returned mismatched keys: equal=%t", coldResults[0].key == coldResults[1].key)
+	}
+	keys, err := store.ListConsoleAPIKeys(ctx, input.OrgUUID, &input.WorkspaceUUID)
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("concurrent cold Seal persisted %d keys, want 1 (err=%v)", len(keys), err)
+	}
+
+	openResults := runBlocked(t, "unwrap", 1)
+	if openResults[0].err != nil || openResults[0].key != coldResults[0].key {
+		t.Fatalf("steady-state open failed: err=%v equal=%t", openResults[0].err, openResults[0].key == coldResults[0].key)
+	}
+
+	t.Run("failed legacy KMS Open leaves runtime_user_uuid unbound", func(t *testing.T) {
+		if _, err := database.ExecContext(ctx, `UPDATE api_keys SET runtime_user_uuid = NULL WHERE workspace_uuid = $1`, input.WorkspaceUUID); err != nil {
+			t.Fatal(err)
+		}
+		failingCipher := secrets.NewService(&phaseKeyProvider{
+			KeyProvider: baseProvider,
+			unwrapErr:   errors.New("kms unavailable"),
+		})
+		if _, err := store.EnsureChannelWorkspaceCredential(ctx, input, failingCipher); !errors.Is(err, ErrChannelCredentialUnreadable) {
+			t.Fatalf("failed legacy Open error = %v, want ErrChannelCredentialUnreadable", err)
+		}
+		row, found, err := NewChannelCredentialMapper(store.mapperDB).Find(ctx, input.OrgUUID, input.WorkspaceUUID)
+		if err != nil || !found {
+			t.Fatalf("Find after failed legacy Open = (found=%t, err=%v)", found, err)
+		}
+		if row.RuntimeUserUUID != "" {
+			t.Fatalf("failed legacy Open bound runtime_user_uuid = %q, want empty", row.RuntimeUserUUID)
+		}
+	})
 }
 
 func TestChannelWorkspaceCredentialsPostgreSQL(t *testing.T) {

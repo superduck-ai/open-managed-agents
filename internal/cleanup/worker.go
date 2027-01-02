@@ -18,16 +18,31 @@ const (
 	defaultMaxAttempts = 10
 )
 
-// Worker owns the object cleanup loop and its stable dependencies.
+type cleanupStore interface {
+	ScheduleEventPayloadCleanup(ctx context.Context, limit int) error
+	ScheduleTranscriptArchiveCleanup(ctx context.Context, limit int) error
+	ScheduleBrainImageAttachmentCleanup(ctx context.Context, limit int) error
+	LeaseObjectCleanupJobs(ctx context.Context, workerID string, limit int) ([]db.ObjectCleanupJob, error)
+	FailObjectCleanupJob(ctx context.Context, jobUUID string, attempts int, message string, delay time.Duration, maxAttempts int) error
+	CompleteObjectCleanupJob(ctx context.Context, jobUUID string, resourceType string) error
+}
+
 type Worker struct {
-	database *db.DB
+	database cleanupStore
 	client   storage.Client
 	interval time.Duration
 	logger   *slog.Logger
 }
 
-// NewWorker constructs an object cleanup worker.
 func NewWorker(database *db.DB, client storage.Client, interval time.Duration, logger *slog.Logger) *Worker {
+	var store cleanupStore
+	if database != nil {
+		store = database
+	}
+	return newWorker(store, client, interval, logger)
+}
+
+func newWorker(database cleanupStore, client storage.Client, interval time.Duration, logger *slog.Logger) *Worker {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -39,7 +54,6 @@ func NewWorker(database *db.DB, client storage.Client, interval time.Duration, l
 	}
 }
 
-// Start launches the object cleanup loop.
 func (w *Worker) Start(ctx context.Context) {
 	if w == nil || w.database == nil || w.client == nil {
 		return
@@ -63,22 +77,22 @@ func (w *Worker) Start(ctx context.Context) {
 	}()
 }
 
-// RunOnce leases and processes one batch of object cleanup jobs.
 func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
+	var errs []error
 	if err := w.database.ScheduleEventPayloadCleanup(ctx, defaultBatchSize); err != nil {
-		return err
+		errs = append(errs, fmt.Errorf("schedule event payload cleanup: %w", err))
 	}
 	if err := w.database.ScheduleTranscriptArchiveCleanup(ctx, defaultBatchSize); err != nil {
-		return err
+		errs = append(errs, fmt.Errorf("schedule transcript archive cleanup: %w", err))
 	}
 	if err := w.database.ScheduleBrainImageAttachmentCleanup(ctx, defaultBatchSize); err != nil {
-		return err
+		errs = append(errs, fmt.Errorf("schedule brain image attachment cleanup: %w", err))
 	}
 	jobs, err := w.database.LeaseObjectCleanupJobs(ctx, workerID, defaultBatchSize)
 	if err != nil {
-		return err
+		errs = append(errs, fmt.Errorf("lease object cleanup jobs: %w", err))
+		return errors.Join(errs...)
 	}
-	var errs []error
 	for _, job := range jobs {
 		store, storeErr := w.client.ForBucket(job.Bucket)
 		if storeErr != nil {

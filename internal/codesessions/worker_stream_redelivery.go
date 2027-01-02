@@ -23,6 +23,13 @@ func (d *workerStreamDeliveries) track(ackSubject string) {
 	d.ackSubjects[ackSubject] = struct{}{}
 }
 
+func (d *workerStreamDeliveries) untrack(ackSubject string) {
+	if ackSubject == "" || d.ackSubjects == nil {
+		return
+	}
+	delete(d.ackSubjects, ackSubject)
+}
+
 func (s *Service) redeliverAbandonedWorkerEvents(codeSession db.CodeSession, epoch int64, deliveries *workerStreamDeliveries) {
 	ctx, cancel := context.WithTimeout(context.Background(), workerDeliveryTimeout)
 	defer cancel()

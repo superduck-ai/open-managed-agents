@@ -19,15 +19,48 @@ import (
 // Store coordinates deployment writes and durable schedules in one transaction.
 // Configure must be called before HTTP handlers or workers use it.
 type Store struct {
-	eventPayloads *eventpayload.Store
-	database      *db.DB
-	client        *river.Client[*sql.Tx]
-	webhooks      webhookEnqueuer
-	logger        *slog.Logger
+	eventPayloads       *eventpayload.Store
+	workerEventPayloads *eventpayload.Store
+	database            *db.DB
+	workerDB            *db.DB
+	objects             storage.ObjectStore
+	client              *river.Client[*sql.Tx]
+	webhooks            webhookEnqueuer
+	logger              *slog.Logger
 }
 
 func NewStore(database *db.DB, logger *slog.Logger) *Store {
-	return &Store{database: database, eventPayloads: eventpayload.New(database, nil), logger: logging.LoggerOrDefault(logger)}
+	payloads := eventpayload.New(database, nil)
+	return &Store{
+		database:            database,
+		workerDB:            database,
+		eventPayloads:       payloads,
+		workerEventPayloads: payloads,
+		logger:              logging.LoggerOrDefault(logger),
+	}
+}
+
+func (s *Store) WithWorkerDB(workerDB *db.DB) *Store {
+	if workerDB == nil {
+		return s
+	}
+	s.workerDB = workerDB
+	s.workerEventPayloads = eventpayload.New(workerDB, s.objects)
+	return s
+}
+
+func (s *Store) workerDatabase() *db.DB {
+	if s.workerDB != nil {
+		return s.workerDB
+	}
+	return s.database
+}
+
+func (s *Store) workerTransaction(ctx context.Context, fn func(*yourbatis.Tx) error) error {
+	if s.client == nil {
+		return errStoreNotConfigured
+	}
+	return s.workerDatabase().DeploymentTransaction(ctx, fn)
 }
 
 // Configure binds the shared River client before HTTP handlers or workers start.
@@ -128,15 +161,15 @@ func (s *Store) Archive(ctx context.Context, workspaceUUID, externalID string) (
 }
 
 func (s *Store) ApplyScheduledOccurrence(ctx context.Context, input db.ApplyScheduledOccurrenceInput) error {
-	prepared, err := s.eventPayloads.PreparePublic(ctx, input.Deployment.OrganizationUUID, input.Deployment.WorkspaceUUID, input.Events)
+	prepared, err := s.workerEventPayloads.PreparePublic(ctx, input.Deployment.OrganizationUUID, input.Deployment.WorkspaceUUID, input.Events)
 	if err != nil {
 		return err
 	}
 	input.Events = prepared
 	var run db.DeploymentRun
-	err = s.transaction(ctx, func(tx *yourbatis.Tx) error {
+	err = s.workerTransaction(ctx, func(tx *yourbatis.Tx) error {
 		var err error
-		run, err = s.database.ApplyScheduledOccurrenceTx(ctx, tx, input)
+		run, err = s.workerDatabase().ApplyScheduledOccurrenceTx(ctx, tx, input)
 		if err != nil {
 			return err
 		}
@@ -203,7 +236,9 @@ func (s *Store) ArchiveAgent(ctx context.Context, workspaceUUID, externalID stri
 }
 
 func (s *Store) WithEventPayloadStorage(objects storage.ObjectStore) *Store {
+	s.objects = objects
 	s.eventPayloads = eventpayload.New(s.database, objects)
+	s.workerEventPayloads = eventpayload.New(s.workerDatabase(), objects)
 	return s
 }
 

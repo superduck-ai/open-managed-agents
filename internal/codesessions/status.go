@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"time"
-	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -31,7 +30,6 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 	if !ok {
 		return nil
 	}
-	// Each report is a new fact; the session event transaction drops unchanged status.
 	eventID, err := ids.New("sevt_")
 	if err != nil {
 		return err
@@ -46,11 +44,8 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 }
 
 func (s *Service) syncRunningSessionAfterToolClear(ctx context.Context, record db.CodeSession) error {
-	if record.SessionExternalID == "" {
+	if record.SessionExternalID == "" || s.sink == nil {
 		return nil
-	}
-	if s.sink != nil {
-		return s.syncPublicSessionFromWorker(ctx, record, "running")
 	}
 	eventID, err := ids.New("sevt_")
 	if err != nil {
@@ -61,15 +56,7 @@ func (s *Service) syncRunningSessionAfterToolClear(ctx context.Context, record d
 	if err != nil {
 		return err
 	}
-	_, err = s.db.AppendSessionEventsIfAbsent(ctx, record.WorkspaceUUID, record.SessionExternalID, []db.SessionEvent{{
-		UUID:        uuid.NewV4().String(),
-		ExternalID:  eventID,
-		EventType:   "session.status_running",
-		Payload:     raw,
-		CreatedAt:   now,
-		ProcessedAt: now,
-	}})
-	return err
+	return s.sink.ReconcileRunningCodeSession(ctx, record, raw)
 }
 
 func workerStatusPublicPayload(eventType, eventID string, now time.Time, pending []string) map[string]any {

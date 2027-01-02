@@ -174,10 +174,10 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("load vault secrets service: %w", err)
 	}
+	riverDB := database.RiverDB()
 	filestoreService := filestore.NewService(cfg, database, database, objectStore)
-	cleanup.NewWorker(database, storageClient, 30*time.Second, logger.With("component", "cleanup")).Start(ctx)
-	// 常规资源共享默认 bucket；清理任务通过 client 按各自持久化的 bucket 选择对象存储。
-	filestore.NewCleanupWorker(database, storageClient, logger.With("component", "filestore_cleanup")).Start(ctx)
+	cleanup.NewWorker(riverDB, storageClient, 30*time.Second, logger.With("component", "cleanup")).Start(ctx)
+	filestore.NewCleanupWorker(riverDB, storageClient, logger.With("component", "filestore_cleanup")).Start(ctx)
 	batches.NewWorker(
 		database,
 		objectStore,
@@ -225,28 +225,30 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	defer stopTelemetryWorker()
 	workers := river.NewWorkers()
-	queues := jobQueues(workers, database, cfg, logger, platformAuthProvider.VerifiedLoginEnabled())
-	prebuilds := environments.NewPrebuilds(database, cfg, logger.With("component", "environment_prebuild"))
+	queues := jobQueues(workers, riverDB, cfg, logger, platformAuthProvider.VerifiedLoginEnabled())
+	prebuilds := environments.NewPrebuilds(riverDB, cfg, logger.With("component", "environment_prebuild"))
 	prebuilds.Register(workers)
 	deploymentStore := deployments.NewStore(database, logger.With("component", "deployments")).
-		WithEventPayloadStorage(objectStore).WithWebhooks(webhookEnqueuer)
+		WithWorkerDB(riverDB).WithEventPayloadStorage(objectStore).WithWebhooks(webhookEnqueuer)
 	deployments.RegisterWorkers(workers, deploymentStore)
-	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
+	lifecycle := environments.NewSandboxLifecycle(riverDB, sandboxProvider,
 		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
 	lifecycle.Register(workers)
-	templateGC := environments.NewTemplateGC(database, cfg, logger.With("component", "environment_template_gc"))
+	templateGC := environments.NewTemplateGC(riverDB, cfg, logger.With("component", "environment_template_gc"))
 	templateGC.Register(workers)
-	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
+	transcripts, err := transcriptretention.New(riverDB, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {
 		return fmt.Errorf("create transcript archive service: %w", err)
 	}
 	transcripts.Register(workers)
 	evaluationRunner := evaluations.NewTaskRunner(database, logger.With("component", "evaluation_runner")).
 		WithRubricModel(evaluations.NewRubricModel(database, vaultSecrets))
-	evaluationJobs := evaluations.NewJobs(evaluationRunner)
+	workerEvaluationRunner := evaluations.NewTaskRunner(riverDB, logger.With("component", "evaluation_runner")).
+		WithRubricModel(evaluations.NewRubricModel(riverDB, vaultSecrets))
+	evaluationJobs := evaluations.NewJobs(workerEvaluationRunner)
 	evaluationJobs.Register(workers)
-	identities.RegisterWorkers(workers, database, logger.With("component", "identities"))
-	brainClaimReaper := codesessions.NewBrainClaimReaper(runnerCodeSessions, logger.With("component", "brain_claim_reaper"))
+	identities.RegisterWorkers(workers, riverDB, logger.With("component", "identities"))
+	brainClaimReaper := codesessions.NewBrainClaimReaper(riverDB, runnerCodeSessions, logger.With("component", "brain_claim_reaper"))
 	brainClaimReaper.Register(workers)
 
 	jobClient, err := riverjobs.NewClient(database, logger.With("component", "river_jobs"), workers, queues, brainClaimReaper.PeriodicJob())
@@ -353,18 +355,18 @@ func configurePeriodicJobs(ctx context.Context, client *river.Client[*sql.Tx], j
 
 func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logger *slog.Logger, invitationsEnabled bool) map[string]river.QueueConfig {
 	queues := map[string]river.QueueConfig{
-		environments.PrebuildQueue:         {MaxWorkers: 2},
-		deploymentjobs.Queue:               {MaxWorkers: 6},
+		environments.PrebuildQueue:         {MaxWorkers: 1},
+		deploymentjobs.Queue:               {MaxWorkers: 4},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 2},
 		environments.TemplateGCQueue:       {MaxWorkers: 1},
 		transcriptretention.Queue:          {MaxWorkers: 1},
-		evaluations.JobQueue:               {MaxWorkers: 2},
+		evaluations.JobQueue:               {MaxWorkers: 1},
 		identities.CleanupQueue:            {MaxWorkers: 1},
-		sessions.TitleQueue:                {MaxWorkers: 2},
+		sessions.TitleQueue:                {MaxWorkers: 1},
 		codesessions.BrainClaimReaperQueue: {MaxWorkers: 1},
 	}
 	if invitationsEnabled {
-		queues[platformadmin.DeliveryQueue] = river.QueueConfig{MaxWorkers: 2}
+		queues[platformadmin.DeliveryQueue] = river.QueueConfig{MaxWorkers: 1}
 		platformadmin.RegisterDeliveryWorker(workers, database, invitations.NewMailer(cfg.Auth, database, logger.With("component", "platform_invitation_mail")))
 	}
 	return queues

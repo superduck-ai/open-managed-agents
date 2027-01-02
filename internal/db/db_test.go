@@ -124,6 +124,12 @@ func TestDBPoolSessionTimeoutsAndMigrationConfig(t *testing.T) {
 	if _, injected := overrideCfg.ConnConfig.RuntimeParams["lock_timeout"]; injected {
 		t.Fatalf("options lock_timeout should not be duplicated: %#v", overrideCfg.ConnConfig.RuntimeParams)
 	}
+	if hasRuntimeParam(map[string]string{"options": "-c my_statement_timeout=100"}, "statement_timeout") {
+		t.Fatal("hasRuntimeParam matched suffix collision")
+	}
+	if !hasRuntimeParam(map[string]string{"options": "--statement_timeout=100"}, "statement_timeout") {
+		t.Fatal("hasRuntimeParam missed --key=val option")
+	}
 
 	migCfg := migrationPoolConfig(apiCfg)
 	if migCfg.MaxConns != 1 || migCfg.MinConns != 0 ||
@@ -136,11 +142,13 @@ func TestDBPoolSessionTimeoutsAndMigrationConfig(t *testing.T) {
 		t.Fatal("migrationPoolConfig mutated base pool config")
 	}
 
+	minEight := int32(8)
+	minThree := int32(3)
 	custom := config.DatabaseConfig{
 		MaxConns:                        64,
-		MinConns:                        8,
+		MinConns:                        &minEight,
 		RiverMaxConns:                   12,
-		RiverMinConns:                   3,
+		RiverMinConns:                   &minThree,
 		ListenerMaxConns:                3,
 		StatementTimeout:                15 * time.Second,
 		LockTimeout:                     3 * time.Second,
@@ -157,5 +165,19 @@ func TestDBPoolSessionTimeoutsAndMigrationConfig(t *testing.T) {
 	}
 	if resolvedListener.maxConns != 3 || resolvedListener.statementTimeout != 0 {
 		t.Fatalf("resolvedListener = %+v", resolvedListener)
+	}
+
+	zero := int32(0)
+	zeroMin := config.DatabaseConfig{MinConns: &zero, RiverMinConns: &zero}
+	if got := applyServerDatabaseConfig(serverDBPoolDefaults, zeroMin); got.minConns != 0 {
+		t.Fatalf("explicit API min_conns=0 resolved to %d", got.minConns)
+	}
+	if got := applyRiverDatabaseConfig(serverRiverPoolDefaults, zeroMin); got.minConns != 0 {
+		t.Fatalf("explicit River river_min_conns=0 resolved to %d", got.minConns)
+	}
+	subMS := serverDBPoolDefaults
+	subMS.statementTimeout = 500 * time.Microsecond
+	if _, err := parsePoolConfig("postgres://u:p@localhost:5432/oma?sslmode=disable", subMS); err == nil || !strings.Contains(err.Error(), "at least 1ms") {
+		t.Fatalf("sub-ms statement_timeout error = %v, want at least 1ms", err)
 	}
 }

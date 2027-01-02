@@ -57,6 +57,7 @@ type DB struct {
 	pool              *pgxpool.Pool
 	riverPool         *pgxpool.Pool
 	riverSQLDB        *sql.DB
+	riverDB           *DB
 	listenerPool      *pgxpool.Pool
 	mapperDB          *yourbatis.DB
 	runtimeUSDPerHour *big.Rat
@@ -124,6 +125,10 @@ func OpenServer(ctx context.Context, cfg config.Config, logger *slog.Logger) (*D
 	}
 	database.riverPool = riverPool
 	database.riverSQLDB = newStandardDB(riverPool)
+	database.riverDB = NewWithSQLDB(database.riverSQLDB, logger)
+	if database.runtimeUSDPerHour != nil {
+		database.riverDB.runtimeUSDPerHour = new(big.Rat).Set(database.runtimeUSDPerHour)
+	}
 	database.listenerPool = listenerPool
 	return database, nil
 }
@@ -162,6 +167,9 @@ func (d *DB) SetRuntimeUSDPerHour(rate *big.Rat) {
 		return
 	}
 	d.runtimeUSDPerHour = new(big.Rat).Set(rate)
+	if d.riverDB != nil {
+		d.riverDB.runtimeUSDPerHour = new(big.Rat).Set(rate)
+	}
 }
 
 func (d *DB) RuntimeUSDPerHour() *big.Rat {
@@ -206,6 +214,7 @@ type poolDefaults struct {
 }
 
 const (
+	DefaultRiverMaxConns         = 16
 	defaultPoolHealthCheckPeriod = 30 * time.Second
 	defaultPoolMaxConnLifetime   = 30 * time.Minute
 	defaultPoolMaxConnIdleTime   = 5 * time.Minute
@@ -221,7 +230,7 @@ var (
 		idleInTransactionSessionTimeout: 30 * time.Second,
 	}
 	serverRiverPoolDefaults = poolDefaults{
-		maxConns:                        16,
+		maxConns:                        DefaultRiverMaxConns,
 		minConns:                        2,
 		statementTimeout:                60 * time.Second,
 		lockTimeout:                     5 * time.Second,
@@ -246,55 +255,80 @@ var (
 	}
 )
 
-func applyServerDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
-	if cfg.MaxConns > 0 {
-		defaults.maxConns = cfg.MaxConns
-	}
-	if cfg.MinConns > 0 {
-		defaults.minConns = cfg.MinConns
-	}
-	if cfg.StatementTimeout > 0 {
+func applyDatabaseTimeouts(defaults *poolDefaults, cfg config.DatabaseConfig, applyStatement bool) {
+	if applyStatement && cfg.StatementTimeout != 0 {
 		defaults.statementTimeout = cfg.StatementTimeout
 	}
-	if cfg.LockTimeout > 0 {
+	if cfg.LockTimeout != 0 {
 		defaults.lockTimeout = cfg.LockTimeout
 	}
-	if cfg.IdleInTransactionSessionTimeout > 0 {
+	if cfg.IdleInTransactionSessionTimeout != 0 {
 		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
 	}
+}
+
+func applyServerDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
+	if cfg.MaxConns != 0 {
+		defaults.maxConns = cfg.MaxConns
+	}
+	if cfg.MinConns != nil {
+		defaults.minConns = *cfg.MinConns
+	}
+	applyDatabaseTimeouts(&defaults, cfg, true)
 	return defaults
 }
 
 func applyRiverDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
-	if cfg.RiverMaxConns > 0 {
+	if cfg.RiverMaxConns != 0 {
 		defaults.maxConns = cfg.RiverMaxConns
 	}
-	if cfg.RiverMinConns > 0 {
-		defaults.minConns = cfg.RiverMinConns
+	if cfg.RiverMinConns != nil {
+		defaults.minConns = *cfg.RiverMinConns
 	}
-	if cfg.LockTimeout > 0 {
-		defaults.lockTimeout = cfg.LockTimeout
-	}
-	if cfg.IdleInTransactionSessionTimeout > 0 {
-		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
-	}
+	applyDatabaseTimeouts(&defaults, cfg, false)
 	return defaults
 }
 
 func applyListenerDatabaseConfig(defaults poolDefaults, cfg config.DatabaseConfig) poolDefaults {
-	if cfg.ListenerMaxConns > 0 {
+	if cfg.ListenerMaxConns != 0 {
 		defaults.maxConns = cfg.ListenerMaxConns
 	}
-	if cfg.LockTimeout > 0 {
-		defaults.lockTimeout = cfg.LockTimeout
-	}
-	if cfg.IdleInTransactionSessionTimeout > 0 {
-		defaults.idleInTransactionSessionTimeout = cfg.IdleInTransactionSessionTimeout
-	}
+	applyDatabaseTimeouts(&defaults, cfg, false)
 	return defaults
 }
 
+func validatePoolDefaults(defaults poolDefaults) error {
+	if defaults.maxConns <= 0 {
+		return fmt.Errorf("invalid database pool config: pool_max_conns (%d) must be > 0", defaults.maxConns)
+	}
+	if defaults.minConns < 0 {
+		return fmt.Errorf("invalid database pool config: pool_min_conns (%d) must be >= 0", defaults.minConns)
+	}
+	if defaults.minConns > defaults.maxConns {
+		return fmt.Errorf("invalid database pool config: pool_min_conns (%d) exceeds pool_max_conns (%d)", defaults.minConns, defaults.maxConns)
+	}
+	for _, timeout := range []struct {
+		name string
+		val  time.Duration
+	}{
+		{"statement_timeout", defaults.statementTimeout},
+		{"lock_timeout", defaults.lockTimeout},
+		{"idle_in_transaction_session_timeout", defaults.idleInTransactionSessionTimeout},
+	} {
+		if timeout.val < 0 {
+			return fmt.Errorf("invalid database pool config: %s (%s) must be >= 0", timeout.name, timeout.val)
+		}
+		if timeout.val > 0 && timeout.val < time.Millisecond {
+			return fmt.Errorf("invalid database pool config: %s (%s) must be at least 1ms", timeout.name, timeout.val)
+		}
+	}
+	return nil
+}
+
 func parsePoolConfig(databaseURL string, defaults poolDefaults) (*pgxpool.Config, error) {
+	if err := validatePoolDefaults(defaults); err != nil {
+		return nil, err
+	}
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
@@ -364,8 +398,22 @@ func hasRuntimeParam(params map[string]string, key string) bool {
 	if _, ok := params[key]; ok {
 		return true
 	}
-	if options, ok := params["options"]; ok && strings.Contains(options, key+"=") {
-		return true
+	options, ok := params["options"]
+	if !ok {
+		return false
+	}
+	fields := strings.Fields(options)
+	prefix := key + "="
+	for i, field := range fields {
+		if strings.HasPrefix(field, "--") && strings.HasPrefix(field[2:], prefix) {
+			return true
+		}
+		if field == "-c" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], prefix) {
+			return true
+		}
+		if strings.HasPrefix(field, "-c") && strings.HasPrefix(field[2:], prefix) {
+			return true
+		}
 	}
 	return false
 }
@@ -458,6 +506,16 @@ func (d *DB) RiverSQLDB() *sql.DB {
 		return d.riverSQLDB
 	}
 	return d.SQLDB()
+}
+
+func (d *DB) RiverDB() *DB {
+	if d == nil {
+		return nil
+	}
+	if d.riverDB != nil {
+		return d.riverDB
+	}
+	return d
 }
 
 func (d *DB) ListenerPool() *pgxpool.Pool {

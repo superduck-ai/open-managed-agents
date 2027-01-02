@@ -505,15 +505,48 @@ func TestCodeSessionClaimsPostgresExhaustion(t *testing.T) {
 		t.Fatal(err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'idle' where external_id = 'sesn_claim_1'`)
-	execClaimTest(t, ctx, database, `update code_sessions set worker_claim_requested_at = null where external_id = $1`, codeSessionID)
 	reapClaimableTest(t, ctx, store)
 	if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || found {
-		t.Fatalf("failed idle session claimed: found=%t err=%v", found, err)
+		t.Fatalf("failed idle session claimed after recovery-only reset: found=%t err=%v", found, err)
 	}
 	execClaimTest(t, ctx, database, `update sessions set status = 'running' where external_id = 'sesn_claim_1'`)
 	reapClaimableTest(t, ctx, store)
 	if claim, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || !found || claim.Exhausted {
 		t.Fatalf("claim after new input = %+v found=%t err=%v", claim, found, err)
+	}
+}
+
+func TestCodeSessionClaimsPostgresExhaustedRetryPreservesFreshInput(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	codeSessionID := seedClaimCodeSession(t, ctx, database, 1, "claim", "running")
+	expire := `update code_sessions set worker_claim_expires_at = now() - interval '1 second' where external_id = $1`
+	reapClaimableTest(t, ctx, store)
+	for range 3 {
+		if _, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a")); err != nil || !found {
+			t.Fatalf("claim = found=%t err=%v", found, err)
+		}
+		execClaimTest(t, ctx, database, expire, codeSessionID)
+	}
+	exhausted, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
+	if err != nil || !found || !exhausted.Exhausted {
+		t.Fatalf("exhausted claim = %+v found=%t err=%v", exhausted, found, err)
+	}
+	execClaimTest(t, ctx, database, expire, codeSessionID)
+	reapClaimableTest(t, ctx, store)
+	repeated, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-a"))
+	if err != nil || !found || !repeated.Exhausted {
+		t.Fatalf("repeated exhausted claim = %+v found=%t err=%v", repeated, found, err)
+	}
+	if err := store.RequestCodeSessionWorker(ctx, claimTestOrganization, claimTestWorkspace, codeSessionID, claimTestTraceParent); err != nil {
+		t.Fatalf("fresh input during repeated hold: %v", err)
+	}
+	if err := store.ResetExhaustedCodeSessionClaim(ctx, exhausted.CodeSessionUUID, exhausted.WorkerEpoch); err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `update sessions set status = 'idle' where external_id = 'sesn_claim_1'`)
+	next, found, err := store.ClaimNextCodeSession(ctx, claimTestInput("worker-b"))
+	if err != nil || !found || next.Exhausted {
+		t.Fatalf("fresh input during repeated exhausted hold was lost: claim=%+v found=%t err=%v", next, found, err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 )
 
@@ -29,14 +30,22 @@ func (brainClaimReapArgs) InsertOpts() river.InsertOpts {
 }
 
 type BrainClaimReaper struct {
-	service *Service
-	logger  *slog.Logger
+	river.WorkerDefaults[brainClaimReapArgs]
+	database   *db.DB
+	service    *Service
+	logger     *slog.Logger
+	batchLimit int
 }
 
-func NewBrainClaimReaper(service *Service, logger *slog.Logger) *BrainClaimReaper {
+func NewBrainClaimReaper(database *db.DB, service *Service, logger *slog.Logger) *BrainClaimReaper {
+	if database == nil && service != nil {
+		database = service.db
+	}
 	return &BrainClaimReaper{
-		service: service,
-		logger:  logging.LoggerOrDefault(logger),
+		database:   database,
+		service:    service,
+		logger:     logging.LoggerOrDefault(logger),
+		batchLimit: brainClaimReapBatchLimit,
 	}
 }
 
@@ -44,7 +53,7 @@ func (r *BrainClaimReaper) Register(workers *river.Workers) {
 	if r == nil || workers == nil {
 		return
 	}
-	river.AddWorker(workers, &brainClaimReaperWorker{reaper: r})
+	river.AddWorker(workers, r)
 }
 
 func (r *BrainClaimReaper) PeriodicJob() *river.PeriodicJob {
@@ -57,29 +66,43 @@ func (r *BrainClaimReaper) PeriodicJob() *river.PeriodicJob {
 	)
 }
 
+func (r *BrainClaimReaper) Work(ctx context.Context, _ *river.Job[brainClaimReapArgs]) error {
+	_, err := r.RunOnce(ctx)
+	return err
+}
+
 func (r *BrainClaimReaper) RunOnce(ctx context.Context) (int, error) {
-	if r == nil || r.service == nil || r.service.db == nil {
-		return 0, nil
-	}
 	reapCtx, cancel := context.WithTimeout(ctx, brainClaimReapTimeout)
 	defer cancel()
-	requeued, err := r.service.db.ReapClaimableCodeSessions(reapCtx, brainWorkerLeaseGrace, brainClaimReapBatchLimit)
-	if err != nil {
-		return 0, err
+	limit := r.batchLimit
+	if limit <= 0 {
+		limit = brainClaimReapBatchLimit
 	}
-	if len(requeued) > 0 {
-		r.logger.InfoContext(ctx, "requeued recoverable brain code sessions", "count", len(requeued))
-		r.service.notifyBrainWork(ctx, requeued[0])
+	total := 0
+	var firstID string
+	for {
+		requeued, err := r.database.ReapClaimableCodeSessions(reapCtx, brainWorkerLeaseGrace, limit)
+		if len(requeued) > 0 {
+			if firstID == "" {
+				firstID = requeued[0]
+			}
+			total += len(requeued)
+		}
+		if err != nil {
+			if total > 0 && r.service != nil {
+				r.service.notifyBrainWork(ctx, firstID)
+			}
+			return total, err
+		}
+		if len(requeued) < limit || reapCtx.Err() != nil {
+			break
+		}
 	}
-	return len(requeued), nil
-}
-
-type brainClaimReaperWorker struct {
-	river.WorkerDefaults[brainClaimReapArgs]
-	reaper *BrainClaimReaper
-}
-
-func (w *brainClaimReaperWorker) Work(ctx context.Context, _ *river.Job[brainClaimReapArgs]) error {
-	_, err := w.reaper.RunOnce(ctx)
-	return err
+	if total > 0 {
+		r.logger.InfoContext(ctx, "requeued recoverable brain code sessions", "count", total)
+		if r.service != nil {
+			r.service.notifyBrainWork(ctx, firstID)
+		}
+	}
+	return total, nil
 }

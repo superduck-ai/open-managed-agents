@@ -75,13 +75,14 @@ sequenceDiagram
 
 | 列 | 类型 | 含义 |
 | --- | --- | --- |
-| `worker_claim_requested_at` | `timestamptz null` | 派发或发布输入后请求执行端的时间，注册或执行取得进展后清空 |
+| `worker_claim_requested_at` | `timestamptz null` | 派发、发布输入或周期恢复后请求执行端的时间，注册或执行取得进展后清空 |
+| `worker_claim_is_recovery` | `boolean not null default false` | 标记当前 `worker_claim_requested_at` 是否由 `BrainClaimReaper` 恢复回填（迁移 `00209_code_sessions_claim_recovery_flag.sql`）；新输入到达时置 `false`，`ResetExhausted` 仅在为 `true` 时清除恢复标记并保留新鲜用户输入 |
 | `worker_claimed_by` | `text null` | 最近一次领取者的 `X-Worker-ID`，用于释放校验和区分耗尽保持期 |
 | `worker_claim_expires_at` | `timestamptz null` | 领取期限；注册前保护该行不被他人领取 |
 | `worker_claim_attempts` | `integer not null default 0` | 连续没有执行进展的领取次数 |
 | `worker_claim_trace_parent` | `text null` | 首次请求执行端时 Runner 的 W3C `traceparent`（migration `00111_code_session_worker_claim_trace.sql`）；仅随带 requested 标记的领取下发，用于把 DSH 回调 link 到派发 span |
 
-部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql` 与 `00190_session_events_control_claim_indexes.sql`。从主分支的 `00186` 升级时，新增的 `session_events.claim_exhausted` 默认为 false；`00190` 为 `session_events` 补充控制回复（`session_events_control_reply_lookup_idx`）与中断（`session_events_interrupt_lookup_idx`）的部分索引，供 `LockNextClaimable` 的孤立 `requires_action` 恢复分支按索引匹配主/子线程回答、回复类型、事件顺序与中断作用域，避免空闲轮询触发全表扫描。已执行本 PR 早期版本 `00175` 的数据库会保留已有列和标记值。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
+部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql`、`00190_session_events_control_claim_indexes.sql` 与 `00207`–`00209`。从主分支升级时，新增的 `session_events.claim_exhausted` 与 `code_sessions.worker_claim_is_recovery` 默认为 `false`；`00190` 为 `session_events` 补充控制回复（`session_events_control_reply_lookup_idx`）与中断（`session_events_interrupt_lookup_idx`）的部分索引，供周期恢复任务 `BrainClaimReaper` 的孤立 `requires_action` 分支按索引匹配主/子线程回答、回复类型、事件顺序与中断作用域，避免扫描触发全表扫描。`00207` 与 `00208` 以 `-- +goose NO TRANSACTION` 并发建索引并在 `DO $$` 中校验 `pg_index.indisvalid`，防止中断后的无效索引被记录为升级成功。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
 
 部分索引（迁移 `00207_code_sessions_claim_queue_v2_idx.sql` 与 `00208_code_sessions_claim_reaper_v1_idx.sql`）：
 
@@ -102,7 +103,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS code_sessions_claim_reaper_v1_idx
       AND metadata #>> '{config,worker_transport}' = 'claim';
 ```
 
-热路径 `LockNextClaimable` 只认领 `worker_claim_requested_at IS NOT NULL` 的排队会话，沿 `code_sessions_claim_queue_v2_idx` 按 `(worker_claim_requested_at ASC, uuid ASC)` 顺序扫描；租约过期恢复与孤立 `requires_action` 恢复迁入 15s 单领导者 River 周期任务 `BrainClaimReaper`（`CodeSessionClaimMapper.RequeueRecoverable`），命中后回填 `worker_claim_requested_at = NOW()` 并清空 `worker_claim_trace_parent` 交回快路径认领，同时触发 `notifyBrainWork`。
+热路径 `LockNextClaimable` 只认领 `worker_claim_requested_at IS NOT NULL` 的排队会话，沿 `code_sessions_claim_queue_v2_idx` 按 `(worker_claim_requested_at ASC, uuid ASC)` 顺序扫描；租约过期恢复（命中 `sessions_live_status_v1_idx`）与孤立 `requires_action` 恢复（命中 `code_sessions_claim_reaper_v1_idx`）通过互不相交的 `UNION ALL` 迁入 15s 单领导者 River 周期任务 `BrainClaimReaper`（`CodeSessionClaimMapper.RequeueRecoverable`，运行在独立 River 连接池并在 10s 预算内连续分批排空，每批独立提交）。命中后回填 `worker_claim_requested_at = NOW()`、`worker_claim_is_recovery = TRUE` 并清空 `worker_claim_trace_parent` 交回快路径认领，同时触发 `notifyBrainWork`；因此非显式请求触发的租约/孤儿恢复存在最多 15 秒的周期发现延迟。
 
 `code_sessions.metadata.config.worker_transport` 取值 `claim`，由 Runner 在 brain 模式下写入（`internal/environments/runner.go` 中 `runtimeResources.workerTransport`），替代原来的 `nats`。
 
@@ -141,9 +142,9 @@ stateDiagram-v2
 1. `cs.status = 'active'`、`cs.deleted_at is null`、`worker_transport = 'claim'`，且关联的公共 Session 存在且未删除（`s.uuid IS NOT NULL`），两个析取分支都适用，公共会话已删除的行不会再消耗一次领取和凭据轮换。
 2. `worker_claim_expires_at is null or worker_claim_expires_at <= now()`。
 3. `worker_lease_expires_at is null or worker_lease_expires_at + 宽限期 < now()`。宽限期内旧进程的心跳仍会被接受（见 `RecordCodeSessionWorkerHeartbeat`），不能在这段时间内抢走会话。
-4. `worker_claim_requested_at is not null`，或关联公共 Session `status IN ('running', 'rescheduling')`，或处于未归档空闲会话的孤儿待操作恢复状态：`s.status = 'idle' AND s.archived_at IS NULL`、元数据中不存在任何有效待审批请求（按与 `managedagentsevents/tool_requests.go` 一致的规则遍历 `jsonb_each`，忽略 `pending_action`），且 `cs.worker_status = 'requires_action'`（或 `cs.worker_status = 'running'` 且主线程最近一条状态事件为 `session.thread_status_idle(requires_action)`，查询沿 `session_activity_status_idx` 命中）。
+4. 热路径认领要求 `worker_claim_requested_at IS NOT NULL`。无显式请求的恢复（关联公共 Session `status IN ('running', 'rescheduling') AND archived_at IS NULL`，或未归档空闲会话的孤儿待操作恢复状态：`s.status = 'idle' AND s.archived_at IS NULL`、元数据中不存在任何有效待审批请求且 `cs.worker_status = 'requires_action'` 或主线程最新状态仍为 `requires_action`）由 15s River 周期任务 `BrainClaimReaper` 回填 `worker_claim_requested_at = NOW()` 与 `worker_claim_is_recovery = TRUE` 后进入同一快路径队列。
 
-第 4 条允许执行端崩溃后的会话在租约失效后恢复，也覆盖用户已提交 `AskUserQuestion`/工具确认回复或中断但原执行端离线、待审批键已清除而 `worker_status` 尚未收敛的孤儿场景。公共 Session 为 idle、存在有效待审批键且没有显式请求时保持休眠不可领取。显式请求优先于仅靠公共状态或孤儿状态触发的恢复，同一组内按时间、UUID 排序。保护期内的会话不会被抢占，优先级在下一次有空槽时生效。
+第 4 条允许执行端崩溃后的会话在租约失效并经周期恢复（最迟 15s）后接管，也覆盖用户已提交 `AskUserQuestion`/工具确认回复或中断但原执行端离线、待审批键已清除而 `worker_status` 尚未收敛的孤儿场景。公共 Session 为 idle、存在有效待审批键且没有显式请求时保持休眠不可领取。快路径统一按 `(worker_claim_requested_at ASC, uuid ASC)` 排序；保护期内的会话不会被抢占。
 
 ## 接口
 
@@ -197,7 +198,7 @@ RETURNING current_worker_epoch;
 
 - 提交后由 `codesessions.Service.ClaimBrainWorker` 读取签发上下文并签发带 epoch 的 ingress JWT。model token 在事务前生成，事务内只写 hash。
 - `worker_claim_attempts` 已达上限（5）时，事务改为 `HoldExhausted`：推进 epoch 并清空 `worker_claimed_by`，清空 requested 标记和已过期的租约（worker 注册后、事件流连接前崩溃时会残留非空的过期租约），把领取期限设为 1 分钟后，不返回凭据。推进 epoch 使仍卡在注册或打开会话中的旧领取者无法在失败公开后完成 register 或心跳，避免已宣告失败的会话被旧凭据重新挂上租约。`worker_claimed_by` 为空表示已经推进过，发布失败后再次进入 hold 时 epoch 不变，失败事件 ID 保持稳定。事务提交后服务发布 `session.error`（`retry_status: exhausted`）与 `session.status_idle(retries_exhausted)`，事件 ID 由 Code Session ID 和 hold 推进后的 epoch 稳定派生，重试发布不会重复；发布成功后 `ResetExhausted` 校验 epoch 与保持期一致且领取者为空，再把 attempts 归零并清空期限，未更新任何行时返回错误并记录告警。发布失败时 1 分钟后再次进入同一路径。无新请求时，公共会话变为 idle 后停止重领。一次长轮询最多连续处理 10 个耗尽的行，然后继续寻找可领取的行。
-- 进入耗尽保持期时，服务端清除旧请求。失败事件发布和重置使用独立于领取或释放请求的上下文，在本次保持期结束时超时。保持期内到达的新输入保留请求标记和 trace，不能提前抢占。重试失败发布时保留该标记。
+- 进入耗尽保持期时，服务端清除旧请求与恢复标记。失败事件发布和重置使用独立于领取或释放请求的上下文，在本次保持期结束时超时。保持期内到达的新输入设置 `worker_claim_requested_at` 并将 `worker_claim_is_recovery` 置 `false`；若失败发布超时后由 `BrainClaimReaper` 回填恢复标记（`worker_claim_is_recovery = true`）重入 hold，`ResetExhausted` 仅在 `worker_claim_is_recovery = true` 时清空 `worker_claim_requested_at`，从而确保无新输入的失败会话保持休眠，而保持期内到达的新鲜用户输入在 reset 后依然可被立即领取。
 - 写入耗尽事件的事务先锁定公共会话，再锁定同一工作区和会话下的目标 Code Session。只有该行仍为 active、epoch 匹配、领取者为空、尝试次数大于零且保持期限非空时，才写入这批事件。重置后即使 epoch 尚未推进，迟到的发布也会跳过整批事件及随后的重置。
 - 首次进入保持期或发生永久准入失败时，服务端在推进 epoch 的同一事务中，将主线程当时未处理的用户消息标记为 `claim_exhausted`。输入写入和耗尽处理共用 Code Session 行锁。同一 epoch 重试发布时不扩大标记范围。
 - 如果保持期内有新消息落库，旧的 `session.error` 仍会写入，旧的 `session.status_idle(retries_exhausted)` 不再生效。即使注册清除了 requested 标记，Worker 在消费前崩溃，租约和宽限期结束后仍可按 running 状态接管。新消息处理前普通 result 不能关闭该轮，处理后旧消息不阻止会话回到 idle。

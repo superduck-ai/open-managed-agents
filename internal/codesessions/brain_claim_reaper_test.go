@@ -5,15 +5,7 @@ import (
 	"time"
 )
 
-func TestBrainClaimReaperConfigurationAndNilSafety(t *testing.T) {
-	var nilReaper *BrainClaimReaper
-	if count, err := nilReaper.RunOnce(t.Context()); err != nil || count != 0 {
-		t.Fatalf("nil reaper RunOnce = (%d, %v), want (0, nil)", count, err)
-	}
-	reaper := NewBrainClaimReaper(&Service{}, nil)
-	if count, err := reaper.RunOnce(t.Context()); err != nil || count != 0 {
-		t.Fatalf("empty service reaper RunOnce = (%d, %v), want (0, nil)", count, err)
-	}
+func TestBrainClaimReaperScheduleSpec(t *testing.T) {
 	args := brainClaimReapArgs{}
 	if args.Kind() != BrainClaimReaperQueue {
 		t.Fatalf("kind = %q, want %q", args.Kind(), BrainClaimReaperQueue)
@@ -22,6 +14,7 @@ func TestBrainClaimReaperConfigurationAndNilSafety(t *testing.T) {
 	if opts.Queue != BrainClaimReaperQueue || opts.MaxAttempts != 1 || opts.UniqueOpts.ByPeriod != 15*time.Second {
 		t.Fatalf("insert opts = %+v", opts)
 	}
+	reaper := NewBrainClaimReaper(nil, nil, nil)
 	if reaper.PeriodicJob() == nil {
 		t.Fatal("PeriodicJob returned nil")
 	}

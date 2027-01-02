@@ -65,7 +65,7 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			bound:     buildCodeSessionMapperLockLatestInputState(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid"),
 			wantID:    "CodeSessionMapper.LockLatestInputState", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workspaceUUID", "sessionUUID"},
-			wantSQLFragments:  []string{"worker_external_metadata", "workspace_uuid = $1", "session_uuid = $2", "ORDER BY created_at DESC, uuid DESC", "LIMIT 1 FOR UPDATE"},
+			wantSQLFragments:  []string{"worker_external_metadata", "workspace_uuid = $1", "session_uuid = $2", "ORDER BY uuid FOR UPDATE", "ORDER BY created_at DESC, uuid DESC LIMIT 1"},
 		}},
 		{"insert", mapperBuilderContract{
 			statement: codeSessionMapperInsertStatement,
@@ -192,7 +192,7 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionMapper.UpdateWorkerState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
 				"params.WorkerStatus", "params.Now", "params.WorkerStatus", "params.TurnStarted", "params.RequiresActionDetails", "params.ExternalMetadata",
-				"params.Now", "params.Now", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.Now", "params.UUID",
+				"params.Now", "params.Now", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.TurnStarted", "params.RequiresAction", "params.Now", "params.UUID",
 			},
 			wantSensitiveArgumentNames: []string{"params.RequiresActionDetails", "params.ExternalMetadata"},
 			wantSQLFragments: []string{

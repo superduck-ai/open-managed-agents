@@ -761,7 +761,7 @@ func TestBrainClaimStaleFailureCannotCloseFreshTurn(t *testing.T) {
 
 func reapBrainClaims(t *testing.T, app *testApp) {
 	t.Helper()
-	if _, err := codesessions.NewBrainClaimReaper(newCodeSessionService(app, nil, nil), nil).RunOnce(t.Context()); err != nil {
+	if _, err := codesessions.NewBrainClaimReaper(app.db, newCodeSessionService(app, nil, nil), nil).RunOnce(t.Context()); err != nil {
 		t.Fatalf("reap brain claims: %v", err)
 	}
 }

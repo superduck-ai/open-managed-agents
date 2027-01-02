@@ -110,12 +110,12 @@ jobs:
             "$OMA_E2B_LOCAL_IMAGE"
 
           for i in $(seq 1 40); do
-            if docker exec oma-e2e-pg pg_isready -U oma_e2e -d oma_e2e >/dev/null 2>&1; then
+            if docker exec oma-e2e-pg pg_isready -h 127.0.0.1 -p 5432 -U oma_e2e -d oma_e2e >/dev/null 2>&1; then
               break
             fi
             sleep 0.5
           done
-          docker exec oma-e2e-pg psql -U oma_e2e -d oma_e2e -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
+          docker exec oma-e2e-pg psql -h 127.0.0.1 -p 5432 -U oma_e2e -d oma_e2e -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
 
           for i in $(seq 1 40); do
             if curl -fsS http://127.0.0.1:19000/minio/health/live >/dev/null 2>&1; then

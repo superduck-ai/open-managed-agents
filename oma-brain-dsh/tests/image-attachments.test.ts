@@ -9,6 +9,8 @@ import { SessionId } from "@deepseek-ai/dsh-session";
 import { IMAGE_OFFLOAD_REQUIRED_CODE } from "@deepseek-ai/dsh-llm";
 import { MAX_MESSAGES_REQUEST_BODY_BYTES } from "../src/model-defaults.ts";
 import { AiSdkAdapter } from "../src/llm-ai-sdk/adapter.ts";
+import { callOptions } from "../src/llm-ai-sdk/prompt.ts";
+import { omaRoute } from "../src/model-provider.ts";
 import { omaModelOptions } from "../src/model.ts";
 import { OmaApi } from "../src/api.ts";
 import { Backend, textEvents, toolEvents } from "./backend.ts";
@@ -280,6 +282,79 @@ test("compression hands a released slot to the waiting caller before a newcomer"
   }
   await Promise.all(tasks);
   expect(maximum).toBe(2);
+});
+
+test("readImageRequest bounds read and conversion together and skips queued work on abort", async () => {
+  const f = await storeFixture();
+  const ref = await f.run(() => f.store.saveImage({ data: Buffer.from(png, "base64"), mediaType: "image/png" }));
+  let active = 0;
+  let maxActive = 0;
+  let readCount = 0;
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const originalRead = f.store.readImage.bind(f.store);
+  f.store.readImage = async (targetRef, signal) => {
+    const slot = readCount++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    try {
+      if (slot < 2) await gates[slot]!.promise;
+      return await originalRead(targetRef, signal);
+    } finally {
+      active--;
+    }
+  };
+  const aborted = new AbortController();
+  const first = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }));
+  const second = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }));
+  const queued = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }, aborted.signal));
+  aborted.abort(new Error("cancelled while queued"));
+  await expect(queued).rejects.toThrow("cancelled while queued");
+  gates[0]!.resolve();
+  gates[1]!.resolve();
+  await Promise.all([first, second]);
+  expect(maxActive).toBe(2);
+  expect(readCount).toBe(2);
+});
+
+test.each([
+  { status: 404, expected: { code: "ATTACHMENT_NOT_FOUND" } },
+  { status: 409, expected: { recovery: "reclaim" } },
+])("cancelling a stalled sibling GET body preserves the later image HTTP $status failure", async ({ status, expected }) => {
+  const f = await storeFixture();
+  const refA = await f.run(() => f.store.saveImage({ data: Buffer.from(png, "base64"), mediaType: "image/png" }));
+  const refB = { ...refA, attachmentId: AttachmentId(`sha256:${"b".repeat(64)}`) };
+  await rm(f.cacheRoot, { recursive: true, force: true });
+  const digestA = refA.attachmentId.slice("sha256:".length);
+  const digestB = refB.attachmentId.slice("sha256:".length);
+  const chunkSent = Promise.withResolvers<void>();
+  let holdStream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const original = f.backend.route.bind(f.backend);
+  f.backend.route = async request => {
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname.endsWith(`/image-attachments/${digestA}`)) {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          holdStream = controller;
+          controller.enqueue(new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+          chunkSent.resolve();
+        },
+      }), { headers: { "content-type": "image/png" } });
+    }
+    if (request.method === "HEAD" && url.pathname.endsWith(`/image-attachments/${digestB}`)) {
+      await chunkSent.promise;
+      await Bun.sleep(20);
+      return new Response(null, { status });
+    }
+    return original(request);
+  };
+  cleanups.push(() => { try { holdStream?.close(); } catch {} });
+  const route = omaRoute(f.api, { provider: "oma", model: "test-model", sessionId: SessionId(f.backend.a.session_id), messages: [] });
+  await expect(f.run(() => callOptions({
+    provider: "oma",
+    model: "test-model",
+    sessionId: SessionId(f.backend.a.session_id),
+    messages: [{ role: "user", content: [{ type: "image", attachment: refA }, { type: "image", attachment: refB }] }],
+  }, route, f.store))).rejects.toMatchObject(expected);
 });
 
 test("adapter pricing defaults unspecified modalities to text", () => {

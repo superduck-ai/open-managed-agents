@@ -39,11 +39,30 @@ export default class RemoteAttachmentStore extends AttachmentStore {
 
   async validateImage(input: SaveImageAttachment): Promise<void> { await this.compress(() => prepareImageFile(input, this.imageLimits, this.policy)); }
 
-  private async compress<T>(action: () => Promise<T>): Promise<T> {
-    if (this.active >= 2) await new Promise<void>(resolve => this.waiting.push(resolve));
-    else this.active++;
-    try { return await action(); }
-    finally { const next = this.waiting.shift(); if (next) next(); else this.active--; }
+  private async compress<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    if (this.active >= 2) {
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const index = this.waiting.indexOf(wake);
+          if (index >= 0) this.waiting.splice(index, 1);
+          reject(signal!.reason);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this.waiting.push(wake);
+      });
+    } else this.active++;
+    try {
+      signal?.throwIfAborted();
+      return await action();
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next(); else this.active--;
+    }
   }
 
   async saveImage(input: SaveImageAttachment): Promise<ImageAttachmentRef> {
@@ -82,8 +101,10 @@ export default class RemoteAttachmentStore extends AttachmentStore {
   }
 
   async readImageRequest(ref: ImageAttachmentRef, target: ImageRequestTarget, signal?: AbortSignal) {
-    const stored = await this.readImage(ref, signal);
-    return this.compress(() => readRequestImageFile(this.root, stored, target, signal));
+    return this.compress(async () => {
+      const stored = await this.readImage(ref, signal);
+      return readRequestImageFile(this.root, stored, target, signal);
+    }, signal);
   }
 
   async source(fileId: string, signal?: AbortSignal): Promise<SaveImageAttachment | undefined> {
@@ -152,6 +173,7 @@ async function boundedBytes(response: Response, limit: number, signal?: AbortSig
     }
     return new Uint8Array(Buffer.concat(chunks, bytes));
   } catch (error) {
+    signal?.throwIfAborted();
     if (isImageAdmissionError(error) || error instanceof AttachmentError) throw error;
     throw new AttachmentTransportError(error);
   } finally { await reader.cancel().catch(() => undefined); }

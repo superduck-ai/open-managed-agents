@@ -884,7 +884,11 @@ test('an unconfirmed send survives refresh and is never resent automatically', a
   expect(await screen.findByText('Saved despite a lost response')).toBeTruthy();
   expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send', exact: true }).disabled).toBe(true);
   expect(runtime.sent).toHaveLength(1);
-  fireEvent.click(screen.getByRole('button', { name: 'I reviewed the conversation; enable sending' }));
+  const reviewButton = screen.getByRole<HTMLButtonElement>('button', {
+    name: 'I reviewed the conversation; enable sending',
+  });
+  await waitFor(() => expect(reviewButton.disabled).toBe(false));
+  fireEvent.click(reviewButton);
   await waitFor(() =>
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send', exact: true }).disabled).toBe(false),
   );

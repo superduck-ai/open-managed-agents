@@ -39,6 +39,17 @@ func TestWorkspaceStorageUsageMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "lock workspace shared",
+			contract: mapperBuilderContract{
+				statement:         workspaceStorageUsageMapperLockWorkspaceSharedStatement,
+				bound:             buildWorkspaceStorageUsageMapperLockWorkspaceShared(yourbatis.DialectPostgres, workspaceUUID),
+				wantID:            "WorkspaceStorageUsageMapper.LockWorkspaceShared",
+				wantKind:          yourbatis.StatementUpdate,
+				wantArgumentNames: []string{"workspaceUUID"},
+				wantSQLFragments:  []string{"pg_advisory_xact_lock_shared", "CAST($1 AS text)"},
+			},
+		},
+		{
 			name: "get storage bytes",
 			contract: mapperBuilderContract{
 				statement:         workspaceStorageUsageMapperGetWorkspaceStorageBytesStatement,
@@ -161,6 +172,9 @@ func TestWorkspaceStorageUsageMapperPropagatesExecutionErrors(t *testing.T) {
 	}{
 		{name: "lock workspace", statementID: "WorkspaceStorageUsageMapper.LockWorkspace", kind: yourbatis.StatementUpdate, call: func(mapper WorkspaceStorageUsageMapper) error {
 			return mapper.LockWorkspace(context.Background(), workspaceUUID)
+		}},
+		{name: "lock workspace shared", statementID: "WorkspaceStorageUsageMapper.LockWorkspaceShared", kind: yourbatis.StatementUpdate, call: func(mapper WorkspaceStorageUsageMapper) error {
+			return mapper.LockWorkspaceShared(context.Background(), workspaceUUID)
 		}},
 		{name: "get storage bytes", statementID: "WorkspaceStorageUsageMapper.GetWorkspaceStorageBytes", kind: yourbatis.StatementSelect, query: true, call: func(mapper WorkspaceStorageUsageMapper) error {
 			_, err := mapper.GetWorkspaceStorageBytes(context.Background(), workspaceUUID)

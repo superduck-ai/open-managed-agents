@@ -26,6 +26,10 @@ func withFilestoreNamespaceMutation[T any](
 ) (T, error) {
 	var result T
 	err := database.Transaction(ctx, func(executor yourbatis.Executor) error {
+		storageMapper := NewWorkspaceStorageUsageMapper(executor)
+		if err := storageMapper.LockWorkspaceShared(ctx, workspaceUUID); err != nil {
+			return err
+		}
 		filesystemMapper := NewFilestoreFilesystemMapper(executor)
 		row, found, err := filesystemMapper.FindFilesystemForMutation(ctx, workspaceUUID, filesystemUUID)
 		if err != nil {
@@ -255,18 +259,18 @@ func findPutFilestoreFileTargetsTx(
 	var existing SessionResourceFile
 	existingFound := false
 	for _, row := range rows {
-		entry, err := row.entry()
-		if err != nil {
-			return SessionResourceFile{}, false, err
-		}
-		if parentPath != "/" && entry.Path == parentPath {
-			if entry.Kind != SessionResourceFileKindDirectory {
+		if parentPath != "/" && row.Path == parentPath {
+			if row.Kind != SessionResourceFileKindDirectory {
 				return SessionResourceFile{}, false, ErrFilestoreNotDirectory
 			}
 			parentFound = true
 			continue
 		}
-		if entry.Path == entryPath {
+		if row.Path == entryPath {
+			entry, err := row.entry()
+			if err != nil {
+				return SessionResourceFile{}, false, err
+			}
 			existing = entry
 			existingFound = true
 		}

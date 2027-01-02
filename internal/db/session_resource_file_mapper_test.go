@@ -65,6 +65,22 @@ func TestSessionResourceFileMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "find active resource file for filesystem",
+			contract: mapperBuilderContract{
+				statement: sessionResourceFileMapperFindActiveResourceFileForFilesystemStatement,
+				bound: buildSessionResourceFileMapperFindActiveResourceFileForFilesystem(yourbatis.DialectPostgres, sessionResourceFilesystemPathParams{
+					WorkspaceUUID:  "workspace-uuid",
+					FilesystemUUID: "filesystem-uuid",
+					SessionUUID:    "session-uuid",
+					EntryPath:      "/outputs/report.csv",
+				}),
+				wantID:            "SessionResourceFileMapper.FindActiveResourceFileForFilesystem",
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionUUID", "params.EntryPath", "params.FilesystemUUID", "params.WorkspaceUUID", "params.SessionUUID"},
+				wantSQLFragments:  []string{"path = $3", "FROM filestore_filesystems filesystem", "filesystem.uuid = $4", "filesystem.deleted_at IS NULL"},
+			},
+		},
+		{
 			name: "find resource file with parent",
 			contract: mapperBuilderContract{
 				statement: sessionResourceFileMapperFindResourceFileWithParentStatement,
@@ -175,6 +191,10 @@ func TestSessionResourceFileMapperPropagatesQueryErrors(t *testing.T) {
 		}},
 		{name: "find active resource file", statementID: "SessionResourceFileMapper.FindActiveResourceFile", call: func(mapper SessionResourceFileMapper) error {
 			_, _, err := mapper.FindActiveResourceFile(context.Background(), pathParams)
+			return err
+		}},
+		{name: "find active resource file for filesystem", statementID: "SessionResourceFileMapper.FindActiveResourceFileForFilesystem", call: func(mapper SessionResourceFileMapper) error {
+			_, _, err := mapper.FindActiveResourceFileForFilesystem(context.Background(), sessionResourceFilesystemPathParams{})
 			return err
 		}},
 		{name: "find resource file with parent", statementID: "SessionResourceFileMapper.FindResourceFileWithParent", call: func(mapper SessionResourceFileMapper) error {

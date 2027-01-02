@@ -6,6 +6,7 @@ import "context"
 
 type WorkspaceStorageUsageMapper interface {
 	LockWorkspace(ctx context.Context, workspaceUUID string) error
+	LockWorkspaceShared(ctx context.Context, workspaceUUID string) error
 	GetWorkspaceStorageBytes(ctx context.Context, workspaceUUID string) (int64, error)
 	ReconcileWorkspaceStorageUsage(ctx context.Context, workspaceUUID string) (workspaceStorageUsage, error)
 	UpsertWorkspaceStorageUsage(ctx context.Context, params workspaceStorageUsageParams) error

@@ -4,6 +4,10 @@
         SELECT pg_advisory_xact_lock(hashtextextended(CAST(#{workspaceUUID} AS text), 0))
     </update>
 
+    <update id="LockWorkspaceShared" result="exec">
+        SELECT pg_advisory_xact_lock_shared(hashtextextended(CAST(#{workspaceUUID} AS text), 0))
+    </update>
+
     <select id="GetWorkspaceStorageBytes" result="scalar">
         SELECT COALESCE((
         SELECT files_bytes + filestore_bytes

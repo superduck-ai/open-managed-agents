@@ -236,7 +236,7 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/heartbeat", measuredRequest},
 		{http.MethodPost, "/v1/code/brain/claims", longPollRequest},
 	} {
-		if got := requestTelemetryFor(server.router, httptest.NewRequest(tc.method, tc.path, nil)); got != tc.want {
+		if _, got := matchRequestTelemetry(server.router, httptest.NewRequest(tc.method, tc.path, nil)); got != tc.want {
 			t.Errorf("%s %s: policy=%+v want %+v", tc.method, tc.path, got, tc.want)
 		}
 	}

@@ -43,10 +43,42 @@ func (d *DB) GetSessionResourceFileForFilesystem(ctx context.Context, filesystem
 	if err := validateFilestorePath(entryPath); err != nil {
 		return SessionResourceFile{}, err
 	}
-	if entryPath == "/" {
-		return virtualFilestoreRoot(filesystem), nil
+	if filesystem.UUID == "" || filesystem.WorkspaceUUID == "" || filesystem.SessionUUID == "" {
+		return SessionResourceFile{}, ErrNotFound
 	}
-	return getActiveSessionResourceFile(ctx, d.mapperDB, filesystem, entryPath)
+	if entryPath == "/" {
+		filesystemMapper := NewFilestoreFilesystemMapper(d.mapperDB)
+		row, found, err := filesystemMapper.FindFilesystemByUUID(
+			ctx,
+			filesystem.WorkspaceUUID,
+			filesystem.UUID,
+		)
+		if err != nil {
+			return SessionResourceFile{}, err
+		}
+		if !found || row.SessionUUID != filesystem.SessionUUID {
+			return SessionResourceFile{}, ErrNotFound
+		}
+		activeFilesystem, err := row.filesystem()
+		if err != nil {
+			return SessionResourceFile{}, err
+		}
+		return virtualFilestoreRoot(activeFilesystem), nil
+	}
+	mapper := NewSessionResourceFileMapper(d.mapperDB)
+	row, found, err := mapper.FindActiveResourceFileForFilesystem(ctx, sessionResourceFilesystemPathParams{
+		WorkspaceUUID:  filesystem.WorkspaceUUID,
+		FilesystemUUID: filesystem.UUID,
+		SessionUUID:    filesystem.SessionUUID,
+		EntryPath:      entryPath,
+	})
+	if err != nil {
+		return SessionResourceFile{}, err
+	}
+	if !found {
+		return SessionResourceFile{}, ErrNotFound
+	}
+	return row.entry()
 }
 
 // ListSessionResourceFilesPage 以 (path, id) 为稳定排序键执行键集分页。

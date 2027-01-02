@@ -189,11 +189,6 @@ func matchRequestTelemetry(routes chi.Routes, r *http.Request) (string, requestT
 	return matched, tracedRequest
 }
 
-func requestTelemetryFor(routes chi.Routes, r *http.Request) requestTelemetry {
-	_, policy := matchRequestTelemetry(routes, r)
-	return policy
-}
-
 func requestRoutePattern(r *http.Request, matchedRoute string) string {
 	if routeContext := chi.RouteContext(r.Context()); routeContext != nil {
 		if pattern := routeContext.RoutePattern(); pattern != "" {

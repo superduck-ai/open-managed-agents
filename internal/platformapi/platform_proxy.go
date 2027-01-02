@@ -10,6 +10,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/metering"
@@ -18,8 +19,8 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func RegisterOrganizationProxyRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, calculator *billing.Calculator, logger *slog.Logger) {
-	client := llmproviders.NewHTTPClient(0)
+func RegisterOrganizationProxyRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, calculator *billing.Calculator, llmCfg config.LLMProvidersConfig, logger *slog.Logger) {
+	client := llmproviders.NewHTTPClientWithConfig(0, llmCfg)
 	client.Transport = &metering.Transport{Base: client.Transport, Store: database, Calculator: calculator, Source: "api", Logger: logger}
 	r.Post("/proxy/v1/messages", handleProxyMessages(database, secretService, client))
 	r.Post("/proxy/v1/chat/completions", handleProxyModel(database, secretService, client, llmproviders.ChatCompletions))

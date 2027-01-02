@@ -392,7 +392,7 @@ func (a *testApp) platformRequestWithHeaders(t *testing.T, method string, path s
 		req.AddCookie(cookie)
 	}
 	_, csrfHeaderSupplied := headers["X-CSRF-Token"]
-	if !csrfHeaderSupplied && strings.HasPrefix(path, "/api/console/") && method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && req.Header.Get("X-CSRF-Token") == "" {
+	if !csrfHeaderSupplied && !strings.HasPrefix(path, "/api/auth/") && method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && req.Header.Get("X-CSRF-Token") == "" {
 		if sessionCookie := responseCookie(cookies, "sessionKey"); sessionCookie != nil {
 			req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken(sessionCookie.Value))
 		}

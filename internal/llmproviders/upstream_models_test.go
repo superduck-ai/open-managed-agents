@@ -42,7 +42,7 @@ func TestListUpstreamModelsReadsAnthropicModelIDs(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
+	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClientWithConfig(time.Second, config.LLMProvidersConfig{AllowInsecure: true}), Upstream{
 		BaseURL: server.URL + "/anthropic",
 		APIKey:  "live-secret",
 	}, config.OptionalLLMProvidersConfig{})
@@ -119,7 +119,7 @@ func TestListUpstreamModelsAcceptsBearerAndRejectsErrorEnvelope(t *testing.T) {
 		t.Fatalf("parseUpstreamModels(error envelope) error = %v, want ErrUpstreamModels", err)
 	}
 
-	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
+	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClientWithConfig(time.Second, config.LLMProvidersConfig{AllowInsecure: true}), Upstream{
 		BaseURL: server.URL + "/api/anthropic",
 		APIKey:  "live-secret",
 	}, config.OptionalLLMProvidersConfig{})

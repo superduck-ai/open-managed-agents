@@ -20,6 +20,7 @@ type Config struct {
 	Channels                 ChannelsConfig             `yaml:"channels"`
 	LLMProviderPresetsFile   string                     `yaml:"llm_provider_presets_file"`
 	LLMModelCapabilitiesFile string                     `yaml:"llm_model_capabilities_file"`
+	LLMProviders             LLMProvidersConfig         `yaml:"llm_providers"`
 	OptionalConfigFile       string                     `yaml:"optional_config_file,omitempty"`
 	WebTools                 WebToolsConfig             `yaml:"web_tools"`
 	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
@@ -49,6 +50,11 @@ type Config struct {
 	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
 
 	defaultOptionalConfigFile string `yaml:"-"`
+}
+
+type LLMProvidersConfig struct {
+	AllowInsecure       bool     `yaml:"allow_insecure"`
+	AllowedPrivateHosts []string `yaml:"allowed_private_hosts"`
 }
 
 type WebToolsConfig struct {

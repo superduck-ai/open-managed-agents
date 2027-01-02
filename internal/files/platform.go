@@ -246,7 +246,7 @@ func (h *Handler) streamPlatformFileVariant(w http.ResponseWriter, r *http.Reque
 				objectContentType = record.MimeType
 				object := thumbnailObject
 				defer object.Body.Close()
-				h.streamPlatformObject(r.Context(), w, record.UUID, objectKey, variant, object, objectContentType)
+				h.streamPlatformObject(r.Context(), w, record.UUID, objectKey, record.Filename, variant, object, objectContentType)
 				return
 			}
 			h.logger.ErrorContext(r.Context(), "get platform thumbnail object failed, falling back to original", "file_uuid", fileUUID, "key", thumbnailKey, "error", thumbnailErr)
@@ -260,15 +260,15 @@ func (h *Handler) streamPlatformFileVariant(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	defer object.Body.Close()
-	h.streamPlatformObject(r.Context(), w, record.UUID, objectKey, variant, object, objectContentType)
+	h.streamPlatformObject(r.Context(), w, record.UUID, objectKey, record.Filename, variant, object, objectContentType)
 }
 
-func (h *Handler) streamPlatformObject(ctx context.Context, w http.ResponseWriter, fileUUID string, objectKey string, variant string, object storage.Object, contentType string) {
+func (h *Handler) streamPlatformObject(ctx context.Context, w http.ResponseWriter, fileUUID string, objectKey string, filename string, variant string, object storage.Object, contentType string) {
 	if object.ContentType != "" {
 		contentType = object.ContentType
 	}
 	w.Header().Set("Cache-Control", platformPreviewCacheControl)
-	w.Header().Set("Content-Type", contentType)
+	writeSafeObjectHeaders(w, contentType, filename, false)
 	if object.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(object.Size, 10))
 	}

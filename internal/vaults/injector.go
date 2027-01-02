@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
@@ -118,13 +119,10 @@ func (i *Injector) WithPlatformOAuthClients(clients []config.PlatformOAuthClient
 	return i
 }
 
+var sharedDefaultOAuthHTTPClient = networkpolicy.NewPublicHTTPClient(oauthRefreshTimeout)
+
 func defaultOAuthHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: oauthRefreshTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	return sharedDefaultOAuthHTTPClient
 }
 
 func (i *Injector) client() *http.Client {

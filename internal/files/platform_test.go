@@ -24,7 +24,7 @@ func TestStreamPlatformObject(t *testing.T) {
 		}
 
 		logOutput := capturePlatformLog(t, func(handler *Handler) {
-			handler.streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "preview", object, "application/octet-stream")
+			handler.streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "object.bin", "preview", object, "application/octet-stream")
 		})
 
 		if response.Code != http.StatusOK {
@@ -45,7 +45,7 @@ func TestStreamPlatformObject(t *testing.T) {
 		}
 
 		logOutput := capturePlatformLog(t, func(handler *Handler) {
-			handler.streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "thumbnail", object, "application/octet-stream")
+			handler.streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "object.bin", "thumbnail", object, "application/octet-stream")
 		})
 
 		if response.Code != http.StatusOK || response.Body.String() != "body" {
@@ -66,7 +66,7 @@ func TestStreamPlatformObject(t *testing.T) {
 			ContentType: "text/plain",
 		}
 
-		(&Handler{logger: slog.Default()}).streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "preview", object, "application/octet-stream")
+		(&Handler{logger: slog.Default()}).streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "object.bin", "preview", object, "application/octet-stream")
 
 		if got := response.Header().Get("Content-Length"); got != "" {
 			t.Fatalf("Content-Length = %q, want omitted", got)
@@ -83,7 +83,7 @@ func TestStreamPlatformObject(t *testing.T) {
 			Size: 4,
 		}
 
-		(&Handler{logger: slog.Default()}).streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "preview", object, "application/octet-stream")
+		(&Handler{logger: slog.Default()}).streamPlatformObject(context.Background(), response, "file-uuid", "object-key", "object.bin", "preview", object, "application/octet-stream")
 
 		if got := response.Header().Get("Content-Length"); got != "4" {
 			t.Fatalf("Content-Length = %q, want 4", got)

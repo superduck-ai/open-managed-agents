@@ -137,11 +137,8 @@ func (s *Server) platformIdentityMiddleware(next http.Handler) http.Handler {
 			httpapi.WriteError(w, r, err)
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if !auth.ValidatePlatformCSRFToken(auth.ExtractPlatformSessionKey(r), r.Header.Get("X-CSRF-Token")) {
-				httpapi.WriteError(w, r, platformCSRFRejected())
-				return
-			}
+		if rejectInvalidPlatformCSRF(w, r) {
+			return
 		}
 		next.ServeHTTP(w, r.WithContext(platformsession.WithSession(r.Context(), session)))
 	})

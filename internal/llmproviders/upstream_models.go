@@ -54,7 +54,7 @@ func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstr
 	upstream.ApplyHeaders(request.Header)
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %s", ErrUpstreamModels, err.Error())
+		return nil, fmt.Errorf("%w: %w", ErrUpstreamModels, err)
 	}
 	defer response.Body.Close()
 	limited := io.LimitReader(response.Body, maxUpstreamModelsBodyBytes+1)

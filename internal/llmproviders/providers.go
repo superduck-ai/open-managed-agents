@@ -11,6 +11,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
@@ -201,12 +202,23 @@ func Endpoint(baseURL, path, rawQuery string) (string, error) {
 }
 
 func NewHTTPClient(timeout time.Duration) *http.Client {
-	transport := http.DefaultTransport
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		cloned := base.Clone()
-		cloned.MaxIdleConnsPerHost = 32
-		transport = cloned
+	return NewHTTPClientWithConfig(timeout, config.LLMProvidersConfig{})
+}
+
+func NewHTTPClientWithConfig(timeout time.Duration, cfg config.LLMProvidersConfig) *http.Client {
+	dialer := networkpolicy.NewPublicDialer(cfg.AllowInsecure)
+	if !cfg.AllowInsecure && len(cfg.AllowedPrivateHosts) > 0 {
+		if policy, err := networkpolicy.NewPrivateNetworkPolicy(cfg.AllowedPrivateHosts); err == nil {
+			dialer.PrivatePolicy = policy
+		}
 	}
+	dialTimeout := 30 * time.Second
+	if timeout > 0 && timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	transport := networkpolicy.NewPublicTransport(context.Background(), dialer.DialContext, dialTimeout, 32)
+	transport.MaxIdleConns = 100
+	transport.MaxConnsPerHost = 0
 	return &http.Client{
 		Transport: transport,
 		Timeout:   timeout,

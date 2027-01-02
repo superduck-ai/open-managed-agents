@@ -11,6 +11,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -79,6 +80,11 @@ type flushingResponseWriter struct {
 func NewHandler(database *db.DB, secretService *secrets.Service, codeSessionService *codesessions.Service, logger *slog.Logger) *Handler {
 	logger = logging.LoggerOrDefault(logger)
 	return &Handler{codeSessions: codeSessionService, database: database, secrets: secretService, client: llmproviders.NewHTTPClient(0), logger: logger}
+}
+
+func (h *Handler) WithLLMProvidersConfig(cfg config.LLMProvidersConfig) *Handler {
+	h.client = llmproviders.NewHTTPClientWithConfig(0, cfg)
+	return h
 }
 
 func (h *Handler) WithMetering(calculator *billing.Calculator) *Handler {

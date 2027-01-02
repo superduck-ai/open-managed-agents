@@ -1101,6 +1101,8 @@ func newS3ObjectStore(t *testing.T, override *config.Config) (storage.ObjectStor
 	}
 	if override != nil {
 		cfg = *override
+	} else {
+		cfg.LLMProviders.AllowInsecure = true
 	}
 	client, err := storage.New(cfg.Storage)
 	if err != nil {
@@ -1133,6 +1135,8 @@ func newTestAppWithSecrets(t *testing.T, override *config.Config, store storage.
 	}
 	if override != nil {
 		cfg = *override
+	} else {
+		cfg.LLMProviders.AllowInsecure = true
 	}
 	database, err := db.OpenServer(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
@@ -1438,6 +1442,9 @@ func (a *testApp) platformAPIRequest(t *testing.T, host, method, path string, bo
 	}
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
+		if cookie.Name == "sessionKey" && method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && req.Header.Get("X-CSRF-Token") == "" {
+			req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken(cookie.Value))
+		}
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {

@@ -182,7 +182,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		database,
 		objectStore,
 		cfg.Batch,
-		batches.NewHTTPUpstreamClient(database, vaultSecrets, cfg.Batch),
+		batches.NewHTTPUpstreamClient(database, vaultSecrets, cfg.Batch, cfg.LLMProviders),
 		logger.With("component", "batches"),
 	).Start(ctx)
 	environmentLogger := logger.With("component", "environment_runner")
@@ -242,7 +242,7 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	transcripts.Register(workers)
 	evaluationRunner := evaluations.NewTaskRunner(database, logger.With("component", "evaluation_runner")).
-		WithRubricModel(evaluations.NewRubricModel(database, vaultSecrets))
+		WithRubricModel(evaluations.NewRubricModel(database, vaultSecrets, cfg.LLMProviders))
 	evaluationJobs := evaluations.NewJobs(evaluationRunner)
 	evaluationJobs.Register(workers)
 	identities.RegisterWorkers(workers, database, logger.With("component", "identities"))

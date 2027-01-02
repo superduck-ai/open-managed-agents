@@ -271,7 +271,7 @@ func NewServer(deps ServerDeps) *Server {
 		files:             files.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("files")),
 		filestore:         filestoreHandler,
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),
-		messages:          messagesapi.NewHandler(deps.DB, deps.VaultSecrets, codeSessionService, componentLogger("messages")).WithMetering(billingCalculator).WithFileStore(deps.ObjectStore),
+		messages:          messagesapi.NewHandler(deps.DB, deps.VaultSecrets, codeSessionService, componentLogger("messages")).WithLLMProvidersConfig(deps.Config.LLMProviders).WithMetering(billingCalculator).WithFileStore(deps.ObjectStore),
 		models:            modelsapi.NewHandler(deps.DB).WithModelCapabilities(deps.ModelCapabilities),
 		sessions:          sessionsapi.NewHandler(deps.Config, deps.DB, codeSessionService, webhookEnqueuer, deps.SessionEventBus, deps.VaultSecrets, componentLogger("sessions")).WithModelCapabilities(deps.ModelCapabilities).WithSessionAttachments(filestoreService).WithIdentityGate(identityService.AdmitExecution, identityService.ResolveConsoleSessionIdentity),
 		identities:        identityHandler,
@@ -444,8 +444,8 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationRuntimeCostRoutes(r, s.db)
 			platformapi.RegisterOrganizationUsageRoutes(r, s.db)
 			platformapi.RegisterWorkspaceOverviewRoute(r, s.db)
-			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.billing, s.logger.With("component", "console_metering"))
-			workbenchapi.RegisterOrgWorkbenchRoutes(r, s.db, s.vaultSecrets, workbenchLogger, s.billing)
+			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.billing, s.cfg.LLMProviders, s.logger.With("component", "console_metering"))
+			workbenchapi.RegisterOrgWorkbenchRoutes(r, s.db, s.vaultSecrets, workbenchLogger, s.billing, s.cfg.LLMProviders)
 			r.Post("/mcp/vault-auth/start", s.handlePlatformMCPVaultAuthStart)
 			r.Get("/env-oauth/providers", s.handleEnvOAuthProviders)
 			r.Post("/env-oauth/vault-auth/start", s.handleEnvOAuthVaultAuthStart)
@@ -461,11 +461,10 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationOAuthEnvironmentRoutes(r)
 		})
 		r.Route("/api/console/organizations/{orgUuid}", func(r chi.Router) {
-			r.Use(platformCSRFMiddleware)
 			platformapi.RegisterConsoleOrganizationWorkspaceRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAdminRequestRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"))
-			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile, s.modelCapabilities, s.modelDiscovery)
+			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile, s.modelCapabilities, s.modelDiscovery, s.cfg.LLMProviders)
 			platformapi.RegisterConsoleOrganizationMemberRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationInviteRoutes(r, s.db, invitations.NewMailer(s.cfg.Auth, s.db, s.logger.With("component", "invitation_mail")))
 			platformapi.RegisterConsoleWorkspaceMemberRoutes(r, s.db)
@@ -489,32 +488,16 @@ func (s *Server) registerPlatformConsoleRoutes(
 	})
 }
 
-func platformSessionCSRF(next http.Handler) http.Handler {
-	protected := platformCSRFMiddleware(next)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, _ := auth.PrincipalFromContext(r.Context())
-		if principal.CredentialType == auth.CredentialTypePlatformSession {
-			protected.ServeHTTP(w, r)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func platformCSRFMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions:
-			next.ServeHTTP(w, r)
-			return
-		}
-		sessionKey := auth.ExtractPlatformSessionKey(r)
-		if sessionKey == "" || !auth.ValidatePlatformCSRFToken(sessionKey, r.Header.Get("X-CSRF-Token")) {
-			httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "Invalid CSRF token"))
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func rejectInvalidPlatformCSRF(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if !auth.ValidatePlatformCSRFToken(auth.ExtractPlatformSessionKey(r), r.Header.Get("X-CSRF-Token")) {
+		httpapi.WriteError(w, r, platformCSRFRejected())
+		return true
+	}
+	return false
 }
 
 func (s *Server) registerAuthenticatedV1Routes(r chi.Router) {
@@ -524,7 +507,7 @@ func (s *Server) registerAuthenticatedV1Routes(r chi.Router) {
 		r.Mount("/channels", s.workspaceChannels)
 	}
 	if s.identities != nil {
-		s.identities.RegisterV1(r.With(platformSessionCSRF))
+		s.identities.RegisterV1(r)
 	}
 	r.Mount("/deployment_runs", s.deploymentRuns)
 	r.Mount("/deployments", s.deployments)
@@ -610,7 +593,18 @@ func usesServiceAuthentication(r *http.Request) bool {
 
 func (s *Server) platformAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, err := s.authenticatePlatformSession(r)
+		session, err := s.loadPlatformSession(r)
+		if err != nil {
+			if err.Status == http.StatusUnauthorized && auth.ExtractPlatformSessionKey(r) != "" {
+				clearPlatformSessionCookies(w)
+			}
+			httpapi.WriteError(w, r, err)
+			return
+		}
+		if rejectInvalidPlatformCSRF(w, r) {
+			return
+		}
+		principal, err := s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
 		if err != nil {
 			if err.Status == http.StatusUnauthorized && auth.ExtractPlatformSessionKey(r) != "" {
 				clearPlatformSessionCookies(w)
@@ -701,14 +695,6 @@ func clearPlatformSessionCookies(w http.ResponseWriter) {
 			HttpOnly: false,
 		})
 	}
-}
-
-func (s *Server) authenticatePlatformSession(r *http.Request) (auth.Principal, *httpapi.Error) {
-	session, err := s.loadPlatformSession(r)
-	if err != nil {
-		return auth.Principal{}, err
-	}
-	return s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
 }
 
 func (s *Server) resolvePlatformWorkspace(r *http.Request, principal auth.Principal, workspaceID string) (auth.Principal, *httpapi.Error) {

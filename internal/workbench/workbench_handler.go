@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -51,14 +52,18 @@ type workbenchHandler struct {
 	logger     *slog.Logger
 }
 
-func newWorkbenchHandler(store OrganizationStore, secretService *secrets.Service, logger *slog.Logger) *workbenchHandler {
+func newWorkbenchHandler(store OrganizationStore, secretService *secrets.Service, logger *slog.Logger, llmCfg ...config.LLMProvidersConfig) *workbenchHandler {
 	database, _ := store.(*db.DB)
+	var cfg config.LLMProvidersConfig
+	if len(llmCfg) > 0 {
+		cfg = llmCfg[0]
+	}
 	return &workbenchHandler{
 		store:      workbenchPersistenceFromStore(store),
 		workspaces: workbenchWorkspaceListerFromStore(store),
 		database:   database,
 		secrets:    secretService,
-		client:     llmproviders.NewHTTPClient(0),
+		client:     llmproviders.NewHTTPClientWithConfig(0, cfg),
 		logger:     logging.LoggerOrDefault(logger),
 	}
 }

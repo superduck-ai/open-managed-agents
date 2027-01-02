@@ -1,9 +1,14 @@
 package networkpolicy
 
-import "net/netip"
+import (
+	"errors"
+	"net"
+	"net/netip"
+	"strings"
+)
 
 type PrivateNetworkPolicy struct {
-	hosts map[string]struct{}
+	portsByHost map[string]map[string]struct{}
 }
 
 var privateAddressNetworks = []netip.Prefix{
@@ -14,28 +19,66 @@ var privateAddressNetworks = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),
 }
 
+func NormalizePrivateEndpoint(raw string) (string, string, string, error) {
+	if raw == "" || raw != strings.TrimSpace(raw) || strings.Contains(raw, "://") || strings.Contains(raw, "/") || strings.Contains(raw, "*") {
+		return "", "", "", errors.New("invalid private host")
+	}
+	rawHost, port, err := splitAllowedHost(raw)
+	if err != nil || !validAllowedPort(port) {
+		return "", "", "", errors.New("invalid private host")
+	}
+	host, err := NormalizeHost(rawHost)
+	if err != nil {
+		return "", "", "", err
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil && !isAllowedPrivateAddress(addr) {
+		return "", "", "", errors.New("private host IP literal must be a non-metadata private address")
+	}
+	if port == "" {
+		port = "443"
+	}
+	if port == "443" {
+		return host, port, host, nil
+	}
+	return host, port, net.JoinHostPort(host, port), nil
+}
+
 func NewPrivateNetworkPolicy(hosts []string) (PrivateNetworkPolicy, error) {
-	policy := PrivateNetworkPolicy{hosts: make(map[string]struct{}, len(hosts))}
+	policy := PrivateNetworkPolicy{portsByHost: make(map[string]map[string]struct{}, len(hosts))}
 	for _, raw := range hosts {
-		host, err := NormalizeHost(raw)
+		host, port, _, err := NormalizePrivateEndpoint(raw)
 		if err != nil {
 			return PrivateNetworkPolicy{}, err
 		}
-		policy.hosts[host] = struct{}{}
+		ports := policy.portsByHost[host]
+		if ports == nil {
+			ports = make(map[string]struct{}, 1)
+			policy.portsByHost[host] = ports
+		}
+		ports[port] = struct{}{}
 	}
 	return policy, nil
 }
 
-func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool {
+func (p PrivateNetworkPolicy) AllowsHostPort(host, port string) bool {
+	if len(p.portsByHost) == 0 || port == "" {
+		return false
+	}
 	normalized, err := NormalizeHost(host)
-	if err != nil || port != "443" {
+	if err != nil {
 		return false
 	}
-	if _, ok := p.hosts[normalized]; !ok {
+	ports, ok := p.portsByHost[normalized]
+	if !ok {
 		return false
 	}
+	_, ok = ports[port]
+	return ok
+}
+
+func isAllowedPrivateAddress(address netip.Addr) bool {
 	address = address.Unmap()
-	if !address.IsGlobalUnicast() || address.Zone() != "" || address == netip.MustParseAddr("100.100.100.200") || address == netip.MustParseAddr("fd00:ec2::254") || address == netip.MustParseAddr("fd20:ce::254") {
+	if !address.IsValid() || !address.IsGlobalUnicast() || address.Zone() != "" || isAlwaysBlockedAddress(address) {
 		return false
 	}
 	for _, network := range privateAddressNetworks {
@@ -44,4 +87,8 @@ func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool
 		}
 	}
 	return false
+}
+
+func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool {
+	return p.AllowsHostPort(host, port) && isAllowedPrivateAddress(address)
 }

@@ -19,6 +19,7 @@ import (
 
 	"uuid"
 
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
@@ -69,6 +70,9 @@ func (e *filesEnv) platformRequest(t *testing.T, method, route string, body []by
 	req.Header.Set("X-Workspace-ID", workspace)
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
+		if cookie.Name == "sessionKey" && method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && req.Header.Get("X-CSRF-Token") == "" {
+			req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken(cookie.Value))
+		}
 	}
 	response, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
 	requireOK(t, err)

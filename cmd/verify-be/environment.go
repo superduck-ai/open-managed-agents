@@ -12,12 +12,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -97,6 +101,9 @@ func (e *environment) writeConfig(ctx context.Context) error {
 		"storage":      map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://127.0.0.1:" + ports["minio"], "bucket": "verify-be", "region": "us-east-1", "access_key_id": "verifychat", "secret_access_key": "verifychat-local-only", "force_path_style": true}},
 		"vault":        map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(kek)}},
 		"code_session": map[string]string{"jwt_signing_private_key_file": filepath.Join(e.directory, "jwt.pem"), "upstream_proxy_ca_key_file": filepath.Join(e.directory, "proxy-ca.pem")},
+	}
+	if e.supportsLLMProvidersConfig() {
+		config["llm_providers"] = map[string]any{"allow_insecure": true}
 	}
 	if e.observability {
 		port, err := e.port(ctx, "openobserve", 5080)
@@ -186,6 +193,71 @@ func (e *environment) writeBrainClaimToken() error {
 	return os.WriteFile(filepath.Join(e.directory, "brain-claim-token"), []byte(base64.RawURLEncoding.EncodeToString(token)), 0o600)
 }
 
+func (e *environment) supportsLLMProvidersConfig() bool {
+	if e.backendRef == "" {
+		return true
+	}
+	return configSourceSupportsYAMLField(filepath.Join(e.directory, "backend-source", "internal", "config"), "yamlConfig", "llm_providers")
+}
+
+func configSourceSupportsYAMLField(configDir, structName, yamlKey string) bool {
+	matches, err := filepath.Glob(filepath.Join(configDir, "*.go"))
+	if err != nil {
+		return false
+	}
+	fset := token.NewFileSet()
+	for _, path := range matches {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			continue
+		}
+		if fileHasStructYAMLTag(file, structName, yamlKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileHasStructYAMLTag(file *ast.File, structName, yamlKey string) bool {
+	for _, decl := range file.Decls {
+		genDecl, ok := decl.(*ast.GenDecl)
+		if !ok || genDecl.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range genDecl.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok || typeSpec.Name.Name != structName {
+				continue
+			}
+			structType, ok := typeSpec.Type.(*ast.StructType)
+			if ok && structType.Fields != nil && structHasYAMLTag(structType, yamlKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func structHasYAMLTag(structType *ast.StructType, yamlKey string) bool {
+	for _, field := range structType.Fields.List {
+		if field.Tag == nil {
+			continue
+		}
+		rawTag, err := strconv.Unquote(field.Tag.Value)
+		if err != nil {
+			continue
+		}
+		name, _, _ := strings.Cut(reflect.StructTag(rawTag).Get("yaml"), ",")
+		if name == yamlKey {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *environment) start(ctx context.Context, images map[string]string) error {
 	if err := writeJSON(filepath.Join(e.directory, "compose.json"), dependencySpec(images)); err != nil {
 		return err
@@ -196,14 +268,14 @@ func (e *environment) start(ctx context.Context, images map[string]string) error
 	if err := e.logged(ctx, "dependencies.log", 180*time.Second, e.composeArgs("up", "-d", "--wait", "--wait-timeout", "120", "--pull", "never")...); err != nil {
 		return err
 	}
-	if err := e.writeConfig(ctx); err != nil {
-		return err
-	}
 	if e.suite || e.dependenciesOnly {
-		return nil
+		return e.writeConfig(ctx)
 	}
 	buildRoot, err := e.backendSource(ctx)
 	if err != nil {
+		return err
+	}
+	if err := e.writeConfig(ctx); err != nil {
 		return err
 	}
 	if err := loggedCommand(ctx, buildRoot, e.env(), filepath.Join(e.directory, "build.log"), 5*time.Minute, "./scripts/generate-go.sh"); err != nil {

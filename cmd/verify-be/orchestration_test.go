@@ -388,3 +388,81 @@ func TestEnvironmentConfigProvidesDefaultMITMKey(t *testing.T) {
 		t.Fatal("verification CA key must be private")
 	}
 }
+
+func TestEnvironmentConfigLLMProvidersBaselineCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		backendRef string
+		files      map[string]string
+		wantSet    bool
+	}{
+		{"working tree", "", nil, true},
+		{
+			"legacy backend-ref omits llm_providers even when optional.go defines it",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go": "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n",
+				"optional.go":   "package config\ntype OptionalConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			false,
+		},
+		{
+			"modern backend-ref includes llm_providers when yamlConfig defines it",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go": "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+				"optional.go":   "package config\ntype OptionalConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			true,
+		},
+		{
+			"test file tag does not trigger llm_providers",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go":      "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n",
+				"yaml_types_test.go": "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDocker(t)
+			directory := t.TempDir()
+			if len(tc.files) > 0 {
+				cfgDir := filepath.Join(directory, "backend-source", "internal", "config")
+				if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for name, src := range tc.files {
+					if err := os.WriteFile(filepath.Join(cfgDir, name), []byte(src), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			env := newEnvironment(directory, directory, "test-llm-providers-config")
+			env.backendRef = tc.backendRef
+			defer env.close()
+			if err := env.writeConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(directory, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(data, &raw); err != nil {
+				t.Fatal(err)
+			}
+			section, ok := raw["llm_providers"].(map[string]any)
+			if ok != tc.wantSet {
+				t.Fatalf("llm_providers present=%t, want %t", ok, tc.wantSet)
+			}
+			if tc.wantSet && section["allow_insecure"] != true {
+				t.Fatalf("llm_providers.allow_insecure=%v, want true", section["allow_insecure"])
+			}
+		})
+	}
+	if !configSourceSupportsYAMLField(filepath.Join("..", "..", "internal", "config"), "yamlConfig", "llm_providers") {
+		t.Fatal("current internal/config yamlConfig must report llm_providers support")
+	}
+}

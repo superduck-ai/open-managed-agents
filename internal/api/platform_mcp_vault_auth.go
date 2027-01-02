@@ -23,6 +23,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	vaultsapi "github.com/superduck-ai/open-managed-agents/internal/vaults"
 
 	"github.com/go-chi/chi/v5"
@@ -38,7 +39,7 @@ const (
 )
 
 var (
-	platformMCPVaultAuthHTTPClient = &http.Client{Timeout: 15 * time.Second}
+	platformMCPVaultAuthHTTPClient = networkpolicy.NewPublicHTTPClient(15 * time.Second)
 	platformMCPVaultAuthParamRE    = regexp.MustCompile(`(?i)(resource_metadata|scope)=("[^"]*"|[^,\s]+)`)
 )
 
@@ -761,11 +762,11 @@ func registerPlatformMCPOAuthClient(ctx context.Context, client *http.Client, di
 		return "", "", "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", "", fmt.Errorf("dynamic client registration status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		return "", "", "", fmt.Errorf("dynamic client registration status %d", resp.StatusCode)
 	}
 	var registered platformMCPOAuthClientRegistrationResponse
-	if err := json.Unmarshal(respBody, &registered); err != nil {
-		return "", "", "", err
+	if json.Unmarshal(respBody, &registered) != nil {
+		return "", "", "", errors.New("dynamic client registration returned invalid response")
 	}
 	registered.ClientID = strings.TrimSpace(registered.ClientID)
 	if registered.ClientID == "" {

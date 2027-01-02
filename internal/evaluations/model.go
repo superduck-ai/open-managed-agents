@@ -66,11 +66,7 @@ type LLMRubricModel struct {
 	client   *http.Client
 }
 
-func NewRubricModel(database *db.DB, secretService *secrets.Service) *LLMRubricModel {
-	return NewRubricModelWithConfig(database, secretService, config.LLMProvidersConfig{})
-}
-
-func NewRubricModelWithConfig(database *db.DB, secretService *secrets.Service, llmCfg config.LLMProvidersConfig) *LLMRubricModel {
+func NewRubricModel(database *db.DB, secretService *secrets.Service, llmCfg config.LLMProvidersConfig) *LLMRubricModel {
 	return &LLMRubricModel{database: database, secrets: secretService, client: llmproviders.NewHTTPClientWithConfig(120*time.Second, llmCfg)}
 }
 

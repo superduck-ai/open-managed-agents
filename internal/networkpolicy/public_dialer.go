@@ -9,7 +9,31 @@ import (
 	"time"
 )
 
-var ErrNonPublicAddress = errors.New("destination resolved to a non-public address")
+var (
+	ErrNonPublicAddress   = errors.New("destination resolved to a non-public address")
+	alwaysBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("100.100.100.200/32"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fd00:ec2::254/128"),
+		netip.MustParsePrefix("fd20:ce::254/128"),
+	}
+)
+
+func isAlwaysBlockedAddress(address netip.Addr) bool {
+	address = address.Unmap()
+	if !address.IsValid() {
+		return true
+	}
+	for _, prefix := range alwaysBlockedPrefixes {
+		if prefix.Contains(address) {
+			return true
+		}
+	}
+	return false
+}
 
 type PublicDialer struct {
 	AllowInsecure bool
@@ -21,6 +45,17 @@ type PublicDialer struct {
 func NewPublicDialer(allowInsecure bool) PublicDialer {
 	dialer := &net.Dialer{}
 	return PublicDialer{AllowInsecure: allowInsecure, Lookup: net.DefaultResolver.LookupIPAddr, Dial: dialer.DialContext}
+}
+
+func NewPublicHTTPClient(timeout time.Duration) *http.Client {
+	dialer := NewPublicDialer(false)
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: NewPublicTransport(context.Background(), dialer.DialContext, timeout, 32),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func NewPublicTransport(workerCtx context.Context, dial func(context.Context, string, string) (net.Conn, error), timeout time.Duration, concurrency int) *http.Transport {
@@ -46,18 +81,18 @@ func (d PublicDialer) DialContext(ctx context.Context, network, address string) 
 	if err != nil {
 		return nil, err
 	}
-	if d.AllowInsecure {
-		return d.Dial(ctx, network, address)
-	}
-	privateHost := d.PrivatePolicy.HasHost(host)
-	if !privateHost && port != "443" {
+	if !d.AllowInsecure && port != "443" && !d.PrivatePolicy.AllowsHostPort(host, port) {
 		return nil, ErrNonPublicAddress
+	}
+	lookup := d.Lookup
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupIPAddr
 	}
 	var candidates []net.IPAddr
 	if ip, err := netip.ParseAddr(host); err == nil {
 		candidates = []net.IPAddr{{IP: net.IP(ip.AsSlice()), Zone: ip.Zone()}}
 	} else {
-		candidates, err = d.Lookup(ctx, host)
+		candidates, err = lookup(ctx, host)
 		if err != nil {
 			return nil, err
 		}
@@ -69,7 +104,10 @@ func (d PublicDialer) DialContext(ctx context.Context, network, address string) 
 			continue
 		}
 		unmapped := ip.Unmap()
-		if PublicAddress(unmapped) || (privateHost && d.PrivatePolicy.AllowsAddress(host, unmapped)) {
+		if isAlwaysBlockedAddress(unmapped) {
+			continue
+		}
+		if d.AllowInsecure || (port == "443" && PublicAddress(unmapped)) || d.PrivatePolicy.Allows(host, port, unmapped) {
 			allowed = append(allowed, unmapped)
 		}
 	}

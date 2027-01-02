@@ -119,18 +119,7 @@ func (i *Injector) WithPlatformOAuthClients(clients []config.PlatformOAuthClient
 	return i
 }
 
-var sharedDefaultOAuthHTTPClient = newDefaultOAuthHTTPClient()
-
-func newDefaultOAuthHTTPClient() *http.Client {
-	dialer := networkpolicy.NewPublicDialer(false)
-	return &http.Client{
-		Timeout:   oauthRefreshTimeout,
-		Transport: networkpolicy.NewPublicTransport(context.Background(), dialer.DialContext, oauthRefreshTimeout, 32),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
+var sharedDefaultOAuthHTTPClient = networkpolicy.NewPublicHTTPClient(oauthRefreshTimeout)
 
 func defaultOAuthHTTPClient() *http.Client {
 	return sharedDefaultOAuthHTTPClient

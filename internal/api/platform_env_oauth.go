@@ -17,6 +17,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/oauthflows"
 	"github.com/superduck-ai/open-managed-agents/internal/platformoauth"
 	vaultsapi "github.com/superduck-ai/open-managed-agents/internal/vaults"
@@ -30,7 +31,7 @@ const (
 	envOAuthRedirectPath = "/oauth/vault/env-success"
 )
 
-var envOAuthTokenHTTPClient = newPublicOAuthHTTPClient(envOAuthHTTPTimeout)
+var envOAuthTokenHTTPClient = networkpolicy.NewPublicHTTPClient(envOAuthHTTPTimeout)
 
 type envOAuthNetworkingInput struct {
 	Type         string   `json:"type"`

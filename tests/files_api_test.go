@@ -1101,6 +1101,8 @@ func newS3ObjectStore(t *testing.T, override *config.Config) (storage.ObjectStor
 	}
 	if override != nil {
 		cfg = *override
+	} else {
+		cfg.LLMProviders.AllowInsecure = true
 	}
 	client, err := storage.New(cfg.Storage)
 	if err != nil {
@@ -1133,6 +1135,8 @@ func newTestAppWithSecrets(t *testing.T, override *config.Config, store storage.
 	}
 	if override != nil {
 		cfg = *override
+	} else {
+		cfg.LLMProviders.AllowInsecure = true
 	}
 	database, err := db.OpenServer(ctx, cfg, logger.With("component", "database"))
 	if err != nil {

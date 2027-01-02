@@ -39,20 +39,9 @@ const (
 )
 
 var (
-	platformMCPVaultAuthHTTPClient = newPublicOAuthHTTPClient(15 * time.Second)
+	platformMCPVaultAuthHTTPClient = networkpolicy.NewPublicHTTPClient(15 * time.Second)
 	platformMCPVaultAuthParamRE    = regexp.MustCompile(`(?i)(resource_metadata|scope)=("[^"]*"|[^,\s]+)`)
 )
-
-func newPublicOAuthHTTPClient(timeout time.Duration) *http.Client {
-	dialer := networkpolicy.NewPublicDialer(false)
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: networkpolicy.NewPublicTransport(context.Background(), dialer.DialContext, timeout, 32),
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-}
 
 type platformMCPVaultAuthStartRequest struct {
 	MCPServerURL string `json:"mcp_server_url"`

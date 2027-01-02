@@ -28,36 +28,32 @@ func TestDefaultOAuthHTTPClientBlocksSSRFAndRedirects(t *testing.T) {
 		internalTarget.URL + "/token",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://100.100.100.200/latest/meta-data/",
+		"https://[::ffff:169.254.169.254]/oauth/token",
 		"https://10.0.0.1/oauth/token",
 	} {
-		t.Run("reject "+endpoint, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			defer cancel()
-			_, err := ExchangeOAuthTokenEndpoint(ctx, nil, OAuthTokenEndpointExchange{
-				TokenEndpoint:           endpoint,
-				ClientID:                "client",
-				ClientSecret:            "secret",
-				TokenEndpointAuthMethod: "client_secret_post",
-				Form:                    url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"ref"}},
-			})
-			if !errors.Is(err, networkpolicy.ErrNonPublicAddress) {
-				t.Fatalf("ExchangeOAuthTokenEndpoint(%q) error = %v, want ErrNonPublicAddress", endpoint, err)
-			}
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		_, err := ExchangeOAuthTokenEndpoint(ctx, nil, OAuthTokenEndpointExchange{
+			TokenEndpoint:           endpoint,
+			ClientID:                "client",
+			ClientSecret:            "secret",
+			TokenEndpointAuthMethod: "client_secret_post",
+			Form:                    url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"ref"}},
 		})
+		cancel()
+		if !errors.Is(err, networkpolicy.ErrNonPublicAddress) {
+			t.Fatalf("ExchangeOAuthTokenEndpoint(%q) error = %v, want ErrNonPublicAddress", endpoint, err)
+		}
 	}
 	if hits.Load() != 0 {
 		t.Fatalf("internal loopback server received %d requests, want 0", hits.Load())
 	}
 
 	client := defaultOAuthHTTPClient()
-	req, err := http.NewRequest(http.MethodPost, "https://auth.example.com/token", nil)
-	if err != nil {
-		t.Fatal(err)
+	if transport, ok := client.Transport.(*http.Transport); !ok || transport.Proxy != nil {
+		t.Fatalf("defaultOAuthHTTPClient transport must disable Proxy: %#v", client.Transport)
 	}
-	if client.CheckRedirect == nil {
-		t.Fatal("defaultOAuthHTTPClient().CheckRedirect is nil, want http.ErrUseLastResponse")
-	}
-	if err := client.CheckRedirect(req, nil); !errors.Is(err, http.ErrUseLastResponse) {
-		t.Fatalf("CheckRedirect error = %v, want http.ErrUseLastResponse", err)
+	req, _ := http.NewRequest(http.MethodPost, "https://auth.example.com/token", nil)
+	if client.CheckRedirect == nil || !errors.Is(client.CheckRedirect(req, nil), http.ErrUseLastResponse) {
+		t.Fatal("defaultOAuthHTTPClient must reject redirects with http.ErrUseLastResponse")
 	}
 }

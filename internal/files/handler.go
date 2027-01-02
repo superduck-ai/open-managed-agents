@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"uuid"
 
@@ -301,7 +302,7 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request, fileID string
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "File is not downloadable"))
 		return
 	}
-	h.writeStoredFile(w, r, record)
+	h.writeStoredFile(w, r, record, true)
 }
 
 func (h *Handler) RegisterConsoleRoutes(router chi.Router) {
@@ -320,11 +321,11 @@ func (h *Handler) consoleFileContent(w http.ResponseWriter, r *http.Request) {
 		h.writePreviewLookupError(w, r, err)
 		return
 	}
-	if !previewableImage(record.MimeType) {
+	if _, inlineAllowed := safePreviewContentType(record.MimeType); !inlineAllowed {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "File is not previewable"))
 		return
 	}
-	h.writeStoredObject(w, r, record, false)
+	h.writeStoredFile(w, r, record, false)
 }
 
 func (h *Handler) consoleFileMetadata(w http.ResponseWriter, r *http.Request) {
@@ -424,7 +425,13 @@ func isActiveWebMediaType(mediaType string) bool {
 		"application/ecmascript",
 		"application/x-shockwave-flash",
 		"text/xsl",
-		"application/xslt+xml":
+		"application/xslt+xml",
+		"multipart/related",
+		"message/rfc822",
+		"application/x-mimearchive",
+		"multipart/x-mixed-replace",
+		"text/cache-manifest",
+		"text/x-component":
 		return true
 	default:
 		return strings.HasSuffix(mediaType, "+xml") || strings.HasSuffix(mediaType, "+html")
@@ -453,7 +460,7 @@ func safeDownloadContentType(raw string) string {
 func sanitizeDispositionFilename(raw string) string {
 	var b strings.Builder
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || r == utf8.RuneError {
 			continue
 		}
 		if r == '/' || r == '\\' {
@@ -462,8 +469,8 @@ func sanitizeDispositionFilename(raw string) string {
 		}
 		b.WriteRune(r)
 	}
-	cleaned := b.String()
-	if cleaned == "" {
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
 		return fallbackDownloadFilename
 	}
 	return cleaned
@@ -479,11 +486,22 @@ func attachmentContentDisposition(filename string) string {
 	return formatted
 }
 
-func (h *Handler) writeStoredFile(w http.ResponseWriter, r *http.Request, record db.FileRecord) {
-	h.writeStoredObject(w, r, record, true)
+func writeSafeObjectHeaders(w http.ResponseWriter, rawMIME, filename string, forceAttachment bool) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", fileContentSecurityPolicy)
+	if forceAttachment {
+		w.Header().Set("Content-Type", safeDownloadContentType(rawMIME))
+		w.Header().Set("Content-Disposition", attachmentContentDisposition(filename))
+		return
+	}
+	safeType, inlineAllowed := safePreviewContentType(rawMIME)
+	w.Header().Set("Content-Type", safeType)
+	if !inlineAllowed {
+		w.Header().Set("Content-Disposition", attachmentContentDisposition(filename))
+	}
 }
 
-func (h *Handler) writeStoredObject(w http.ResponseWriter, r *http.Request, record db.FileRecord, forceAttachment bool) {
+func (h *Handler) writeStoredFile(w http.ResponseWriter, r *http.Request, record db.FileRecord, forceAttachment bool) {
 	object, err := h.store.Open(r.Context(), record.S3Key, nil)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "get object", "error", err)
@@ -492,18 +510,7 @@ func (h *Handler) writeStoredObject(w http.ResponseWriter, r *http.Request, reco
 	}
 	defer object.Body.Close()
 
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", fileContentSecurityPolicy)
-	if forceAttachment {
-		w.Header().Set("Content-Type", safeDownloadContentType(record.MimeType))
-		w.Header().Set("Content-Disposition", attachmentContentDisposition(record.Filename))
-	} else {
-		safeType, inlineAllowed := safePreviewContentType(record.MimeType)
-		w.Header().Set("Content-Type", safeType)
-		if !inlineAllowed {
-			w.Header().Set("Content-Disposition", attachmentContentDisposition(record.Filename))
-		}
-	}
+	writeSafeObjectHeaders(w, record.MimeType, record.Filename, forceAttachment)
 	w.Header().Set("Content-Length", strconv.FormatInt(record.SizeBytes, 10))
 	w.WriteHeader(http.StatusOK)
 	copied, copyErr := io.Copy(w, object.Body)

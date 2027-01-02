@@ -51,93 +51,60 @@ func TestUniformCSRFEnforcementOnCookieAuthenticatedWriteRoutes(t *testing.T) {
 		PlatformStore:          store,
 	})
 
-	t.Run("cookie writes without CSRF fail closed across /v1 and /api routes", func(t *testing.T) {
-		for _, tc := range []struct {
-			method string
-			path   string
-		}{
-			{http.MethodPost, "/v1/vaults"},
-			{http.MethodPost, "/v1/agents"},
-			{http.MethodPost, "/v1/messages"},
-			{http.MethodPost, "/v1/files"},
-			{http.MethodPost, "/api/organizations/" + orgUUID + "/proxy/v1/messages"},
-			{http.MethodPost, "/api/organizations/" + orgUUID + "/mcp/vault-auth/start"},
-			{http.MethodPost, "/api/organizations/" + orgUUID + "/env-oauth/vault-auth/start"},
-			{http.MethodPut, "/api/organizations/" + orgUUID},
-			{http.MethodPost, "/api/" + orgUUID + "/upload_b64"},
-		} {
-			t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
-				req.AddCookie(&http.Cookie{Name: "sessionKey", Value: sessionKey})
-				rec := httptest.NewRecorder()
-				server.ServeHTTP(rec, req)
-				if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"Invalid CSRF token"`) {
-					t.Fatalf("%s %s without CSRF: status=%d body=%s, want 403 Invalid CSRF token", tc.method, tc.path, rec.Code, rec.Body.String())
-				}
-			})
+	serve := func(method, path string, headers map[string]string, withCookie bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		if withCookie {
+			req.AddCookie(&http.Cookie{Name: "sessionKey", Value: sessionKey})
 		}
-	})
-
-	t.Run("cookie write with wrong CSRF token fails closed", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/vaults", strings.NewReader(`{}`))
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: sessionKey})
-		req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken("different-session"))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
 		rec := httptest.NewRecorder()
 		server.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"Invalid CSRF token"`) {
-			t.Fatalf("status=%d body=%s, want 403 Invalid CSRF token", rec.Code, rec.Body.String())
-		}
-	})
+		return rec
+	}
 
-	t.Run("cookie write with valid CSRF token passes CSRF check", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/v1/vaults", strings.NewReader(`{}`))
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: sessionKey})
-		req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken(sessionKey))
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if strings.Contains(rec.Body.String(), "Invalid CSRF token") {
-			t.Fatalf("valid CSRF token was rejected: status=%d body=%s", rec.Code, rec.Body.String())
-		}
-	})
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/vaults"},
+		{http.MethodPost, "/v1/agents"},
+		{http.MethodPost, "/v1/messages"},
+		{http.MethodPost, "/v1/files"},
+		{http.MethodPost, "/v1/identities/idn_test/enable"},
+		{http.MethodDelete, "/v1/identities/idn_test"},
+		{http.MethodPost, "/api/organizations/" + orgUUID + "/proxy/v1/messages"},
+		{http.MethodPost, "/api/organizations/" + orgUUID + "/mcp/vault-auth/start"},
+		{http.MethodPost, "/api/organizations/" + orgUUID + "/env-oauth/vault-auth/start"},
+		{http.MethodPost, "/api/oauth/organizations/" + orgUUID + "/environments/env_1/tokens"},
+		{http.MethodPost, "/api/console/organizations/" + orgUUID + "/workspaces"},
+		{http.MethodPut, "/api/organizations/" + orgUUID},
+		{http.MethodPost, "/api/" + orgUUID + "/upload_b64"},
+	} {
+		t.Run("missing csrf "+tc.method+" "+tc.path, func(t *testing.T) {
+			rec := serve(tc.method, tc.path, nil, true)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"Invalid CSRF token"`) {
+				t.Fatalf("%s %s: status=%d body=%s, want 403 Invalid CSRF token", tc.method, tc.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
 
-	t.Run("cookie GET without CSRF token passes CSRF check", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/v1/vaults", nil)
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: sessionKey})
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if strings.Contains(rec.Body.String(), "Invalid CSRF token") {
-			t.Fatalf("GET without CSRF token was rejected: status=%d body=%s", rec.Code, rec.Body.String())
+	if rec := serve(http.MethodPost, "/v1/vaults", map[string]string{"X-CSRF-Token": auth.PlatformCSRFToken("other")}, true); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"Invalid CSRF token"`) {
+		t.Fatalf("wrong CSRF: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(http.MethodPost, "/v1/vaults", map[string]string{"X-CSRF-Token": auth.PlatformCSRFToken(sessionKey)}, true); strings.Contains(rec.Body.String(), "Invalid CSRF token") {
+		t.Fatalf("valid CSRF rejected: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(http.MethodGet, "/v1/vaults", nil, true); strings.Contains(rec.Body.String(), "Invalid CSRF token") {
+		t.Fatalf("GET rejected: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := serve(http.MethodPost, "/api/"+orgUUID+"/upload_b64", nil, false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated write status=%d, want 401", rec.Code)
+	}
+	for _, tc := range []struct{ header, value, path string }{
+		{"X-Api-Key", "sk-ant-test-key", "/v1/vaults"},
+		{"Authorization", "Bearer sk-ant-test-key", "/v1/messages"},
+	} {
+		if rec := serve(http.MethodPost, tc.path, map[string]string{tc.header: tc.value}, false); strings.Contains(rec.Body.String(), "Invalid CSRF token") {
+			t.Fatalf("%s failed CSRF: status=%d body=%s", tc.header, rec.Code, rec.Body.String())
 		}
-	})
-
-	t.Run("unauthenticated write without cookie still returns 401", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/api/"+orgUUID+"/upload_b64", strings.NewReader(`{}`))
-		rec := httptest.NewRecorder()
-		server.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("status=%d body=%s, want 401", rec.Code, rec.Body.String())
-		}
-	})
-
-	t.Run("API key and Bearer token writes bypass CSRF completely", func(t *testing.T) {
-		for _, tc := range []struct {
-			name   string
-			header string
-			value  string
-			path   string
-		}{
-			{"api key vaults", "X-Api-Key", "sk-ant-test-key", "/v1/vaults"},
-			{"bearer messages", "Authorization", "Bearer sk-ant-test-key", "/v1/messages"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(`{}`))
-				req.Header.Set(tc.header, tc.value)
-				rec := httptest.NewRecorder()
-				server.ServeHTTP(rec, req)
-				if strings.Contains(rec.Body.String(), "Invalid CSRF token") {
-					t.Fatalf("%s must not fail CSRF: status=%d body=%s", tc.name, rec.Code, rec.Body.String())
-				}
-			})
-		}
-	})
+	}
 }

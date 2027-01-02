@@ -461,7 +461,6 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationOAuthEnvironmentRoutes(r)
 		})
 		r.Route("/api/console/organizations/{orgUuid}", func(r chi.Router) {
-			r.Use(platformCSRFMiddleware)
 			platformapi.RegisterConsoleOrganizationWorkspaceRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAdminRequestRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"))
@@ -489,32 +488,16 @@ func (s *Server) registerPlatformConsoleRoutes(
 	})
 }
 
-func platformSessionCSRF(next http.Handler) http.Handler {
-	protected := platformCSRFMiddleware(next)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, _ := auth.PrincipalFromContext(r.Context())
-		if principal.CredentialType == auth.CredentialTypePlatformSession {
-			protected.ServeHTTP(w, r)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func platformCSRFMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet, http.MethodHead, http.MethodOptions:
-			next.ServeHTTP(w, r)
-			return
-		}
-		sessionKey := auth.ExtractPlatformSessionKey(r)
-		if sessionKey == "" || !auth.ValidatePlatformCSRFToken(sessionKey, r.Header.Get("X-CSRF-Token")) {
-			httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "Invalid CSRF token"))
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func rejectInvalidPlatformCSRF(w http.ResponseWriter, r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return false
+	}
+	if !auth.ValidatePlatformCSRFToken(auth.ExtractPlatformSessionKey(r), r.Header.Get("X-CSRF-Token")) {
+		httpapi.WriteError(w, r, platformCSRFRejected())
+		return true
+	}
+	return false
 }
 
 func (s *Server) registerAuthenticatedV1Routes(r chi.Router) {
@@ -524,7 +507,7 @@ func (s *Server) registerAuthenticatedV1Routes(r chi.Router) {
 		r.Mount("/channels", s.workspaceChannels)
 	}
 	if s.identities != nil {
-		s.identities.RegisterV1(r.With(platformSessionCSRF))
+		s.identities.RegisterV1(r)
 	}
 	r.Mount("/deployment_runs", s.deploymentRuns)
 	r.Mount("/deployments", s.deployments)
@@ -618,11 +601,8 @@ func (s *Server) platformAuthMiddleware(next http.Handler) http.Handler {
 			httpapi.WriteError(w, r, err)
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if !auth.ValidatePlatformCSRFToken(auth.ExtractPlatformSessionKey(r), r.Header.Get("X-CSRF-Token")) {
-				httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "Invalid CSRF token"))
-				return
-			}
+		if rejectInvalidPlatformCSRF(w, r) {
+			return
 		}
 		principal, err := s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
 		if err != nil {

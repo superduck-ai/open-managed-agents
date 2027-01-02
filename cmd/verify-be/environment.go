@@ -90,13 +90,14 @@ func (e *environment) writeConfig(ctx context.Context) error {
 	config := map[string]any{
 		"environment_runner": map[string]bool{"enabled": false},
 		"env":                "dev", "server": map[string]string{"addr": e.apiAddress()},
-		"database":     map[string]string{"url": "postgresql://verify:verify@127.0.0.1:" + ports["postgres"] + "/verify?sslmode=disable"},
-		"redis":        map[string]string{"url": "redis://127.0.0.1:" + ports["redis"]},
-		"nats":         map[string]string{"url": fmt.Sprintf("nats://127.0.0.1:%s,nats://127.0.0.1:%s,nats://127.0.0.1:%s", ports["nats1"], ports["nats2"], ports["nats3"])},
-		"tunnel":       map[string]string{"public_base_url": "http://" + e.apiAddress()},
-		"storage":      map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://127.0.0.1:" + ports["minio"], "bucket": "verify-be", "region": "us-east-1", "access_key_id": "verifychat", "secret_access_key": "verifychat-local-only", "force_path_style": true}},
-		"vault":        map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(kek)}},
-		"code_session": map[string]string{"jwt_signing_private_key_file": filepath.Join(e.directory, "jwt.pem"), "upstream_proxy_ca_key_file": filepath.Join(e.directory, "proxy-ca.pem")},
+		"llm_providers": map[string]any{"allow_insecure": true},
+		"database":      map[string]string{"url": "postgresql://verify:verify@127.0.0.1:" + ports["postgres"] + "/verify?sslmode=disable"},
+		"redis":         map[string]string{"url": "redis://127.0.0.1:" + ports["redis"]},
+		"nats":          map[string]string{"url": fmt.Sprintf("nats://127.0.0.1:%s,nats://127.0.0.1:%s,nats://127.0.0.1:%s", ports["nats1"], ports["nats2"], ports["nats3"])},
+		"tunnel":        map[string]string{"public_base_url": "http://" + e.apiAddress()},
+		"storage":       map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://127.0.0.1:" + ports["minio"], "bucket": "verify-be", "region": "us-east-1", "access_key_id": "verifychat", "secret_access_key": "verifychat-local-only", "force_path_style": true}},
+		"vault":         map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(kek)}},
+		"code_session":  map[string]string{"jwt_signing_private_key_file": filepath.Join(e.directory, "jwt.pem"), "upstream_proxy_ca_key_file": filepath.Join(e.directory, "proxy-ca.pem")},
 	}
 	if e.observability {
 		port, err := e.port(ctx, "openobserve", 5080)

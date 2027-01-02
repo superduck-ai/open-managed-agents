@@ -88,7 +88,7 @@ export class CcrSession {
   private restoredInterruptedSubagentInput?: string;
   private recoveryContinuationHandler?: (task: Promise<void>) => void;
   private recoveryContinuation?: Promise<void>;
-  private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" };
+  private pendingContinuation?: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" | "custom_tool" };
   private readonly recoveryInterrupts = new Map<string, AbortController>();
   private recoveryInterruptedAll = false;
   private recoveryRootInterrupted = false;
@@ -619,15 +619,17 @@ export class CcrSession {
       if (!alreadySettled && !childInterrupted && !this.recoveryRootInterrupted && !this.budgetPaused && pendingInputId === this.inputId && last?.type === "tool/result") {
         const oauthFollowup = !last.data.message.isError
           && events.some(event => { const record = pluginRecordOf(event); return record?.type === "plugin:oma/tool-oauth" && object(record.data).callId === last.data.message.toolCallId; });
-        const questionFollowup = !oauthFollowup && await this.canContinueRecoveredQuestion(events, last);
-        if (oauthFollowup || questionFollowup) {
+        const customFollowup = !oauthFollowup ? await this.canContinueRecoveredCustomTool(events, last) : undefined;
+        if (oauthFollowup || customFollowup) {
           this.pendingContinuation = {
             inputId: pendingInputId,
             callSeq: last.seq,
             prompt: oauthFollowup
               ? "授权后的工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。"
-              : "用户已回复上述提问，请根据提问结果继续处理用户的原问题。",
-            kind: oauthFollowup ? "oauth" : "question",
+              : customFollowup === "question"
+                ? "用户已回复上述提问，请根据提问结果继续处理用户的原问题。"
+                : "外部自定义工具调用已完成，请根据刚才的工具结果继续处理用户的原问题。",
+            kind: oauthFollowup ? "oauth" : customFollowup!,
           };
           continue;
         } else if (this.recoveryRootInterrupted) {
@@ -640,17 +642,21 @@ export class CcrSession {
     return completions;
   }
 
-  private async canContinueRecoveredQuestion(
+  private isCustomTool(name?: string): boolean {
+    return !!name && (this.runtime.config.customTools ?? []).some((tool) => tool.name === name);
+  }
+
+  private async canContinueRecoveredCustomTool(
     events: readonly SessionEvent[],
     last: Extract<SessionEvent, { type: "tool/result" }>,
-  ): Promise<boolean> {
+  ): Promise<"question" | "custom_tool" | undefined> {
     const lastIndex = events.lastIndexOf(last);
-    if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return false;
+    if (lastIndex < 0 || events.slice(lastIndex + 1).some(event => event.type === "step/start")) return undefined;
     const stepCalls = events.filter(
       (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
         event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
     );
-    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion")) return false;
+    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion" && !this.isCustomTool(call.data.name))) return undefined;
     const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
     for (const event of events) {
       if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
@@ -659,43 +665,44 @@ export class CcrSession {
     }
     for (const call of stepCalls) {
       const result = resultsByCall.get(call.data.callId);
-      if (!result || isSyntheticToolResult(result)) return false;
+      if (!result || isSyntheticToolResult(result)) return undefined;
       const recorded = this.recoveredQuestionResults.get(call.data.callId);
       if (recorded) {
-        if (!recorded.verified || recorded.interrupted) return false;
+        if (!recorded.verified || recorded.interrupted) return undefined;
         continue;
       }
-      if (!this.backend.getQuestionResult) return false;
+      if (!this.backend.getQuestionResult) return undefined;
       const remote = await this.backend.getQuestionResult(this.id, call.data.callId, this.abort.signal);
       if (remote.status !== "answered") {
         if (remote.status === "interrupted") this.recoveryRootInterrupted = true;
-        return false;
+        return undefined;
       }
       if (remote.interrupted_after) {
         this.recoveryRootInterrupted = true;
-        return false;
+        return undefined;
       }
       let external: { content: { type: "text"; text: string }[]; isError: boolean };
       try {
         external = validatedExternalToolResult({ content: remote.content, isError: remote.is_error });
       } catch {
-        return false;
+        return undefined;
       }
-      if (Boolean(result.data.message.isError) !== external.isError) return false;
-      if (!external.isError) {
+      if (Boolean(result.data.message.isError) !== external.isError) return undefined;
+      if (!external.isError && call.data.name === "AskUserQuestion") {
         try {
           const questions = parseAskUserQuestionArgs(call.data.arguments);
           resolveQuestionExternalResult(questions, external);
         } catch {
-          return false;
+          return undefined;
         }
       }
     }
-    return !this.recoveryRootInterrupted;
+    if (this.recoveryRootInterrupted) return undefined;
+    return stepCalls.every(call => call.data.name === "AskUserQuestion") ? "question" : "custom_tool";
   }
 
   private async runRecoveryContinuation(
-    continuation: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" },
+    continuation: { inputId: string; callSeq: number; prompt: string; kind: "oauth" | "question" | "custom_tool" },
   ): Promise<void> {
     const { inputId, callSeq, prompt, kind } = continuation;
     const followupId = MessageId(`oma:${kind}-followup:${inputId}:${callSeq}`);
@@ -800,7 +807,7 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
-      if (!threadId && toolName === "AskUserQuestion") {
+      if (!threadId && (toolName === "AskUserQuestion" || this.isCustomTool(toolName))) {
         this.forceReplicationFlushBeforeModelRequest = true;
       }
       this.activity.end(owner, "tool_exec", callId);

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 )
 
@@ -62,6 +63,56 @@ func (c builtinToolCatalog) toolPolicies(tools []toolPermissionToolset) map[stri
 		policies[remoteName] = string(permission)
 	}
 	return policies
+}
+
+type runtimeCustomTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
+	custom := make([]runtimeCustomTool, 0)
+	seen := make(map[string]struct{})
+	for _, tool := range tools {
+		if tool.Type != "custom" || agents.ValidateCustomToolName(tool.Name) != nil {
+			continue
+		}
+		if tool.Description == "" || len(tool.InputSchema) == 0 {
+			continue
+		}
+		if _, exists := seen[tool.Name]; exists {
+			continue
+		}
+		seen[tool.Name] = struct{}{}
+		custom = append(custom, runtimeCustomTool{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: copyRawMessage(tool.InputSchema),
+		})
+	}
+	return custom
+}
+
+func resolveConfiguredCustomToolName(tools []toolPermissionToolset, toolName string) (string, bool) {
+	if agents.ValidateCustomToolName(toolName) != nil {
+		return "", false
+	}
+	for _, tool := range tools {
+		if tool.Type == "custom" && tool.Name == toolName {
+			return tool.Name, true
+		}
+	}
+	return "", false
+}
+
+func isConfiguredCustomTool(agentSnapshot json.RawMessage, toolName string) bool {
+	tools, err := runtimeRootToolsets(agentSnapshot)
+	if err != nil {
+		return false
+	}
+	_, ok := resolveConfiguredCustomToolName(tools, toolName)
+	return ok
 }
 
 func (c builtinToolCatalog) toolEnabled(snapshot json.RawMessage, name string) (bool, error) {

@@ -888,7 +888,13 @@ MCP 工具集默认为 `always_ask`。这可确保添加到 MCP 服务器的新�
 
 ## 自定义工具
 
-权限策略不适用于自定义工具。当智能体调用自定义工具时，您的应用程序会收到 `agent.custom_tool_use` 事件，并负责在发回 `user.custom_tool_result` 之前决定是否执行该工具。`AskUserQuestion` 也使用这组标准事件，不扩展 `user.tool_confirmation` 的 `updated_input` 或 `answers` 字段。有关完整流程，请参阅[会话事件流](/docs/zh-CN/managed-agents/events-and-streaming#handling-custom-tool-calls)。
+权限策略不适用于自定义工具。当智能体调用 `type: "custom"` 工具时，控制面校验工具名属于当前线程快照声明的自定义工具且不在保留名清单内，直接发出 `agent.custom_tool_use` 事件（**不**包含 `evaluated_permission` 或 `evaluation`）并使会话进入 `session.status_idle(stop_reason: requires_action, event_ids: [...])`。应用程序在客户端侧执行工具后，通过 `POST /v1/sessions/:id/events` 回传 `user.custom_tool_result`（接收时立即填充 `processed_at`），控制面经 `control_response.externalResult` 唤醒执行端续跑。`AskUserQuestion` 也使用这组标准事件，不扩展 `user.tool_confirmation` 的 `updated_input` 或 `answers` 字段。有关完整流程，请参阅[会话事件流](/docs/zh-CN/managed-agents/events-and-streaming#handling-custom-tool-calls)。
+
+自定义工具边界与校验规则：
+
+- **命名约束**：`name` 必须匹配 `^[A-Za-z0-9_-]{1,128}$` 并在同一工具列表内唯一；按大小写不敏感拦截 `mcp__` 与 `ant__` 保留前缀、全部内置工具名及别名（`bash`、`read`、`write`、`edit`、`multiedit`、`glob`、`grep`、`web_search`/`websearch`、`web_fetch`/`webfetch`、`ask_user_question`/`askuserquestion`、`get_port_url`）、`RequestOAuth`/`request_oauth` 以及 DSH 保留名（`run_code`、`skill`、`subagent`、`list_agents`、`send_message`、`interrupt_agent`、`list_subagent_models`、`todo_write`）。创建会话及更新会话工具配置时也会复核快照中的自定义工具名称，拦截历史脏快照并允许通过更新 `tools` 替换修复。
+- **结果内容契约**：`user.custom_tool_result` 允许省略 `content` 或提交空数组 `content: []`；内容块当前仅接受 `text` 块，提交 `image`、`document` 或 `search_result` 等非文本块在入口明确返回 `400`。`is_error: true` 且 `content` 为空时，`AskUserQuestion` 兜底为 `"User declined to answer."`，通用自定义工具兜底为 `"Custom tool execution failed."`。
+- **防竞态发射**：`span.model_request_end` 提前预览阶段跳过 `custom` 工具（与 `ask_user_question` 一致），确保仅在 Brain 发出 `control_request` 并持久化待审批元数据后才公开 `agent.custom_tool_use`。
 
 ## 后续步骤
 

@@ -66,6 +66,12 @@ export interface RemoteTool {
   readOnly?: boolean;
 }
 
+export interface CustomToolDefinition {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
 export type ToolPermission = "allow" | "ask" | "deny";
 export type ToolPermissions = Record<string, ToolPermission>;
 
@@ -85,7 +91,7 @@ export type RecoveredQuestionResult =
 
 export function validatedExternalToolResult(value: unknown): { content: { type: "text"; text: string }[]; isError: boolean } {
   const result = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  if (typeof result.isError !== "boolean" || !Array.isArray(result.content) || !result.content.length
+  if (typeof result.isError !== "boolean" || !Array.isArray(result.content)
     || result.content.some((block: unknown) => !block || typeof block !== "object" || (block as Record<string, unknown>).type !== "text" || typeof (block as Record<string, unknown>).text !== "string")) {
     throw new Error("Invalid external tool result");
   }
@@ -102,6 +108,7 @@ export function isShutdownCancel(reason: unknown): boolean {
 export interface ThreadMcpContext {
   config: unknown;
   fetcher: typeof fetch;
+  customTools?: CustomToolDefinition[];
 }
 
 export interface SandboxRecovery {
@@ -126,7 +133,7 @@ declare module "@deepseek-ai/cordis" {
 
 export interface SessionRuntimeConfig {
   configureModel?(call: LlmCallConfig): LlmCallConfig;
-  refreshTools?(signal: AbortSignal): Promise<{ tools: string[]; externalMcpConfig: unknown }>;
+  refreshTools?(signal: AbortSignal): Promise<{ tools: string[]; externalMcpConfig: unknown; customTools?: CustomToolDefinition[] }>;
   threadMcpContext?(threadId: string): Promise<ThreadMcpContext>;
   externalMcpConfig?: unknown;
   externalMcpFetch?: typeof fetch;
@@ -145,6 +152,7 @@ export interface SessionRuntimeConfig {
   setupTools?(scope: Context, bridge: ToolExecutionBridge, tools?: string[], threadId?: string, permissions?: ToolPermissions): Promise<Fiber | void>;
   subagentSystemPrompt?(thread: SubagentThread): string;
   tools?: string[];
+  customTools?: CustomToolDefinition[];
   toolPermissions?: ToolPermissions;
   refreshSessionContext?(signal: AbortSignal, threadId?: string): Promise<{ toolPermissions?: ToolPermissions }>;
   subagents?: SubagentConfig;

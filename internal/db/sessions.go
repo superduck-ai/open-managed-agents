@@ -947,6 +947,7 @@ func (d *DB) GetSessionEvent(ctx context.Context, workspaceUUID string, sessionE
 
 type CodeSessionQuestionResultState struct {
 	CodeSession            CodeSession
+	AgentSnapshot          json.RawMessage
 	PrimaryThreadID        string
 	Anchor                 *SessionEvent
 	Answer                 *SessionEvent
@@ -986,6 +987,15 @@ func (d *DB) GetCodeSessionQuestionResultState(
 		primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, workspaceUUID, codeRow.SessionExternalID)
 		if err != nil {
 			return mapNoRows(err)
+		}
+		sessionRow, sessionFound, err := NewSessionMapper(executor).FindByExternalIDWithoutActivity(ctx, workspaceUUID, codeRow.SessionExternalID)
+		if err != nil {
+			return err
+		}
+		if sessionFound {
+			state.AgentSnapshot = append([]byte(nil), sessionRow.AgentSnapshot...)
+		} else {
+			state.AgentSnapshot = append([]byte(nil), primaryRow.AgentSnapshot...)
 		}
 		state.CodeSession = codeRow.session()
 		state.PrimaryThreadID = primaryRow.ExternalID

@@ -32,8 +32,11 @@ export function prefetchMcpApprovals(
   for (const call of calls.slice(start)) {
     if (!registered(call.name)) break;
     let input;
-    try { input = object(call.arguments ? JSON.parse(call.arguments) : {}); }
-    catch { break; }
+    try {
+      const parsed = call.arguments ? JSON.parse(call.arguments) : {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) break;
+      input = object(parsed);
+    } catch { break; }
     void approveToolCall(bridge, {
       callId: call.id, toolName: call.name, input, available: true,
     }, signal).catch(() => {});

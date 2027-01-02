@@ -799,6 +799,7 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		"system_prompt":            stringField(config, "system_prompt"),
 		"runtime_skills":           config["runtime_skills"],
 		"runtime_tools":            catalog.runtimeTools(permissions.Tools),
+		"custom_tools":             runtimeCustomTools(permissions.Tools),
 		"runtime_tool_permissions": catalog.toolPolicies(permissions.Tools),
 		"subagents":                config["subagents"],
 		"outcomes":                 arrayConfigValue(config["outcomes"]),

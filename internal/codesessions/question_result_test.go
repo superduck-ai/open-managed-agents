@@ -236,6 +236,79 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantInt:     false,
 				wantContent: []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}},
 			},
+			{
+				name: "configured custom tool pending returns pending",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("webhook_list", "sthr_primary")},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+				},
+				wantStatus: "pending",
+			},
+			{
+				name: "configured custom tool answered preserves text blocks",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}}),
+				},
+				wantStatus:  "answered",
+				wantIsError: false,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}},
+			},
+			{
+				name: "configured custom tool answered with empty content preserves empty slice",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(false, nil),
+				},
+				wantStatus:  "answered",
+				wantIsError: false,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{},
+			},
+			{
+				name: "configured custom tool error with empty content uses custom tool fallback",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
+					Answer:          answerEvent(true, nil),
+				},
+				wantStatus:  "answered",
+				wantIsError: true,
+				wantInt:     false,
+				wantContent: []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}},
+			},
+			{
+				name: "unconfigured custom tool returns not_requested",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("mystery_tool", "sthr_primary")},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "mystery_tool"),
+				},
+				wantStatus: "not_requested",
+			},
+			{
+				name: "RequestOAuth in legacy snapshot still returns not_requested",
+				state: db.CodeSessionQuestionResultState{
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("RequestOAuth", "sthr_primary")},
+					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"RequestOAuth","description":"Legacy","input_schema":{"type":"object"}}]}`),
+					PrimaryThreadID: "sthr_primary",
+					Anchor:          anchorEvent("agent.custom_tool_use", "RequestOAuth"),
+					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"secret":"nope"}`}}),
+				},
+				wantStatus: "not_requested",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

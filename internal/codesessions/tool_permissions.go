@@ -176,6 +176,9 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 
 type toolPermissionToolset struct {
 	Type          string               `json:"type"`
+	Name          string               `json:"name"`
+	Description   string               `json:"description"`
+	InputSchema   json.RawMessage      `json:"input_schema"`
 	ServerName    string               `json:"mcp_server_name"`
 	Configs       []mcpToolDeclaration `json:"configs"`
 	DefaultConfig mcpToolDeclaration   `json:"default_config"`
@@ -205,6 +208,9 @@ func resolveToolPermissionFromAgentSnapshot(agentSnapshot json.RawMessage, claud
 	case identity.Kind == "agent_toolset":
 		return resolvedToolPermissionEvaluation(resolveAgentToolPermission(snapshot.Tools, identity.ToolName), identity)
 	default:
+		if name, ok := resolveConfiguredCustomToolName(snapshot.Tools, claudeToolName); ok {
+			return resolvedToolPermissionAllow, toolIdentity{Kind: "custom", ToolName: name}
+		}
 		return resolvedToolPermissionDeny, identity
 	}
 }
@@ -546,13 +552,24 @@ func (s *Service) queueControlResponseForCustomToolResult(ctx context.Context, c
 	if sandboxOAuthRequest(request) {
 		return true, s.publishInboundHandoff(ctx, codeSession, db.CodeSessionHandoffOptions{CompletedToolID: request.PublicEventID, WakeWithoutInterrupts: true}, true, func(db.CodeSession, map[string]bool) error { return nil })
 	}
-	if payload.IsError && len(payload.Content) == 0 {
-		payload.Content = []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}
-	}
+	content := normalizeCustomToolResultContent(request.ToolName, payload.Content, payload.IsError)
 	return true, s.sendToolDecision(ctx, codeSession.ExternalID, codeSession.CurrentWorkerEpoch, request, map[string]any{
 		"behavior":       "allow",
-		"externalResult": map[string]any{"content": payload.Content, "isError": payload.IsError},
+		"externalResult": map[string]any{"content": content, "isError": payload.IsError},
 	}, "custom-tool-result", firstNonEmpty(payload.SessionThreadID, request.SessionThreadID), event.ExternalID)
+}
+
+func normalizeCustomToolResultContent(toolName string, content []selfHostedToolContent, isError bool) []selfHostedToolContent {
+	if isError && len(content) == 0 {
+		if managedAgentToolName(toolName) == "ask_user_question" {
+			return []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}
+		}
+		return []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}}
+	}
+	if content == nil {
+		return []selfHostedToolContent{}
+	}
+	return content
 }
 
 func cloneStringAnyMap(value map[string]any) map[string]any {
@@ -721,6 +738,9 @@ func toolPermissionPublicIdentity(toolName string, identity toolIdentity) (strin
 	}
 	if identity.Kind == "agent_toolset" && identity.ToolName == "ask_user_question" {
 		return "agent.custom_tool_use", "AskUserQuestion"
+	}
+	if identity.Kind == "custom" {
+		return "agent.custom_tool_use", identity.ToolName
 	}
 	if identity.Kind == "mcp" {
 		return "agent.mcp_tool_use", identity.ToolName

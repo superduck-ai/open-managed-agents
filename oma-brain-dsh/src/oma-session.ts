@@ -4,6 +4,7 @@ import { OmaApi } from "./api.ts";
 import { externalMcpFetch } from "./external-mcp/proxy.ts";
 import * as OmaSandboxProvider from "./oma-sandbox/index.ts";
 import { validateAssignment, validateToolPermissions, validateModels, type Assignment } from "./assignment.ts";
+import { validateCustomTools } from "./custom-tools/index.ts";
 import type { CcrSession } from "./ccrv2/index.ts";
 import { childSystemPrompt, rootSystemPrompt } from "./prompt/assemble.ts";
 import * as LlmAiSdk from "./llm-ai-sdk/index.ts";
@@ -30,6 +31,7 @@ export function createOmaSession(
     provider,
     recoverSandboxCalls: (id, signal, mcp, threadId, recovery) => recoverSandboxCalls(
       ctx, new SandboxCalls(api, assignment.session_id), id, signal, threadId, recovery, mcp,
+      new Set((assignment.launch.custom_tools ?? []).map((tool) => tool.name)),
     ),
     configureModel: call => configureOmaModel(assignment, provider, call),
     model: assignment.launch.model,
@@ -44,15 +46,24 @@ export function createOmaSession(
     reasoningEffort: reasoningEffortFor(assignment.launch.model_effort, assignment.launch.models?.[assignment.launch.model]?.efforts),
     workDir: assignment.launch.work_dir,
     tools: assignment.launch.tools,
+    customTools: assignment.launch.custom_tools ?? [],
     externalMcpConfig: assignment.external_mcp_config,
     externalMcpFetch: externalMcpFetch(api, assignment.session_id),
     threadMcpContext: async (threadId) => {
       const context = await omaToolContext(api, assignment.session_id, threadId);
-      return { config: context.mcp_config, fetcher: externalMcpFetch(api, assignment.session_id, threadId) };
+      return {
+        config: context.mcp_config,
+        fetcher: externalMcpFetch(api, assignment.session_id, threadId),
+        customTools: context.custom_tools ?? [],
+      };
     },
     refreshTools: async (signal) => {
       const context = await omaToolContext(api, assignment.session_id, undefined, signal);
-      return { tools: context.runtime_tools, externalMcpConfig: context.mcp_config };
+      return {
+        tools: context.runtime_tools,
+        externalMcpConfig: context.mcp_config,
+        customTools: context.custom_tools ?? [],
+      };
     },
     toolPermissions: { ...assignment.launch.tool_permissions },
     refreshSessionContext: async (signal, threadId) => {
@@ -101,6 +112,7 @@ async function omaToolContext(api: OmaApi, sessionId: string, threadId?: string,
     || !context.mcp_config || typeof context.mcp_config !== "object" || Array.isArray(context.mcp_config))
     throw new Error("Invalid current session tool context");
   validateModels(context.models);
+  validateCustomTools(context.custom_tools);
   api.assignment(sessionId).launch.models = context.models;
   return context;
 }

@@ -33,13 +33,18 @@ async function settledCall(sandbox: SandboxCalls, callId: string, signal: AbortS
   }
 }
 
+function isExternalCustomTool(name: string, customToolNames?: ReadonlySet<string>): boolean {
+  return name === "AskUserQuestion" || Boolean(customToolNames?.has(name));
+}
+
 function recoveredQuestionResult(
   event: Extract<SessionEvent, { type: "tool/call" }>,
   response: Exclude<RecoveredQuestionResult, { status: "pending" }>,
 ): { result: Payload; code?: string; verified: boolean; interrupted: boolean } {
+  const isQuestion = event.data.name === "AskUserQuestion";
   if (response.status === "not_requested") {
     return {
-      result: { isError: true, content: [{ type: "text", text: "User question was not submitted before the previous owner exited." }] },
+      result: { isError: true, content: [{ type: "text", text: isQuestion ? "User question was not submitted before the previous owner exited." : "Custom tool call was not submitted before the previous owner exited." }] },
       code: "TOOL_NOT_STARTED",
       verified: false,
       interrupted: false,
@@ -47,7 +52,7 @@ function recoveredQuestionResult(
   }
   if (response.status === "interrupted") {
     return {
-      result: { isError: true, content: [{ type: "text", text: "User question was interrupted before completion." }] },
+      result: { isError: true, content: [{ type: "text", text: isQuestion ? "User question was interrupted before completion." : "Custom tool call was interrupted before completion." }] },
       code: "TOOL_INTERRUPTED",
       verified: false,
       interrupted: true,
@@ -58,7 +63,14 @@ function recoveredQuestionResult(
     if (external.isError) {
       const text = toolText(external);
       return {
-        result: { isError: true, content: [{ type: "text", text: text || "User question was cancelled" }] },
+        result: { isError: true, content: [{ type: "text", text: text || (isQuestion ? "User question was cancelled" : "Custom tool execution failed.") }] },
+        verified: true,
+        interrupted: response.interrupted_after,
+      };
+    }
+    if (!isQuestion) {
+      return {
+        result: { isError: false, content: [{ type: "text", text: toolText(external) }] },
         verified: true,
         interrupted: response.interrupted_after,
       };
@@ -71,17 +83,17 @@ function recoveredQuestionResult(
       interrupted: response.interrupted_after,
     };
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Invalid user question answers";
+    const message = error instanceof Error ? error.message : (isQuestion ? "Invalid user question answers" : "Invalid external tool result");
     return {
       result: { isError: true, content: [{ type: "text", text: message }] },
-      code: "INVALID_QUESTION_ANSWER",
+      code: isQuestion ? "INVALID_QUESTION_ANSWER" : "INVALID_CUSTOM_TOOL_RESULT",
       verified: false,
       interrupted: response.interrupted_after,
     };
   }
 }
 
-export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, id: string, signal: AbortSignal, threadId?: string, recovery?: SandboxRecovery, mcp?: ThreadMcpContext): Promise<void> {
+export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, id: string, signal: AbortSignal, threadId?: string, recovery?: SandboxRecovery, mcp?: ThreadMcpContext, customToolNames?: ReadonlySet<string>): Promise<void> {
   if (!await ctx.get("sessionPersistence")!.stat(SessionId(id))) return;
   const handle = await ctx.get("sessionPersistence")!.open(SessionId(id), "write");
   let appended = false;
@@ -99,7 +111,7 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
       if (event.type === "tool/result") pending.delete(event.data.message.toolCallId);
     }
     const questionCalls = !threadId && recovery?.questionResult
-      ? [...pending].filter(([, event]) => event.data.name === "AskUserQuestion")
+      ? [...pending].filter(([, event]) => isExternalCustomTool(event.data.name, customToolNames))
       : [];
     const questionSettled: { event: Extract<SessionEvent, { type: "tool/call" }>; result: Payload; code?: string }[] = [];
     if (questionCalls.length) {
@@ -128,7 +140,7 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
     }
     const calls = [...pending].filter(([callId, event]) => {
       const name = event.data.name;
-      if (name === "AskUserQuestion") return false;
+      if (isExternalCustomTool(name, customToolNames)) return false;
       if (name.startsWith("mcp__")) return !!mcp && authorizations.has(callId);
       return names.has(name) || authorizations.has(callId);
     });

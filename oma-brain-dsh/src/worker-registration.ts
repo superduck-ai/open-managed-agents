@@ -54,6 +54,7 @@ export async function registerWorkerTask(api: OmaApi, claimed: BrainTask, signal
       memory_catalog_prompt: context.memory_catalog_prompt ?? "",
       skills: context.runtime_skills ?? [], subagents: context.subagents ?? undefined,
       tools: context.runtime_tools ?? [],
+      custom_tools: context.custom_tools ?? [],
       tool_permissions: context.runtime_tool_permissions ?? undefined,
     },
     mcp_config: {},

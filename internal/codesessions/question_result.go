@@ -95,7 +95,7 @@ func (s *Service) GetWorkerQuestionResult(ctx context.Context, claims SessionCre
 	if err := json.Unmarshal(restoredAnchor.Payload, &anchor); err != nil {
 		return nil, err
 	}
-	if anchor.Name != "AskUserQuestion" {
+	if anchor.Name != "AskUserQuestion" && !isConfiguredCustomTool(state.AgentSnapshot, anchor.Name) {
 		return workerQuestionStatusResponse{Status: "not_requested"}, nil
 	}
 	if state.Answer != nil {
@@ -107,13 +107,7 @@ func (s *Service) GetWorkerQuestionResult(ctx context.Context, claims SessionCre
 		if err := json.Unmarshal(restoredAnswer.Payload, &answer); err != nil {
 			return nil, err
 		}
-		content := answer.Content
-		if answer.IsError && len(content) == 0 {
-			content = []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}
-		}
-		if content == nil {
-			content = []selfHostedToolContent{}
-		}
+		content := normalizeCustomToolResultContent(anchor.Name, answer.Content, answer.IsError)
 		return workerQuestionAnsweredResponse{
 			Status:           "answered",
 			Content:          content,
@@ -124,13 +118,13 @@ func (s *Service) GetWorkerQuestionResult(ctx context.Context, claims SessionCre
 	if state.InterruptedAfterAnchor {
 		return workerQuestionStatusResponse{Status: "interrupted"}, nil
 	}
-	if isPendingAskUserQuestion(state.CodeSession.WorkerExternalMetadata, claims.SessionID, state.PrimaryThreadID, anchorExternalID, callID) {
+	if isPendingCustomToolResult(state.CodeSession.WorkerExternalMetadata, state.AgentSnapshot, claims.SessionID, state.PrimaryThreadID, anchorExternalID, callID) {
 		return workerQuestionStatusResponse{Status: "pending"}, nil
 	}
 	return workerQuestionStatusResponse{Status: "interrupted"}, nil
 }
 
-func isPendingAskUserQuestion(raw json.RawMessage, codeSessionID, primaryThreadID, anchorExternalID, callID string) bool {
+func isPendingCustomToolResult(raw json.RawMessage, agentSnapshot json.RawMessage, codeSessionID, primaryThreadID, anchorExternalID, callID string) bool {
 	request, err := toolPermissionRequestFromMetadata(raw, codeSessionID, anchorExternalID)
 	if err != nil {
 		return false
@@ -138,7 +132,7 @@ func isPendingAskUserQuestion(raw json.RawMessage, codeSessionID, primaryThreadI
 	if request.PublicEventID != anchorExternalID || request.ToolUseID != callID || request.EventType != "agent.custom_tool_use" {
 		return false
 	}
-	if managedAgentToolName(request.ToolName) != "ask_user_question" {
+	if managedAgentToolName(request.ToolName) != "ask_user_question" && !isConfiguredCustomTool(agentSnapshot, request.ToolName) {
 		return false
 	}
 	return request.SessionThreadID == "" || request.SessionThreadID == primaryThreadID

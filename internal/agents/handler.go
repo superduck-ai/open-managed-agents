@@ -40,8 +40,34 @@ const (
 )
 
 var (
-	customToolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-	mcpToolNamePattern    = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	customToolNamePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	mcpToolNamePattern      = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	reservedCustomToolNames = map[string]struct{}{
+		"bash":                 {},
+		"read":                 {},
+		"write":                {},
+		"edit":                 {},
+		"multiedit":            {},
+		"glob":                 {},
+		"grep":                 {},
+		"web_search":           {},
+		"websearch":            {},
+		"web_fetch":            {},
+		"webfetch":             {},
+		"ask_user_question":    {},
+		"askuserquestion":      {},
+		sessionports.ToolName:  {},
+		"requestoauth":         {},
+		"request_oauth":        {},
+		"run_code":             {},
+		"skill":                {},
+		"subagent":             {},
+		"list_agents":          {},
+		"send_message":         {},
+		"interrupt_agent":      {},
+		"list_subagent_models": {},
+		"todo_write":           {},
+	}
 )
 
 type Handler struct {
@@ -1203,13 +1229,56 @@ func permissionPolicyType(config map[string]any, fallback string) string {
 	return policy["type"]
 }
 
-func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
-	name, _ := tool["name"].(string)
-	if strings.HasPrefix(name, "mcp__") {
-		return nil, errors.New("custom tool name must not start with mcp__ (reserved for MCP tools)")
+func ValidateCustomToolName(name string) error {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "mcp__") {
+		return errors.New("custom tool name must not start with mcp__ (reserved for MCP tools)")
+	}
+	if strings.HasPrefix(lower, "ant__") {
+		return errors.New("custom tool name must not start with ant__ (reserved prefix)")
 	}
 	if !customToolNamePattern.MatchString(name) {
-		return nil, errors.New("custom tool name must match ^[A-Za-z0-9_-]{1,128}$")
+		return errors.New("custom tool name must match ^[A-Za-z0-9_-]{1,128}$")
+	}
+	if _, reserved := reservedCustomToolNames[lower]; reserved {
+		return fmt.Errorf("custom tool name %q is reserved", name)
+	}
+	return nil
+}
+
+func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
+	if len(snapshot) == 0 || httpapi.IsJSONNull(snapshot) {
+		return nil
+	}
+	var parsed struct {
+		Tools []struct {
+			Type string `json:"type"`
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(snapshot, &parsed); err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, tool := range parsed.Tools {
+		if tool.Type != "custom" {
+			continue
+		}
+		if err := ValidateCustomToolName(tool.Name); err != nil {
+			return err
+		}
+		if _, exists := seen[tool.Name]; exists {
+			return errors.New("custom tool names must be unique")
+		}
+		seen[tool.Name] = struct{}{}
+	}
+	return nil
+}
+
+func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
+	name, _ := tool["name"].(string)
+	if err := ValidateCustomToolName(name); err != nil {
+		return nil, err
 	}
 	description, _ := tool["description"].(string)
 	if len(description) < 1 || len(description) > 1024 {

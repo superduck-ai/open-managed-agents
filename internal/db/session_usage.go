@@ -53,10 +53,9 @@ func (d *DB) SyncSessionUsage(
 	workspaceUUID string,
 	sessionExternalID string,
 	buildUsage func(SessionUsageTotals, json.RawMessage) json.RawMessage,
-) (Session, SessionUsageTotals, json.RawMessage, bool, error) {
+) (Session, SessionUsageTotals, bool, error) {
 	var session Session
 	var totals SessionUsageTotals
-	var usage json.RawMessage
 	var found bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -70,7 +69,7 @@ func (d *DB) SyncSessionUsage(
 		if err != nil {
 			return err
 		}
-		usage = buildUsage(totals, session.Budget)
+		usage := buildUsage(totals, session.Budget)
 		if _, err := sessionMapper.SetUsage(ctx, session.WorkspaceUUID, session.ExternalID, agentJSONArg(usage)); err != nil {
 			return err
 		}
@@ -78,9 +77,9 @@ func (d *DB) SyncSessionUsage(
 		return nil
 	})
 	if err != nil || !found {
-		return Session{}, SessionUsageTotals{}, nil, false, err
+		return Session{}, SessionUsageTotals{}, false, err
 	}
-	return session, totals, usage, true, nil
+	return session, totals, true, nil
 }
 
 func (d *DB) CountWebSearches(ctx context.Context, query UsageQuery) ([]WebSearchDay, error) {

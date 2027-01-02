@@ -73,7 +73,13 @@
     <update id="UpdateState" result="exec">
         WITH target AS (
             SELECT sandbox.uuid,
-                COALESCE(s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud', false) AS archived
+                CASE
+                    WHEN env.config-&gt;&gt;'type' = 'cloud' AND s.deleted_at IS NOT NULL THEN 'session_deleted'
+                    WHEN env.config-&gt;&gt;'type' = 'cloud' AND s.archived_at IS NOT NULL THEN 'session_archived'
+                    WHEN env.config-&gt;&gt;'type' = 'cloud' AND s.status = 'terminated' THEN 'session_terminated'
+                    WHEN sandbox.stop_reason IN ('session_deleted', 'session_archived', 'session_terminated') THEN sandbox.stop_reason
+                    ELSE NULL
+                END AS removal_stop_reason
             FROM environment_sandboxes sandbox
             LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid
                 AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
@@ -84,14 +90,14 @@
             WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID} AND sandbox.external_id = #{params.ExternalID}
         )
         UPDATE environment_sandboxes sandbox
-        SET state = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN 'stopping' ELSE #{params.State} END,
-            stop_reason = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN 'session_archived' ELSE sandbox.stop_reason END,
+        SET state = CASE WHEN target.removal_stop_reason IS NOT NULL THEN 'stopping' ELSE #{params.State} END,
+            stop_reason = COALESCE(target.removal_stop_reason, sandbox.stop_reason),
             provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, sandbox.provider_sandbox_id),
             last_error = #{params.LastError,sensitive=true},
-            stopped_at = CASE WHEN target.archived OR sandbox.stop_reason = 'session_archived' THEN sandbox.stopped_at ELSE COALESCE(#{params.StoppedAt}, sandbox.stopped_at) END,
+            stopped_at = CASE WHEN target.removal_stop_reason IS NOT NULL THEN sandbox.stopped_at ELSE COALESCE(#{params.StoppedAt}, sandbox.stopped_at) END,
             updated_at = NOW()
         FROM target WHERE sandbox.uuid = target.uuid
-            AND (sandbox.state &lt;&gt; 'stopped' OR sandbox.stop_reason IS DISTINCT FROM 'session_archived')
+            AND (sandbox.state &lt;&gt; 'stopped' OR sandbox.stop_reason IS NULL OR sandbox.stop_reason NOT IN ('session_deleted', 'session_archived', 'session_terminated'))
     </update>
 
     <update id="MarkBrainRunning" result="rows">
@@ -116,7 +122,7 @@
               AND sandbox.external_id = #{params.ExternalID}
               AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
               AND sandbox.state = 'creating'
-              AND sandbox.stop_reason IS DISTINCT FROM 'session_archived'
+              AND (sandbox.stop_reason IS NULL OR sandbox.stop_reason NOT IN ('session_deleted', 'session_archived', 'session_terminated'))
             FOR UPDATE OF work, sandbox
         )
         UPDATE environment_sandboxes sandbox

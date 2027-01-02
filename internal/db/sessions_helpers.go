@@ -347,7 +347,23 @@ func (r sessionEventRow) event() SessionEvent {
 		WorkspaceUUID: r.WorkspaceUUID, SessionUUID: r.SessionUUID, SessionExternalID: r.SessionExternalID,
 		ThreadUUID: r.ThreadUUID, ThreadExternalID: r.ThreadExternalID, EventType: r.EventType,
 		PayloadBlobUUID: r.PayloadBlobUUID, ToolUseID: r.ToolUseID,
-		Payload: bytes.Clone(r.Payload), ProcessedAt: processedAt, CreatedAt: r.CreatedAt, DeletedAt: r.DeletedAt,
+		Payload: bytes.Clone(r.Payload), ProcessedAt: processedAt, ClaimExhausted: r.ClaimExhausted,
+		CreatedAt: r.CreatedAt, DeletedAt: r.DeletedAt,
+	}
+}
+
+func (r pendingReplayEventRow) event() SessionEvent {
+	var processedAt time.Time
+	if r.ProcessedAt != nil {
+		processedAt = *r.ProcessedAt
+	}
+	return SessionEvent{
+		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
+		WorkspaceUUID: r.WorkspaceUUID, SessionUUID: r.SessionUUID, SessionExternalID: r.SessionExternalID,
+		ThreadUUID: r.ThreadUUID, ThreadExternalID: r.ThreadExternalID, EventType: r.EventType,
+		PayloadBlobUUID: r.PayloadBlobUUID, ToolUseID: r.ToolUseID,
+		Payload: bytes.Clone(r.Payload), ProcessedAt: processedAt, ClaimExhausted: r.ClaimExhausted,
+		TurnCanceled: r.TurnCanceled, CreatedAt: r.CreatedAt, DeletedAt: r.DeletedAt,
 	}
 }
 

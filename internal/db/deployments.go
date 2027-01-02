@@ -304,7 +304,7 @@ func (d *DB) CreateManualDeploymentRun(ctx context.Context, input CreateManualDe
 		if err != nil {
 			return err
 		}
-		result, err := insertSessionHistoryTx(ctx, executor, session, input.Events, d.RuntimeUSDPerHour())
+		result, err := insertSessionHistoryTx(ctx, executor, session, input.Events, false, d.RuntimeUSDPerHour())
 		if err != nil {
 			return err
 		}
@@ -365,7 +365,7 @@ func (d *DB) ApplyScheduledOccurrenceTx(ctx context.Context, tx *yourbatis.Tx, i
 		if err != nil {
 			return DeploymentRun{}, err
 		}
-		if _, err = insertSessionHistoryTx(ctx, tx, session, input.Events, d.RuntimeUSDPerHour()); err != nil {
+		if _, err = insertSessionHistoryTx(ctx, tx, session, input.Events, false, d.RuntimeUSDPerHour()); err != nil {
 			return DeploymentRun{}, err
 		}
 		run.SessionExternalID = &session.ExternalID

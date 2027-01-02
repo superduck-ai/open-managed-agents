@@ -149,7 +149,7 @@ func TestSessionActivityNewWorkerFactAndReplayPostgres(t *testing.T) {
 	ctx, database, _ := newIsolatedMigrationTestDatabase(t, databaseURL)
 	ddl := `CREATE TABLE sessions(uuid uuid PRIMARY KEY,workspace_uuid uuid,status text,updated_at timestamptz,deleted_at timestamptz);
  CREATE TABLE session_threads(uuid uuid PRIMARY KEY DEFAULT gen_random_uuid(),external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,parent_thread_uuid uuid,parent_thread_external_id text,agent_snapshot jsonb,status text,stats_initialized boolean,usage_initialized boolean,usage jsonb,stats jsonb,created_at timestamptz,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz);
- CREATE TABLE session_events(id bigint GENERATED ALWAYS AS IDENTITY,uuid uuid,external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,thread_uuid uuid,thread_external_id text,event_type text,payload jsonb,payload_blob_uuid uuid,tool_use_id text,processed_at timestamptz,created_at timestamptz,deleted_at timestamptz,UNIQUE(workspace_uuid,external_id));
+ CREATE TABLE session_events(id bigint GENERATED ALWAYS AS IDENTITY,uuid uuid,external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,thread_uuid uuid,thread_external_id text,event_type text,payload jsonb,payload_blob_uuid uuid,tool_use_id text,processed_at timestamptz,claim_exhausted boolean NOT NULL DEFAULT false,created_at timestamptz,deleted_at timestamptz,UNIQUE(workspace_uuid,external_id));
  CREATE TABLE code_sessions(uuid uuid DEFAULT gen_random_uuid(),external_id text,workspace_uuid uuid,session_uuid uuid,status text,worker_turn_started boolean,worker_status text,worker_external_metadata jsonb,created_at timestamptz,deleted_at timestamptz);`
 	if _, err := database.ExecContext(ctx, ddl); err != nil {
 		t.Fatal(err)
@@ -189,11 +189,11 @@ func TestSessionActivityNewWorkerFactAndReplayPostgres(t *testing.T) {
 	session := Session{UUID: sid, ExternalID: "activity-session", OrganizationUUID: org, WorkspaceUUID: workspace, Status: "running"}
 	now := time.Now().UTC()
 	event := SessionEvent{UUID: uuid.NewV4().String(), ExternalID: "fresh-worker-fact", EventType: "agent.thinking", Payload: []byte(`{"type":"agent.thinking","content":[{"type":"thinking","thinking":"measured"}]}`), CreatedAt: now, ProcessedAt: now, ThreadExternalID: func() *string { v := primary; return &v }()}
-	first, err := insertSessionHistoryTx(ctx, tx, session, []SessionEvent{event}, nil)
+	first, err := insertSessionHistoryTx(ctx, tx, session, []SessionEvent{event}, false, nil)
 	if err != nil || len(first.Events) != 1 {
 		t.Fatal("new worker fact must survive missing-history lookup", len(first.Events), err)
 	}
-	replay, err := insertSessionHistoryTx(ctx, tx, session, []SessionEvent{event}, nil)
+	replay, err := insertSessionHistoryTx(ctx, tx, session, []SessionEvent{event}, false, nil)
 	if err != nil || len(replay.Events) != 0 {
 		t.Fatal("worker replay must remain idempotent", len(replay.Events), err)
 	}

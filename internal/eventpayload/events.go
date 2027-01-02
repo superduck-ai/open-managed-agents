@@ -186,9 +186,16 @@ func (s *Store) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, 
 	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, s.database.AppendSessionEventsIfAbsent, nil, nil, nil, nil)
 }
 
-func (s *Store) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID, sessionID string, fence db.SessionWorkerEpochFence, events []db.SessionEvent) (db.SessionEventChanges, error) {
+func (s *Store) AppendSessionEventsIfAbsentWithThreads(ctx context.Context, workspaceUUID, sessionID string, threads []db.SessionThread, events []db.SessionEvent) (db.SessionEventChanges, error) {
+	appendWithThreads := func(ctx context.Context, workspaceUUID, sessionID string, prepared []db.SessionEvent) (db.SessionEventChanges, error) {
+		return s.database.AppendSessionEventsIfAbsentWithThreads(ctx, workspaceUUID, sessionID, threads, prepared)
+	}
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, appendWithThreads, nil, nil, nil, nil)
+}
+
+func (s *Store) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID, sessionID string, fence db.SessionWorkerEpochFence, threads []db.SessionThread, events []db.SessionEvent) (db.SessionEventChanges, error) {
 	appendForEpoch := func(ctx context.Context, workspaceUUID, sessionID string, prepared []db.SessionEvent) (db.SessionEventChanges, error) {
-		return s.database.AppendSessionEventsIfAbsentForEpoch(ctx, workspaceUUID, sessionID, fence, prepared)
+		return s.database.AppendSessionEventsIfAbsentForEpoch(ctx, workspaceUUID, sessionID, fence, threads, prepared)
 	}
 	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, appendForEpoch, nil, nil, nil, nil)
 }

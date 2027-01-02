@@ -51,7 +51,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 		thread = row.thread()
 	}
-	if session.Status == "terminated" || thread.Status == "terminated" {
+	if blocksTerminatedStatusTransition(session.Status, thread.Status, status, isThread) {
 		return nil, nil
 	}
 	var payload sessionStatusPayload
@@ -84,12 +84,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if status == "idle" && unbackedRequiresAction(payload.StopReason, worker.WorkerStatus, isThread, pending, allPending) {
 		return nil, nil
 	}
-	threadEvent, err := newSessionStatusEvent(source, "session.thread_status_"+statusEventSuffix(status), thread, statusStopReason(status, payload.StopReason, pending))
-	if err != nil {
-		return nil, err
-	}
-	threadEvent.ThreadExternalID = source.ThreadExternalID
-	threadEvents, err := sessionThreadStatusCopies(threadEvent, primary, thread)
+	threadEvents, err := buildSessionThreadStatusEvents(source, status, primary, thread, payload.StopReason, pending)
 	if err != nil {
 		return nil, err
 	}
@@ -112,6 +107,28 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		return nil, err
 	}
 	return sessionStatusEventSequence(sessionStatus, source, threadEvents, sessionEvent), nil
+}
+
+func blocksTerminatedStatusTransition(sessionStatus, threadStatus, nextStatus string, isThread bool) bool {
+	if sessionStatus == "terminated" {
+		return true
+	}
+	if threadStatus != "terminated" {
+		return false
+	}
+	return isThread || nextStatus != "terminated"
+}
+
+func buildSessionThreadStatusEvents(source SessionEvent, status string, primary, thread SessionThread, reason *sessionStopReason, pending []string) ([]SessionEvent, error) {
+	if thread.Status == "terminated" {
+		return nil, nil
+	}
+	threadEvent, err := newSessionStatusEvent(source, "session.thread_status_"+statusEventSuffix(status), thread, statusStopReason(status, reason, pending))
+	if err != nil {
+		return nil, err
+	}
+	threadEvent.ThreadExternalID = source.ThreadExternalID
+	return sessionThreadStatusCopies(threadEvent, primary, thread)
 }
 
 func sessionStatusEventSequence(status string, source SessionEvent, threadEvents []SessionEvent, sessionEvent SessionEvent) []SessionEvent {

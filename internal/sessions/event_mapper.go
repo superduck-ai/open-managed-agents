@@ -114,7 +114,35 @@ type sessionEventCopySpec struct {
 	EventID       string
 }
 
-func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, session db.Session, codeSessionID string, raw json.RawMessage, now time.Time) ([]db.SessionEvent, error) {
+type stagedSessionThreads struct {
+	byID    map[string]db.SessionThread
+	ordered []db.SessionThread
+}
+
+func newStagedSessionThreads() *stagedSessionThreads {
+	return &stagedSessionThreads{byID: make(map[string]db.SessionThread)}
+}
+
+func (s *stagedSessionThreads) get(threadID string) (db.SessionThread, bool) {
+	if s == nil {
+		return db.SessionThread{}, false
+	}
+	thread, ok := s.byID[threadID]
+	return thread, ok
+}
+
+func (s *stagedSessionThreads) add(thread db.SessionThread) {
+	if s == nil {
+		return
+	}
+	if _, exists := s.byID[thread.ExternalID]; exists {
+		return
+	}
+	s.byID[thread.ExternalID] = thread
+	s.ordered = append(s.ordered, thread)
+}
+
+func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, session db.Session, codeSessionID string, raw json.RawMessage, now time.Time, staged *stagedSessionThreads) ([]db.SessionEvent, error) {
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, errors.New("code session event must be an object")
@@ -153,10 +181,10 @@ func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, sessi
 	createdAt = eventTime(createdAt)
 	delete(payload, "created_at")
 	stripInternalCodeSessionID(payload, codeSessionID)
-	if err := h.populateThreadCoordinationAgentNames(ctx, session, eventType, payload); err != nil {
+	if err := h.populateThreadCoordinationAgentNames(ctx, session, eventType, payload, staged); err != nil {
 		return nil, err
 	}
-	specs, err := h.sessionEventCopySpecs(ctx, session, codeSessionID, eventType, eventID, payload, createdAt)
+	specs, err := h.sessionEventCopySpecs(ctx, session, codeSessionID, eventType, eventID, payload, createdAt, staged)
 	if err != nil {
 		return nil, err
 	}
@@ -197,13 +225,20 @@ func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, sessi
 	return events, nil
 }
 
-func (h *Handler) populateThreadCoordinationAgentNames(ctx context.Context, session db.Session, eventType string, payload map[string]any) error {
+func (h *Handler) lookupSessionThread(ctx context.Context, session db.Session, threadID string, staged *stagedSessionThreads) (db.SessionThread, error) {
+	if cached, ok := staged.get(threadID); ok {
+		return cached, nil
+	}
+	return h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
+}
+
+func (h *Handler) populateThreadCoordinationAgentNames(ctx context.Context, session db.Session, eventType string, payload map[string]any, staged *stagedSessionThreads) error {
 	switch eventType {
 	case "agent.thread_message_received":
 		if sessionPayloadString(payload, "from_agent_name") != "" {
 			return nil
 		}
-		name, err := h.agentNameForSessionThread(ctx, session, sessionPayloadString(payload, "from_session_thread_id"))
+		name, err := h.agentNameForSessionThread(ctx, session, sessionPayloadString(payload, "from_session_thread_id"), staged)
 		if err != nil {
 			return err
 		}
@@ -214,7 +249,7 @@ func (h *Handler) populateThreadCoordinationAgentNames(ctx context.Context, sess
 		if sessionPayloadString(payload, "to_agent_name") != "" {
 			return nil
 		}
-		name, err := h.agentNameForSessionThread(ctx, session, sessionPayloadString(payload, "to_session_thread_id"))
+		name, err := h.agentNameForSessionThread(ctx, session, sessionPayloadString(payload, "to_session_thread_id"), staged)
 		if err != nil {
 			return err
 		}
@@ -225,12 +260,12 @@ func (h *Handler) populateThreadCoordinationAgentNames(ctx context.Context, sess
 	return nil
 }
 
-func (h *Handler) agentNameForSessionThread(ctx context.Context, session db.Session, threadID string) (string, error) {
+func (h *Handler) agentNameForSessionThread(ctx context.Context, session db.Session, threadID string, staged *stagedSessionThreads) (string, error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return "", nil
 	}
-	thread, err := h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
+	thread, err := h.lookupSessionThread(ctx, session, threadID, staged)
 	if errors.Is(err, db.ErrNotFound) {
 		return "", nil
 	}
@@ -296,7 +331,7 @@ func (h *Handler) inferOwnerSessionThreadID(ctx context.Context, session db.Sess
 	return "", nil
 }
 
-func (h *Handler) sessionEventCopySpecs(ctx context.Context, session db.Session, codeSessionID, eventType, eventID string, payload map[string]any, now time.Time) ([]sessionEventCopySpec, error) {
+func (h *Handler) sessionEventCopySpecs(ctx context.Context, session db.Session, codeSessionID, eventType, eventID string, payload map[string]any, now time.Time, staged *stagedSessionThreads) ([]sessionEventCopySpec, error) {
 	ownerThreadID := sessionPayloadString(payload, "owner_session_thread_id")
 	if ownerThreadID == "" {
 		ownerThreadID = sessionPayloadString(payload, "_owner_session_thread_id")
@@ -311,7 +346,7 @@ func (h *Handler) sessionEventCopySpecs(ctx context.Context, session db.Session,
 		ownerThreadID = inferredThreadID
 	}
 	if ownerThreadID != "" {
-		if err := h.ensureSessionThread(ctx, session, ownerThreadID, payload, now); err != nil {
+		if err := h.stageSessionThread(ctx, session, ownerThreadID, payload, now, staged); err != nil {
 			return nil, err
 		}
 		if h.shouldCrossPostBlockingToolEvent(eventType, payload, ownerThreadID) {
@@ -322,32 +357,32 @@ func (h *Handler) sessionEventCopySpecs(ctx context.Context, session db.Session,
 	threadID := sessionPayloadString(payload, "session_thread_id")
 	if eventType == "session.thread_created" {
 		if threadID != "" {
-			if err := h.ensureSessionThread(ctx, session, threadID, payload, now); err != nil {
+			if err := h.stageSessionThread(ctx, session, threadID, payload, now, staged); err != nil {
 				return nil, err
 			}
 		}
 		return []sessionEventCopySpec{newSessionEventCopySpec(eventID, payload, nil, false)}, nil
 	}
 	if _, ok := maevents.ThreadStatus(eventType); ok && threadID != "" {
-		if err := h.ensureSessionThread(ctx, session, threadID, payload, now); err != nil {
+		if err := h.stageSessionThread(ctx, session, threadID, payload, now, staged); err != nil {
 			return nil, err
 		}
 		return []sessionEventCopySpec{newSessionEventCopySpec(eventID, payload, nil, false)}, nil
 	}
 	if h.shouldCrossPostBlockingToolEvent(eventType, payload, threadID) {
-		if err := h.ensureSessionThread(ctx, session, threadID, payload, now); err != nil {
+		if err := h.stageSessionThread(ctx, session, threadID, payload, now, staged); err != nil {
 			return nil, err
 		}
 		return h.dualSessionEventCopySpecs(codeSessionID, eventType, eventID, payload, threadID, true), nil
 	}
 	if eventType == "agent.thread_message_sent" || eventType == "agent.thread_message_received" {
-		return h.threadMessageCopySpecs(ctx, session, codeSessionID, eventType, eventID, payload)
+		return h.threadMessageCopySpecs(ctx, session, codeSessionID, eventType, eventID, payload, staged)
 	}
 	if maevents.IsPrimaryCoordinationEvent(eventType) {
 		return []sessionEventCopySpec{newSessionEventCopySpec(eventID, payload, nil, false)}, nil
 	}
 	if threadID != "" {
-		if _, err := h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, threadID); err == nil {
+		if _, err := h.lookupSessionThread(ctx, session, threadID, staged); err == nil {
 			ownerPayload := copySessionEventPayload(payload)
 			if sessionToolUseEventHasThreadScopedSessionThreadID(eventType) {
 				delete(ownerPayload, "session_thread_id")
@@ -462,9 +497,12 @@ func threadStatusForSession(status string) string {
 	}
 }
 
-func (h *Handler) ensureSessionThread(ctx context.Context, session db.Session, threadID string, payload map[string]any, now time.Time) error {
+func (h *Handler) stageSessionThread(ctx context.Context, session db.Session, threadID string, payload map[string]any, now time.Time, staged *stagedSessionThreads) error {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
+		return nil
+	}
+	if _, exists := staged.get(threadID); exists {
 		return nil
 	}
 	if _, err := h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, threadID); err == nil {
@@ -479,7 +517,11 @@ func (h *Handler) ensureSessionThread(ctx context.Context, session db.Session, t
 	parentFound := true
 	var err error
 	if parentExternalID != "" {
-		parent, err = h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, parentExternalID)
+		if cached, ok := staged.get(parentExternalID); ok {
+			parent = cached
+		} else {
+			parent, err = h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, parentExternalID)
+		}
 	} else {
 		parent, parentFound, err = h.db.GetPrimarySessionThread(ctx, session.WorkspaceUUID, session.ExternalID)
 	}
@@ -497,7 +539,7 @@ func (h *Handler) ensureSessionThread(ctx context.Context, session db.Session, t
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	_, err = h.db.CreateSessionThreadIfAbsent(ctx, db.SessionThread{
+	staged.add(db.SessionThread{
 		UUID:                   uuid.NewV4().String(),
 		ExternalID:             threadID,
 		OrganizationUUID:       session.OrganizationUUID,
@@ -513,7 +555,7 @@ func (h *Handler) ensureSessionThread(ctx context.Context, session db.Session, t
 		CreatedAt:              now,
 		UpdatedAt:              now,
 	})
-	return err
+	return nil
 }
 
 func sessionThreadAgentSnapshot(payload map[string]any, parent json.RawMessage) (json.RawMessage, error) {

@@ -180,8 +180,10 @@ func (s *Service) managedAgentCreateResult(
 	}, nil
 }
 
-// convertSessionEventToInbound maps one public session event to a stable
-// JetStream publication. Its message ID survives activation retries.
+func publicSessionEventStableSeed(event db.SessionEvent) string {
+	return "session-event:" + firstNonEmpty(event.UUID, event.ExternalID)
+}
+
 func (s *Service) convertSessionEventToInbound(
 	ctx context.Context,
 	codeSession db.CodeSession,
@@ -196,7 +198,7 @@ func (s *Service) convertSessionEventToInbound(
 		codeSession,
 		payload,
 		"public-session",
-		"session-event:"+firstNonEmpty(event.UUID, event.ExternalID),
+		publicSessionEventStableSeed(event),
 	)
 }
 

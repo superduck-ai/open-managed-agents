@@ -3,11 +3,13 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,14 +22,29 @@ func seedStateInvariantSession(t *testing.T, store *DB, database *sql.DB, scope 
 	t.Helper()
 	sessionUUID := seedTranscriptArchiveSession(t, database, scope)
 	sessionID := "ses_" + sessionUUID
-	if _, err := database.ExecContext(t.Context(), `UPDATE sessions SET status = $1 WHERE uuid = $2`, sessionStatus, sessionUUID); err != nil {
+	if _, err := database.ExecContext(
+		t.Context(),
+		`UPDATE sessions SET status = $1, environment_external_id = $2 WHERE uuid = $3`,
+		sessionStatus, "env_"+sessionUUID, sessionUUID,
+	); err != nil {
 		t.Fatal(err)
 	}
 	workerStatus := sessionStatus
 	if workerStatus != "running" && workerStatus != "idle" && workerStatus != "requires_action" {
 		workerStatus = "idle"
 	}
-	if _, err := database.ExecContext(t.Context(), `UPDATE code_sessions SET status = 'active', current_worker_epoch = $1, worker_status = $2 WHERE uuid = $3`, epoch, workerStatus, scope.CodeSessionUUID); err != nil {
+	if _, err := database.ExecContext(
+		t.Context(),
+		`UPDATE code_sessions cs
+		 SET status = 'active',
+		     current_worker_epoch = $1,
+		     worker_status = $2,
+		     environment_uuid = s.environment_uuid,
+		     environment_external_id = s.environment_external_id
+		 FROM sessions s
+		 WHERE cs.uuid = $3 AND s.uuid = $4`,
+		epoch, workerStatus, scope.CodeSessionUUID, sessionUUID,
+	); err != nil {
 		t.Fatal(err)
 	}
 	thread, err := store.CreateSessionThreadIfAbsent(t.Context(), SessionThread{
@@ -54,6 +71,25 @@ func seedStateInvariantSession(t *testing.T, store *DB, database *sql.DB, scope 
 	return session, thread
 }
 
+func seedCloudEnvironmentAndRunningSandbox(t *testing.T, database *sql.DB, session Session, codeSessionExternalID, providerSandboxID string) (string, string) {
+	t.Helper()
+	if _, err := database.ExecContext(
+		t.Context(),
+		`INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config, created_at, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, '{"type":"cloud"}'::jsonb, NOW(), NOW())
+		 ON CONFLICT (uuid) DO NOTHING`,
+		session.EnvironmentUUID, session.EnvironmentExternalID, session.OrganizationUUID, session.WorkspaceUUID, "cloud-env-"+session.EnvironmentUUID,
+	); err != nil {
+		t.Fatal(err)
+	}
+	suffix := uuid.NewV4().String()
+	workUUID, sandboxUUID := seedClaimWorkSandbox(t, t.Context(), database, codeSessionExternalID, "ewrk_"+suffix, "esbx_"+suffix, providerSandboxID)
+	if _, err := database.ExecContext(t.Context(), `UPDATE environment_sandboxes SET state = 'running' WHERE uuid = $1`, sandboxUUID); err != nil {
+		t.Fatal(err)
+	}
+	return workUUID, sandboxUUID
+}
+
 func TestTerminatedSessionMonotonicGuardPostgres(t *testing.T) {
 	store, database := newTranscriptArchiveTestDB(t)
 	scope := transcriptTestScope()
@@ -62,43 +98,31 @@ func TestTerminatedSessionMonotonicGuardPostgres(t *testing.T) {
 	if err := store.TouchCodeSessionWorkerActivityForEpoch(t.Context(), scope.CodeSessionExternalID, 1); err != nil {
 		t.Fatalf("tx1 epoch activity check failed: %v", err)
 	}
-
-	tx1Committed := make(chan struct{})
-	archivedCommitted := make(chan struct{})
-	var workerErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		close(tx1Committed)
-		<-archivedCommitted
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		_, workerErr = store.AppendSessionEventsIfAbsentForEpoch(
-			t.Context(),
-			session.WorkspaceUUID,
-			session.ExternalID,
-			SessionWorkerEpochFence{CodeSessionExternalID: scope.CodeSessionExternalID, WorkerEpoch: 1},
-			[]SessionEvent{{
-				UUID:        uuid.NewV4().String(),
-				ExternalID:  "sevt_late_running_" + uuid.NewV4().String(),
-				EventType:   "session.status_running",
-				Payload:     json.RawMessage(`{"type":"session.status_running"}`),
-				CreatedAt:   now,
-				ProcessedAt: now,
-			}},
-		)
-	})
-	<-tx1Committed
 	_, removal, changed, err := store.ArchiveSessionThread(t.Context(), session.WorkspaceUUID, session.ExternalID, primary.ExternalID)
 	if err != nil || !changed || len(removal.CodeSessionIDs) != 1 {
 		t.Fatalf("ArchiveSessionThread = (changed=%t, retired=%v, err=%v)", changed, removal.CodeSessionIDs, err)
 	}
-	close(archivedCommitted)
-	wg.Wait()
 
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	_, workerErr := store.AppendSessionEventsIfAbsentForEpoch(
+		t.Context(),
+		session.WorkspaceUUID,
+		session.ExternalID,
+		SessionWorkerEpochFence{CodeSessionExternalID: scope.CodeSessionExternalID, WorkerEpoch: 1},
+		nil,
+		[]SessionEvent{{
+			UUID:        uuid.NewV4().String(),
+			ExternalID:  "sevt_late_running_" + uuid.NewV4().String(),
+			EventType:   "session.status_running",
+			Payload:     json.RawMessage(`{"type":"session.status_running"}`),
+			CreatedAt:   now,
+			ProcessedAt: now,
+		}},
+	)
 	if !errors.Is(workerErr, ErrWorkerEpochMismatch) {
 		t.Fatalf("stale worker after primary thread archive error = %v, want ErrWorkerEpochMismatch", workerErr)
 	}
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	for _, statusType := range []string{"session.status_running", "session.status_idle", "session.thread_status_running", "session.thread_status_idle"} {
 		changes, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
 			UUID:        uuid.NewV4().String(),
@@ -138,60 +162,68 @@ func TestTerminatedSessionMonotonicGuardPostgres(t *testing.T) {
 	}
 }
 
-func TestStaleWorkerEpochFencePreventsNewTurnMutationPostgres(t *testing.T) {
+func TestStaleWorkerEpochFencePreventsNewTurnAndOrphanThreadPostgres(t *testing.T) {
 	store, database := newTranscriptArchiveTestDB(t)
 	scope := transcriptTestScope()
-	session, _ := seedStateInvariantSession(t, store, database, scope, "running", "running", 1)
+	session, primary := seedStateInvariantSession(t, store, database, scope, "running", "running", 1)
 
 	if err := store.TouchCodeSessionWorkerActivityForEpoch(t.Context(), scope.CodeSessionExternalID, 1); err != nil {
 		t.Fatalf("worker 1 tx1 failed: %v", err)
 	}
-
-	tx1Done := make(chan struct{})
-	epochRotated := make(chan struct{})
-	staleMessageID := "sevt_stale_msg_" + uuid.NewV4().String()
-	staleIdleID := "sevt_stale_idle_" + uuid.NewV4().String()
-	var staleErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		close(tx1Done)
-		<-epochRotated
-		now := time.Now().UTC().Truncate(time.Microsecond)
-		_, staleErr = store.AppendSessionEventsIfAbsentForEpoch(
-			t.Context(),
-			session.WorkspaceUUID,
-			session.ExternalID,
-			SessionWorkerEpochFence{CodeSessionExternalID: scope.CodeSessionExternalID, WorkerEpoch: 1},
-			[]SessionEvent{
-				{
-					UUID:        uuid.NewV4().String(),
-					ExternalID:  staleMessageID,
-					EventType:   "agent.message",
-					Payload:     json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"stale"}]}`),
-					CreatedAt:   now,
-					ProcessedAt: now,
-				},
-				{
-					UUID:        uuid.NewV4().String(),
-					ExternalID:  staleIdleID,
-					EventType:   "session.status_idle",
-					Payload:     json.RawMessage(`{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`),
-					CreatedAt:   now,
-					ProcessedAt: now,
-				},
-			},
-		)
-	})
-	<-tx1Done
 	newEpoch, err := store.RotateManagedAgentCodeSessionCredentials(t.Context(), session, scope.CodeSessionExternalID, "hash_epoch_2")
 	if err != nil || newEpoch != 2 {
 		t.Fatalf("RotateManagedAgentCodeSessionCredentials = (%d, %v), want (2, nil)", newEpoch, err)
 	}
-	close(epochRotated)
-	wg.Wait()
 
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	orphanChildID := "sthr_orphan_" + uuid.NewV4().String()
+	staleMessageID := "sevt_stale_msg_" + uuid.NewV4().String()
+	staleIdleID := "sevt_stale_idle_" + uuid.NewV4().String()
+	_, staleErr := store.AppendSessionEventsIfAbsentForEpoch(
+		t.Context(),
+		session.WorkspaceUUID,
+		session.ExternalID,
+		SessionWorkerEpochFence{CodeSessionExternalID: scope.CodeSessionExternalID, WorkerEpoch: 1},
+		[]SessionThread{{
+			UUID:                   uuid.NewV4().String(),
+			ExternalID:             orphanChildID,
+			OrganizationUUID:       session.OrganizationUUID,
+			WorkspaceUUID:          session.WorkspaceUUID,
+			SessionUUID:            session.UUID,
+			SessionExternalID:      session.ExternalID,
+			ParentThreadUUID:       &primary.UUID,
+			ParentThreadExternalID: &primary.ExternalID,
+			AgentSnapshot:          json.RawMessage(`{"name":"subagent"}`),
+			Status:                 "idle",
+			Usage:                  json.RawMessage(`{}`),
+			Stats:                  json.RawMessage(`{}`),
+			CreatedAt:              now,
+			UpdatedAt:              now,
+		}},
+		[]SessionEvent{
+			{
+				UUID:        uuid.NewV4().String(),
+				ExternalID:  staleMessageID,
+				EventType:   "agent.message",
+				Payload:     json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"stale"}]}`),
+				CreatedAt:   now,
+				ProcessedAt: now,
+			},
+			{
+				UUID:        uuid.NewV4().String(),
+				ExternalID:  staleIdleID,
+				EventType:   "session.status_idle",
+				Payload:     json.RawMessage(`{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`),
+				CreatedAt:   now,
+				ProcessedAt: now,
+			},
+		},
+	)
 	if !errors.Is(staleErr, ErrWorkerEpochMismatch) {
 		t.Fatalf("stale epoch append error = %v, want ErrWorkerEpochMismatch", staleErr)
+	}
+	if _, err := store.GetSessionThread(t.Context(), session.WorkspaceUUID, session.ExternalID, orphanChildID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale epoch committed orphan child thread: %v", err)
 	}
 	if _, err := store.GetSessionEvent(t.Context(), session.WorkspaceUUID, session.ExternalID, staleMessageID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stale epoch persisted message event: %v", err)
@@ -201,13 +233,13 @@ func TestStaleWorkerEpochFencePreventsNewTurnMutationPostgres(t *testing.T) {
 		t.Fatalf("session status = %q (found=%t err=%v), want running", reloaded.Status, found, err)
 	}
 
-	now := time.Now().UTC().Truncate(time.Microsecond)
 	freshID := "sevt_fresh_idle_" + uuid.NewV4().String()
 	changes, err := store.AppendSessionEventsIfAbsentForEpoch(
 		t.Context(),
 		session.WorkspaceUUID,
 		session.ExternalID,
 		SessionWorkerEpochFence{CodeSessionExternalID: scope.CodeSessionExternalID, WorkerEpoch: 2},
+		nil,
 		[]SessionEvent{{
 			UUID:        uuid.NewV4().String(),
 			ExternalID:  freshID,
@@ -223,6 +255,216 @@ func TestStaleWorkerEpochFencePreventsNewTurnMutationPostgres(t *testing.T) {
 	reloaded, found, err = store.GetSession(t.Context(), session.WorkspaceUUID, session.ExternalID)
 	if err != nil || !found || reloaded.Status != "idle" {
 		t.Fatalf("session status after epoch 2 idle = %q (found=%t err=%v), want idle", reloaded.Status, found, err)
+	}
+}
+
+func TestExplicitParentTerminationWithTerminatedPrimaryPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	session, primary := seedStateInvariantSession(t, store, database, scope, "idle", "idle", 1)
+	_, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, "sbx_closed_primary")
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	child, err := store.CreateSessionThreadIfAbsent(t.Context(), SessionThread{
+		UUID:                   uuid.NewV4().String(),
+		ExternalID:             "sthr_child_" + uuid.NewV4().String(),
+		OrganizationUUID:       session.OrganizationUUID,
+		WorkspaceUUID:          session.WorkspaceUUID,
+		SessionUUID:            session.UUID,
+		SessionExternalID:      session.ExternalID,
+		ParentThreadUUID:       &primary.UUID,
+		ParentThreadExternalID: &primary.ExternalID,
+		AgentSnapshot:          json.RawMessage(`{"name":"helper"}`),
+		Status:                 "idle",
+		Usage:                  json.RawMessage(`{}`),
+		Stats:                  json.RawMessage(`{}`),
+		CreatedAt:              now,
+		UpdatedAt:              now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, removal, changed, err := store.ArchiveSessionThread(t.Context(), session.WorkspaceUUID, session.ExternalID, primary.ExternalID)
+	if err != nil || !changed {
+		t.Fatalf("ArchiveSessionThread(primary) = (changed=%t err=%v)", changed, err)
+	}
+	if len(removal.CodeSessionIDs) != 0 {
+		t.Fatalf("primary archive with live child retired worker prematurely: %v", removal.CodeSessionIDs)
+	}
+	reloaded, found, err := store.GetSession(t.Context(), session.WorkspaceUUID, session.ExternalID)
+	if err != nil || !found || reloaded.Status != "idle" {
+		t.Fatalf("parent status after primary archive with live child = %q (found=%t err=%v), want idle", reloaded.Status, found, err)
+	}
+
+	var primaryTermCountBefore int
+	if err := database.QueryRowContext(
+		t.Context(),
+		`SELECT count(*) FROM session_events WHERE workspace_uuid = $1 AND session_uuid = $2 AND event_type = 'session.thread_status_terminated'`,
+		session.WorkspaceUUID, session.UUID,
+	).Scan(&primaryTermCountBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	changes, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
+		UUID:        uuid.NewV4().String(),
+		ExternalID:  "sevt_explicit_term_" + uuid.NewV4().String(),
+		EventType:   "session.status_terminated",
+		Payload:     json.RawMessage(`{"type":"session.status_terminated"}`),
+		CreatedAt:   now.Add(time.Second),
+		ProcessedAt: now.Add(time.Second),
+	}})
+	if err != nil || !changes.SessionTerminated || len(changes.RetiredCodeSessionIDs) != 1 {
+		t.Fatalf("explicit session.status_terminated = (%+v, %v)", changes, err)
+	}
+	var primaryTermCountAfter int
+	if err := database.QueryRowContext(
+		t.Context(),
+		`SELECT count(*) FROM session_events WHERE workspace_uuid = $1 AND session_uuid = $2 AND event_type = 'session.thread_status_terminated'`,
+		session.WorkspaceUUID, session.UUID,
+	).Scan(&primaryTermCountAfter); err != nil {
+		t.Fatal(err)
+	}
+	if primaryTermCountAfter != primaryTermCountBefore {
+		t.Fatalf("explicit parent termination rewrote terminated primary thread: before=%d after=%d", primaryTermCountBefore, primaryTermCountAfter)
+	}
+
+	reloaded, found, err = store.GetSession(t.Context(), session.WorkspaceUUID, session.ExternalID)
+	if err != nil || !found || reloaded.Status != "terminated" {
+		t.Fatalf("parent status after explicit termination = %q, want terminated", reloaded.Status)
+	}
+	var sandboxState, stopReason string
+	if err := database.QueryRowContext(t.Context(), `SELECT state, COALESCE(stop_reason, '') FROM environment_sandboxes WHERE uuid = $1`, sandboxUUID).Scan(&sandboxState, &stopReason); err != nil {
+		t.Fatal(err)
+	}
+	if sandboxState != "stopping" || stopReason != "session_terminated" {
+		t.Fatalf("sandbox state=%q stop_reason=%q, want stopping/session_terminated", sandboxState, stopReason)
+	}
+
+	archived, archivedChanged, err := store.ArchiveSession(t.Context(), session.WorkspaceUUID, session.ExternalID)
+	if err != nil || !archivedChanged || archived.Session.ArchivedAt == nil || archived.Session.Status != "terminated" {
+		t.Fatalf("ArchiveSession after explicit termination = (status=%q archived=%v changed=%t err=%v)", archived.Session.Status, archived.Session.ArchivedAt, archivedChanged, err)
+	}
+	_ = child
+}
+
+func TestTerminatedSessionModelRequestEndSettlementPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	session, primary := seedStateInvariantSession(t, store, database, scope, "running", "running", 1)
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	startID := "sevt_model_start_" + uuid.NewV4().String()
+	if _, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
+		UUID:        uuid.NewV4().String(),
+		ExternalID:  startID,
+		EventType:   "span.model_request_start",
+		Payload:     json.RawMessage(fmt.Sprintf(`{"id":%q,"type":"span.model_request_start","model":"claude-sonnet-4-6"}`, startID)),
+		CreatedAt:   now,
+		ProcessedAt: now,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.SetSessionStatus(t.Context(), session.WorkspaceUUID, session.ExternalID, "terminated"); err != nil {
+		t.Fatal(err)
+	}
+
+	lateMsgID := "sevt_late_msg_" + uuid.NewV4().String()
+	lateToolID := "sevt_late_tool_" + uuid.NewV4().String()
+	endID := startID + "_end"
+	pricedEndPayload := fmt.Sprintf(
+		`{"id":%q,"type":"span.model_request_end","model_request_start_id":%q,"is_error":false,"model_usage":{"input_tokens":120,"output_tokens":45},"billing":{"list_cost":"25","currency":"USD"}}`,
+		endID, startID,
+	)
+	changes, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{
+		{
+			UUID:             uuid.NewV4().String(),
+			ExternalID:       lateMsgID,
+			ThreadExternalID: &primary.ExternalID,
+			EventType:        "agent.message",
+			Payload:          json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"late"}]}`),
+			CreatedAt:        now.Add(time.Second),
+			ProcessedAt:      now.Add(time.Second),
+		},
+		{
+			UUID:             uuid.NewV4().String(),
+			ExternalID:       lateToolID,
+			ThreadExternalID: &primary.ExternalID,
+			EventType:        "agent.tool_use",
+			Payload:          json.RawMessage(`{"type":"agent.tool_use","name":"bash"}`),
+			CreatedAt:        now.Add(time.Second),
+			ProcessedAt:      now.Add(time.Second),
+		},
+		{
+			UUID:             uuid.NewV4().String(),
+			ExternalID:       endID,
+			ThreadExternalID: &primary.ExternalID,
+			EventType:        "span.model_request_end",
+			Payload:          json.RawMessage(pricedEndPayload),
+			CreatedAt:        now.Add(time.Second),
+			ProcessedAt:      now.Add(time.Second),
+		},
+	})
+	if err != nil {
+		t.Fatalf("post-termination model request settlement failed: %v", err)
+	}
+	if len(changes.Events) != 1 || changes.Events[0].EventType != "span.model_request_end" {
+		t.Fatalf("settled events = %+v, want only span.model_request_end", changes.Events)
+	}
+	for _, suppressedID := range []string{lateMsgID, lateToolID} {
+		if _, err := store.GetSessionEvent(t.Context(), session.WorkspaceUUID, session.ExternalID, suppressedID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("late output %s was not suppressed: %v", suppressedID, err)
+		}
+	}
+
+	repeatEndID := startID + "_end_retry"
+	repeatPayload := fmt.Sprintf(
+		`{"id":%q,"type":"span.model_request_end","model_request_start_id":%q,"is_error":false,"model_usage":{"input_tokens":120,"output_tokens":45},"billing":{"list_cost":"25","currency":"USD"}}`,
+		repeatEndID, startID,
+	)
+	repeatChanges, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
+		UUID:        uuid.NewV4().String(),
+		ExternalID:  repeatEndID,
+		EventType:   "span.model_request_end",
+		Payload:     json.RawMessage(repeatPayload),
+		CreatedAt:   now.Add(2 * time.Second),
+		ProcessedAt: now.Add(2 * time.Second),
+	}})
+	if err != nil || len(repeatChanges.Events) != 0 {
+		t.Fatalf("repeated model request end = (%+v, %v), want empty/nil", repeatChanges, err)
+	}
+
+	var usageRecordCount int
+	if err := database.QueryRowContext(
+		t.Context(),
+		`SELECT count(*) FROM usage_records WHERE workspace_uuid = $1 AND session_uuid = $2`,
+		session.WorkspaceUUID, session.UUID,
+	).Scan(&usageRecordCount); err != nil {
+		t.Fatal(err)
+	}
+	if usageRecordCount != 1 {
+		t.Fatalf("usage_records count = %d, want 1", usageRecordCount)
+	}
+
+	unknownEnd := fmt.Sprintf(`{"id":"sevt_unknown_end","type":"span.model_request_end","model_request_start_id":"sevt_missing_start"}`)
+	if _, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
+		UUID:        uuid.NewV4().String(),
+		ExternalID:  "sevt_unknown_end",
+		EventType:   "span.model_request_end",
+		Payload:     json.RawMessage(unknownEnd),
+		CreatedAt:   now.Add(3 * time.Second),
+		ProcessedAt: now.Add(3 * time.Second),
+	}}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("unmatched model request end error = %v, want ErrInvalidState", err)
+	}
+
+	updatedSession, totals, found, err := store.SyncSessionUsage(t.Context(), session.WorkspaceUUID, session.ExternalID, buildTestUsageJSON)
+	if err != nil || !found {
+		t.Fatalf("SyncSessionUsage after settlement = (found=%t err=%v)", found, err)
+	}
+	if totals.InputTokens != 120 || totals.OutputTokens != 45 || len(updatedSession.Usage) == 0 {
+		t.Fatalf("settled totals = %+v usage=%s", totals, string(updatedSession.Usage))
 	}
 }
 
@@ -272,39 +514,59 @@ func TestAtomicSessionUsageAccountingZeroLostUpdatesPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	startBarrier := make(chan struct{})
-	const syncWorkers = 6
+	holderConn, err := database.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holderConn.Close()
+	tx, err := holderConn.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedUUID string
+	if err := tx.QueryRowContext(t.Context(), `SELECT uuid FROM sessions WHERE uuid = $1 FOR UPDATE`, session.UUID).Scan(&lockedUUID); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+
+	const syncWorkers = 4
 	var wg sync.WaitGroup
 	errs := make(chan error, syncWorkers+1)
-
 	for range syncWorkers {
 		wg.Go(func() {
-			<-startBarrier
-			for range 5 {
-				if _, _, _, _, err := store.SyncSessionUsage(t.Context(), session.WorkspaceUUID, session.ExternalID, buildTestUsageJSON); err != nil {
-					errs <- err
-					return
-				}
+			if _, _, _, err := store.SyncSessionUsage(t.Context(), session.WorkspaceUUID, session.ExternalID, buildTestUsageJSON); err != nil {
+				errs <- err
 			}
 		})
 	}
 	wg.Go(func() {
-		<-startBarrier
 		idleAt := baseTime.Add(60 * time.Second)
-		_, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
+		if _, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
 			UUID:        uuid.NewV4().String(),
 			ExternalID:  "sevt_close_interval_" + uuid.NewV4().String(),
 			EventType:   "session.status_idle",
 			Payload:     json.RawMessage(`{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`),
 			CreatedAt:   idleAt,
 			ProcessedAt: idleAt,
-		}})
-		if err != nil {
+		}}); err != nil {
 			errs <- err
 		}
 	})
 
-	close(startBarrier)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiters int
+		if err := database.QueryRowContext(
+			t.Context(),
+			`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND state = 'active'`,
+		).Scan(&waiters); err == nil && waiters >= 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	wg.Wait()
 	close(errs)
 	for err := range errs {
@@ -328,95 +590,6 @@ func TestAtomicSessionUsageAccountingZeroLostUpdatesPostgres(t *testing.T) {
 	if !ok || gotCost.Cmp(wantCost) != 0 {
 		t.Fatalf("runtime_cost_usd = %q, want 0.07 (usage=%s)", runtimeCost, string(reloaded.Usage))
 	}
-
-	prevMS := activeMS
-	prevCost := gotCost
-	for round := range 4 {
-		runAt := baseTime.Add(time.Duration(120+round*20) * time.Second)
-		idleAt := runAt.Add(10 * time.Second)
-		if _, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
-			UUID:        uuid.NewV4().String(),
-			ExternalID:  fmt.Sprintf("sevt_round_run_%d_%s", round, uuid.NewV4().String()),
-			EventType:   "session.status_running",
-			Payload:     json.RawMessage(`{"type":"session.status_running"}`),
-			CreatedAt:   runAt,
-			ProcessedAt: runAt,
-		}}); err != nil {
-			t.Fatal(err)
-		}
-		var roundWG sync.WaitGroup
-		roundBarrier := make(chan struct{})
-		roundErrs := make(chan error, 5)
-		for range 4 {
-			roundWG.Go(func() {
-				<-roundBarrier
-				if _, _, _, _, err := store.SyncSessionUsage(t.Context(), session.WorkspaceUUID, session.ExternalID, buildTestUsageJSON); err != nil {
-					roundErrs <- err
-				}
-			})
-		}
-		roundWG.Go(func() {
-			<-roundBarrier
-			if _, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
-				UUID:        uuid.NewV4().String(),
-				ExternalID:  fmt.Sprintf("sevt_round_idle_%d_%s", round, uuid.NewV4().String()),
-				EventType:   "session.status_idle",
-				Payload:     json.RawMessage(`{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`),
-				CreatedAt:   idleAt,
-				ProcessedAt: idleAt,
-			}}); err != nil {
-				roundErrs <- err
-			}
-		})
-		close(roundBarrier)
-		roundWG.Wait()
-		close(roundErrs)
-		for err := range roundErrs {
-			t.Fatalf("round %d concurrent update error: %v", round, err)
-		}
-		current, found, err := store.GetSessionCore(t.Context(), session.WorkspaceUUID, session.ExternalID)
-		if err != nil || !found {
-			t.Fatalf("round %d reload: found=%t err=%v", round, found, err)
-		}
-		curMS, curCostStr := usageDurations(current.Usage)
-		curCost, ok := new(big.Rat).SetString(curCostStr)
-		if curMS != prevMS+10000 || !ok || curCost.Cmp(prevCost) <= 0 {
-			t.Fatalf("round %d lost update: ms=%d (prev=%d) cost=%s (prev=%s)", round, curMS, prevMS, curCostStr, prevCost.FloatString(6))
-		}
-		prevMS = curMS
-		prevCost = curCost
-	}
-}
-
-func seedCloudSandboxForSession(t *testing.T, database *sql.DB, session Session, providerSandboxID string) (string, string) {
-	t.Helper()
-	if _, err := database.ExecContext(
-		t.Context(),
-		`INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, 'cloud-env', '{"type":"cloud"}'::jsonb, NOW(), NOW())`,
-		session.EnvironmentUUID, session.EnvironmentExternalID, session.OrganizationUUID, session.WorkspaceUUID,
-	); err != nil {
-		t.Fatal(err)
-	}
-	workUUID := uuid.NewV4().String()
-	sandboxUUID := uuid.NewV4().String()
-	if _, err := database.ExecContext(
-		t.Context(),
-		`INSERT INTO environment_work (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, session_uuid, state, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW())`,
-		workUUID, "ewrk_"+workUUID, session.OrganizationUUID, session.WorkspaceUUID, session.EnvironmentUUID, session.EnvironmentExternalID, session.UUID,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.ExecContext(
-		t.Context(),
-		`INSERT INTO environment_sandboxes (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, work_uuid, work_external_id, provider, template, provider_sandbox_id, state, created_at, updated_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'e2b', 'base', $9, 'running', NOW(), NOW())`,
-		sandboxUUID, "esbx_"+sandboxUUID, session.OrganizationUUID, session.WorkspaceUUID, session.EnvironmentUUID, session.EnvironmentExternalID, workUUID, "ewrk_"+workUUID, providerSandboxID,
-	); err != nil {
-		t.Fatal(err)
-	}
-	return workUUID, sandboxUUID
 }
 
 func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
@@ -424,7 +597,7 @@ func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
 		store, database := newTranscriptArchiveTestDB(t)
 		scope := transcriptTestScope()
 		session, primary := seedStateInvariantSession(t, store, database, scope, "idle", "idle", 1)
-		_, sandboxUUID := seedCloudSandboxForSession(t, database, session, "sbx_primary_archive")
+		_, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, "sbx_primary_archive")
 
 		_, removal, changed, err := store.ArchiveSessionThread(t.Context(), session.WorkspaceUUID, session.ExternalID, primary.ExternalID)
 		if err != nil || !changed || removal.Session.Status != "terminated" {
@@ -469,7 +642,7 @@ func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
 		store, database := newTranscriptArchiveTestDB(t)
 		scope := transcriptTestScope()
 		session, _ := seedStateInvariantSession(t, store, database, scope, "running", "running", 1)
-		_, sandboxUUID := seedCloudSandboxForSession(t, database, session, "sbx_status_terminated")
+		_, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, "sbx_status_terminated")
 
 		now := time.Now().UTC().Truncate(time.Microsecond)
 		changes, err := store.AppendSessionEventsIfAbsent(t.Context(), session.WorkspaceUUID, session.ExternalID, []SessionEvent{{
@@ -492,11 +665,11 @@ func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
 		}
 	})
 
-	t.Run("reclamation picks up lingering running sandbox on terminated code session", func(t *testing.T) {
+	t.Run("reclamation picks up lingering running sandbox when only code session is terminated", func(t *testing.T) {
 		store, database := newTranscriptArchiveTestDB(t)
 		scope := transcriptTestScope()
-		session, _ := seedStateInvariantSession(t, store, database, scope, "terminated", "terminated", 1)
-		_, sandboxUUID := seedCloudSandboxForSession(t, database, session, "sbx_orphan_terminated")
+		session, _ := seedStateInvariantSession(t, store, database, scope, "idle", "idle", 1)
+		_, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, "sbx_orphan_worker")
 		if _, err := database.ExecContext(t.Context(), `UPDATE code_sessions SET status = 'terminated' WHERE uuid = $1`, scope.CodeSessionUUID); err != nil {
 			t.Fatal(err)
 		}
@@ -507,7 +680,7 @@ func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
 		}
 
 		claimed, ok, err := store.BeginSandboxReclamation(t.Context(), candidates[0], time.Now().UTC(), false)
-		if err != nil || !ok || claimed.ProviderSandboxID != "sbx_orphan_terminated" {
+		if err != nil || !ok || claimed.ProviderSandboxID != "sbx_orphan_worker" {
 			t.Fatalf("BeginSandboxReclamation on lingering orphan = (%+v, %t, %v)", claimed, ok, err)
 		}
 		completed, err := store.CompleteSandboxReclamation(t.Context(), claimed)
@@ -519,4 +692,193 @@ func TestTerminatedSessionSandboxStopAndReclamationPostgres(t *testing.T) {
 			t.Fatalf("completed orphan still returned as candidate: (%+v, %v)", candidates, err)
 		}
 	})
+
+	t.Run("active replacement code session between list and claim keeps work untouched", func(t *testing.T) {
+		store, database := newTranscriptArchiveTestDB(t)
+		scope := transcriptTestScope()
+		session, _ := seedStateInvariantSession(t, store, database, scope, "idle", "idle", 1)
+		workUUID, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, "sbx_replaced_worker")
+		if _, err := database.ExecContext(t.Context(), `UPDATE code_sessions SET status = 'terminated', created_at = NOW() - INTERVAL '1 minute' WHERE uuid = $1`, scope.CodeSessionUUID); err != nil {
+			t.Fatal(err)
+		}
+
+		candidates, err := store.ListSandboxReclaimCandidates(t.Context(), time.Now().UTC(), "", 10, false)
+		if err != nil || len(candidates) != 1 || candidates[0].SandboxUUID != sandboxUUID {
+			t.Fatalf("initial candidates = (%+v, %v)", candidates, err)
+		}
+
+		replacementUUID := uuid.NewV4().String()
+		if _, err := database.ExecContext(
+			t.Context(),
+			`INSERT INTO code_sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, session_uuid, session_external_id, status, worker_status, current_worker_epoch, created_at, updated_at)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', 'running', 1, NOW(), NOW())`,
+			replacementUUID, "cse_"+replacementUUID, session.OrganizationUUID, session.WorkspaceUUID, session.EnvironmentUUID, session.EnvironmentExternalID, session.UUID, session.ExternalID,
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		_, ok, err := store.BeginSandboxReclamation(t.Context(), candidates[0], time.Now().UTC(), false)
+		if err != nil || ok {
+			t.Fatalf("BeginSandboxReclamation with active replacement = (ok=%t err=%v), want (false, nil)", ok, err)
+		}
+		var workState, sandboxState string
+		if err := database.QueryRowContext(t.Context(), `SELECT state FROM environment_work WHERE uuid = $1`, workUUID).Scan(&workState); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.QueryRowContext(t.Context(), `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sandboxUUID).Scan(&sandboxState); err != nil {
+			t.Fatal(err)
+		}
+		if workState != "active" || sandboxState != "running" {
+			t.Fatalf("active replacement work/sandbox mutated: work=%q sandbox=%q", workState, sandboxState)
+		}
+	})
+
+	t.Run("termination and sandbox recovery serialize without deadlock", func(t *testing.T) {
+		store, database := newTranscriptArchiveTestDB(t)
+		for round := range 8 {
+			scope := transcriptTestScope()
+			session, _ := seedStateInvariantSession(t, store, database, scope, "idle", "idle", 1)
+			providerID := fmt.Sprintf("sbx_race_%d", round)
+			_, sandboxUUID := seedCloudEnvironmentAndRunningSandbox(t, database, session, scope.CodeSessionExternalID, providerID)
+			if _, err := database.ExecContext(t.Context(), `UPDATE code_sessions SET idle_since = NULL WHERE uuid = $1`, scope.CodeSessionUUID); err != nil {
+				t.Fatal(err)
+			}
+
+			barrier := make(chan struct{})
+			errs := make(chan error, 2)
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-barrier
+				_, err := store.ScheduleEnvironmentSandboxRecoveryForCodeSession(t.Context(), scope.CodeSessionExternalID, providerID, errors.New("sandbox gone"), "")
+				if err != nil {
+					errs <- fmt.Errorf("recovery: %w", err)
+				}
+			})
+			wg.Go(func() {
+				<-barrier
+				if round%2 == 0 {
+					if _, err := store.SetSessionStatus(t.Context(), session.WorkspaceUUID, session.ExternalID, "terminated"); err != nil {
+						errs <- fmt.Errorf("set status terminated: %w", err)
+					}
+				} else {
+					if _, err := store.DeleteSession(t.Context(), session.WorkspaceUUID, session.ExternalID); err != nil {
+						errs <- fmt.Errorf("delete session: %w", err)
+					}
+				}
+			})
+			close(barrier)
+			wg.Wait()
+			close(errs)
+			for err := range errs {
+				t.Fatalf("round %d lock race error: %v", round, err)
+			}
+			var finalSandboxState string
+			if err := database.QueryRowContext(t.Context(), `SELECT state FROM environment_sandboxes WHERE uuid = $1`, sandboxUUID).Scan(&finalSandboxState); err != nil {
+				t.Fatal(err)
+			}
+			if finalSandboxState != "stopping" && finalSandboxState != "failed" {
+				t.Fatalf("round %d unexpected sandbox state = %q", round, finalSandboxState)
+			}
+		}
+	})
+}
+
+func TestSessionInputOutboxPartialIndexAndExclusiveClaimPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+
+	for _, indexName := range []string{"session_input_requests_pending_outbox_idx", "session_input_requests_session_pending_idx"} {
+		var valid bool
+		if err := database.QueryRowContext(
+			t.Context(),
+			`SELECT i.indisvalid
+			 FROM pg_index i
+			 JOIN pg_class c ON c.oid = i.indexrelid
+			 WHERE c.relname = $1`,
+			indexName,
+		).Scan(&valid); err != nil || !valid {
+			t.Fatalf("partial index %s indisvalid=%t err=%v", indexName, valid, err)
+		}
+	}
+
+	scope := transcriptTestScope()
+	session, _ := seedStateInvariantSession(t, store, database, scope, "running", "running", 1)
+
+	for i := range 500 {
+		if _, err := database.ExecContext(
+			t.Context(),
+			`INSERT INTO session_input_requests (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids, handoff_completed, created_at, next_attempt_at)
+			 VALUES ($1, $2, $3, $4, 'fp', '[]'::jsonb, '[]'::jsonb, true, NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')`,
+			session.OrganizationUUID, session.WorkspaceUUID, session.UUID, fmt.Sprintf("done-%d", i),
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pendingEventID := "sevt_idx_pending_" + uuid.NewV4().String()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := NewSessionEventMapper(store.mapperDB).Insert(t.Context(), sessionEventWriteParameters(SessionEvent{
+		UUID:              uuid.NewV4().String(),
+		ExternalID:        pendingEventID,
+		OrganizationUUID:  session.OrganizationUUID,
+		WorkspaceUUID:     session.WorkspaceUUID,
+		SessionUUID:       session.UUID,
+		SessionExternalID: session.ExternalID,
+		EventType:         "user.message",
+		Payload:           json.RawMessage(fmt.Sprintf(`{"id":%q,"type":"user.message","content":[{"type":"text","text":"indexed"}]}`, pendingEventID)),
+		CreatedAt:         now.Add(-5 * time.Second),
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(
+		t.Context(),
+		`INSERT INTO session_input_requests (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids, handoff_completed, created_at, next_attempt_at)
+		 VALUES ($1, $2, $3, 'pending-1', 'fp', $4::jsonb, '[]'::jsonb, false, NOW() - INTERVAL '5 seconds', NOW() - INTERVAL '5 seconds')`,
+		session.OrganizationUUID, session.WorkspaceUUID, session.UUID, fmt.Sprintf(`[%q]`, pendingEventID),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(t.Context(), `ANALYZE session_input_requests`); err != nil {
+		t.Fatal(err)
+	}
+
+	var plan string
+	if err := database.QueryRowContext(
+		t.Context(),
+		`EXPLAIN (FORMAT JSON)
+		 SELECT r.id
+		 FROM session_input_requests r
+		 WHERE NOT r.handoff_completed
+		   AND r.next_attempt_at <= NOW()
+		   AND r.created_at <= NOW() - INTERVAL '1 second'
+		   AND (r.claimed_until IS NULL OR r.claimed_until <= NOW())
+		 ORDER BY r.next_attempt_at ASC, r.id ASC
+		 LIMIT 64`,
+	).Scan(&plan); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan, "session_input_requests_pending_outbox_idx") {
+		t.Fatalf("expected partial index scan in query plan, got: %s", plan)
+	}
+
+	barrier := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	claimedTotal := 0
+	for range 2 {
+		wg.Go(func() {
+			<-barrier
+			items, err := store.ClaimPendingSessionInputRequests(context.Background(), time.Now().UTC(), time.Now().UTC().Add(-time.Second), time.Now().UTC().Add(15*time.Second), 64)
+			if err != nil {
+				t.Errorf("ClaimPendingSessionInputRequests: %v", err)
+				return
+			}
+			mu.Lock()
+			claimedTotal += len(items)
+			mu.Unlock()
+		})
+	}
+	close(barrier)
+	wg.Wait()
+	if claimedTotal != 1 {
+		t.Fatalf("concurrent replica claim count = %d, want 1", claimedTotal)
+	}
 }

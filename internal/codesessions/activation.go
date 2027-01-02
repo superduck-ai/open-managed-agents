@@ -77,7 +77,7 @@ func (s *Service) activateSnapshot(ctx context.Context, codeSession db.CodeSessi
 	if err := s.prepareActivation(ctx, snapshot, batch); err != nil {
 		return err
 	}
-	return s.db.WithManagedAgentActivationTx(ctx, func(tx db.ManagedAgentActivationTx) error {
+	if err := s.db.WithManagedAgentActivationTx(ctx, func(tx db.ManagedAgentActivationTx) error {
 		current, err := loadActivationSnapshot(ctx, tx, codeSession)
 		if err != nil {
 			return err
@@ -96,7 +96,25 @@ func (s *Service) activateSnapshot(ctx context.Context, codeSession db.CodeSessi
 			return db.ErrInvalidState
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	eventIDs := make([]string, 0, len(snapshot.events))
+	for _, event := range snapshot.events {
+		if event.ExternalID != "" {
+			eventIDs = append(eventIDs, event.ExternalID)
+		}
+	}
+	if err := s.db.CompleteSessionInputRequestsCoveredByEvents(
+		ctx,
+		snapshot.codeSession.OrganizationUUID,
+		snapshot.codeSession.WorkspaceUUID,
+		snapshot.codeSession.SessionUUID,
+		eventIDs,
+	); err != nil {
+		s.logger.WarnContext(ctx, "complete activated session input requests", "session_id", snapshot.codeSession.SessionExternalID, "error", err)
+	}
+	return nil
 }
 
 func (s *Service) prepareActivation(ctx context.Context, snapshot activationSnapshot, batch *inboundPublicationBatch) error {

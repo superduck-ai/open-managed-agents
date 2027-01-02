@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -150,6 +151,8 @@ type SessionEvent struct {
 	EventType          string
 	Payload            json.RawMessage
 	ProcessedAt        time.Time
+	ClaimExhausted     bool
+	TurnCanceled       bool
 	CreatedAt          time.Time
 	DeletedAt          *time.Time
 }
@@ -309,7 +312,7 @@ func (d *DB) CreateSessionWithEvents(ctx context.Context, input CreateSessionInp
 		if txErr != nil || len(events) == 0 {
 			return txErr
 		}
-		batch, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
+		batch, txErr := insertSessionHistoryTx(ctx, executor, session, events, false, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
@@ -486,9 +489,6 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 			removal.Session = row.session()
 			changed = true
 		}
-		if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID); err != nil {
-			return err
-		}
 		return d.retireSessionWorkersTx(ctx, executor, &removal)
 	})
 	return removal, changed && err == nil, err
@@ -525,13 +525,13 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 		if _, txErr = eventMapper.SoftDeleteBySession(ctx, workspaceUUID, externalID); txErr != nil {
 			return txErr
 		}
-		if txErr = NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID); txErr != nil {
+		if txErr = d.retireSessionWorkersTx(ctx, executor, &removal); txErr != nil {
 			return txErr
 		}
 		if _, txErr = workMapper.StopForDeletedSession(ctx, workspaceUUID, session.EnvironmentExternalID, session.UUID); txErr != nil {
 			return txErr
 		}
-		return d.retireSessionWorkersTx(ctx, executor, &removal)
+		return nil
 	})
 	return removal, err
 }
@@ -885,8 +885,23 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 		if txErr := enqueueFirstSessionTitle(ctx, executor, session, result.Events, enqueueTitle); txErr != nil {
 			return txErr
 		}
-		if request != nil {
-			return saveSessionInputRequest(ctx, executor, session, *request, changes)
+		if slices.ContainsFunc(result.Events, func(event SessionEvent) bool { return event.EventType == "user.interrupt" }) {
+			if txErr := NewSessionInputRequestMapper(executor).SettleInterruptedPendingBySession(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID); txErr != nil {
+				return txErr
+			}
+		}
+		handoff := request
+		if handoff == nil && hasWorkerInputEvents(changes) {
+			auto := internalAutoHandoffRequest()
+			handoff = &auto
+		}
+		if handoff != nil {
+			if txErr := saveSessionInputRequest(ctx, executor, session, *handoff, changes); txErr != nil {
+				return txErr
+			}
+			reqCopy := *handoff
+			changes.HandoffRequest = &reqCopy
+			changes.InputHandoffCompleted = !hasWorkerInputEvents(changes)
 		}
 		return nil
 	})
@@ -902,18 +917,22 @@ type SessionWorkerEpochFence struct {
 }
 
 func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID string, sessionExternalID string, events []SessionEvent) (SessionEventChanges, error) {
-	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil, nil)
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, nil, events, nil, nil)
 }
 
-func (d *DB) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID string, sessionExternalID string, fence SessionWorkerEpochFence, events []SessionEvent) (SessionEventChanges, error) {
-	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil, &fence)
+func (d *DB) AppendSessionEventsIfAbsentWithThreads(ctx context.Context, workspaceUUID string, sessionExternalID string, threads []SessionThread, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, threads, events, nil, nil)
+}
+
+func (d *DB) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID string, sessionExternalID string, fence SessionWorkerEpochFence, threads []SessionThread, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, threads, events, nil, &fence)
 }
 
 func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
-	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim, nil)
+	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, nil, events, &claim, nil)
 }
 
-func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim, fence *SessionWorkerEpochFence) (SessionEventChanges, error) {
+func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, stagedThreads []SessionThread, events []SessionEvent, claim *CodeSessionClaim, fence *SessionWorkerEpochFence) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -941,12 +960,25 @@ func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, ses
 				return ErrPreconditionFailed
 			}
 		}
-		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
+		if session.Status != "terminated" && len(stagedThreads) > 0 {
+			threadMapper := NewSessionThreadMapper(executor)
+			for _, thread := range stagedThreads {
+				if _, _, err := threadMapper.InsertIfAbsent(ctx, sessionThreadWriteParameters(thread)); err != nil {
+					return err
+				}
+			}
+		}
+		result, txErr := insertSessionHistoryTx(ctx, executor, session, events, fence == nil && claim == nil, d.RuntimeUSDPerHour())
 		if txErr != nil {
 			return txErr
 		}
 		changes.Events = result.Events
 		changes.SessionTerminated = result.SessionTerminated
+		if claim != nil {
+			if txErr := NewSessionInputRequestMapper(executor).SettleInterruptedPendingBySession(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID); txErr != nil {
+				return txErr
+			}
+		}
 		if result.SessionTerminated {
 			removal := SessionRemoval{Session: session}
 			if txErr := d.retireSessionWorkersTx(ctx, executor, &removal); txErr != nil {

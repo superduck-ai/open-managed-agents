@@ -61,9 +61,10 @@ Debug 模式仍执行同一个 DELETE，不会在数据库已推进到 stopped �
 
 ## Session 归档清理
 
-Cloud Session 的 archive、主线程归档触发整会话终止，以及 `session.status_terminated` 事件都在同一个 Yourbatis 事务内终止对应 Code Session、
+Cloud Session 的 archive、主线程归档触发整会话终止，以及 `session.status_terminated` 事件都在同一个 Yourbatis 事务内按 `sessions -> code_sessions -> environment_work -> environment_sandboxes` 锁序终止对应 Code Session、
 停止关联 Work，并将所有有 Provider ID 且未 stopped 的关联沙箱同步标记为
 `stopping + session_archived` / `session_deleted` / `session_terminated`。事务失败时这些状态一起回滚；重复归档或终止不重新打开已删除的沙箱。
+若 Provider 在会话已归档、删除或终止后才回填 Provider ID，状态更新同样将沙箱收口到 `stopping` 并写入对应终态 `stop_reason`，且阻止后续 Runner 状态上报覆盖已进入 `stopping` 或 `stopped` 的清理状态。
 候选扫描与回收领取同时兜底覆盖 `sandbox.state = 'running'` 且父 Session 或最新 Code Session 已为 `terminated` 的孤儿沙箱，保证终态会话的计费沙箱不会脱离回收。
 归档保持 Session 历史、Transcript 和已持久化 Filestore 文件不变，不执行文件或对象清理。
 沙箱本地临时文件和未上传缓存不保留。

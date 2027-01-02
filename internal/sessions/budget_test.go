@@ -157,7 +157,7 @@ func (f *fakeBudgetStore) GetSessionCore(context.Context, string, string) (db.Se
 	return f.session, true, nil
 }
 
-func (f *fakeBudgetStore) SyncSessionUsage(_ context.Context, _, _ string, buildUsage func(db.SessionUsageTotals, json.RawMessage) json.RawMessage) (db.Session, db.SessionUsageTotals, json.RawMessage, bool, error) {
+func (f *fakeBudgetStore) SyncSessionUsage(_ context.Context, _, _ string, buildUsage func(db.SessionUsageTotals, json.RawMessage) json.RawMessage) (db.Session, db.SessionUsageTotals, bool, error) {
 	usage := buildUsage(f.totals, f.session.Budget)
 	f.usageUpdates++
 	if !bytes.Equal(f.session.Usage, usage) {
@@ -165,7 +165,7 @@ func (f *fakeBudgetStore) SyncSessionUsage(_ context.Context, _, _ string, build
 		f.session.UpdatedAt = f.session.UpdatedAt.Add(time.Second)
 		f.updatedAtBumps++
 	}
-	return f.session, f.totals, usage, true, nil
+	return f.session, f.totals, true, nil
 }
 
 func (f *fakeBudgetStore) AppendSessionBudgetReachedEvents(_ context.Context, _, _ string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error) {

@@ -163,13 +163,58 @@ func (s *Service) Billing() *billing.Calculator {
 }
 
 func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {
-	batchMessageIDs := make([]string, 0, len(events))
+	return s.QueuePublicSessionEventsWithBatchMessages(ctx, session, events, unprocessedBatchMessageIDs(events))
+}
+
+func isReplayToolControlEvent(eventType string) bool {
+	return eventType == "user.tool_confirmation" || eventType == "user.custom_tool_result" || eventType == "user.tool_result"
+}
+
+func unprocessedBatchMessageIDs(events []db.SessionEvent) []string {
+	ids := make([]string, 0, len(events))
 	for _, event := range events {
 		if event.EventType == "user.message" && event.ExternalID != "" && event.ProcessedAt.IsZero() {
-			batchMessageIDs = append(batchMessageIDs, event.ExternalID)
+			ids = append(ids, event.ExternalID)
 		}
 	}
-	return s.QueuePublicSessionEventsWithBatchMessages(ctx, session, events, batchMessageIDs)
+	return ids
+}
+
+func (s *Service) QueueSessionInputChanges(ctx context.Context, session db.Session, changes db.SessionEventChanges) error {
+	return QueueSessionInputChangesWith(ctx, session, changes, s.QueuePublicSessionEventsWithBatchMessages)
+}
+
+func QueueSessionInputChangesWith(
+	ctx context.Context,
+	session db.Session,
+	changes db.SessionEventChanges,
+	enqueue func(context.Context, db.Session, []db.SessionEvent, []string) error,
+) error {
+	events := changes.WorkerInputEvents()
+	batchMessageIDs := unprocessedBatchMessageIDs(events)
+	if !changes.Replayed {
+		return enqueue(ctx, session, events, batchMessageIDs)
+	}
+	for i := 0; i < len(events); {
+		event := events[i]
+		if isReplayToolControlEvent(event.EventType) {
+			err := enqueue(ctx, session, []db.SessionEvent{event}, batchMessageIDs)
+			if err != nil && !errors.Is(err, db.ErrSessionToolUseNotPending) && !errors.Is(err, db.ErrSessionInputConflict) {
+				return err
+			}
+			i++
+			continue
+		}
+		end := i + 1
+		for end < len(events) && !isReplayToolControlEvent(events[end].EventType) {
+			end++
+		}
+		if err := enqueue(ctx, session, events[i:end], batchMessageIDs); err != nil {
+			return err
+		}
+		i = end
+	}
+	return nil
 }
 
 func (s *Service) QueuePublicSessionEventsWithBatchMessages(ctx context.Context, session db.Session, events []db.SessionEvent, batchMessageIDs []string) error {
@@ -217,7 +262,12 @@ func (s *Service) QueuePublicSessionEventsWithBatchMessages(ctx context.Context,
 		if event.EventType == "user.interrupt" {
 			interruptEventID = event.ExternalID
 		}
-		payloads = append(payloads, queuedPublicPayload{payload: payload, createdAt: event.CreatedAt, interruptEventID: interruptEventID})
+		payloads = append(payloads, queuedPublicPayload{
+			payload:          payload,
+			createdAt:        event.CreatedAt,
+			interruptEventID: interruptEventID,
+			stableSeed:       publicSessionEventStableSeed(event),
+		})
 	}
 	if len(payloads) == 0 && !queued {
 		return nil
@@ -314,6 +364,7 @@ type queuedPublicPayload struct {
 	payload          json.RawMessage
 	createdAt        time.Time
 	interruptEventID string
+	stableSeed       string
 }
 
 func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
@@ -337,7 +388,7 @@ func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSe
 	wakeWithoutInterrupts := false
 	rawInterrupts := make([]db.CodeSessionInterruptScope, 0)
 	for _, item := range payloads {
-		prepared, err := s.prepareInboundEvent(ctx, codeSession, item.payload, "public-session", "")
+		prepared, err := s.prepareInboundEvent(ctx, codeSession, item.payload, "public-session", item.stableSeed)
 		if err != nil {
 			return err
 		}
@@ -459,8 +510,6 @@ func (s *Service) AppendWorkerOutputEventsForEpoch(ctx context.Context, route Co
 	if err != nil {
 		return err
 	}
-	// This conditional update is the batch linearization point. It serializes
-	// against worker registration and rejects a worker that has lost its epoch.
 	if err := s.db.TouchCodeSessionWorkerActivityForEpoch(ctx, codeSessionID, workerEpoch); err != nil {
 		return err
 	}

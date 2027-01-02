@@ -55,6 +55,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	}
 	var streamEvents []db.SessionEvent
 	var events []db.SessionEvent
+	stagedThreads := newStagedSessionThreads()
 	var hasModelRequest bool
 	now := time.Now().UTC()
 	for _, raw := range payloads {
@@ -73,7 +74,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 			streamEvents = append(streamEvents, event)
 			continue
 		}
-		batch, err := h.sessionEventsFromCodeSessionPayload(ctx, session, route.CodeSessionID, raw, now)
+		batch, err := h.sessionEventsFromCodeSessionPayload(ctx, session, route.CodeSessionID, raw, now, stagedThreads)
 		if err != nil {
 			if maevents.IsPersistedManagedAgentEvent(eventType) {
 				return err
@@ -87,7 +88,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	if len(events) == 0 {
 		return nil
 	}
-	changes, err := h.appendCodeSessionEvents(ctx, session, events, claim, fence)
+	changes, err := h.appendCodeSessionEvents(ctx, session, stagedThreads.ordered, events, claim, fence)
 	if err != nil {
 		if errors.Is(err, db.ErrInvalidState) && !hasModelRequest {
 			return nil
@@ -103,7 +104,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }
 
-func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent, claim *db.CodeSessionClaim, fence *db.SessionWorkerEpochFence) (db.SessionEventChanges, error) {
+func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Session, stagedThreads []db.SessionThread, events []db.SessionEvent, claim *db.CodeSessionClaim, fence *db.SessionWorkerEpochFence) (db.SessionEventChanges, error) {
 	if h.appendCodeEvents != nil {
 		return h.appendCodeEvents(ctx, session, events, claim)
 	}
@@ -111,7 +112,10 @@ func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Sessio
 		return h.eventPayloads.AppendBrainClaimFailure(ctx, *claim, events)
 	}
 	if fence != nil {
-		return h.eventPayloads.AppendSessionEventsIfAbsentForEpoch(ctx, session.WorkspaceUUID, session.ExternalID, *fence, events)
+		return h.eventPayloads.AppendSessionEventsIfAbsentForEpoch(ctx, session.WorkspaceUUID, session.ExternalID, *fence, stagedThreads, events)
+	}
+	if len(stagedThreads) > 0 {
+		return h.eventPayloads.AppendSessionEventsIfAbsentWithThreads(ctx, session.WorkspaceUUID, session.ExternalID, stagedThreads, events)
 	}
 	return h.eventPayloads.AppendSessionEventsIfAbsent(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }

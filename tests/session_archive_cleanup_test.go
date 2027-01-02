@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,6 +226,24 @@ type archivePurgeBroker struct {
 	subscribeStarted chan struct{}
 	subscribeRelease chan struct{}
 	failSubscribe    bool
+	publishMu        sync.Mutex
+	publishHook      func(context.Context, string, workerevents.EnvelopeV1) error
+}
+
+func (b *archivePurgeBroker) setPublishHook(hook func(context.Context, string, workerevents.EnvelopeV1) error) {
+	b.publishMu.Lock()
+	b.publishHook = hook
+	b.publishMu.Unlock()
+}
+
+func (b *archivePurgeBroker) Publish(ctx context.Context, messageID string, event workerevents.EnvelopeV1) error {
+	b.publishMu.Lock()
+	hook := b.publishHook
+	b.publishMu.Unlock()
+	if hook != nil {
+		return hook(ctx, messageID, event)
+	}
+	return b.Broker.Publish(ctx, messageID, event)
 }
 
 func (b *archivePurgeBroker) Subscribe(ctx context.Context, id string) (workerevents.Subscription, error) {
@@ -287,7 +306,9 @@ func newSessionCleanupFixture(t *testing.T) *sessionCleanupFixture {
 		t.Fatal(err)
 	}
 	f := &sessionCleanupFixture{app: app, broker: &archivePurgeBroker{Broker: broker}, stream: stream}
-	f.service = codesessions.NewServiceWithCredentials(app.db, app.credentials, nil).WithWorkerEventBroker(f.broker)
+	f.service = codesessions.NewServiceWithCredentials(app.db, app.credentials, nil).
+		WithWorkerEventBroker(f.broker).
+		WithWorkerEventState(nil, app.store)
 	app.server.Close()
 	app.server = httptest.NewServer(api.NewServer(api.ServerDeps{
 		Config: app.cfg, DB: app.db, ObjectStore: app.store,

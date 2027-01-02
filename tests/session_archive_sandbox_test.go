@@ -159,25 +159,54 @@ func TestSessionArchiveSandboxDeletionRetriesAndPreservesHistory(t *testing.T) {
 }
 
 func TestSessionArchiveSandboxBeforeWorkerAndLateAllocation(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		name := "before worker"
-		if late {
-			name = "provider allocation finishes after archive"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		late           bool
+		terminateOnly  bool
+		wantStopReason string
+	}{
+		{name: "before worker", late: false, wantStopReason: "session_archived"},
+		{name: "provider allocation finishes after archive", late: true, wantStopReason: "session_archived"},
+		{name: "provider allocation finishes after termination", late: true, terminateOnly: true, wantStopReason: "session_terminated"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			f := newSandboxLifecycleFixture(t)
-			f.exec(t, `DELETE FROM code_sessions WHERE uuid = $1`, f.code.UUID)
-			if late {
+			if !tc.terminateOnly {
+				f.exec(t, `DELETE FROM code_sessions WHERE uuid = $1`, f.code.UUID)
+			}
+			if tc.late {
 				f.exec(t, `UPDATE environment_sandboxes SET state = 'creating', provider_sandbox_id = NULL WHERE uuid = $1`, f.target.SandboxUUID)
 			}
-			archiveSession(t, f.app, f.session.ExternalID)
+			if tc.terminateOnly {
+				if _, err := f.app.db.SetSessionStatus(context.Background(), f.session.WorkspaceUUID, f.session.ExternalID, "terminated"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				archiveSession(t, f.app, f.session.ExternalID)
+			}
 			var externalID string
 			if err := f.app.pool.QueryRow(context.Background(), `SELECT external_id FROM environment_sandboxes WHERE uuid = $1`, f.target.SandboxUUID).Scan(&externalID); err != nil {
 				t.Fatal(err)
 			}
-			if late {
+			if tc.late {
+				if _, err := f.app.db.BindEnvironmentSandboxProvider(context.Background(), f.session.WorkspaceUUID, externalID, f.target.ProviderSandboxID); err != nil {
+					t.Fatal(err)
+				}
+				var state, stopReason string
+				if err := f.app.pool.QueryRow(context.Background(), `SELECT state, COALESCE(stop_reason, '') FROM environment_sandboxes WHERE uuid = $1`, f.target.SandboxUUID).Scan(&state, &stopReason); err != nil {
+					t.Fatal(err)
+				}
+				if state != "stopping" || stopReason != tc.wantStopReason {
+					t.Fatalf("after late bind state=%q stop_reason=%q, want stopping/%s", state, stopReason, tc.wantStopReason)
+				}
 				if err := f.app.db.UpdateEnvironmentSandboxState(context.Background(), f.session.WorkspaceUUID, externalID, "running", &f.target.ProviderSandboxID, nil, nil); err != nil {
 					t.Fatal(err)
+				}
+				if err := f.app.pool.QueryRow(context.Background(), `SELECT state, COALESCE(stop_reason, '') FROM environment_sandboxes WHERE uuid = $1`, f.target.SandboxUUID).Scan(&state, &stopReason); err != nil {
+					t.Fatal(err)
+				}
+				if state != "stopping" || stopReason != tc.wantStopReason {
+					t.Fatalf("runner retry overwrote stopping state: state=%q stop_reason=%q", state, stopReason)
 				}
 			}
 			var calls atomic.Int32
@@ -199,7 +228,7 @@ func TestSessionArchiveSandboxBeforeWorkerAndLateAllocation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if _, sandbox := f.state(t); sandbox != "stopped" {
-				t.Fatalf("completed archive cleanup was overwritten: %s", sandbox)
+				t.Fatalf("completed cleanup was overwritten: %s", sandbox)
 			}
 		})
 	}

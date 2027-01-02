@@ -112,6 +112,7 @@ func (p *fastPathRecordingProvider) Kill(_ context.Context, sandboxID string) er
 	p.mu.Unlock()
 	return nil
 }
+func (p *fastPathRecordingProvider) Pause(context.Context, string) error { return nil }
 
 func (p *fastPathRecordingProvider) RunCommand(ctx context.Context, sandboxID string, req e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
 	p.mu.Lock()
@@ -195,7 +196,7 @@ func newBrainParallelFixture(t *testing.T, id string, provider *fastPathRecordin
 	t.Helper()
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	managerCmd, err := brainSandboxManagerCommand("cse_"+id, "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil)
+	managerCmd, err := brainSandboxManagerCommandWithOptions("cse_"+id, "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -445,18 +446,26 @@ func (s *runnerStubDB) QueryContext(_ context.Context, query string, _ []driver.
 		s.readyPollTimes = append(s.readyPollTimes, elapsed)
 		ready := s.readyCheck != nil && s.readyCheck(s.readyPollCount, elapsed)
 		return &runnerStubRows{cols: []string{"ready"}, rows: [][]driver.Value{{ready}}}, nil
-	case strings.Contains(query, "FROM environment_sandboxes") && strings.Contains(query, "state IN ('creating', 'running', 'stopping')"):
+	case strings.Contains(query, "SET state = 'running'") && strings.Contains(query, "FOR UPDATE OF work, sandbox"):
+		cols := []string{"state", "prev_state", "prev_phase_state", "prev_phase_started_at", "prev_lease_expires_at", "prev_port_protected_until", "db_now"}
+		if s.sandboxState == "creating" && s.workState == "active" {
+			s.sandboxState = "running"
+			now := time.Now().UTC()
+			return &runnerStubRows{cols: cols, rows: [][]driver.Value{{"running", "creating", "preparing", now, nil, nil, now}}}, nil
+		}
+		return &runnerStubRows{cols: cols}, nil
+	case strings.Contains(query, "FROM environment_sandboxes") && strings.Contains(query, "state IN ('creating', 'running', 'paused', 'stopping')"):
 		if s.pendingErr != nil {
 			return nil, s.pendingErr
 		}
-		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
+		cols := strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,stop_reason,metadata,last_error,phase_state,phase_started_at,lease_expires_at,port_protected_until,created_at,updated_at,stopped_at,pause_pending", ",")
 		if s.pendingUUID == "" {
 			return &runnerStubRows{cols: cols}, nil
 		}
 		now := time.Now().UTC()
 		return &runnerStubRows{cols: cols, rows: [][]driver.Value{{
 			s.pendingUUID, "envsbx_pending", "org-1", "ws-1", "env-1", "env_1", "work-1", "work_1",
-			"e2b", "tpl", s.pendingProviderID, "creating", []byte(`{}`), nil, now, now, nil,
+			"e2b", "tpl", s.pendingProviderID, "creating", nil, []byte(`{}`), nil, "preparing", now, nil, nil, now, now, nil, false,
 		}}}, nil
 	case strings.Contains(query, "UPDATE environment_work") && strings.Contains(query, "RETURNING"):
 		s.stopWorkWrites++
@@ -492,17 +501,11 @@ func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 			stub := &runnerStubDB{sandboxState: tc.initState, workState: "stopped", pendingUUID: "sbx-new", pendingProviderID: "prov-new", pendingErr: tc.pendingErr}
 			provider := &fastPathRecordingProvider{}
 			fx := newBrainParallelFixture(t, "old", provider, nil, newStubRunnerDB(t, stub))
-			if err := fx.runner.markSandboxRunningAfterFilesystem(t.Context(), fx.record, "prov-old", true); err != nil {
-				t.Fatalf("markSandboxRunningAfterFilesystem() = %v", err)
-			}
-			if stub.genericWrites != 0 {
-				t.Fatalf("genericWrites = %d, want 0", stub.genericWrites)
-			}
 			ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
-			_, err := fx.runner.finalizeManagedAgentSandboxLaunch(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "prov-old", fx.prep, fx.existing, fx.existing, true)
+			_, _, err := fx.runner.finalizeCreatedSandbox(ctx, ctx, run, db.Environment{}, fx.record, &fx.work, "prov-old", fx.prep, fx.existing, fx.existing, true, func() time.Time { return time.Now().UTC() })
 			run.end(ctx, err)
-			if !errors.Is(err, db.ErrInvalidState) || stub.sandboxState != tc.wantState || stub.retireWrites != 1 || !slices.Equal(provider.kills, tc.wantKills) {
-				t.Fatalf("err=%v state=%q retireWrites=%d kills=%v", err, stub.sandboxState, stub.retireWrites, provider.kills)
+			if stub.genericWrites != 0 || !errors.Is(err, db.ErrInvalidState) || stub.sandboxState != tc.wantState || stub.retireWrites != 1 || !slices.Equal(provider.kills, tc.wantKills) {
+				t.Fatalf("genericWrites=%d err=%v state=%q retireWrites=%d kills=%v", stub.genericWrites, err, stub.sandboxState, stub.retireWrites, provider.kills)
 			}
 		})
 	}
@@ -521,7 +524,7 @@ func TestBrainFinalizationForceStopConflictAndCallsWakeup(t *testing.T) {
 		stub := &runnerStubDB{sandboxState: "creating", workState: "active"}
 		fx := newBrainParallelFixture(t, "ok", &fastPathRecordingProvider{}, conn, newStubRunnerDB(t, stub))
 		ctx, run := startSandboxRun(t.Context(), fx.work, runnerTriggerLazyMCP)
-		err = fx.runner.markBrainSandboxRunning(ctx, run, fx.record, "prov-ok", "cs-wake-1", true, sandboxToolCallReadySubscription{})
+		_, err = fx.runner.markBrainSandboxRunningWithLease(ctx, run, fx.record, "prov-ok", "cs-wake-1", true, sandboxToolCallReadySubscription{}, nil)
 		run.end(ctx, err)
 		if err != nil {
 			t.Fatalf("markBrainSandboxRunning() = %v", err)

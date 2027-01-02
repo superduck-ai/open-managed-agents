@@ -51,7 +51,7 @@ func (h *Handler) prepareToolCallMemory(r *http.Request, session db.CodeSession,
 	return nil, &name, state, err
 }
 
-func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall, wait bool) {
+func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall, scope db.SandboxToolCallScope, wait bool) {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	var state memoryToolCallState
@@ -77,10 +77,18 @@ func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall,
 	if err != nil {
 		failure = []byte(`{"isError":true,"content":[{"type":"text","text":"Memory mutation was executed, but its immutable version commit could not be confirmed. Read authoritative Memory state before retrying."}]}`)
 	}
-	result, err := h.db.FinalizeSandboxToolCall(ctx, call, failure)
+	var result db.SandboxToolCall
+	if h.finalizeSandboxToolCallFunc != nil {
+		result, err = h.finalizeSandboxToolCallFunc(ctx, call, failure)
+	} else {
+		result, err = h.db.FinalizeSandboxToolCall(ctx, call, failure)
+	}
 	if err != nil {
-		h.logger.ErrorContext(ctx, "tool call finalization failed", "call_uuid", call.UUID, "error", err)
+		if h.logger != nil {
+			h.logger.ErrorContext(ctx, "tool call finalization failed", "call_uuid", call.UUID, "error", err)
+		}
 		return
 	}
 	h.notifyToolCall(result)
+	h.handleTerminalToolCall(ctx, result, scope)
 }

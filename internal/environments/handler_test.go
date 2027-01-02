@@ -187,7 +187,7 @@ func (c multiAttemptStubConn) ExecContext(_ context.Context, query string, args 
 		row := &c.state.rows[i]
 		switch {
 		case strings.Contains(query, "SET state = 'stopping'"):
-			if row.externalID == args[1].Value && row.providerSandboxID != nil && *row.providerSandboxID == args[2].Value && slices.Contains([]string{"creating", "running", "stopping", "failed"}, row.state) {
+			if row.externalID == args[1].Value && row.providerSandboxID != nil && *row.providerSandboxID == args[2].Value && slices.Contains([]string{"creating", "running", "paused", "stopping", "failed"}, row.state) {
 				row.state = "stopping"
 				return driver.RowsAffected(1), nil
 			}
@@ -212,7 +212,7 @@ func (c multiAttemptStubConn) ExecContext(_ context.Context, query string, args 
 
 var (
 	stubEnvCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,created_by_api_key_uuid,name,description,config,metadata,scope,provider,resolved_template,resolved_build_job_id,resolved_packages,build_job_id,created_at,updated_at,archived_at,deleted_at", ",")
-	stubSbxCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
+	stubSbxCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,stop_reason,metadata,last_error,phase_state,phase_started_at,lease_expires_at,port_protected_until,created_at,updated_at,stopped_at,pause_pending", ",")
 	stubWorkCols = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,metadata,secret,state,claimed_by_worker_id,claim_expires_at,acknowledged_at,started_at,latest_heartbeat_at,heartbeat_ttl_seconds,stop_requested_at,stopped_at,created_at,updated_at,deleted_at,queued_at,trace_parent", ",")
 )
 
@@ -227,6 +227,27 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 			envID, "env_multi", orgID, wrkID, keyID, "multi-env", "", []byte(`{"type":"cloud"}`), []byte(`{}`), nil, "e2b",
 			"base", nil, []byte(`{}`), nil, c.now, c.now, nil, nil,
 		}}}, nil
+	case strings.Contains(query, "UPDATE environment_sandboxes") && strings.Contains(query, "RETURNING"):
+		c.state.mu.Lock()
+		defer c.state.mu.Unlock()
+		cols := []string{"prev_state", "prev_phase_state", "prev_phase_started_at", "prev_lease_expires_at", "prev_port_protected_until", "db_now", "state"}
+		res := &multiAttemptStubRows{columns: cols}
+		next, _ := args[0].Value.(string)
+		extID, _ := args[2].Value.(string)
+		for i := range c.state.rows {
+			row := &c.state.rows[i]
+			if row.externalID == extID {
+				prev := row.state
+				if c.state.keepStopping && next == "stopped" {
+					row.state = "stopping"
+				} else {
+					row.state = next
+				}
+				res.rows = append(res.rows, []driver.Value{prev, "stopping", c.now, nil, nil, c.now, row.state})
+				break
+			}
+		}
+		return res, nil
 	case strings.Contains(query, "FOR UPDATE OF s"):
 		return &multiAttemptStubRows{columns: []string{"uuid"}, rows: [][]driver.Value{{sesID}}}, nil
 	case strings.Contains(query, "SELECT state, provider_sandbox_id") && strings.Contains(query, "FROM environment_sandboxes"):
@@ -250,7 +271,7 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 		c.state.mu.Unlock()
 		var matched []multiAttemptSandboxRow
 		for _, row := range snapshot {
-			if row.providerSandboxID != nil && strings.Trim(*row.providerSandboxID, " ") != "" && slices.Contains([]string{"creating", "running", "stopping", "failed"}, row.state) {
+			if row.providerSandboxID != nil && strings.Trim(*row.providerSandboxID, " ") != "" && slices.Contains([]string{"creating", "running", "paused", "stopping", "failed"}, row.state) {
 				matched = append(matched, row)
 			}
 		}
@@ -273,7 +294,7 @@ func (c multiAttemptStubConn) QueryContext(_ context.Context, query string, args
 		for _, row := range matched {
 			res.rows = append(res.rows, []driver.Value{
 				row.uuid, row.externalID, orgID, wrkID, envID, "env_multi", wrkRowID, "work_multi",
-				"e2b", "base", *row.providerSandboxID, row.state, []byte(`{}`), nil, row.createdAt, row.createdAt, nil,
+				"e2b", "base", *row.providerSandboxID, row.state, nil, []byte(`{}`), nil, "idle_running", row.createdAt, nil, nil, row.createdAt, row.createdAt, nil, false,
 			})
 		}
 		return res, nil

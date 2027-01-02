@@ -60,7 +60,7 @@ func (s *forceStopStubState) execUpdate(query string, args []driver.NamedValue) 
 	defer s.mu.Unlock()
 	switch {
 	case strings.Contains(query, "SET state = 'stopping'"):
-		if s.missingRow || (len(args) >= 3 && args[2].Value != s.currentProviderIDLocked()) || !slices.Contains([]string{"creating", "running", "stopping", "failed"}, s.sandboxState) {
+		if s.missingRow || (len(args) >= 3 && args[2].Value != s.currentProviderIDLocked()) || !slices.Contains([]string{"creating", "running", "paused", "stopping", "failed"}, s.sandboxState) {
 			return 0
 		}
 		s.sandboxState, s.lastError = "stopping", ""
@@ -113,11 +113,11 @@ func (c forceStopStubConn) ExecContext(_ context.Context, query string, args []d
 var (
 	fsKeyCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,workspace_external_id,workspace_archived_at,runtime_user_uuid", ",")
 	fsEnvCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,created_by_api_key_uuid,name,description,config,metadata,scope,provider,resolved_template,resolved_build_job_id,resolved_packages,build_job_id,created_at,updated_at,archived_at,deleted_at", ",")
-	fsSbxCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,metadata,last_error,created_at,updated_at,stopped_at", ",")
+	fsSbxCols  = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,stop_reason,metadata,last_error,phase_state,phase_started_at,lease_expires_at,port_protected_until,created_at,updated_at,stopped_at,pause_pending", ",")
 	fsWorkCols = strings.Split("uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,session_external_id,metadata,secret,state,claimed_by_worker_id,claim_expires_at,acknowledged_at,started_at,latest_heartbeat_at,heartbeat_ttl_seconds,stop_requested_at,stopped_at,created_at,updated_at,deleted_at,queued_at,trace_parent", ",")
 )
 
-func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+func (c forceStopStubConn) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	const (
 		orgID, wrkID, keyID  = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003"
 		envID, workID, sesID = "00000000-0000-0000-0000-000000000004", "00000000-0000-0000-0000-000000000005", "00000000-0000-0000-0000-000000000006"
@@ -131,6 +131,19 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 			envID, "env_force", orgID, wrkID, keyID, "force-env", "", []byte(`{"type":"cloud"}`), []byte(`{}`), nil, "e2b",
 			"base", nil, []byte(`{}`), nil, c.now, c.now, nil, nil,
 		}}}, nil
+	case strings.Contains(query, "UPDATE environment_sandboxes") && strings.Contains(query, "RETURNING"):
+		cols := []string{"prev_state", "prev_phase_state", "prev_phase_started_at", "prev_lease_expires_at", "prev_port_protected_until", "db_now", "state"}
+		res := &forceStopStubRows{columns: cols}
+		c.state.mu.Lock()
+		prev := c.state.sandboxState
+		if !c.state.missingRow && len(args) > 0 {
+			if next, ok := args[0].Value.(string); ok {
+				c.state.sandboxState = next
+			}
+			res.rows = [][]driver.Value{{prev, "stopping", c.now, nil, nil, c.now, c.state.sandboxState}}
+		}
+		c.state.mu.Unlock()
+		return res, nil
 	case strings.Contains(query, "FOR UPDATE OF s"):
 		return &forceStopStubRows{columns: []string{"uuid"}, rows: [][]driver.Value{{sesID}}}, nil
 	case strings.Contains(query, "SELECT state, provider_sandbox_id") && strings.Contains(query, "FROM environment_sandboxes"):
@@ -150,10 +163,10 @@ func (c forceStopStubConn) QueryContext(_ context.Context, query string, _ []dri
 		state, pid, missing, hook := c.state.sandboxState, c.state.currentProviderIDLocked(), c.state.missingRow, c.state.onFindActive
 		c.state.mu.Unlock()
 		res := &forceStopStubRows{columns: fsSbxCols}
-		if !missing && pid != "" && slices.Contains([]string{"creating", "running", "stopping", "failed"}, state) {
+		if !missing && pid != "" && slices.Contains([]string{"creating", "running", "paused", "stopping", "failed"}, state) {
 			res.rows = [][]driver.Value{{
 				sbxID, "esbx_force", orgID, wrkID, envID, "env_force", workID, "work_force",
-				"e2b", "base", pid, state, []byte(`{}`), nil, c.now, c.now, nil,
+				"e2b", "base", pid, state, nil, []byte(`{}`), nil, "idle_running", c.now, nil, nil, c.now, c.now, nil, false,
 			}}
 		}
 		if hook != nil && len(res.rows) > 0 {

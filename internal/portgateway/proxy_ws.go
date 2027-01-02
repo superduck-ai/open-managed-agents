@@ -43,8 +43,15 @@ func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolve
 	}
 	caller.SetReadLimit(maxWebSocketMessageBytes)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go g.renewDuring(ctx, resolved)
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		g.renewDuring(ctx, resolved)
+	}()
+	defer func() {
+		cancel()
+		<-renewDone
+	}()
 	go func() {
 		defer cancel()
 		pumpCallerToTunnel(ctx, caller, stream)
@@ -55,7 +62,10 @@ func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolve
 }
 
 func (g *Gateway) renewDuring(ctx context.Context, resolved target) {
-	interval := max(g.sandboxTimeout/3, time.Second)
+	interval := time.Second
+	if g.sandboxTimeout > 0 {
+		interval = max(g.sandboxTimeout/3, 10*time.Millisecond)
+	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -63,7 +73,7 @@ func (g *Gateway) renewDuring(ctx context.Context, resolved target) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			g.renewIfDue(resolved.session, now)
+			g.renewForStream(ctx, resolved.session, now)
 		}
 	}
 }

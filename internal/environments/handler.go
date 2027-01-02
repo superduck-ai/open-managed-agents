@@ -592,6 +592,8 @@ func (h *Handler) stopWorkRoute(w http.ResponseWriter, r *http.Request) error {
 		if err := h.killSandboxForWork(r.Context(), env, current); err != nil {
 			return internalError("Could not stop environment sandbox", fmt.Errorf("kill sandbox for environment work %q: %w", workID, err))
 		}
+	} else if cloudEnvironment(env) {
+		h.markSandboxStoppingForWork(r.Context(), env, current)
 	}
 	record, err := h.db.StopEnvironmentWork(r.Context(), env.WorkspaceUUID, env.ExternalID, workID, force)
 	if err != nil {
@@ -623,6 +625,15 @@ func decodeEnvironmentWorkStopForce(w http.ResponseWriter, r *http.Request) (boo
 }
 
 const maxForceStopPasses = 4
+
+func (h *Handler) markSandboxStoppingForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) {
+	sandbox, err := h.db.GetActiveEnvironmentSandboxForWork(ctx, env.WorkspaceUUID, env.ExternalID, work.ExternalID)
+	if err != nil || sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" {
+		return
+	}
+	providerSandboxID := *sandbox.ProviderSandboxID
+	_, _ = h.db.MarkEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, "work_stopped", &providerSandboxID, nil)
+}
 
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
 	processed := make(map[string]struct{})

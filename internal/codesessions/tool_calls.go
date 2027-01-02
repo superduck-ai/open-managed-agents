@@ -128,7 +128,13 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 	scope.CallID = request.CallID
 	if _, err := h.db.GetSandboxToolCall(r.Context(), scope); err == nil {
 		call, err := h.db.SubmitSandboxToolCall(r.Context(), db.SandboxToolCallSubmission{Scope: scope, Tool: request.Tool, Input: request.Input})
-		if err == nil {
+		if err == nil && !toolCallDone(call.State) {
+			if ensureErr := h.ensureSandboxForPendingToolCall(r.Context(), scope, nil); ensureErr != nil {
+				h.errorAdapter.Write(w, r, sandboxOperationError(ensureErr))
+				return
+			}
+			h.notifyToolCall(call)
+		} else if err == nil {
 			h.notifyToolCall(call)
 		}
 		h.finishToolCall(w, r, call, err)
@@ -160,7 +166,7 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sandboxToolDenied())
 		return
 	}
-	if err := h.ensureSessionSandbox(r.Context(), session, true); err != nil {
+	if _, err := h.ensureSessionSandboxWithResult(r.Context(), session, true); err != nil {
 		h.errorAdapter.Write(w, r, sandboxOperationError(err))
 		return
 	}
@@ -175,10 +181,27 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 		failure, finalizer, state, err := h.prepareToolCallMemory(r.WithContext(ctx), session, request)
 		return db.SandboxToolCallValidation{Failure: failure, Finalizer: finalizer, FinalizerState: state, FinalizeAfter: 30 * time.Second}, err
 	}})
-	if err == nil {
-		h.notifyToolCall(call)
+	if ensureErr := h.afterToolCallSubmit(r.Context(), scope, &session, call, err); ensureErr != nil {
+		h.errorAdapter.Write(w, r, sandboxOperationError(ensureErr))
+		return
 	}
 	h.finishToolCall(w, r, call, err)
+}
+
+func (h *Handler) afterToolCallSubmit(ctx context.Context, scope db.SandboxToolCallScope, session *db.CodeSession, call db.SandboxToolCall, submitErr error) error {
+	if submitErr != nil {
+		h.scheduleSandboxQuiesceForSession(context.WithoutCancel(ctx), scope, session)
+		return nil
+	}
+	if !toolCallDone(call.State) {
+		if ensureErr := h.ensureSandboxForPendingToolCall(ctx, scope, session); ensureErr != nil {
+			return ensureErr
+		}
+	} else {
+		h.scheduleSandboxQuiesceForSession(context.WithoutCancel(ctx), scope, session)
+	}
+	h.notifyToolCall(call)
+	return nil
 }
 
 func (h *Handler) finishToolCall(w http.ResponseWriter, r *http.Request, call db.SandboxToolCall, err error) {
@@ -252,6 +275,7 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 	call, err := h.db.CancelSandboxToolCall(r.Context(), scope)
 	if err == nil {
 		h.notifyToolCall(call)
+		h.handleTerminalToolCall(context.WithoutCancel(r.Context()), call, scope)
 	}
 	h.finishToolCall(w, r, call, err)
 }
@@ -286,6 +310,15 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
 	}
+	writeEmptyCalls := func() {
+		writeToolCallJSON(w, http.StatusOK, struct {
+			Calls []toolCallResponse `json:"calls"`
+		}{Calls: []toolCallResponse{}})
+	}
+	if authResult.SandboxState == "paused" {
+		writeEmptyCalls()
+		return
+	}
 	scope := db.SandboxToolCallScope{
 		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
 		CodeSessionID: claims.SessionID, WorkerEpoch: claims.WorkerEpoch, SandboxUUID: claims.SandboxUUID,
@@ -301,6 +334,10 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	maxCalls = min(maxCalls, 7)
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
+	var abortSubject string
+	if scope.SandboxUUID != "" {
+		abortSubject = "oma.sbx." + scope.SandboxUUID + ".paused"
+	}
 	wait := toolCallWait(r, "block_ms")
 	wantSkipInitialClaim := authResult.SandboxState == "creating" && h.toolCallNotifications != nil && wait > 0
 	var initialCheck time.Duration
@@ -317,10 +354,12 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			_ = h.touchSandboxToolCallReady(r.Context(), scope)
 		}
 	}
-	next, closeWait, subscribed := h.toolCallWake(streamCtx, toolCallWakeOptions{
+	next, closeWait, subscribed := h.toolCallWakeAbortable(streamCtx, toolCallWakeOptions{
 		subject:      "oma.cs." + authResult.CodeSessionUUID + ".calls",
+		abortSubject: abortSubject,
 		wait:         wait,
 		initialCheck: initialCheck,
+		fallbackPoll: h.toolCallFallbackPollInterval(),
 		onSubscribed: onSubscribed,
 	})
 	defer closeWait()
@@ -330,17 +369,26 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	for {
 		if skipInitialClaim {
 			skipInitialClaim = false
-			expired = !next(0)
+			woke, aborted := next(0)
+			if aborted {
+				writeEmptyCalls()
+				return
+			}
+			expired = !woke
 			if r.Context().Err() != nil {
 				return
 			}
+			continue
 		}
 		calls, err := h.claimSandboxToolCalls(r.Context(), scope, maxCalls)
 		var recheck time.Duration
-		if errors.Is(err, db.ErrToolCallSandboxPreparing) {
+		paused := errors.Is(err, db.ErrToolCallSandboxPaused)
+		if errors.Is(err, db.ErrToolCallSandboxPreparing) || paused {
 			err = nil
-			recheck = h.toolCallPreparingRecheckDelay(preparingAttempt)
-			preparingAttempt++
+			if !paused {
+				recheck = h.toolCallPreparingRecheckDelay(preparingAttempt)
+				preparingAttempt++
+			}
 		} else {
 			preparingAttempt = 0
 		}
@@ -348,10 +396,13 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			h.errorAdapter.Write(w, r, toolCallOperationError(err))
 			return
 		}
-		if len(calls) > 0 || expired {
+		if !paused {
+			h.notifySandboxToolCallReady(scope.SandboxUUID)
+		}
+		if len(calls) > 0 || expired || paused {
 			reply := struct {
 				Calls []toolCallResponse `json:"calls"`
-			}{Calls: []toolCallResponse{}}
+			}{Calls: make([]toolCallResponse, 0, len(calls))}
 			for _, call := range calls {
 				item := toolCallReply(call)
 				item.Input = sandboxDispatchInput(call)
@@ -360,7 +411,12 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			writeToolCallJSON(w, http.StatusOK, reply)
 			return
 		}
-		expired = !next(recheck)
+		woke, aborted := next(recheck)
+		if aborted {
+			writeEmptyCalls()
+			return
+		}
+		expired = !woke
 		if r.Context().Err() != nil {
 			return
 		}
@@ -382,9 +438,30 @@ func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: chi.URLParam(r, "call_uuid"), Attempt: event.Attempt, Event: event.Event})
 	if err == nil {
-		h.notifyToolCall(call)
+		h.afterToolCallEvent(r.Context(), scope, event.Event, event.Attempt, call)
 	}
 	h.finishToolCall(w, r, call, err)
+}
+
+func (h *Handler) afterToolCallEvent(ctx context.Context, scope db.SandboxToolCallScope, event string, attempt int, call db.SandboxToolCall) {
+	h.notifyToolCall(call)
+	if toolCallDone(call.State) {
+		h.handleTerminalToolCall(context.WithoutCancel(ctx), call, scope)
+		return
+	}
+	if toolCallAllowsSandboxRenewal(event, attempt, scope.SandboxUUID, call) {
+		h.extendSandboxForToolCall(ctx, scope)
+	}
+}
+
+func toolCallAllowsSandboxRenewal(event string, attempt int, sandboxUUID string, call db.SandboxToolCall) bool {
+	if event != "started" && event != "heartbeat" {
+		return false
+	}
+	if call.State != "running" && call.State != "cancel_requested" {
+		return false
+	}
+	return call.Attempt == attempt && call.SandboxUUID != nil && *call.SandboxUUID == sandboxUUID
 }
 
 func decodeToolCallRequest(w http.ResponseWriter, r *http.Request, limit int64, value any) error {

@@ -26,7 +26,9 @@
             FROM code_sessions code
             WHERE code.organization_uuid = work.organization_uuid AND code.workspace_uuid = work.workspace_uuid
                 AND code.environment_uuid = work.environment_uuid AND code.session_uuid = work.session_uuid
-            ORDER BY code.created_at DESC, code.uuid DESC LIMIT 1
+            ORDER BY (code.status = 'active' AND code.deleted_at IS NULL) DESC,
+                (code.external_id = NULLIF(work.metadata -&gt;&gt; 'claude_code_session_id', '')) DESC,
+                code.created_at DESC, code.uuid DESC LIMIT 1
         ) cs ON true
     </sql>
     <sql id="scope">
@@ -141,6 +143,19 @@
                 AND work.organization_uuid = cs.organization_uuid AND work.workspace_uuid = cs.workspace_uuid
                 AND work.environment_uuid = cs.environment_uuid AND work.session_uuid = cs.session_uuid
                 AND env.config-&gt;&gt;'type' = 'cloud'
+                AND COALESCE(NULLIF(work.metadata -&gt;&gt; 'claude_code_session_id', ''), cs.external_id) = cs.external_id
+                AND NOT EXISTS (
+                    SELECT 1 FROM code_sessions other
+                    WHERE other.organization_uuid = cs.organization_uuid
+                        AND other.workspace_uuid = cs.workspace_uuid
+                        AND other.environment_uuid = cs.environment_uuid
+                        AND other.session_uuid = cs.session_uuid
+                        AND other.uuid &lt;&gt; cs.uuid
+                        AND other.deleted_at IS NULL
+                        AND (other.status = 'active'
+                            OR (other.status &lt;&gt; 'terminated'
+                                AND (other.created_at, other.uuid) &gt; (cs.created_at, cs.uuid)))
+                )
             RETURNING work.uuid
         ), targets AS (
             SELECT sandbox.uuid, <include refid="prevPhaseSnapshot"/>

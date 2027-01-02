@@ -560,16 +560,41 @@
         RETURNING external_id
     </update>
 
+    <select id="LockForTermination" result="optional" resultType="codeSessionTerminationRow">
+        WITH locked_session AS MATERIALIZED (
+            SELECT s.uuid
+            FROM code_sessions cs
+            JOIN sessions s ON s.uuid = cs.session_uuid
+                AND s.organization_uuid = cs.organization_uuid
+                AND s.workspace_uuid = cs.workspace_uuid
+            WHERE cs.organization_uuid = #{organizationUUID}
+              AND cs.workspace_uuid = #{workspaceUUID}
+              AND cs.external_id = #{codeSessionExternalID}
+              AND cs.deleted_at IS NULL
+            FOR NO KEY UPDATE OF s
+        )
+        SELECT cs.uuid, cs.external_id, cs.status, cs.session_uuid, cs.environment_uuid
+        FROM code_sessions cs
+        JOIN locked_session ls ON ls.uuid = cs.session_uuid
+        WHERE cs.organization_uuid = #{organizationUUID}
+          AND cs.workspace_uuid = #{workspaceUUID}
+          AND cs.external_id = #{codeSessionExternalID}
+          AND cs.deleted_at IS NULL
+        FOR UPDATE OF cs
+    </select>
+
     <update id="TerminateByExternalID" result="rows">
         UPDATE code_sessions
         SET status = 'terminated',
             oauth_access_token_hash = NULL,
+            current_worker_epoch = current_worker_epoch + 1,
             worker_lease_expires_at = NULL,
             connection_status = 'disconnected',
             updated_at = NOW()
         WHERE organization_uuid = #{organizationUUID}
           AND workspace_uuid = #{workspaceUUID}
           AND external_id = #{codeSessionExternalID}
+          AND status &lt;&gt; 'terminated'
           AND deleted_at IS NULL
     </update>
     <update id="TerminateLaunch" result="rows">

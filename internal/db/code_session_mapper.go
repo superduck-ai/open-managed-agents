@@ -168,6 +168,14 @@ type resumeCodeSessionWorkerLeaseParams struct {
 	Now                   time.Time
 }
 
+type codeSessionTerminationRow struct {
+	UUID            string `db:"uuid"`
+	ExternalID      string `db:"external_id"`
+	Status          string `db:"status"`
+	SessionUUID     string `db:"session_uuid"`
+	EnvironmentUUID string `db:"environment_uuid"`
+}
+
 // CodeSessionMapper contains queries whose primary table is code_sessions.
 
 type CodeSessionMapper interface {
@@ -206,6 +214,7 @@ type CodeSessionMapper interface {
 	CountActiveIngressWorkerEpoch(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string, workerEpoch int64) (int64, error)
 	CountActiveSandbox(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID string) (int64, error)
 	RotateCredentials(ctx context.Context, params rotateCodeSessionCredentialsParams) (int64, error)
+	LockForTermination(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionTerminationRow, bool, error)
 	TerminateLaunch(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string, workerEpoch int64) (int64, error)
 	TerminateByExternalID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (int64, error)
 }

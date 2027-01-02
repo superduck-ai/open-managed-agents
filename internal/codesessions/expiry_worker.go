@@ -99,6 +99,15 @@ func (w *WorkerEventExpiryWorker) expireSession(ctx context.Context, envelope wo
 		// 没有记录便不执行带空租户 UUID 的 SQL；对象仍有上传前创建的兜底任务。
 		return w.service.workerEvents.PurgeSession(ctx, envelope.CodeSessionID)
 	}
+	if session.Status == "terminated" {
+		if err := w.service.workerEvents.PurgeSession(ctx, envelope.CodeSessionID); err != nil {
+			return err
+		}
+		if envelope.PayloadRef != nil {
+			w.service.triggerPayloadCleanupNow(ctx, envelope.PayloadRef.CleanupJobID)
+		}
+		return nil
+	}
 	return w.service.expireWorkerEvent(ctx, session, envelope)
 }
 

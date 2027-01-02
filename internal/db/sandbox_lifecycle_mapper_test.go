@@ -295,4 +295,17 @@ func TestFinishSandboxPauseBindsPauseTimeAndTenant(t *testing.T) {
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionUUID"},
 		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "deleted_at IS NULL"},
 	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxLifecycleMapperBeginCodeSessionTerminationStopStatement,
+		bound:             buildSandboxLifecycleMapperBeginCodeSessionTerminationStop(yourbatis.DialectPostgres, "org", "ws", "codeses_1"),
+		wantID:            "SandboxLifecycleMapper.BeginCodeSessionTerminationStop",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionExternalID", "organizationUUID", "workspaceUUID"},
+		wantSQLFragments: []string{
+			"COALESCE(NULLIF(work.metadata ->> 'claude_code_session_id', ''), cs.external_id) = cs.external_id",
+			"NOT EXISTS",
+			"other.status = 'active'",
+			"other.uuid <> cs.uuid",
+		},
+	})
 }

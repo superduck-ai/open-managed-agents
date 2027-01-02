@@ -107,7 +107,8 @@ func (d *DB) TerminateManagedAgentCodeSession(
 ) error {
 	var phaseDeltas []SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		rowsAffected, err := NewCodeSessionMapper(executor).TerminateByExternalID(
+		codeMapper := NewCodeSessionMapper(executor)
+		target, found, err := codeMapper.LockForTermination(
 			ctx,
 			organizationUUID,
 			workspaceUUID,
@@ -116,8 +117,23 @@ func (d *DB) TerminateManagedAgentCodeSession(
 		if err != nil {
 			return err
 		}
-		if rowsAffected == 0 {
+		if !found {
 			return ErrNotFound
+		}
+		if target.Status == "terminated" {
+			return nil
+		}
+		rowsAffected, err := codeMapper.TerminateByExternalID(
+			ctx,
+			organizationUUID,
+			workspaceUUID,
+			codeSessionExternalID,
+		)
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 || target.Status != "active" {
+			return nil
 		}
 		deltaRows, err := NewSandboxLifecycleMapper(executor).BeginCodeSessionTerminationStop(
 			ctx,

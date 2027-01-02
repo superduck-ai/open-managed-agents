@@ -16,14 +16,16 @@ func TestSessionNamespaceInsertErrorMapsMissingSession(t *testing.T) {
 }
 
 func TestMoveFilestoreFileResultQueryCarriesNamespaceScope(t *testing.T) {
-	bound := buildSessionResourceFileMapperGetResourceFileForMoveResult(
+	bound := buildSessionResourceMapperMoveResourceFile(
 		yourbatis.DialectPostgres,
-		sessionResourceIdentityParams{},
+		sessionResourceMoveParams{},
 	)
 	for _, predicate := range []string{
-		"workspace_uuid = $1",
-		"session_uuid = $2",
-		"uuid = $3",
+		"workspace_uuid = $5",
+		"session_uuid = $6",
+		"uuid = $7",
+		"file_ownership = 'owned'",
+		"SET filename = $8",
 	} {
 		if !strings.Contains(bound.SQL, predicate) {
 			t.Fatalf("move result query lacks %q: %s", predicate, bound.SQL)

@@ -60,10 +60,12 @@ type FilestoreTokenScope struct {
 	AccountExternalID    string
 	FilesystemUUID       string
 	FilesystemExternalID string
-	// OrgTaints 是 organizations.settings 中的当前组织策略标签。
-	OrgTaints []string
-	// WorkspaceCMEKEnabled 由 workspace.external_key_id 是否非空推导，
-	// 表示工作区的 CMEK 配置状态，不负责对对象存储执行加密。
+	SessionUUID          string
+	CodeSessionUUID      *string
+	CreatedByAPIKeyUUID  *string
+	FilesystemCreatedAt  time.Time
+	FilesystemUpdatedAt  time.Time
+	OrgTaints            []string
 	WorkspaceCMEKEnabled bool
 }
 

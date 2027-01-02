@@ -382,6 +382,20 @@ func TestFilestoreJWTAuthentication(t *testing.T) {
 		})
 	}
 
+	t.Run("failure archived workspace revokes existing token", func(t *testing.T) {
+		if _, err := pool.Exec(context.Background(), `update workspaces set archived_at = now() where uuid = $1`, fixture.tokenIdentity.WorkspaceUUID); err != nil {
+			t.Fatalf("archive workspace: %v", err)
+		}
+		defer func() {
+			if _, err := pool.Exec(context.Background(), `update workspaces set archived_at = null where uuid = $1`, fixture.tokenIdentity.WorkspaceUUID); err != nil {
+				t.Errorf("restore workspace: %v", err)
+			}
+		}()
+
+		response := serveFilestoreAuthRequest(server, http.MethodPost, filestoreAuthPaths[0], token)
+		assertFlatFilestoreAuthError(t, response, http.StatusUnauthorized, "unauthenticated", "Invalid bearer token")
+	})
+
 	t.Run("failure token cannot access messages", func(t *testing.T) {
 		request := newFilestoreBearerRequest(http.MethodPost, "/v1/messages", token)
 		response := httptest.NewRecorder()
@@ -571,6 +585,7 @@ func assertFilestoreTokenPrincipal(
 		principal.WorkspaceExternalID != identity.ResolvedWorkspaceTaggedID ||
 		principal.FilesystemUUID != filesystemUUID ||
 		principal.FilesystemExternalID != filesystemExternalID ||
+		principal.SessionUUID == "" ||
 		principal.Readonly ||
 		!filestore.OrgTaintsEqual(principal.OrganizationTaints, identity.OrgTaints) ||
 		principal.WorkspaceCMEKEnabled != identity.WorkspaceCMEKEnabled {

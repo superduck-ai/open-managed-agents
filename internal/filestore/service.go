@@ -30,6 +30,7 @@ type filestoreDatabase interface {
 	GetFilestoreFilesystem(context.Context, string, string) (db.FilestoreFilesystem, error)
 	GetFilestoreFilesystemBySession(context.Context, string, string) (db.FilestoreFilesystem, error)
 	GetSessionResourceFile(context.Context, string, string, string) (db.SessionResourceFile, error)
+	GetSessionResourceFileForFilesystem(context.Context, db.FilestoreFilesystem, string) (db.SessionResourceFile, error)
 	ListSessionResourceFilesPage(context.Context, db.ListSessionResourceFilesPageParams) (db.SessionResourceFilePage, error)
 	ListSessionSkillArchiveResources(context.Context, string, string) ([]db.SessionResourceFile, error)
 	MakeFilestoreDirectory(context.Context, db.MakeFilestoreDirectoryInput) (db.SessionResourceFile, error)
@@ -189,8 +190,10 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 	if backend != nil {
 		return backend.createFile(ctx, principal, filesystem, params, body)
 	}
-	if apiErr := s.requireParentDirectory(ctx, principal.WorkspaceUUID, filesystem.UUID, params.Path); apiErr != nil {
-		return fileResponse{}, apiErr
+	if parentPath(params.Path) != "/outputs" {
+		if apiErr := s.requireParentDirectory(ctx, filesystem, params.Path); apiErr != nil {
+			return fileResponse{}, apiErr
+		}
 	}
 	now := s.now().UTC()
 	expiresAt, apiErr := filestoreExpiry(now, int64(params.TTLSeconds))
@@ -279,7 +282,7 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 	if backend != nil {
 		return backend.copyFile(ctx, principal, filesystem, request)
 	}
-	source, err := s.db.GetSessionResourceFile(ctx, principal.WorkspaceUUID, filesystem.UUID, request.Source)
+	source, err := s.db.GetSessionResourceFileForFilesystem(ctx, filesystem, request.Source)
 	if err != nil {
 		return fileResponse{}, mapDatabaseError("read copy source", err)
 	}
@@ -287,16 +290,9 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 		return fileResponse{}, failedPrecondition("source is not a file")
 	}
 	if !source.OwnsFile() {
-		// 这里拒绝的是 Filestore 协议里的 copyFile：它表示“在对象存储端做
-		// 服务端复制（server-side copy），把一个由 Filestore 自己拥有的对象
-		// 复制成新对象，再把该副本绑定到目标路径”，而不是客户端先把源文件
-		// 读出来，再调用 createFile 生成一个新文件。
-		// Session /uploads 中的 Input Resource 只是对 Source File 的引用；
-		// Sandbox 内的普通 cp 仍然可以通过 read + create/write 完成复制，但
-		// 不能在这个控制面接口里被隐式转换成新的 Filestore-owned file。
 		return fileResponse{}, failedPrecondition("attached input files cannot be copied")
 	}
-	if apiErr := s.requireParentDirectory(ctx, principal.WorkspaceUUID, filesystem.UUID, request.Destination); apiErr != nil {
+	if apiErr := s.requireParentDirectory(ctx, filesystem, request.Destination); apiErr != nil {
 		return fileResponse{}, apiErr
 	}
 	now := s.now().UTC()
@@ -463,11 +459,22 @@ func (s *Service) resolveFilesystem(ctx context.Context, principal Principal, fi
 	if principal.WorkspaceUUID == "" {
 		return db.FilestoreFilesystem{}, &apiError{Status: http.StatusUnauthorized, Code: "unauthenticated", Message: "Invalid principal"}
 	}
-	// 数据库回查已把 claim 解析成规范的 external ID 与 UUID。请求可任选其一，
-	// 但不能借此访问同工作区内的其他 filesystem。
 	if principal.FilesystemUUID == "" ||
 		(filesystemID != principal.FilesystemExternalID && !strings.EqualFold(filesystemID, principal.FilesystemUUID)) {
 		return db.FilestoreFilesystem{}, permissionDenied("Filestore token does not grant access to this filesystem")
+	}
+	if principal.SessionUUID != "" {
+		return db.FilestoreFilesystem{
+			UUID:                principal.FilesystemUUID,
+			ExternalID:          principal.FilesystemExternalID,
+			OrganizationUUID:    principal.OrganizationUUID,
+			WorkspaceUUID:       principal.WorkspaceUUID,
+			SessionUUID:         principal.SessionUUID,
+			CodeSessionUUID:     principal.CodeSessionUUID,
+			CreatedByAPIKeyUUID: principal.CreatedByAPIKeyUUID,
+			CreatedAt:           principal.FilesystemCreatedAt,
+			UpdatedAt:           principal.FilesystemUpdatedAt,
+		}, nil
 	}
 	filesystem, err := s.db.GetFilestoreFilesystem(ctx, principal.WorkspaceUUID, filesystemID)
 	if err != nil {
@@ -479,9 +486,9 @@ func (s *Service) resolveFilesystem(ctx context.Context, principal Principal, fi
 	return filesystem, nil
 }
 
-func (s *Service) requireParentDirectory(ctx context.Context, workspaceUUID, filesystemUUID string, entryPath string) *apiError {
+func (s *Service) requireParentDirectory(ctx context.Context, filesystem db.FilestoreFilesystem, entryPath string) *apiError {
 	parent := parentPath(entryPath)
-	entry, err := s.db.GetSessionResourceFile(ctx, workspaceUUID, filesystemUUID, parent)
+	entry, err := s.db.GetSessionResourceFileForFilesystem(ctx, filesystem, parent)
 	if errors.Is(err, db.ErrNotFound) {
 		return failedPrecondition("parent directory does not exist")
 	}

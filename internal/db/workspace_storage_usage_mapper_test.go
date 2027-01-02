@@ -17,6 +17,12 @@ func TestWorkspaceStorageUsageMapperBuilderContracts(t *testing.T) {
 		FilesBytes:     11,
 		FilestoreBytes: 13,
 	}
+	deltaParams := workspaceStorageDeltaParams{
+		WorkspaceUUID:              workspaceUUID,
+		FilesDelta:                 5,
+		FilestoreDelta:             7,
+		WorkspaceStorageLimitBytes: 100,
+	}
 	tests := []struct {
 		name     string
 		contract mapperBuilderContract
@@ -63,6 +69,22 @@ func TestWorkspaceStorageUsageMapperBuilderContracts(t *testing.T) {
 				wantKind:          yourbatis.StatementInsert,
 				wantArgumentNames: []string{"params.WorkspaceUUID", "params.FilesBytes", "params.FilestoreBytes"},
 				wantSQLFragments:  []string{"INSERT INTO workspace_storage_usage", "ON CONFLICT (workspace_uuid) DO UPDATE"},
+			},
+		},
+		{
+			name: "apply storage delta",
+			contract: mapperBuilderContract{
+				statement: workspaceStorageUsageMapperApplyWorkspaceStorageDeltaStatement,
+				bound:     buildWorkspaceStorageUsageMapperApplyWorkspaceStorageDelta(yourbatis.DialectPostgres, deltaParams),
+				wantID:    "WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta",
+				wantKind:  yourbatis.StatementUpdate,
+				wantArgumentNames: []string{
+					"params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceUUID",
+					"params.FilesDelta", "params.FilestoreDelta",
+					"params.FilesDelta", "params.FilestoreDelta",
+					"params.WorkspaceStorageLimitBytes", "params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceStorageLimitBytes",
+				},
+				wantSQLFragments: []string{"UPDATE workspace_storage_usage", "files_bytes = files_bytes + $1", "filestore_bytes = filestore_bytes + $2", "workspace_uuid = $3"},
 			},
 		},
 		{
@@ -131,6 +153,10 @@ func TestWorkspaceStorageUsageMapperPropagatesExecutionErrors(t *testing.T) {
 		}},
 		{name: "upsert storage usage", statementID: "WorkspaceStorageUsageMapper.UpsertWorkspaceStorageUsage", kind: yourbatis.StatementInsert, call: func(mapper WorkspaceStorageUsageMapper) error {
 			return mapper.UpsertWorkspaceStorageUsage(context.Background(), params)
+		}},
+		{name: "apply storage delta", statementID: "WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta", kind: yourbatis.StatementUpdate, call: func(mapper WorkspaceStorageUsageMapper) error {
+			_, err := mapper.ApplyWorkspaceStorageDelta(context.Background(), workspaceStorageDeltaParams{WorkspaceUUID: workspaceUUID})
+			return err
 		}},
 		{name: "ensure storage usage", statementID: "WorkspaceStorageUsageMapper.EnsureWorkspaceStorageUsage", kind: yourbatis.StatementInsert, call: func(mapper WorkspaceStorageUsageMapper) error {
 			return mapper.EnsureWorkspaceStorageUsage(context.Background(), workspaceUUID)

@@ -371,7 +371,40 @@
         RETURNING id
     </insert>
 
-    <update id="UpdateResourceFile" result="exec">
+    <sql id="ownedFileResourceProjection">
+        resource.id,
+        resource.uuid,
+        resource.external_id,
+        resource.organization_uuid,
+        resource.workspace_uuid,
+        resource.session_uuid,
+        resource.resource_type AS kind,
+        resource.path,
+        resource.parent_path,
+        file.size_bytes,
+        file.mime_type AS media_type,
+        file.detected_mime_type,
+        COALESCE(file.metadata, CAST('{}' AS jsonb)) AS metadata,
+        COALESCE(file.authorization_metadata, CAST('{}' AS jsonb)) AS authorization_metadata,
+        CAST(COALESCE(to_jsonb(file.tags), CAST('[]' AS jsonb)) AS text) AS tags_json,
+        COALESCE(file.downloadable, false) AS downloadable,
+        file.md5,
+        file.sha256,
+        file.s3_bucket,
+        file.s3_key,
+        file.s3_etag,
+        file.s3_version_id,
+        resource.expires_at,
+        resource.file_uuid,
+        resource.file_ownership,
+        resource.source_file_uuid,
+        resource.created_at,
+        resource.updated_at,
+        resource.deleted_at
+    </sql>
+
+    <select id="UpdateOwnedFileAndResource" resultType="sessionResourceFileRow">
+        WITH updated_resource AS (
         UPDATE session_resources
         SET resource_type = 'file', path = #{params.EntryPath},
         parent_path = #{params.ParentPath}, mount_path = #{params.EntryPath},
@@ -382,10 +415,32 @@
         AND session_uuid = #{params.SessionUUID}
         AND file_ownership = 'owned'
         AND deleted_at IS NULL
-    </update>
+        RETURNING id, uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
+        resource_type, path, parent_path, expires_at, file_uuid, file_ownership,
+        source_file_uuid, created_at, updated_at, deleted_at
+        ), updated_file AS (
+        UPDATE files file
+        SET filename = #{params.Filename}, mime_type = #{params.MediaType},
+        detected_mime_type = #{params.DetectedMimeType}, size_bytes = #{params.SizeBytes},
+        metadata = CAST(#{params.Metadata} AS jsonb),
+        authorization_metadata = CAST(#{params.AuthorizationMetadata} AS jsonb),
+        tags = #{params.Tags}, downloadable = #{params.Downloadable}, md5 = #{params.MD5},
+        sha256 = #{params.SHA256}, s3_bucket = #{params.S3Bucket}, s3_key = #{params.S3Key},
+        s3_etag = #{params.S3ETag}, s3_version_id = #{params.S3VersionID}, deleted_at = NULL
+        FROM updated_resource resource
+        WHERE file.workspace_uuid = #{params.WorkspaceUUID}
+        AND file.uuid = resource.file_uuid
+        RETURNING file.uuid, file.size_bytes, file.mime_type, file.detected_mime_type, file.metadata,
+        file.authorization_metadata, file.tags, file.downloadable, file.md5, file.sha256,
+        file.s3_bucket, file.s3_key, file.s3_etag, file.s3_version_id
+        )
+        SELECT
+        <include refid="ownedFileResourceProjection"/>
+        FROM updated_resource resource
+        JOIN updated_file file ON file.uuid = resource.file_uuid
+    </select>
 
-    <!-- This stays atomic because the File and Session Resource identities must commit together. -->
-    <insert id="InsertOwnedFileAndResource" result="returning" resultType="int64">
+    <select id="InsertOwnedFileAndResource" resultType="sessionResourceFileRow">
         WITH inserted_file AS (
         INSERT INTO files (
         uuid, external_id, workspace_uuid, filename, mime_type,
@@ -409,8 +464,10 @@
         WHERE session.uuid = #{params.SessionUUID}
         AND session.workspace_uuid = #{params.WorkspaceUUID}
         AND session.deleted_at IS NULL
-        RETURNING uuid
-        )
+        RETURNING uuid, size_bytes, mime_type, detected_mime_type, metadata,
+        authorization_metadata, tags, downloadable, md5, sha256,
+        s3_bucket, s3_key, s3_etag, s3_version_id
+        ), inserted_resource AS (
         INSERT INTO session_resources (
         uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
         session_external_id, resource_type, secret_payload,
@@ -424,8 +481,15 @@
         #{params.Now}, #{params.Now}
         FROM inserted_file
         JOIN sessions session ON session.uuid = #{params.SessionUUID}
-        RETURNING id
-    </insert>
+        RETURNING id, uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
+        resource_type, path, parent_path, expires_at, file_uuid, file_ownership,
+        source_file_uuid, created_at, updated_at, deleted_at
+        )
+        SELECT
+        <include refid="ownedFileResourceProjection"/>
+        FROM inserted_resource resource
+        JOIN inserted_file file ON file.uuid = resource.file_uuid
+    </select>
 
     <update id="RetireResource" result="exec">
         UPDATE session_resources
@@ -436,7 +500,8 @@
         AND deleted_at IS NULL
     </update>
 
-    <update id="MoveResourceFile" result="exec">
+    <select id="MoveResourceFile" resultType="sessionResourceFileRow">
+        WITH moved_resource AS (
         UPDATE session_resources
         SET path = #{params.DestinationPath}, parent_path = #{params.DestinationParentPath},
         mount_path = #{params.DestinationPath}, updated_at = #{params.Now}
@@ -445,7 +510,25 @@
         AND uuid = #{params.ResourceUUID}
         AND file_ownership = 'owned'
         AND deleted_at IS NULL
-    </update>
+        RETURNING id, uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
+        resource_type, path, parent_path, expires_at, file_uuid, file_ownership,
+        source_file_uuid, created_at, updated_at, deleted_at
+        ), renamed_file AS (
+        UPDATE files file
+        SET filename = #{params.DestinationFilename}
+        FROM moved_resource resource
+        WHERE file.workspace_uuid = #{params.WorkspaceUUID}
+        AND file.uuid = resource.file_uuid
+        AND file.deleted_at IS NULL
+        RETURNING file.uuid, file.size_bytes, file.mime_type, file.detected_mime_type, file.metadata,
+        file.authorization_metadata, file.tags, file.downloadable, file.md5, file.sha256,
+        file.s3_bucket, file.s3_key, file.s3_etag, file.s3_version_id
+        )
+        SELECT
+        <include refid="ownedFileResourceProjection"/>
+        FROM moved_resource resource
+        JOIN renamed_file file ON file.uuid = resource.file_uuid
+    </select>
 
     <select id="MaxMovedPathBytes" result="scalar">
         SELECT COALESCE(max(

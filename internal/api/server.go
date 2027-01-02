@@ -376,7 +376,7 @@ func (s *Server) registerVersionedAPIRoutes(router chi.Router) {
 		// 整个 Filestore 命名空间使用专用鉴权和错误外观；具体协议操作由资源 Handler 校验。
 		r.Route("/filestore", func(r chi.Router) {
 			r.Use(s.filestoreAuthMiddleware)
-			r.Mount("/fs", s.filestore)
+			r.Mount("/fs", s.filestore.Router())
 			r.NotFound(filestoreNotFound)
 			r.MethodNotAllowed(filestoreNotFound)
 		})

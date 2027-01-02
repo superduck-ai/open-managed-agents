@@ -506,7 +506,7 @@ func metadataFromRecord(record db.FileRecord) fileMetadata {
 		Filename:     record.Filename,
 		MimeType:     record.MimeType,
 		SizeBytes:    record.SizeBytes,
-		CreatedAt:    record.CreatedAt.UTC().Format(time.RFC3339),
+		CreatedAt:    record.CreatedAt.UTC().Format(time.RFC3339Nano),
 		Downloadable: record.Downloadable,
 		Scope:        scope,
 	}

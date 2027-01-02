@@ -1,13 +1,12 @@
 package filestore
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 type principalContextKey struct{}
 
-// Principal 是 Filestore 资源层唯一使用的授权身份。
-//
-// 所有字段都来自专用 Filestore JWT 及其数据库范围回查；该类型不承载
-// workspace API key 或 code-session 凭证的兼容身份。
 type Principal struct {
 	Subject             string
 	OrganizationUUID    string
@@ -18,12 +17,13 @@ type Principal struct {
 
 	FilesystemUUID       string
 	FilesystemExternalID string
+	SessionUUID          string
+	CodeSessionUUID      *string
+	CreatedByAPIKeyUUID  *string
+	FilesystemCreatedAt  time.Time
+	FilesystemUpdatedAt  time.Time
 	Readonly             bool
-	// OrganizationTaints 是已经与数据库现值核对过的组织级安全与合规标签，
-	// 供资源层后续策略判断使用；当前不直接改变文件操作权限。
-	OrganizationTaints []string
-	// WorkspaceCMEKEnabled 表示工作区当前配置了客户管理密钥，
-	// 仅传递策略上下文，不表示对象存储请求已经应用相应密钥。
+	OrganizationTaints   []string
 	WorkspaceCMEKEnabled bool
 }
 

@@ -124,25 +124,6 @@ func TestFileMapperOwnedBuilderContracts(t *testing.T) {
 		SessionScope:     true,
 		HasScope:         true,
 	}
-	writeParams := sessionResourceFileWriteParams{
-		ResourceUUID:          "resource-uuid",
-		WorkspaceUUID:         "workspace-uuid",
-		SessionUUID:           "session-uuid",
-		Filename:              "report.csv",
-		MediaType:             "text/csv",
-		DetectedMimeType:      "text/csv",
-		SizeBytes:             42,
-		Metadata:              "{}",
-		AuthorizationMetadata: "{}",
-		Tags:                  []string{"report"},
-		Downloadable:          true,
-		MD5:                   "md5",
-		SHA256:                "sha256",
-		S3Bucket:              "files",
-		S3Key:                 "report.csv",
-		S3ETag:                "etag",
-		S3VersionID:           "version",
-	}
 	retireParams := sessionResourceRetireParams{ResourceUUID: "resource-uuid", WorkspaceUUID: "workspace-uuid", RetiredAt: now}
 	subtreeParams := sessionResourceSubtreeParams{WorkspaceUUID: "workspace-uuid", SessionUUID: "session-uuid", EntryPath: "/outputs/root", Now: now}
 	tests := []struct {
@@ -228,22 +209,6 @@ func TestFileMapperOwnedBuilderContracts(t *testing.T) {
 				wantKind:          yourbatis.StatementSelect,
 				wantArgumentNames: []string{"workspaceUUID", "fileUUID", "fileUUID"},
 				wantSQLFragments:  []string{"SELECT EXISTS", "resource.workspace_uuid = $1", "resource.file_uuid = $2"},
-			},
-		},
-		{
-			name: "update owned file",
-			contract: mapperBuilderContract{
-				statement: fileMapperUpdateOwnedFileStatement,
-				bound:     buildFileMapperUpdateOwnedFile(yourbatis.DialectPostgres, writeParams),
-				wantID:    "FileMapper.UpdateOwnedFile",
-				wantKind:  yourbatis.StatementUpdate,
-				wantArgumentNames: []string{
-					"params.Filename", "params.MediaType", "params.DetectedMimeType", "params.SizeBytes", "params.Metadata",
-					"params.AuthorizationMetadata", "params.Tags", "params.Downloadable", "params.MD5", "params.SHA256",
-					"params.S3Bucket", "params.S3Key", "params.S3ETag", "params.S3VersionID", "params.WorkspaceUUID",
-					"params.ResourceUUID", "params.WorkspaceUUID", "params.SessionUUID",
-				},
-				wantSQLFragments: []string{"UPDATE files", "detected_mime_type = $3", "resource.session_uuid = $18"},
 			},
 		},
 		{
@@ -402,7 +367,6 @@ func TestFileMapperFileAndSkillBuilderContracts(t *testing.T) {
 func TestFileMapperOwnedMethodsPropagateExecutionErrors(t *testing.T) {
 	ctx := context.Background()
 	listParams := fileMapperListParams{}
-	writeParams := sessionResourceFileWriteParams{}
 	retireParams := sessionResourceRetireParams{}
 	subtreeParams := sessionResourceSubtreeParams{}
 	tests := []struct {
@@ -444,9 +408,6 @@ func TestFileMapperOwnedMethodsPropagateExecutionErrors(t *testing.T) {
 		{name: "has active reference", contract: mapperExecutionErrorContract{statementID: "FileMapper.HasActiveReference", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewFileMapper(executor).HasActiveReference(ctx, "", "")
 			return err
-		}}},
-		{name: "update owned file", contract: mapperExecutionErrorContract{statementID: "FileMapper.UpdateOwnedFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
-			return NewFileMapper(executor).UpdateOwnedFile(ctx, writeParams)
 		}}},
 		{name: "retire owned file", contract: mapperExecutionErrorContract{statementID: "FileMapper.RetireOwnedFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
 			return NewFileMapper(executor).RetireOwnedFile(ctx, retireParams)
@@ -576,15 +537,6 @@ func TestFileMapperResultSemantics(t *testing.T) {
 			t.Fatalf("HasActiveReference = (%t, %v), want (true, nil)", active, err)
 		}
 	})
-
-	t.Run("owned file update success", func(t *testing.T) {
-		executor := newMapperTestExecutor(t, mapperTestResponse{rowsAffected: 1})
-		err := NewFileMapper(executor).UpdateOwnedFile(context.Background(), sessionResourceFileWriteParams{})
-		if err != nil || executor.execCallCount != 1 {
-			t.Fatalf("UpdateOwnedFile error = %v, exec calls = %d", err, executor.execCallCount)
-		}
-	})
-
 }
 
 func TestSessionFileCatalogRequiresInputInstanceReferences(t *testing.T) {

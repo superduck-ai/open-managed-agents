@@ -65,6 +65,40 @@ func TestSessionResourceFileMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "find resource file with parent",
+			contract: mapperBuilderContract{
+				statement: sessionResourceFileMapperFindResourceFileWithParentStatement,
+				bound: buildSessionResourceFileMapperFindResourceFileWithParent(yourbatis.DialectPostgres, sessionResourceWriteLookupParams{
+					WorkspaceUUID: "workspace-uuid",
+					SessionUUID:   "session-uuid",
+					EntryPath:     "/outputs/report.csv",
+					ParentPath:    "/outputs",
+					HasParent:     true,
+				}),
+				wantID:            "SessionResourceFileMapper.FindResourceFileWithParent",
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionUUID", "params.EntryPath", "params.ParentPath"},
+				wantSQLFragments:  []string{"workspace_uuid = $1", "session_uuid = $2", "path = $3", "path = $4", "expires_at IS NULL OR expires_at > now()"},
+			},
+		},
+		{
+			name: "find resource file without parent",
+			contract: mapperBuilderContract{
+				statement: sessionResourceFileMapperFindResourceFileWithParentStatement,
+				bound: buildSessionResourceFileMapperFindResourceFileWithParent(yourbatis.DialectPostgres, sessionResourceWriteLookupParams{
+					WorkspaceUUID: "workspace-uuid",
+					SessionUUID:   "session-uuid",
+					EntryPath:     "/report.csv",
+					ParentPath:    "/",
+					HasParent:     false,
+				}),
+				wantID:            "SessionResourceFileMapper.FindResourceFileWithParent",
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionUUID", "params.EntryPath"},
+				wantSQLFragments:  []string{"workspace_uuid = $1", "session_uuid = $2", "path = $3"},
+			},
+		},
+		{
 			name: "get resource file by uuid",
 			contract: mapperBuilderContract{
 				statement:         sessionResourceFileMapperGetResourceFileByUUIDStatement,
@@ -73,17 +107,6 @@ func TestSessionResourceFileMapperBuilderContracts(t *testing.T) {
 				wantKind:          yourbatis.StatementSelect,
 				wantArgumentNames: []string{"params.ResourceUUID", "params.WorkspaceUUID", "params.SessionUUID"},
 				wantSQLFragments:  []string{"uuid = $1", "workspace_uuid = $2", "session_uuid = $3"},
-			},
-		},
-		{
-			name: "get move result",
-			contract: mapperBuilderContract{
-				statement:         sessionResourceFileMapperGetResourceFileForMoveResultStatement,
-				bound:             buildSessionResourceFileMapperGetResourceFileForMoveResult(yourbatis.DialectPostgres, identityParams),
-				wantID:            "SessionResourceFileMapper.GetResourceFileForMoveResult",
-				wantKind:          yourbatis.StatementSelect,
-				wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionUUID", "params.ResourceUUID"},
-				wantSQLFragments:  []string{"workspace_uuid = $1", "session_uuid = $2", "uuid = $3"},
 			},
 		},
 		{
@@ -154,12 +177,12 @@ func TestSessionResourceFileMapperPropagatesQueryErrors(t *testing.T) {
 			_, _, err := mapper.FindActiveResourceFile(context.Background(), pathParams)
 			return err
 		}},
-		{name: "get resource file by uuid", statementID: "SessionResourceFileMapper.GetResourceFileByUUID", call: func(mapper SessionResourceFileMapper) error {
-			_, err := mapper.GetResourceFileByUUID(context.Background(), identityParams)
+		{name: "find resource file with parent", statementID: "SessionResourceFileMapper.FindResourceFileWithParent", call: func(mapper SessionResourceFileMapper) error {
+			_, err := mapper.FindResourceFileWithParent(context.Background(), sessionResourceWriteLookupParams{})
 			return err
 		}},
-		{name: "get move result", statementID: "SessionResourceFileMapper.GetResourceFileForMoveResult", call: func(mapper SessionResourceFileMapper) error {
-			_, err := mapper.GetResourceFileForMoveResult(context.Background(), identityParams)
+		{name: "get resource file by uuid", statementID: "SessionResourceFileMapper.GetResourceFileByUUID", call: func(mapper SessionResourceFileMapper) error {
+			_, err := mapper.GetResourceFileByUUID(context.Background(), identityParams)
 			return err
 		}},
 		{name: "get moved directory", statementID: "SessionResourceFileMapper.GetMovedDirectory", call: func(mapper SessionResourceFileMapper) error {

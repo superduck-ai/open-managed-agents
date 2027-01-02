@@ -264,14 +264,20 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
-			name: "update resource file",
+			name: "update owned file and resource",
 			contract: mapperBuilderContract{
-				statement:         sessionResourceMapperUpdateResourceFileStatement,
-				bound:             buildSessionResourceMapperUpdateResourceFile(yourbatis.DialectPostgres, writeParams),
-				wantID:            "SessionResourceMapper.UpdateResourceFile",
-				wantKind:          yourbatis.StatementUpdate,
-				wantArgumentNames: []string{"params.EntryPath", "params.ParentPath", "params.EntryPath", "params.ExpiresAt", "params.Now", "params.ResourceUUID", "params.WorkspaceUUID", "params.SessionUUID"},
-				wantSQLFragments:  []string{"resource_type = 'file'", "mount_path = $3", "file_ownership = 'owned'", "uuid = $6"},
+				statement: sessionResourceMapperUpdateOwnedFileAndResourceStatement,
+				bound:     buildSessionResourceMapperUpdateOwnedFileAndResource(yourbatis.DialectPostgres, writeParams),
+				wantID:    "SessionResourceMapper.UpdateOwnedFileAndResource",
+				wantKind:  yourbatis.StatementSelect,
+				wantArgumentNames: []string{
+					"params.EntryPath", "params.ParentPath", "params.EntryPath", "params.ExpiresAt", "params.Now",
+					"params.ResourceUUID", "params.WorkspaceUUID", "params.SessionUUID",
+					"params.Filename", "params.MediaType", "params.DetectedMimeType", "params.SizeBytes", "params.Metadata",
+					"params.AuthorizationMetadata", "params.Tags", "params.Downloadable", "params.MD5", "params.SHA256",
+					"params.S3Bucket", "params.S3Key", "params.S3ETag", "params.S3VersionID", "params.WorkspaceUUID",
+				},
+				wantSQLFragments: []string{"WITH updated_resource AS", "UPDATE session_resources", "UPDATE files file", "file_ownership = 'owned'", "FROM updated_resource resource"},
 			},
 		},
 		{
@@ -280,7 +286,7 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 				statement: sessionResourceMapperInsertOwnedFileAndResourceStatement,
 				bound:     buildSessionResourceMapperInsertOwnedFileAndResource(yourbatis.DialectPostgres, writeParams),
 				wantID:    "SessionResourceMapper.InsertOwnedFileAndResource",
-				wantKind:  yourbatis.StatementInsert,
+				wantKind:  yourbatis.StatementSelect,
 				wantArgumentNames: []string{
 					"params.FileUUID", "params.FileExternalID", "params.WorkspaceUUID", "params.Filename", "params.MediaType",
 					"params.DetectedMimeType", "params.SizeBytes", "params.Metadata", "params.AuthorizationMetadata", "params.Tags",
@@ -289,7 +295,7 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 					"params.ResourceUUID", "params.ResourceExternalID", "params.OrganizationUUID", "params.WorkspaceUUID", "params.EntryPath",
 					"params.ParentPath", "params.EntryPath", "params.ExpiresAt", "params.Now", "params.Now", "params.SessionUUID",
 				},
-				wantSQLFragments: []string{"WITH inserted_file AS", "INSERT INTO files", "INSERT INTO session_resources", "'owned'", "RETURNING id"},
+				wantSQLFragments: []string{"WITH inserted_file AS", "INSERT INTO files", "inserted_resource AS", "INSERT INTO session_resources", "'owned'", "FROM inserted_resource resource"},
 			},
 		},
 		{
@@ -309,9 +315,9 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 				statement:         sessionResourceMapperMoveResourceFileStatement,
 				bound:             buildSessionResourceMapperMoveResourceFile(yourbatis.DialectPostgres, moveParams),
 				wantID:            "SessionResourceMapper.MoveResourceFile",
-				wantKind:          yourbatis.StatementUpdate,
-				wantArgumentNames: []string{"params.DestinationPath", "params.DestinationParentPath", "params.DestinationPath", "params.Now", "params.WorkspaceUUID", "params.SessionUUID", "params.ResourceUUID"},
-				wantSQLFragments:  []string{"SET path = $1, parent_path = $2", "mount_path = $3", "session_uuid = $6", "uuid = $7", "file_ownership = 'owned'"},
+				wantKind:          yourbatis.StatementSelect,
+				wantArgumentNames: []string{"params.DestinationPath", "params.DestinationParentPath", "params.DestinationPath", "params.Now", "params.WorkspaceUUID", "params.SessionUUID", "params.ResourceUUID", "params.DestinationFilename", "params.WorkspaceUUID"},
+				wantSQLFragments:  []string{"WITH moved_resource AS", "SET path = $1, parent_path = $2", "mount_path = $3", "session_uuid = $6", "uuid = $7", "file_ownership = 'owned'", "UPDATE files file", "SET filename = $8"},
 			},
 		},
 		{
@@ -465,18 +471,20 @@ func TestSessionResourceMapperPropagatesExecutionErrors(t *testing.T) {
 			_, err := NewSessionResourceMapper(executor).InsertDirectory(ctx, directoryParams)
 			return err
 		}}},
-		{name: "update resource file", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.UpdateResourceFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
-			return NewSessionResourceMapper(executor).UpdateResourceFile(ctx, writeParams)
+		{name: "update owned file and resource", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.UpdateOwnedFileAndResource", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+			_, err := NewSessionResourceMapper(executor).UpdateOwnedFileAndResource(ctx, writeParams)
+			return err
 		}}},
-		{name: "insert owned file", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.InsertOwnedFileAndResource", kind: yourbatis.StatementInsert, query: true, call: func(executor yourbatis.Executor) error {
+		{name: "insert owned file", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.InsertOwnedFileAndResource", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewSessionResourceMapper(executor).InsertOwnedFileAndResource(ctx, writeParams)
 			return err
 		}}},
 		{name: "retire resource", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.RetireResource", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
 			return NewSessionResourceMapper(executor).RetireResource(ctx, retireParams)
 		}}},
-		{name: "move resource file", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.MoveResourceFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
-			return NewSessionResourceMapper(executor).MoveResourceFile(ctx, moveParams)
+		{name: "move resource file", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.MoveResourceFile", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+			_, err := NewSessionResourceMapper(executor).MoveResourceFile(ctx, moveParams)
+			return err
 		}}},
 		{name: "max moved path", contract: mapperExecutionErrorContract{statementID: "SessionResourceMapper.MaxMovedPathBytes", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewSessionResourceMapper(executor).MaxMovedPathBytes(ctx, moveParams)

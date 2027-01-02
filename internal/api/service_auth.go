@@ -194,10 +194,6 @@ func (s *Server) authenticateFilestoreToken(r *http.Request, rawToken string) (f
 		scope.WorkspaceCMEKEnabled != claims.WorkspaceCMEKEnabled {
 		return filestoreapi.Principal{}, invalidFilestoreBearerToken()
 	}
-	workspace, workspaceErr := s.db.GetAdminWorkspace(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID)
-	if workspaceErr != nil || workspace.ArchivedAt != nil {
-		return filestoreapi.Principal{}, invalidFilestoreBearerToken()
-	}
 	readonly := claims.Readonly != nil && *claims.Readonly
 	return filestoreapi.Principal{
 		Subject:              claims.Subject,
@@ -208,6 +204,11 @@ func (s *Server) authenticateFilestoreToken(r *http.Request, rawToken string) (f
 		AccountExternalID:    scope.AccountExternalID,
 		FilesystemUUID:       scope.FilesystemUUID,
 		FilesystemExternalID: scope.FilesystemExternalID,
+		SessionUUID:          scope.SessionUUID,
+		CodeSessionUUID:      scope.CodeSessionUUID,
+		CreatedByAPIKeyUUID:  scope.CreatedByAPIKeyUUID,
+		FilesystemCreatedAt:  scope.FilesystemCreatedAt,
+		FilesystemUpdatedAt:  scope.FilesystemUpdatedAt,
 		Readonly:             readonly,
 		OrganizationTaints:   append([]string(nil), claims.OrgTaints...),
 		WorkspaceCMEKEnabled: claims.WorkspaceCMEKEnabled,

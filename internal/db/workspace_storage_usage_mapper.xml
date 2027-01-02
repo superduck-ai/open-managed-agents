@@ -58,6 +58,24 @@
         updated_at = excluded.updated_at
     </insert>
 
+    <update id="ApplyWorkspaceStorageDelta" result="rows">
+        UPDATE workspace_storage_usage
+        SET files_bytes = files_bytes + #{params.FilesDelta},
+        filestore_bytes = filestore_bytes + #{params.FilestoreDelta},
+        updated_at = now()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+        AND CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric) &gt;= 0
+        AND CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric) &gt;= 0
+        AND CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric)
+            + CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric) &lt;= 9223372036854775807
+        AND (
+            #{params.WorkspaceStorageLimitBytes} &lt;= 0
+            OR CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric)
+               + CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric)
+               &lt;= CAST(#{params.WorkspaceStorageLimitBytes} AS numeric)
+        )
+    </update>
+
     <insert id="EnsureWorkspaceStorageUsage" result="exec">
         INSERT INTO workspace_storage_usage (workspace_uuid)
         VALUES (#{workspaceUUID})

@@ -70,7 +70,22 @@ func applyWorkspaceStorageDeltaTx(
 	workspaceUUID string,
 	filesDelta, filestoreDelta, workspaceStorageLimitBytes int64,
 ) error {
+	if filesDelta == 0 && filestoreDelta == 0 && workspaceStorageLimitBytes <= 0 {
+		return nil
+	}
 	mapper := NewWorkspaceStorageUsageMapper(tx)
+	rowsAffected, err := mapper.ApplyWorkspaceStorageDelta(ctx, workspaceStorageDeltaParams{
+		WorkspaceUUID:              workspaceUUID,
+		FilesDelta:                 filesDelta,
+		FilestoreDelta:             filestoreDelta,
+		WorkspaceStorageLimitBytes: workspaceStorageLimitBytes,
+	})
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 1 {
+		return nil
+	}
 	if err := mapper.EnsureWorkspaceStorageUsage(ctx, workspaceUUID); err != nil {
 		return err
 	}

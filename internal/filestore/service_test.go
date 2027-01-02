@@ -142,6 +142,80 @@ func TestServiceFilestoreTokenBindsSingleFilesystem(t *testing.T) {
 	}
 }
 
+func TestServiceCreateFileHotPathSkipsRedundantLookups(t *testing.T) {
+	t.Parallel()
+
+	filesystem := serviceTestFilesystem()
+	principal := serviceTestPrincipal()
+	principal.SessionUUID = filesystem.SessionUUID
+	principal.FilesystemCreatedAt = filesystem.CreatedAt
+	principal.FilesystemUpdatedAt = filesystem.UpdatedAt
+
+	t.Run("outputs root skips filesystem lookup and pre-upload parent check", func(t *testing.T) {
+		t.Parallel()
+
+		job := db.FilestoreObjectCleanupJob{UUID: "00000000-0000-4000-8000-000000000091", ExternalID: "cleanup_hot_path"}
+		database := &fakeServiceDatabase{
+			enqueueCleanupFn: func(_ context.Context, _ db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
+				return job, nil
+			},
+			attachCleanupFn: func(context.Context, string, string, string, string) error {
+				return nil
+			},
+			putFileFn: func(_ context.Context, input db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
+				return db.FilestoreMutationResult{
+					Node: serviceTestFileEntryFromBlob(filesystem, "file_hot", input.Path, input.Blob),
+				}, nil
+			},
+		}
+		store := &fakeServiceBlobStore{
+			uploadFn: func(_ context.Context, _ string, body io.Reader, _ storage.UploadOptions) (storage.UploadResult, error) {
+				data, err := io.ReadAll(body)
+				if err != nil {
+					return storage.UploadResult{}, err
+				}
+				return storage.UploadResult{Size: int64(len(data)), ETag: "etag-hot", VersionID: "v-hot"}, nil
+			},
+		}
+		service := newServiceUnderTest(filestoreTestConfig(1024, 4096, "filestore-test"), database, store)
+
+		response, apiErr := service.CreateFile(context.Background(), principal, createFileParams{
+			FilesystemID: filesystem.ExternalID,
+			Path:         "/outputs/report.html",
+			MediaType:    "text/html",
+		}, strings.NewReader("<h1>ok</h1>"))
+		if apiErr != nil {
+			t.Fatalf("CreateFile() error = %v", apiErr)
+		}
+		if response.File.Path != "/outputs/report.html" || !response.File.File.Downloadable {
+			t.Fatalf("CreateFile() response = %#v", response)
+		}
+	})
+
+	t.Run("nested outputs subdirectory still pre-checks parent before upload", func(t *testing.T) {
+		t.Parallel()
+
+		var checkedParent string
+		database := &fakeServiceDatabase{
+			getEntryFn: func(_ context.Context, _, _, entryPath string) (db.SessionResourceFile, error) {
+				checkedParent = entryPath
+				return db.SessionResourceFile{}, db.ErrNotFound
+			},
+		}
+		service := newServiceUnderTest(filestoreTestConfig(1024, 4096, "filestore-test"), database, &fakeServiceBlobStore{})
+
+		_, apiErr := service.CreateFile(context.Background(), principal, createFileParams{
+			FilesystemID: filesystem.ExternalID,
+			Path:         "/outputs/nested/report.html",
+			MediaType:    "text/html",
+		}, strings.NewReader("<h1>ok</h1>"))
+		assertServiceAPIError(t, apiErr, http.StatusConflict, "failed_precondition")
+		if checkedParent != "/outputs/nested" {
+			t.Fatalf("checked parent = %q, want /outputs/nested", checkedParent)
+		}
+	})
+}
+
 func TestServiceListDirectoryRejectsInvalidLimitAndCursor(t *testing.T) {
 	t.Parallel()
 

@@ -212,6 +212,13 @@ func (f *fakeServiceDatabase) GetSessionResourceFile(ctx context.Context, worksp
 	return f.getEntryFn(ctx, workspaceUUID, filesystemUUID, entryPath)
 }
 
+func (f *fakeServiceDatabase) GetSessionResourceFileForFilesystem(ctx context.Context, filesystem db.FilestoreFilesystem, entryPath string) (db.SessionResourceFile, error) {
+	if f.getEntryFn == nil {
+		panic("unexpected GetSessionResourceFileForFilesystem call")
+	}
+	return f.getEntryFn(ctx, filesystem.WorkspaceUUID, filesystem.UUID, entryPath)
+}
+
 func (f *fakeServiceDatabase) ListSessionResourceFilesPage(ctx context.Context, input db.ListSessionResourceFilesPageParams) (db.SessionResourceFilePage, error) {
 	if f.listEntriesFn == nil {
 		panic("unexpected ListSessionResourceFilesPage call")

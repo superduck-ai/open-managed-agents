@@ -383,7 +383,7 @@ cursor 是版本化的 Base64URL JSON，包含 filesystem ID、查询目录、`r
 - `/outputs` 只收录 `file_ownership='owned'` 的普通 File Resource；响应 ID、元数据与内容来自 Owned File。
 - `/transcripts`、`/tool_results` 与 `/skills` 不进入 Files Catalog。
 
-Catalog 按 `file_uuid` 去重；排序位置取该 File 最新的活动 Catalog Resource，再按 Resource 的 `(created_at, uuid)` 分页。未分页列表、分页列表及游标定位共用同一输入实例/输出可见性条件；账户级上传 ID 不能作为 Session 页游标，沿用不可见锚点的空页响应。Resource 列表仍保留每次 Attach，因此调用方必须用各自的 `sesrsc_` 删除指定挂载。Output move 只修改 Resource path，File UUID 与 `file_` 保持稳定；移出 `/outputs` 后立即退出 Catalog，移回后恢复同一 File ID。Worker 状态上报不承担刷新职责，成功提交的 Output 在 Session 处于任意运行状态时都可立即列出。
+Catalog 按 `file_uuid` 去重；排序位置取该 File 最新的活动 Catalog Resource，再按 Resource 的 `(created_at, uuid)` 分页。未分页列表、分页列表及游标定位共用同一输入实例/输出可见性条件；账户级上传 ID 不能作为 Session 页游标，沿用不可见锚点的空页响应。Resource 列表仍保留每次 Attach，因此调用方必须用各自的 `sesrsc_` 删除指定挂载。Output move 在同一原子 CTE 中更新 Resource path 与 Owned File 的 `files.filename`（取目标路径 basename），`file_uuid` 与 `file_` 保持稳定；referenced 上传文件继续拒绝移动且不改写其 `files.filename`；移出 `/outputs` 后立即退出 Catalog，移回后恢复同一 File ID。Worker 状态上报不承担刷新职责，成功提交的 Output 在 Session 处于任意运行状态时都可立即列出。
 
 Session 创建、列表、详情、更新响应与 Session Resource 添加、列表、单项读取使用同一显式投影：除 referenced Input 外，也返回活动且未过期的 `/outputs` owned File。响应继续使用 Resource 的 `sesrsc_` 与真实 File 的 `file_`，但 `mount_path` 使用 Sandbox 绝对路径；Input 为 `/mnt/session/uploads/...`，Output 为 `/mnt/user-data/outputs/...`。Directory、Skill Archive、移出固定根的 owned File 与已过期节点不进入公开 Resource 响应。Output 仅新增读取可见性；Sessions Resource API 的 update/delete 仍不获得 Filestore mutation 权限，覆盖、移动和删除继续走 Filestore 接口及 owned 校验。
 
@@ -393,7 +393,7 @@ Files metadata/download 只解析真实 File ID。Input 实例沿用 Source File
 
 上传保持流式：请求 body 不落本地临时文件，AWS v2 multipart uploader 使用有限 part size 和并发度；读取过程中同时计算实际字节数、MD5 和 SHA-256。`storage.max_file_bytes` 在流式边界执行，`storage.workspace_limit_bytes` 配额同时统计普通 Files API 对象和 `file_ownership='owned'` 的 Session File；`referenced` Input 不重复计费，Skill Archive 继续不进入 Files 或 Filestore 用量。
 
-正常配额检查只锁定并读取当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage` 可在迁移校验或低频运维任务中持有同一工作区锁后重新聚合事实表并修正账本，但不进入普通请求路径。
+正常配额检查通过事务尾部的单行原子条件更新（`WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta`）维护当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长，且不需要跨 Session 持有整事务粒度的 `LockWorkspace` advisory lock；仅在账本行尚未初始化或触发配额/下溢拒绝时回退到 `EnsureWorkspaceStorageUsage` + `SELECT ... FOR UPDATE` 以保持精确错误语义。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage` 可在迁移校验或低频运维任务中持有工作区锁后重新聚合事实表并修正账本，但不进入普通请求路径。
 
 ```mermaid
 sequenceDiagram
@@ -429,7 +429,14 @@ sequenceDiagram
 
 若进程在上传完成后、回填 VersionID 前退出，orphan guard 会以空 VersionID 进入清理。由于 blob key 每次写入都唯一，这不会误删其他 Resource 引用的对象。
 
-namespace 写入按 filesystem advisory lock 串行化；所有可能改变字节数的操作先获取 workspace lock，再获取 filesystem lock，从而与 Files API 共享同一配额串行点。需要判断 Resource 是否过期时使用 PostgreSQL `now()`，不依赖应用进程时钟。
+namespace 写入通过 `FindFilesystemForMutation`（`FOR UPDATE`）与 `LockFilesystem` 按单 filesystem 串行化，不再对同工作区下不同 Session 的 Filestore 写入施加全局 `LockWorkspace` 串行锁；配额账本在事务末尾以单行原子条件 `UPDATE workspace_storage_usage` 保持与 Files API、清理任务的最终强一致。需要判断 Resource 是否过期时使用 PostgreSQL `now()`，不依赖应用进程时钟。
+
+`POST /v1/filestore/fs/createFile` 热路径的鉴权与写事务优化：
+
+- 鉴权阶段 `FindTokenScope` 已在 SQL 中强制 `w.archived_at IS NULL`，并直接投影 filesystem 的 `session_uuid`、`code_session_uuid`、`created_by_api_key_uuid` 与时间戳到 `filestore.Principal`，移除冗余 `GetAdminWorkspace`、`GetFilestoreFilesystem` 与 `FindFilesystemByUUID` 查询。
+- 直接写入固定不可变根目录 `/outputs/<file>` 时跳过上传前父目录预检，仍保留嵌套子目录的上传前预检以及写事务内的权威父目录校验（`FindResourceFileWithParent` 单查询同时校验父目录并读取目标路径）。
+- `InsertOwnedFileAndResource`、`UpdateOwnedFileAndResource` 与 `MoveResourceFile` 均通过 CTE 直接返回完整 `sessionResourceFileRow`，省去写入后的回查；`createFile` 单次写入由 18 条（覆盖 19 条）串行 SQL 压减至 9 条 SQL（写事务内 6 条）。
+- HTTP OTel 观测通过挂载 `filestore.Handler.Router()` 精细暴露子路由，对 `POST /v1/filestore/fs/createFile`、`POST /v1/filestore/fs/moveFile` 与 `POST /v1/filestore/fs/removeFile` 开启 root span 与 `http.server.request.duration` 直方图指标，其余高频读/列目录/元数据接口保持静默。
 
 ## Wire contract
 

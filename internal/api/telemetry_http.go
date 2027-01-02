@@ -54,10 +54,16 @@ var (
 )
 
 var routeTelemetry = map[string]requestTelemetry{
-	"/healthz":           unobservedRequest,
-	"/readyz":            unobservedRequest,
-	"/connector/*":       unobservedRequest,
-	"/v1/filestore/fs/*": unobservedRequest,
+	"/healthz":                                                  unobservedRequest,
+	"/readyz":                                                   unobservedRequest,
+	"/connector/*":                                              unobservedRequest,
+	"/v1/filestore/fs/listDirectory":                            unobservedRequest,
+	"/v1/filestore/fs/readFile":                                 unobservedRequest,
+	"/v1/filestore/fs/readMetadata":                             unobservedRequest,
+	"/v1/filestore/fs/makeDirectory":                            unobservedRequest,
+	"/v1/filestore/fs/removeDirectory":                          unobservedRequest,
+	"/v1/filestore/fs/copyFile":                                 unobservedRequest,
+	"/v1/filestore/fs/moveDirectory":                            unobservedRequest,
 	"/v1/sessions/{session_id}/events/stream":                   unobservedRequest,
 	"/v1/sessions/{session_id}/threads/{thread_id}/stream":      unobservedRequest,
 	"/web-api/sessions/{sessionId}/stream":                      unobservedRequest,
@@ -94,7 +100,7 @@ func routeParamLogAttrs(r *http.Request) []any {
 func observeRequests(logger *slog.Logger, routes chi.Routes) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			policy := requestTelemetryFor(routes, r)
+			matchedRoute, policy := matchRequestTelemetry(routes, r)
 			startedAt := time.Now()
 			requestID := httpapi.RequestID(r.Context())
 			ctx, span := r.Context(), trace.SpanFromContext(r.Context())
@@ -122,7 +128,7 @@ func observeRequests(logger *slog.Logger, routes chi.Routes) func(http.Handler) 
 			if status >= http.StatusInternalServerError && httpapi.ClientGone(r) {
 				status, canceled = clientClosedRequestStatus, true
 			}
-			route := requestRoutePattern(r)
+			route := requestRoutePattern(r, matchedRoute)
 			if policy.traced {
 				endRequestSpan(span, r, route, status, canceled)
 			}
@@ -169,21 +175,33 @@ func workerTraceParent(r *http.Request) string {
 	return ""
 }
 
-func requestTelemetryFor(routes chi.Routes, r *http.Request) requestTelemetry {
+func matchRequestTelemetry(routes chi.Routes, r *http.Request) (string, requestTelemetry) {
 	if routes == nil {
-		return tracedRequest
+		return "", tracedRequest
 	}
-	if policy, ok := routeTelemetry[routes.Find(chi.NewRouteContext(), r.Method, r.URL.Path)]; ok {
-		return policy
+	matched := routes.Find(chi.NewRouteContext(), r.Method, r.URL.Path)
+	if policy, ok := routeTelemetry[matched]; ok {
+		return matched, policy
 	}
-	return tracedRequest
+	return matched, tracedRequest
 }
 
-func requestRoutePattern(r *http.Request) string {
+func requestTelemetryFor(routes chi.Routes, r *http.Request) requestTelemetry {
+	_, policy := matchRequestTelemetry(routes, r)
+	return policy
+}
+
+func requestRoutePattern(r *http.Request, matchedRoute string) string {
 	if routeContext := chi.RouteContext(r.Context()); routeContext != nil {
 		if pattern := routeContext.RoutePattern(); pattern != "" {
+			if strings.HasSuffix(pattern, "/*") && matchedRoute != "" && !strings.HasSuffix(matchedRoute, "/*") {
+				return matchedRoute
+			}
 			return pattern
 		}
+	}
+	if matchedRoute != "" {
+		return matchedRoute
 	}
 	return "unmatched"
 }

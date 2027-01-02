@@ -222,7 +222,16 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		{http.MethodGet, "/v1/code/sessions/cse_a/worker/events/stream", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/logs", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/traces", unobservedRequest},
-		{http.MethodPut, "/v1/filestore/fs/fs_a/file", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/createFile", tracedRequest},
+		{http.MethodPost, "/v1/filestore/fs/moveFile", tracedRequest},
+		{http.MethodPost, "/v1/filestore/fs/removeFile", tracedRequest},
+		{http.MethodPost, "/v1/filestore/fs/listDirectory", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/readFile", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/readMetadata", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/makeDirectory", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/removeDirectory", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/copyFile", unobservedRequest},
+		{http.MethodPost, "/v1/filestore/fs/moveDirectory", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/heartbeat", measuredRequest},
 		{http.MethodPost, "/v1/code/brain/claims", longPollRequest},
 	} {
@@ -241,5 +250,58 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		if !resolved[pattern] && !resolved[pattern+"/"] && pattern != "/connector/*" {
 			t.Errorf("telemetry policy pattern %q is not registered", pattern)
 		}
+	}
+}
+
+func TestFilestoreMutationRoutesEmitSpansAndMetrics(t *testing.T) {
+	recorder := telemetrytest.SpanRecorder(t)
+	reader := telemetrytest.MetricReader(t)
+	credentials, err := codesessions.NewSessionCredentials(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filestoreCredentials, err := filestore.NewTokenCredentials(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(ServerDeps{CodeSessionCredentials: credentials, FilestoreCredentials: filestoreCredentials})
+
+	for _, quietPath := range []string{
+		"/v1/filestore/fs/listDirectory",
+		"/v1/filestore/fs/readFile",
+		"/v1/filestore/fs/readMetadata",
+	} {
+		beforeSpans := len(recorder.Ended())
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, quietPath, nil))
+		if len(recorder.Ended()) != beforeSpans {
+			t.Fatalf("%s unexpectedly emitted a span", quietPath)
+		}
+	}
+	if data := telemetrytest.Collect(t, reader); len(data) != 0 {
+		t.Fatalf("quiet filestore routes unexpectedly emitted metrics: %#v", data)
+	}
+
+	for _, mutationPath := range []string{
+		"/v1/filestore/fs/createFile",
+		"/v1/filestore/fs/moveFile",
+		"/v1/filestore/fs/removeFile",
+	} {
+		t.Run(mutationPath, func(t *testing.T) {
+			mutationReader := telemetrytest.MetricReader(t)
+			beforeSpans := len(recorder.Ended())
+			server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, mutationPath, nil))
+			spans := recorder.Ended()
+			if len(spans) != beforeSpans+1 {
+				t.Fatalf("%s emitted %d spans, want 1", mutationPath, len(spans)-beforeSpans)
+			}
+			if got := spans[len(spans)-1].Name(); got != "POST "+mutationPath {
+				t.Fatalf("%s span name = %q, want %q", mutationPath, got, "POST "+mutationPath)
+			}
+			telemetrytest.AssertSingle(t, telemetrytest.Collect(t, mutationReader), "http.server.request.duration", 0, map[string]string{
+				"http.request.method":       "POST",
+				"http.route":                mutationPath,
+				"http.response.status_code": "401",
+			})
+		})
 	}
 }

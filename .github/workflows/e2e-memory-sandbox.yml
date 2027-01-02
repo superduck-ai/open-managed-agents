@@ -72,6 +72,9 @@ jobs:
         run: |
           set -euo pipefail
           test -e /dev/fuse || sudo modprobe fuse
+          if command -v apparmor_parser >/dev/null 2>&1; then
+            printf 'profile docker-default flags=(attach_disconnected,mediate_deleted,complain) {\n  file,\n  network,\n  capability,\n  mount,\n  remount,\n  umount,\n  pivot_root,\n  ptrace,\n  signal,\n  dbus,\n  unix,\n}\n' | sudo apparmor_parser -r
+          fi
           for image in postgres:17-alpine pgsty/minio:latest "$OMA_E2B_LOCAL_IMAGE" "$OMA_WORKER_CONTROL_IMAGE"; do
             docker pull "$image"
           done

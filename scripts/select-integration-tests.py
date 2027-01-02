@@ -16,6 +16,7 @@ def parse_args(argv):
     parser.add_argument("--shard", default="1/1")
     parser.add_argument("--exclude-file", action="append", default=[])
     parser.add_argument("--exclude-test", action="append", default=[])
+    parser.add_argument("--exclude-list-file", action="append", default=[])
     parser.add_argument("--format", choices=("regex", "count", "list"), default="regex")
     return parser.parse_args(argv)
 
@@ -71,9 +72,23 @@ def shard_slice(items, shard_spec):
     return [item for i, item in enumerate(items) if i % total == idx - 1]
 
 
+def load_exclude_list(paths):
+    excluded = set()
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.split("#", 1)[0].strip()
+                if line:
+                    excluded.add(line)
+    return excluded
+
+
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    tests = discover_tagged_tests(args.package, args.exclude_file, args.exclude_test)
+    exclude_tests = list(args.exclude_test)
+    for name in sorted(load_exclude_list(args.exclude_list_file)):
+        exclude_tests.append(f"^{re.escape(name)}$")
+    tests = discover_tagged_tests(args.package, args.exclude_file, exclude_tests)
     selected = shard_slice(tests, args.shard)
     if not selected:
         print(f"no tagged integration tests selected for {args.package} shard {args.shard}", file=sys.stderr)

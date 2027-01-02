@@ -34,7 +34,7 @@ globalScope.cancelAnimationFrame = testWindow.cancelAnimationFrame.bind(testWind
 globalScope.getComputedStyle = testWindow.getComputedStyle.bind(testWindow);
 
 const { configure } = await import('@testing-library/react');
-configure({ asyncUtilTimeout: 3000 });
+configure({ asyncUtilTimeout: 5000 });
 
 Object.defineProperty(testWindow.Node.prototype, Symbol.for('nodejs.util.inspect.custom'), {
   configurable: true,

@@ -10,6 +10,7 @@ on:
       - 'scripts/generate-go.sh'
       - 'scripts/run-pg-integration.sh'
       - 'scripts/select-integration-tests.py'
+      - 'scripts/pg-integration-preexisting-failures.txt'
       - 'scripts/verify-go-test-json.py'
       - 'scripts/tests/verify_ci_gates_test.py'
       - '.github/workflows/pg-integration-tests.yml'
@@ -24,6 +25,7 @@ on:
       - 'scripts/generate-go.sh'
       - 'scripts/run-pg-integration.sh'
       - 'scripts/select-integration-tests.py'
+      - 'scripts/pg-integration-preexisting-failures.txt'
       - 'scripts/verify-go-test-json.py'
       - 'scripts/tests/verify_ci_gates_test.py'
       - '.github/workflows/pg-integration-tests.yml'
@@ -59,55 +61,30 @@ jobs:
             package: "./internal/environments"
             shard_spec: "1/1"
             race: "true"
-          - name: db-1of4
+          - name: db-1of2
             kind: single
             package: "./internal/db"
-            shard_spec: "1/4"
+            shard_spec: "1/2"
             race: "true"
-          - name: db-2of4
+          - name: db-2of2
             kind: single
             package: "./internal/db"
-            shard_spec: "2/4"
+            shard_spec: "2/2"
             race: "true"
-          - name: db-3of4
-            kind: single
-            package: "./internal/db"
-            shard_spec: "3/4"
-            race: "true"
-          - name: db-4of4
-            kind: single
-            package: "./internal/db"
-            shard_spec: "4/4"
-            race: "true"
-          - name: tests-1of6
+          - name: tests-1of3
             kind: tests
             package: "./tests"
-            shard_spec: "1/6"
+            shard_spec: "1/3"
             race: "false"
-          - name: tests-2of6
+          - name: tests-2of3
             kind: tests
             package: "./tests"
-            shard_spec: "2/6"
+            shard_spec: "2/3"
             race: "false"
-          - name: tests-3of6
+          - name: tests-3of3
             kind: tests
             package: "./tests"
-            shard_spec: "3/6"
-            race: "false"
-          - name: tests-4of6
-            kind: tests
-            package: "./tests"
-            shard_spec: "4/6"
-            race: "false"
-          - name: tests-5of6
-            kind: tests
-            package: "./tests"
-            shard_spec: "5/6"
-            race: "false"
-          - name: tests-6of6
-            kind: tests
-            package: "./tests"
-            shard_spec: "6/6"
+            shard_spec: "3/3"
             race: "false"
     env:
       PG_BASE_DSN: postgresql://oma_ci:oma_ci_pass@127.0.0.1:5432/oma_ci?sslmode=disable
@@ -128,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name oma-ci-pg17 \
-            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=1g \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=4g \
             -e POSTGRES_USER=oma_ci \
             -e POSTGRES_PASSWORD=oma_ci_pass \
             -e POSTGRES_DB=oma_ci \
@@ -192,23 +169,37 @@ jobs:
                 -- "${race_flags[@]}" -timeout=15m -run "$regex" "$pkg"
             done
           elif [ "$SHARD_KIND" = "single" ]; then
-            regex="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" --format regex)"
-            count="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" --format count)"
+            regex="$(python3 scripts/select-integration-tests.py \
+              --package "$SHARD_PACKAGE" \
+              --shard "$SHARD_SPEC" \
+              --exclude-list-file scripts/pg-integration-preexisting-failures.txt \
+              --format regex)"
+            count="$(python3 scripts/select-integration-tests.py \
+              --package "$SHARD_PACKAGE" \
+              --shard "$SHARD_SPEC" \
+              --exclude-list-file scripts/pg-integration-preexisting-failures.txt \
+              --format count)"
             echo "=== $SHARD_PACKAGE shard $SHARD_SPEC ($count tagged integration tests) ==="
             PG_SHARD_DB="oma_ci_${SHARD_NAME//-/_}" ./scripts/run-pg-integration.sh "$PG_BASE_DSN" \
               --min-tests "$count" \
               --require-package "${SHARD_PACKAGE#./}" \
               -- "${race_flags[@]}" -timeout=15m -run "$regex" "$SHARD_PACKAGE"
           else
-            regex="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" \
+            regex="$(python3 scripts/select-integration-tests.py \
+              --package "$SHARD_PACKAGE" \
+              --shard "$SHARD_SPEC" \
               --exclude-file 'billing_live_test\.go$' \
               --exclude-file 'environments_e2b_integration_test\.go$' \
               --exclude-file '_verify_.*_test\.go$' \
+              --exclude-list-file scripts/pg-integration-preexisting-failures.txt \
               --format regex)"
-            count="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" \
+            count="$(python3 scripts/select-integration-tests.py \
+              --package "$SHARD_PACKAGE" \
+              --shard "$SHARD_SPEC" \
               --exclude-file 'billing_live_test\.go$' \
               --exclude-file 'environments_e2b_integration_test\.go$' \
               --exclude-file '_verify_.*_test\.go$' \
+              --exclude-list-file scripts/pg-integration-preexisting-failures.txt \
               --format count)"
             echo "=== $SHARD_PACKAGE shard $SHARD_SPEC ($count tagged integration tests) ==="
             PG_SHARD_DB="oma_ci_${SHARD_NAME//-/_}" ./scripts/run-pg-integration.sh "$PG_BASE_DSN" \

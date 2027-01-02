@@ -190,3 +190,27 @@ func TestProvisionSessionSandboxTwoConsecutiveDisappearancesReturnsError(t *test
 		t.Fatalf("non-retryable renew error = (%v, attempts=%d), want (%v, 1)", err, attempts, fatalErr)
 	}
 }
+
+func TestFreshRunningSandboxLeaseSkipsRedundantRenewal(t *testing.T) {
+	now := time.Now().UTC()
+	ttl := 30 * time.Second
+	freshExp := now.Add(25 * time.Second)
+	staleExp := now.Add(15 * time.Second)
+
+	timeoutAt, fresh := freshRunningSandboxLease(db.EnvironmentSandbox{
+		State: "running", LeaseExpiresAt: &freshExp,
+	}, now, ttl)
+	if !fresh || !timeoutAt.Equal(freshExp.Add(-ttl)) {
+		t.Fatalf("fresh running lease = (%v, %t), want (%v, true)", timeoutAt, fresh, freshExp.Add(-ttl))
+	}
+
+	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &staleExp}, now, ttl); ok {
+		t.Fatal("stale running lease must not skip renewal")
+	}
+	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "running", PausePending: true, LeaseExpiresAt: &freshExp}, now, ttl); ok {
+		t.Fatal("pause_pending sandbox must not skip renewal")
+	}
+	if _, ok := freshRunningSandboxLease(db.EnvironmentSandbox{State: "paused", LeaseExpiresAt: &freshExp}, now, ttl); ok {
+		t.Fatal("paused sandbox must not skip renewal")
+	}
+}

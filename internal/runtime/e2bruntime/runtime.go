@@ -23,6 +23,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
+	"golang.org/x/sync/singleflight"
 
 	e2b "github.com/superduck-ai/e2b-go-sdk"
 	e2bapi "github.com/superduck-ai/e2b-go-sdk/api"
@@ -71,6 +72,7 @@ type E2BProvider struct {
 	packageHosts         []string
 	serviceHosts         serviceHostCache
 	handles              sandboxHandleCache
+	resumes              singleflight.Group
 	beforeAcquireConnect func(sandboxID string)
 	beforeRemoteConnect  func(sandboxID string)
 	now                  func() time.Time
@@ -455,6 +457,10 @@ func (p *E2BProvider) SetRunningTimeout(ctx context.Context, sandboxID string, t
 	return nil
 }
 
+type resumeFlightResult struct {
+	timeout time.Duration
+}
+
 func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
 	ctx, finish := observeProviderCall(ctx, "resume", sandboxID)
 	defer func() { finish(err) }()
@@ -467,11 +473,25 @@ func (p *E2BProvider) ResumeSandbox(ctx context.Context, sandboxID string, timeo
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	epoch, err := p.invalidateAndDrain(ctx, sandboxID)
+	val, err, shared := p.resumes.Do(sandboxID, func() (any, error) {
+		epoch, err := p.invalidateAndDrain(ctx, sandboxID)
+		if err != nil {
+			return resumeFlightResult{}, err
+		}
+		if err := p.resumeSandbox(ctx, sandboxID, timeout, time.Now(), epoch); err != nil {
+			return resumeFlightResult{}, err
+		}
+		return resumeFlightResult{timeout: timeout}, nil
+	})
 	if err != nil {
 		return err
 	}
-	return p.resumeSandbox(ctx, sandboxID, timeout, time.Now(), epoch)
+	if shared {
+		if result, ok := val.(resumeFlightResult); ok && timeout > result.timeout {
+			return p.SetRunningTimeout(ctx, sandboxID, timeout)
+		}
+	}
+	return nil
 }
 
 func (p *E2BProvider) needsLeaseRefresh(startedAt time.Time, reqStartedAt time.Time, timeout time.Duration, now time.Time) bool {

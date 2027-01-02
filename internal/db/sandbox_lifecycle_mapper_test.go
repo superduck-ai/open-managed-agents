@@ -193,8 +193,8 @@ func TestEnvironmentSandboxMapperStateLockContracts(t *testing.T) {
 			}),
 			wantID:            "EnvironmentSandboxMapper.TransitionIdleSandboxAtomic",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "state", "params.CodeSessionUUID", "params.NextState", "params.StopReason", "params.NextPhase"},
-			wantSQLFragments:  []string{"clock_timestamp()", "phase_state = 'port_serving'", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) IS NOT NULL", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) > clk.ts", "tc.code_session_uuid = $5", "eligible.state AS prev_state", "eligible.port_protected_until AS prev_port_protected_until", "sbx.phase_started_at AS db_now"},
+			wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "state", "params.CodeSessionUUID", "params.CodeSessionUUID", "params.NextState", "params.StopReason", "params.NextPhase"},
+			wantSQLFragments:  []string{"clock_timestamp()", "phase_state = 'port_serving'", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) IS NOT NULL", "COALESCE(sandbox.port_protected_until, sandbox.lease_expires_at) > clk.ts", "tc.code_session_uuid = $5", "tc.state = 'finalizing'", "eligible.state AS prev_state", "eligible.port_protected_until AS prev_port_protected_until", "sbx.phase_started_at AS db_now"},
 		}},
 		{"update phase with provider sandbox id", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdatePhaseStatement,

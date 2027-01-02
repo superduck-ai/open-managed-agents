@@ -56,6 +56,9 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
 	}
 	if sandbox, err := r.db.GetResumableEnvironmentSandboxForCodeSession(ctx, code.ExternalID); err == nil && sandbox.ProviderSandboxID != nil {
+		if timeoutAt, fresh := freshRunningSandboxLease(sandbox, time.Now(), r.sandboxTimeout()); fresh {
+			return sandbox, timeoutAt, nil
+		}
 		renewedAt, err := r.renewSessionSandbox(ctx, &sandbox)
 		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			now, message := time.Now().UTC(), "provider sandbox not found"
@@ -154,6 +157,9 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				}
 				return sandbox, timeoutAt, false, nil
 			}
+			if timeoutAt, fresh := freshRunningSandboxLease(sandbox, time.Now(), r.sandboxTimeout()); fresh {
+				return sandbox, timeoutAt, false, nil
+			}
 			renewedAt, err := r.renewSessionSandbox(ctx, &sandbox)
 			return classifyProvisionedSandboxRenewResult(sandbox, renewedAt, err)
 		}
@@ -178,6 +184,16 @@ func classifyProvisionedSandboxRenewResult(sandbox db.EnvironmentSandbox, renewe
 		return db.EnvironmentSandbox{}, time.Time{}, true, nil
 	}
 	return sandbox, renewedAt, false, err
+}
+
+func freshRunningSandboxLease(sandbox db.EnvironmentSandbox, now time.Time, ttl time.Duration) (time.Time, bool) {
+	if sandbox.State != "running" || sandbox.PausePending || sandbox.LeaseExpiresAt == nil || ttl <= 0 {
+		return time.Time{}, false
+	}
+	if sandbox.LeaseExpiresAt.Sub(now) <= ttl-ttl/3 {
+		return time.Time{}, false
+	}
+	return sandbox.LeaseExpiresAt.Add(-ttl), true
 }
 
 func (r *Runner) renewSessionSandbox(ctx context.Context, sandbox *db.EnvironmentSandbox) (time.Time, error) {

@@ -60,6 +60,8 @@ type Gateway struct {
 	renewals        *throttle
 	touches         *throttle
 	upgrader        websocket.Upgrader
+	wsPingInterval  time.Duration
+	wsPongTimeout   time.Duration
 	onRenewAttempt  func()
 }
 

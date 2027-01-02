@@ -231,5 +231,27 @@ func TestSandboxLifecycleIndexesMigrationPostgres(t *testing.T) {
 		if delta.PortServingMS <= 0 || delta.IdleRunningMS <= 0 || delta.PausedMS != 0 {
 			t.Fatalf("expired port pause delta = %+v, want positive port_serving and idle_running with paused=0", delta)
 		}
+
+		execMapperFixtureSQL(t, ctx, store, `
+			UPDATE environment_sandboxes
+			SET state = 'running', phase_state = 'idle_running', phase_started_at = NOW() - INTERVAL '1 second',
+			    port_protected_until = NULL, lease_expires_at = NOW() + INTERVAL '30 seconds', pause_pending_until = NULL
+			WHERE uuid = $1::uuid`, idleID)
+		execMapperFixtureSQL(t, ctx, store, `
+			INSERT INTO sandbox_tool_calls (organization_uuid, workspace_uuid, code_session_uuid, external_id, thread_id, worker_epoch, tool_name, state, deadline_at, finalize_until)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, 'tc_finalizing_guard', 't1', 1, 'bash', 'finalizing', NOW() + INTERVAL '1 hour', NOW() + INTERVAL '5 minutes')`,
+			orgUUID, wsUUID, idleID)
+		if _, err := mapper.TransitionIdleSandboxAtomic(ctx, params); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("finalizing tool call must block idle pause: err=%v", err)
+		}
+		finalizingRows, err := NewSandboxLifecycleMapper(store).ListCandidates(ctx, cutoff, creatingCutoff, cursorID, 100, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range finalizingRows {
+			if row.SandboxUUID == idleID {
+				t.Fatalf("finalizing tool call must block idle reclaim candidate: %+v", row)
+			}
+		}
 	})
 }

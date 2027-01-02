@@ -154,7 +154,13 @@
                 WHERE tc.organization_uuid = sandbox.organization_uuid AND tc.workspace_uuid = sandbox.workspace_uuid
                   AND tc.code_session_uuid = #{params.CodeSessionUUID}
                   AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-            )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM sandbox_tool_calls tc
+                WHERE tc.organization_uuid = sandbox.organization_uuid AND tc.workspace_uuid = sandbox.workspace_uuid
+                  AND tc.code_session_uuid = #{params.CodeSessionUUID}
+                  AND tc.state = 'finalizing'
+              )
         )
         UPDATE environment_sandboxes sbx
         SET state = #{params.NextState}, stop_reason = COALESCE(#{params.StopReason}, sbx.stop_reason),

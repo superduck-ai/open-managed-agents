@@ -21,8 +21,34 @@ type sessionEventRow struct {
 	PayloadBlobUUID   *string    `db:"payload_blob_uuid"`
 	ToolUseID         *string    `db:"tool_use_id"`
 	ProcessedAt       *time.Time `db:"processed_at"`
+	ClaimExhausted    bool       `db:"claim_exhausted"`
 	CreatedAt         time.Time  `db:"created_at"`
 	DeletedAt         *time.Time `db:"deleted_at"`
+}
+
+type pendingReplayEventRow struct {
+	UUID              string     `db:"uuid"`
+	ExternalID        string     `db:"external_id"`
+	OrganizationUUID  string     `db:"organization_uuid"`
+	WorkspaceUUID     string     `db:"workspace_uuid"`
+	SessionUUID       string     `db:"session_uuid"`
+	SessionExternalID string     `db:"session_external_id"`
+	ThreadUUID        *string    `db:"thread_uuid"`
+	ThreadExternalID  *string    `db:"thread_external_id"`
+	EventType         string     `db:"event_type"`
+	Payload           []byte     `db:"payload"`
+	PayloadBlobUUID   *string    `db:"payload_blob_uuid"`
+	ToolUseID         *string    `db:"tool_use_id"`
+	ProcessedAt       *time.Time `db:"processed_at"`
+	ClaimExhausted    bool       `db:"claim_exhausted"`
+	TurnCanceled      bool       `db:"turn_canceled"`
+	CreatedAt         time.Time  `db:"created_at"`
+	DeletedAt         *time.Time `db:"deleted_at"`
+}
+
+type modelRequestSettlementRow struct {
+	HasStart bool `db:"has_start"`
+	HasEnd   bool `db:"has_end"`
 }
 
 type sessionEventWriteParams struct {
@@ -118,6 +144,9 @@ type SessionEventMapper interface {
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, bool, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventRow, error)
+	FindByExternalIDs(ctx context.Context, workspaceUUID, sessionExternalID string, externalIDs []string) ([]sessionEventRow, error)
+	FindPendingReplayEventsByExternalIDs(ctx context.Context, workspaceUUID, sessionExternalID string, externalIDs []string) ([]pendingReplayEventRow, error)
+	CanSettleModelRequestEnd(ctx context.Context, workspaceUUID, sessionUUID, startID string) (modelRequestSettlementRow, error)
 	FindPrimaryEventByExternalID(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, externalID string) (sessionEventRow, bool, error)
 	FindQuestionAnswer(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, anchorExternalID string) (sessionEventRow, bool, error)
 	HasQuestionWindowInterrupt(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, anchorExternalID string) (bool, error)

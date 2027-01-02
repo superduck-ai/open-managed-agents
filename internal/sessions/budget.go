@@ -174,8 +174,7 @@ func sessionCostReached(totals db.SessionUsageTotals, budgetCents int64) bool {
 
 type sessionBudgetStore interface {
 	GetSessionCore(ctx context.Context, workspaceUUID, sessionID string) (db.Session, bool, error)
-	SumSessionCostTotals(ctx context.Context, workspaceUUID, sessionID string) (db.SessionUsageTotals, error)
-	SetSessionUsage(ctx context.Context, workspaceUUID, sessionID string, usage json.RawMessage) error
+	SyncSessionUsage(ctx context.Context, workspaceUUID, sessionID string, buildUsage func(db.SessionUsageTotals, json.RawMessage) json.RawMessage) (db.Session, db.SessionUsageTotals, bool, error)
 	AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error)
 }
 
@@ -187,12 +186,8 @@ func (s handlerBudgetStore) GetSessionCore(ctx context.Context, workspaceUUID, s
 	return s.handler.db.GetSessionCore(ctx, workspaceUUID, sessionID)
 }
 
-func (s handlerBudgetStore) SumSessionCostTotals(ctx context.Context, workspaceUUID, sessionID string) (db.SessionUsageTotals, error) {
-	return s.handler.db.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
-}
-
-func (s handlerBudgetStore) SetSessionUsage(ctx context.Context, workspaceUUID, sessionID string, usage json.RawMessage) error {
-	return s.handler.db.SetSessionUsage(ctx, workspaceUUID, sessionID, usage)
+func (s handlerBudgetStore) SyncSessionUsage(ctx context.Context, workspaceUUID, sessionID string, buildUsage func(db.SessionUsageTotals, json.RawMessage) json.RawMessage) (db.Session, db.SessionUsageTotals, bool, error) {
+	return s.handler.db.SyncSessionUsage(ctx, workspaceUUID, sessionID, buildUsage)
 }
 
 func (s handlerBudgetStore) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error) {
@@ -221,17 +216,12 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 		return nil
 	}
 	store := h.budgetStoreOrDefault()
-	session, found, err := store.GetSessionCore(ctx, workspaceUUID, sessionID)
-	if err != nil || !found {
-		return err
-	}
-	totals, err := store.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
+	session, totals, found, err := store.SyncSessionUsage(ctx, workspaceUUID, sessionID, sessionUsageJSON)
 	if err != nil {
-		return fmt.Errorf("sum session usage: %w", err)
+		return fmt.Errorf("sync session usage: %w", err)
 	}
-	usage := sessionUsageJSON(totals, session.Budget)
-	if err := store.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
-		return fmt.Errorf("set session usage: %w", err)
+	if !found {
+		return nil
 	}
 	budgetAmount, budgeted := sessionBudgetAmount(session)
 	if !budgeted || session.BudgetReachedAt != nil {
@@ -243,7 +233,7 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	now := time.Now().UTC()
 	usageAt := now
 	idleAt := now.Add(time.Microsecond)
-	usageEvent := h.sessionUsageEvent(session, usage, usageAt)
+	usageEvent := h.sessionUsageEvent(session, session.Usage, usageAt)
 	idleEvent := h.budgetReachedIdleEvent(session, idleAt)
 	created, err := store.AppendSessionBudgetReachedEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{usageEvent, idleEvent}, db.SessionBudgetTransition{Budget: session.Budget, ReachedAt: now})
 	if err != nil {

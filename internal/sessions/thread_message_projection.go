@@ -7,7 +7,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-func (h *Handler) threadMessageCopySpecs(ctx context.Context, session db.Session, codeSessionID, eventType, eventID string, payload map[string]any) ([]sessionEventCopySpec, error) {
+func (h *Handler) threadMessageCopySpecs(ctx context.Context, session db.Session, codeSessionID, eventType, eventID string, payload map[string]any, staged *stagedSessionThreads) ([]sessionEventCopySpec, error) {
 	primaryOnly := []sessionEventCopySpec{newSessionEventCopySpec(eventID, payload, nil, false)}
 	field := "to_session_thread_id"
 	if eventType == "agent.thread_message_received" {
@@ -17,7 +17,7 @@ func (h *Handler) threadMessageCopySpecs(ctx context.Context, session db.Session
 	if childID == "" {
 		return primaryOnly, nil
 	}
-	child, err := h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, childID)
+	child, err := h.lookupSessionThread(ctx, session, childID, staged)
 	if err != nil {
 		return nil, err
 	}

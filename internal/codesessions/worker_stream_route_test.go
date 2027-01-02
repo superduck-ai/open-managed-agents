@@ -63,6 +63,10 @@ func (s *recordingWorkerStreamSink) PublishCodeSessionEvents(context.Context, db
 	return nil
 }
 
+func (s *recordingWorkerStreamSink) PublishCodeSessionEventsForEpoch(context.Context, db.CodeSession, int64, []json.RawMessage) error {
+	return nil
+}
+
 func (s *recordingWorkerStreamSink) PublishCodeSessionStreamEvent(_ context.Context, route CodeSessionStreamRoute, workerEpoch int64, payload json.RawMessage) error {
 	s.publications = append(s.publications, workerStreamPublication{
 		route:       route,

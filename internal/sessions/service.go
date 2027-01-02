@@ -1101,6 +1101,9 @@ func (h *Handler) archiveThreadRoute(w http.ResponseWriter, r *http.Request) err
 		return mapThreadLoadError(err, threadID)
 	}
 	h.finishSessionRemoval(r.Context(), removal)
+	if removal.Session.Status == "terminated" || len(removal.CodeSessionIDs) > 0 {
+		h.enqueueSessionSandboxReclaims(r.Context(), removal.Session)
+	}
 	if changed && thread.ParentThreadUUID != nil && len(removal.StatusEvents) == 0 {
 		h.enqueuePrincipalWebhook(r.Context(), principal, "session.thread_terminated", session.ExternalID, &thread.ExternalID, *thread.ArchivedAt)
 	}

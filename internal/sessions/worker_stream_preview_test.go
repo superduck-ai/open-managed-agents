@@ -289,11 +289,11 @@ func TestPreviewSSEHasNoPersistedEventEnvelope(t *testing.T) {
 	recorder := httptest.NewRecorder()
 
 	writeSSE(recorder, event, "primary-thread")
-	if !strings.HasPrefix(recorder.Body.String(), "id: preview-event\nevent: event_start\n") {
-		t.Fatalf("preview SSE has the wrong frame ID: %s", recorder.Body.String())
+	if !strings.HasPrefix(recorder.Body.String(), "event: event_start\n") {
+		t.Fatalf("preview SSE must omit transport id: %s", recorder.Body.String())
 	}
 
-	data := strings.TrimSpace(strings.TrimPrefix(strings.Split(recorder.Body.String(), "\n")[2], "data: "))
+	data := strings.TrimSpace(strings.TrimPrefix(strings.Split(recorder.Body.String(), "\n")[1], "data: "))
 	var payload struct {
 		CreatedAt       string `json:"created_at"`
 		ProcessedAt     string `json:"processed_at"`
@@ -328,7 +328,7 @@ func TestPreviewSSEFrameIDsMatchFinalContentBlocks(t *testing.T) {
 		previews[1], previews[2], previews[3],
 		{ExternalID: messageID, EventType: "agent.message", Payload: json.RawMessage(`{"type":"agent.message"}`)},
 	}
-	wantIDs := []string{thinkingID, thinkingID, messageID, messageID, messageID, messageID}
+	wantIDs := []string{"", thinkingID, "", "", "", messageID}
 	recorder := httptest.NewRecorder()
 	for _, event := range events {
 		writeSSE(recorder, event, "primary-thread")
@@ -338,6 +338,12 @@ func TestPreviewSSEFrameIDsMatchFinalContentBlocks(t *testing.T) {
 		t.Fatalf("SSE frame count = %d, want %d", len(frames), len(events))
 	}
 	for index, frame := range frames {
+		if wantIDs[index] == "" {
+			if strings.Contains(frame, "id:") {
+				t.Errorf("preview frame %d must not emit id line: %s", index, frame)
+			}
+			continue
+		}
 		if !strings.HasPrefix(frame, "id: "+wantIDs[index]+"\n") {
 			t.Errorf("frame %d has wrong transport ID, want %s: %s", index, wantIDs[index], frame)
 		}
@@ -396,9 +402,9 @@ func TestPreviewSSEUsesTargetEventIDInFrameAndPayload(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				writeSSE(recorder, tc.event, threadID)
 				body := recorder.Body.String()
-				prefix := "id: " + tc.wantID + "\nevent: " + tc.event.EventType + "\ndata: "
-				if !strings.HasPrefix(body, prefix) || !strings.Contains(strings.TrimPrefix(body, prefix), tc.wantID) {
-					t.Fatalf("preview SSE frame and payload must share the target ID: %s", body)
+				prefix := "event: " + tc.event.EventType + "\ndata: "
+				if strings.Contains(body, "id:") || !strings.HasPrefix(body, prefix) || !strings.Contains(strings.TrimPrefix(body, prefix), tc.wantID) {
+					t.Fatalf("preview SSE must omit transport id and retain target ID in payload: %s", body)
 				}
 			}
 		})
@@ -587,8 +593,8 @@ func TestStreamConnectionAcceptsLegacyDeltaWithoutPreviewID(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	writeSSE(recorder, sessionStreamEvent{ExternalID: "sevt_previous", EventType: "agent.thinking", Payload: json.RawMessage(`{"type":"agent.thinking","id":"sevt_previous"}`)}, "thread-test")
 	writeSSE(recorder, event, "thread-test")
-	if !strings.Contains(recorder.Body.String(), "\n\nid:\nevent: event_delta\n") {
-		t.Fatalf("legacy delta must clear the previous SSE frame ID: %s", recorder.Body.String())
+	if !strings.Contains(recorder.Body.String(), "\n\nevent: event_delta\n") || strings.Contains(recorder.Body.String(), "\nid:\n") {
+		t.Fatalf("legacy delta must preserve the previous persisted SSE frame ID: %s", recorder.Body.String())
 	}
 }
 

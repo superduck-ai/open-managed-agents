@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 )
@@ -81,7 +82,7 @@ func TestSessionInputHandoffDoesNotRetryAmbiguousDelivery(t *testing.T) {
 	for _, replayed := range []bool{false, true} {
 		changes := db.SessionEventChanges{Replayed: replayed, Events: []db.SessionEvent{{ExternalID: "first", EventType: "user.message"}, {ExternalID: "second", EventType: "user.message"}}}
 		calls := 0
-		err := queueSessionInputChanges(t.Context(), db.Session{}, changes, func(context.Context, db.Session, []db.SessionEvent, []string) error {
+		err := codesessions.QueueSessionInputChangesWith(t.Context(), db.Session{}, changes, func(context.Context, db.Session, []db.SessionEvent, []string) error {
 			calls++
 			return unavailable
 		})

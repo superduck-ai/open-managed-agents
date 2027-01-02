@@ -42,6 +42,7 @@
         event_type,
         payload, payload_blob_uuid, tool_use_id,
         processed_at,
+        claim_exhausted,
         created_at,
         deleted_at
     </sql>
@@ -82,6 +83,81 @@
         AND session_external_id = #{sessionExternalID}
         AND external_id = #{eventExternalID}
         AND deleted_at IS NULL
+    </select>
+
+    <select id="FindByExternalIDs" resultType="sessionEventRow">
+        SELECT <include refid="columns"/>
+        FROM session_events
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND session_external_id = #{sessionExternalID}
+        AND external_id IN
+        <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">
+            #{externalID}
+        </foreach>
+        AND deleted_at IS NULL
+    </select>
+
+    <select id="FindPendingReplayEventsByExternalIDs" resultType="pendingReplayEventRow">
+        SELECT
+            e.uuid, e.external_id, e.organization_uuid, e.workspace_uuid,
+            e.session_uuid, e.session_external_id, e.thread_uuid, e.thread_external_id,
+            e.event_type, e.payload, e.payload_blob_uuid, e.tool_use_id,
+            e.processed_at, e.claim_exhausted,
+            (
+                e.event_type = 'user.message'
+                AND e.processed_at IS NULL
+                AND (
+                    e.claim_exhausted
+                    OR EXISTS (
+                        SELECT 1 FROM session_events later_int
+                        WHERE later_int.workspace_uuid = e.workspace_uuid
+                          AND later_int.session_uuid = e.session_uuid
+                          AND later_int.thread_uuid = e.thread_uuid
+                          AND later_int.event_type = 'user.interrupt'
+                          AND later_int.deleted_at IS NULL
+                          AND later_int.id &gt; e.id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM session_events later_exh
+                        WHERE later_exh.workspace_uuid = e.workspace_uuid
+                          AND later_exh.session_uuid = e.session_uuid
+                          AND later_exh.thread_uuid = e.thread_uuid
+                          AND later_exh.event_type = 'session.thread_status_idle'
+                          AND later_exh.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'retries_exhausted'
+                          AND later_exh.deleted_at IS NULL
+                          AND later_exh.id &gt; e.id
+                    )
+                )
+            ) AS turn_canceled,
+            e.created_at, e.deleted_at
+        FROM session_events e
+        WHERE e.workspace_uuid = #{workspaceUUID}
+        AND e.session_external_id = #{sessionExternalID}
+        AND e.external_id IN
+        <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">
+            #{externalID}
+        </foreach>
+        AND e.deleted_at IS NULL
+    </select>
+
+    <select id="CanSettleModelRequestEnd" resultType="modelRequestSettlementRow">
+        SELECT
+            EXISTS (
+                SELECT 1 FROM session_events
+                WHERE workspace_uuid = #{workspaceUUID}
+                  AND session_uuid = #{sessionUUID}
+                  AND event_type = 'span.model_request_start'
+                  AND external_id = #{startID}
+                  AND deleted_at IS NULL
+            ) AS has_start,
+            EXISTS (
+                SELECT 1 FROM session_events
+                WHERE workspace_uuid = #{workspaceUUID}
+                  AND session_uuid = #{sessionUUID}
+                  AND event_type = 'span.model_request_end'
+                  AND payload-&gt;&gt;'model_request_start_id' = #{startID}
+                  AND deleted_at IS NULL
+            ) AS has_end
     </select>
 
     <select id="FindPrimaryEventByExternalID" result="optional" resultType="sessionEventRow">

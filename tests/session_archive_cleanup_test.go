@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -225,6 +226,24 @@ type archivePurgeBroker struct {
 	subscribeStarted chan struct{}
 	subscribeRelease chan struct{}
 	failSubscribe    bool
+	publishMu        sync.Mutex
+	publishHook      func(context.Context, string, workerevents.EnvelopeV1) error
+}
+
+func (b *archivePurgeBroker) setPublishHook(hook func(context.Context, string, workerevents.EnvelopeV1) error) {
+	b.publishMu.Lock()
+	b.publishHook = hook
+	b.publishMu.Unlock()
+}
+
+func (b *archivePurgeBroker) Publish(ctx context.Context, messageID string, event workerevents.EnvelopeV1) error {
+	b.publishMu.Lock()
+	hook := b.publishHook
+	b.publishMu.Unlock()
+	if hook != nil {
+		return hook(ctx, messageID, event)
+	}
+	return b.Broker.Publish(ctx, messageID, event)
 }
 
 func (b *archivePurgeBroker) Subscribe(ctx context.Context, id string) (workerevents.Subscription, error) {
@@ -287,7 +306,9 @@ func newSessionCleanupFixture(t *testing.T) *sessionCleanupFixture {
 		t.Fatal(err)
 	}
 	f := &sessionCleanupFixture{app: app, broker: &archivePurgeBroker{Broker: broker}, stream: stream}
-	f.service = codesessions.NewServiceWithCredentials(app.db, app.credentials, nil).WithWorkerEventBroker(f.broker)
+	f.service = codesessions.NewServiceWithCredentials(app.db, app.credentials, nil).
+		WithWorkerEventBroker(f.broker).
+		WithWorkerEventState(nil, app.store)
 	app.server.Close()
 	app.server = httptest.NewServer(api.NewServer(api.ServerDeps{
 		Config: app.cfg, DB: app.db, ObjectStore: app.store,
@@ -378,7 +399,7 @@ func TestSessionTerminationBatchAndReplay(t *testing.T) {
 	}
 }
 
-func TestSessionTerminationBatchKeepsActiveWorkers(t *testing.T) {
+func TestSessionTerminationBatchKeepsTerminatedStateMonotonic(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		t.Run(strconv.FormatBool(history), func(t *testing.T) {
 			f := newSessionCleanupFixture(t)
@@ -387,23 +408,23 @@ func TestSessionTerminationBatchKeepsActiveWorkers(t *testing.T) {
 			running.UUID = uuid.NewV4().String()
 			running.ExternalID += "_running"
 			running.EventType = "session.status_running"
-			if changes, err := appendCleanupEventBatch(t.Context(), f.app.db, worker, []db.SessionEvent{terminationEvent(worker), running}, history); err != nil || len(changes.RetiredCodeSessionIDs) != 0 {
-				t.Fatalf("active session retirement: %+v error=%v", changes, err)
+			if changes, err := appendCleanupEventBatch(t.Context(), f.app.db, worker, []db.SessionEvent{terminationEvent(worker), running}, history); err != nil || len(changes.RetiredCodeSessionIDs) != 1 {
+				t.Fatalf("terminated batch must retire worker: %+v error=%v", changes, err)
 			}
 			session, found, err := f.app.db.GetSession(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
-			if err != nil || !found || session.Status != "running" {
-				t.Fatalf("final batch status: %+v %v", session, err)
+			if err != nil || !found || session.Status != "terminated" {
+				t.Fatalf("final batch status = %q, want terminated (err=%v)", session.Status, err)
 			}
 			primary, found, err := f.app.db.GetPrimarySessionThread(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
-			if err != nil || !found || primary.Status != "running" {
-				t.Fatalf("final primary thread status: %+v %v", primary, err)
+			if err != nil || !found || primary.Status != "terminated" {
+				t.Fatalf("final primary thread status = %q, want terminated (err=%v)", primary.Status, err)
 			}
 			oldEpoch, err := strconv.ParseInt(epoch, 10, 64)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.app.db.ValidateCodeSessionWorkerEpoch(t.Context(), worker.ExternalID, oldEpoch); err != nil {
-				t.Fatalf("active worker revoked: %v", err)
+			if err := f.app.db.ValidateCodeSessionWorkerEpoch(t.Context(), worker.ExternalID, oldEpoch); !errors.Is(err, db.ErrWorkerEpochMismatch) {
+				t.Fatalf("terminated worker epoch still valid: %v", err)
 			}
 		})
 	}

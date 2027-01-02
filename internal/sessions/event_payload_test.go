@@ -146,7 +146,7 @@ func TestPersistedCodeSessionEventsStripInternalCodeSessionID(t *testing.T) {
 		t.Parallel()
 
 		raw := json.RawMessage(`{"type":"agent.message","id":"sevt_msg_1","session_id":"cse_internal_secret","event":{"session_id":"cse_internal_secret"},"content":[{"type":"text","text":"hello"}]}`)
-		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now, nil)
 		if err != nil {
 			t.Fatalf("sessionEventsFromCodeSessionPayload: %v", err)
 		}
@@ -178,7 +178,7 @@ func TestPersistedCodeSessionEventsStripInternalCodeSessionID(t *testing.T) {
 		t.Parallel()
 
 		raw := json.RawMessage(`{"type":"agent.message","id":"sevt_msg_2","session_id":"sesn_public_1","content":[{"type":"text","text":"hello"}]}`)
-		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now, nil)
 		if err != nil {
 			t.Fatalf("sessionEventsFromCodeSessionPayload: %v", err)
 		}

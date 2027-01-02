@@ -363,7 +363,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			},
 			wantSensitiveArgumentNames: []string{"params.LastError"},
 			wantSQLFragments: []string{
-				"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived",
+				"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.removal_stop_reason", "session_deleted", "session_archived", "session_terminated",
 			},
 		}},
 		{"mark brain running", mapperBuilderContract{

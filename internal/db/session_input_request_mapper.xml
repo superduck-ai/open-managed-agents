@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="SessionInputRequestMapper">
   <select id="Find" result="optional">
-    SELECT fingerprint, event_ids::text AS event_ids, settled_input_event_ids::text AS settled_input_event_ids, handoff_completed
+    SELECT fingerprint, CAST(event_ids AS text) AS event_ids, CAST(settled_input_event_ids AS text) AS settled_input_event_ids, handoff_completed
     FROM session_input_requests
     WHERE organization_uuid = #{session.OrganizationUUID}
       AND workspace_uuid = #{session.WorkspaceUUID}
@@ -10,16 +10,135 @@
   </select>
   <insert id="Insert" result="exec">
     INSERT INTO session_input_requests
-      (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids)
+      (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids, handoff_completed)
     VALUES (#{session.OrganizationUUID}, #{session.WorkspaceUUID}, #{session.UUID}, #{request.Key}, #{request.Fingerprint},
-      #{row.EventIDs}::jsonb, #{row.SettledInputEventIDs}::jsonb)
+      CAST(#{row.EventIDs} AS jsonb), CAST(#{row.SettledInputEventIDs} AS jsonb), #{row.HandoffCompleted})
   </insert>
   <update id="CompleteHandoff" result="rows">
-    UPDATE session_input_requests SET handoff_completed = true
+    UPDATE session_input_requests SET handoff_completed = true, claimed_until = NULL
     WHERE organization_uuid = #{session.OrganizationUUID}
       AND workspace_uuid = #{session.WorkspaceUUID}
       AND session_uuid = #{session.UUID}
       AND request_key = #{request.Key}
       AND fingerprint = #{request.Fingerprint}
+  </update>
+  <update id="CompleteHandoffByID" result="rows">
+    UPDATE session_input_requests SET handoff_completed = true, claimed_until = NULL
+    WHERE id = #{id}
+  </update>
+  <update id="CompletePendingBySession" result="exec">
+    UPDATE session_input_requests SET handoff_completed = true, claimed_until = NULL
+    WHERE organization_uuid = #{organizationUUID}
+      AND workspace_uuid = #{workspaceUUID}
+      AND session_uuid = #{sessionUUID}
+      AND NOT handoff_completed
+  </update>
+  <update id="CompletePendingCoveredByEvents" result="exec">
+    UPDATE session_input_requests SET handoff_completed = true, claimed_until = NULL
+    WHERE organization_uuid = #{organizationUUID}
+      AND workspace_uuid = #{workspaceUUID}
+      AND session_uuid = #{sessionUUID}
+      AND NOT handoff_completed
+      AND event_ids &lt;@ CAST(#{eventIDsJSON} AS jsonb)
+  </update>
+  <update id="SettleInterruptedPendingBySession" result="exec">
+    UPDATE session_input_requests r SET handoff_completed = true, claimed_until = NULL
+    WHERE r.organization_uuid = #{organizationUUID}
+      AND r.workspace_uuid = #{workspaceUUID}
+      AND r.session_uuid = #{sessionUUID}
+      AND NOT r.handoff_completed
+      AND NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements_text(r.event_ids) AS eid(val)
+          JOIN session_events e
+            ON e.workspace_uuid = r.workspace_uuid
+           AND e.session_uuid = r.session_uuid
+           AND e.external_id = eid.val
+           AND e.deleted_at IS NULL
+          WHERE e.event_type IN ('user.message', 'user.tool_confirmation', 'user.custom_tool_result', 'user.tool_result', 'user.interrupt')
+            AND NOT (
+                e.event_type = 'user.message'
+                AND (
+                    e.processed_at IS NOT NULL
+                    OR e.claim_exhausted
+                    OR EXISTS (
+                        SELECT 1 FROM session_events later_int
+                        WHERE later_int.workspace_uuid = e.workspace_uuid
+                          AND later_int.session_uuid = e.session_uuid
+                          AND later_int.thread_uuid = e.thread_uuid
+                          AND later_int.event_type = 'user.interrupt'
+                          AND later_int.deleted_at IS NULL
+                          AND later_int.id &gt; e.id
+                    )
+                    OR EXISTS (
+                        SELECT 1 FROM session_events later_exh
+                        WHERE later_exh.workspace_uuid = e.workspace_uuid
+                          AND later_exh.session_uuid = e.session_uuid
+                          AND later_exh.thread_uuid = e.thread_uuid
+                          AND later_exh.event_type = 'session.thread_status_idle'
+                          AND later_exh.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'retries_exhausted'
+                          AND later_exh.deleted_at IS NULL
+                          AND later_exh.id &gt; e.id
+                    )
+                )
+            )
+            AND NOT (
+                e.event_type = 'user.tool_confirmation'
+                AND (e.processed_at IS NOT NULL OR e.claim_exhausted)
+            )
+      )
+  </update>
+  <update id="ClaimPendingHandoffs" result="returning" resultType="pendingSessionInputRequestRow">
+    WITH eligible AS (
+      SELECT r.id, s.external_id AS session_external_id
+      FROM session_input_requests r
+      JOIN sessions s
+        ON s.uuid = r.session_uuid
+       AND s.organization_uuid = r.organization_uuid
+       AND s.workspace_uuid = r.workspace_uuid
+       AND s.deleted_at IS NULL
+       AND s.archived_at IS NULL
+       AND s.status &lt;&gt; 'terminated'
+      WHERE NOT r.handoff_completed
+        AND r.next_attempt_at &lt;= #{now}
+        AND r.created_at &lt;= #{graceCutoff}
+        AND (r.claimed_until IS NULL OR r.claimed_until &lt;= #{now})
+        AND NOT EXISTS (
+            SELECT 1 FROM session_input_requests earlier
+            WHERE earlier.organization_uuid = r.organization_uuid
+              AND earlier.workspace_uuid = r.workspace_uuid
+              AND earlier.session_uuid = r.session_uuid
+              AND NOT earlier.handoff_completed
+              AND earlier.id &lt; r.id
+        )
+        AND EXISTS (
+            SELECT 1 FROM code_sessions cs
+            WHERE cs.organization_uuid = r.organization_uuid
+              AND cs.workspace_uuid = r.workspace_uuid
+              AND cs.session_uuid = r.session_uuid
+              AND cs.status = 'active'
+              AND cs.deleted_at IS NULL
+        )
+      ORDER BY r.next_attempt_at ASC, r.id ASC
+      LIMIT #{limit}
+      FOR UPDATE OF r SKIP LOCKED
+    )
+    UPDATE session_input_requests r
+    SET claimed_until = #{claimUntil}
+    FROM eligible
+    WHERE r.id = eligible.id
+    RETURNING r.id, r.organization_uuid, r.workspace_uuid, r.session_uuid,
+              eligible.session_external_id, r.request_key, r.fingerprint,
+              CAST(r.event_ids AS text) AS event_ids,
+              CAST(r.settled_input_event_ids AS text) AS settled_input_event_ids,
+              r.attempt_count
+  </update>
+  <update id="RecordHandoffFailure" result="exec">
+    UPDATE session_input_requests
+    SET attempt_count = attempt_count + 1,
+        next_attempt_at = #{nextAttemptAt},
+        claimed_until = NULL
+    WHERE id = #{id}
+      AND NOT handoff_completed
   </update>
 </mapper>

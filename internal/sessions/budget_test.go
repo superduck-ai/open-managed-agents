@@ -157,19 +157,15 @@ func (f *fakeBudgetStore) GetSessionCore(context.Context, string, string) (db.Se
 	return f.session, true, nil
 }
 
-func (f *fakeBudgetStore) SumSessionCostTotals(context.Context, string, string) (db.SessionUsageTotals, error) {
-	return f.totals, nil
-}
-
-func (f *fakeBudgetStore) SetSessionUsage(_ context.Context, _, _ string, usage json.RawMessage) error {
+func (f *fakeBudgetStore) SyncSessionUsage(_ context.Context, _, _ string, buildUsage func(db.SessionUsageTotals, json.RawMessage) json.RawMessage) (db.Session, db.SessionUsageTotals, bool, error) {
+	usage := buildUsage(f.totals, f.session.Budget)
 	f.usageUpdates++
-	if bytes.Equal(f.session.Usage, usage) {
-		return nil
+	if !bytes.Equal(f.session.Usage, usage) {
+		f.session.Usage = bytes.Clone(usage)
+		f.session.UpdatedAt = f.session.UpdatedAt.Add(time.Second)
+		f.updatedAtBumps++
 	}
-	f.session.Usage = bytes.Clone(usage)
-	f.session.UpdatedAt = f.session.UpdatedAt.Add(time.Second)
-	f.updatedAtBumps++
-	return nil
+	return f.session, f.totals, true, nil
 }
 
 func (f *fakeBudgetStore) AppendSessionBudgetReachedEvents(_ context.Context, _, _ string, events []db.SessionEvent, transition db.SessionBudgetTransition) (db.SessionEventChanges, error) {
@@ -220,7 +216,7 @@ func TestPublishCodeSessionEventsBudgetRetryRecoveryAndSettledReplay(t *testing.
 		json.RawMessage(`{"type":"span.model_request_end","id":"req_1_end","model_request_start_id":"req_1","model_usage":{"input_tokens":500,"output_tokens":200}}`),
 	}
 
-	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil); err == nil {
+	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil, nil); err == nil {
 		t.Fatal("first publish succeeded, want transient budget transition error")
 	}
 	if store.session.BudgetReachedAt != nil || store.budgetTransitions != 0 || store.updatedAtBumps != 1 {
@@ -229,7 +225,7 @@ func TestPublishCodeSessionEventsBudgetRetryRecoveryAndSettledReplay(t *testing.
 	updatedAfterFirst := store.session.UpdatedAt
 
 	store.failBudgetTransition = false
-	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil); err != nil {
+	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil, nil); err != nil {
 		t.Fatalf("retry publish error = %v", err)
 	}
 	if store.session.BudgetReachedAt == nil || store.budgetTransitions != 1 {
@@ -239,7 +235,7 @@ func TestPublishCodeSessionEventsBudgetRetryRecoveryAndSettledReplay(t *testing.
 		t.Fatalf("settled usage replay bumped updated_at: got %v (bumps=%d), want %v", store.session.UpdatedAt, store.updatedAtBumps, updatedAfterFirst)
 	}
 
-	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil); err != nil {
+	if err := h.publishCodeSessionEvents(t.Context(), route, payloads, nil, nil); err != nil {
 		t.Fatalf("settled replay error = %v", err)
 	}
 	if store.budgetTransitions != 1 || store.updatedAtBumps != 1 || !store.session.UpdatedAt.Equal(updatedAfterFirst) {

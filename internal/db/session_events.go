@@ -111,48 +111,24 @@ func needsAtomicClaimRequest(event SessionEvent) bool {
 
 // History includes events seeded with a new Session and idempotent Worker reports.
 // Neither admits a new client turn.
-func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
+func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, allowModelSettlement bool, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(events)+2)}
-	// The Session lock makes proxy finals and Worker echoes compare against one
-	// committed source at a time, even when they arrive on different API instances.
+	alreadyTerminated := session.Status == "terminated"
+	hasModelRequestEnd := allowModelSettlement && slices.ContainsFunc(events, func(event SessionEvent) bool {
+		return event.EventType == "span.model_request_end"
+	})
 	echoKeys := make(map[string]map[string]int)
 	for _, event := range events {
-		var echo struct {
-			RequestID string `json:"model_request_start_id"`
-			Source    string `json:"_echo_source"`
-			Key       string `json:"_echo_key"`
+		skipEcho, err := skipOppositeAssistantEchoTx(ctx, executor, session, event, echoKeys)
+		if err != nil {
+			return sessionEventBatchResult{}, err
 		}
-		if (event.EventType == "agent.message" || event.EventType == "agent.thinking") && len(event.Payload) > 0 {
-			if err := jsonv2.Unmarshal(event.Payload, &echo); err != nil {
-				return sessionEventBatchResult{}, err
-			}
-		}
-		if echo.RequestID != "" && echo.Source != "" && echo.Key != "" {
-			opposite := "worker"
-			if echo.Source == "worker" {
-				opposite = "proxy"
-			}
-			cacheKey := echo.RequestID + "\x00" + opposite
-			keys, ok := echoKeys[cacheKey]
-			if !ok {
-				stored, err := NewSessionEventMapper(executor).FindAssistantEchoKeys(ctx, session.WorkspaceUUID, session.ExternalID, echo.RequestID, opposite)
-				if err != nil {
-					return sessionEventBatchResult{}, err
-				}
-				keys = make(map[string]int, len(stored))
-				for _, key := range stored {
-					keys[key]++
-				}
-				echoKeys[cacheKey] = keys
-			}
-			if keys[echo.Key] > 0 {
-				keys[echo.Key]--
-				continue
-			}
+		if skipEcho {
+			continue
 		}
 		existing, err := NewSessionEventMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, event.ExternalID)
 		if err == nil {
@@ -167,6 +143,16 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 		}
 		if !errors.Is(mapNoRows(err), ErrNotFound) {
 			return sessionEventBatchResult{}, err
+		}
+		action, err := evaluateTerminatedHistoryEventTx(ctx, executor, session, alreadyTerminated, allowModelSettlement, hasModelRequestEnd, event)
+		if err != nil {
+			return sessionEventBatchResult{}, err
+		}
+		if action == terminatedEventSkip {
+			continue
+		}
+		if action == terminatedEventReject {
+			return sessionEventBatchResult{}, ErrInvalidState
 		}
 		batch, err := sessionEventBatchTx(ctx, executor, session, primary, &worker, event)
 		if err != nil {
@@ -191,6 +177,117 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 	}
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
 	return result, nil
+}
+
+func skipOppositeAssistantEchoTx(ctx context.Context, executor yourbatis.Executor, session Session, event SessionEvent, echoKeys map[string]map[string]int) (bool, error) {
+	if (event.EventType != "agent.message" && event.EventType != "agent.thinking") || len(event.Payload) == 0 {
+		return false, nil
+	}
+	var echo struct {
+		RequestID string `json:"model_request_start_id"`
+		Source    string `json:"_echo_source"`
+		Key       string `json:"_echo_key"`
+	}
+	if err := jsonv2.Unmarshal(event.Payload, &echo); err != nil {
+		return false, err
+	}
+	if echo.RequestID == "" || echo.Source == "" || echo.Key == "" {
+		return false, nil
+	}
+	opposite := "worker"
+	if echo.Source == "worker" {
+		opposite = "proxy"
+	}
+	cacheKey := echo.RequestID + "\x00" + opposite
+	keys, ok := echoKeys[cacheKey]
+	if !ok {
+		stored, err := NewSessionEventMapper(executor).FindAssistantEchoKeys(ctx, session.WorkspaceUUID, session.ExternalID, echo.RequestID, opposite)
+		if err != nil {
+			return false, err
+		}
+		keys = make(map[string]int, len(stored))
+		for _, key := range stored {
+			keys[key]++
+		}
+		echoKeys[cacheKey] = keys
+	}
+	if keys[echo.Key] > 0 {
+		keys[echo.Key]--
+		return true, nil
+	}
+	return false, nil
+}
+
+type terminatedEventAction int
+
+const (
+	terminatedEventAllow terminatedEventAction = iota
+	terminatedEventSkip
+	terminatedEventReject
+)
+
+func evaluateTerminatedHistoryEventTx(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	session Session,
+	alreadyTerminated bool,
+	allowModelSettlement bool,
+	hasModelRequestEnd bool,
+	event SessionEvent,
+) (terminatedEventAction, error) {
+	if !alreadyTerminated || event.EventType == "session.deleted" {
+		return terminatedEventAllow, nil
+	}
+	category := maevents.CategoryFor(event.EventType)
+	if category == maevents.CategorySessionStatus || category == maevents.CategoryThreadStatus {
+		return terminatedEventAllow, nil
+	}
+	if allowModelSettlement && event.EventType == "span.model_request_end" {
+		return evaluateTerminatedModelRequestEndTx(ctx, executor, session, event.Payload)
+	}
+	if allowModelSettlement && hasModelRequestEnd && isSuppressibleModelOutputEvent(event.EventType) {
+		return terminatedEventSkip, nil
+	}
+	return terminatedEventReject, nil
+}
+
+func evaluateTerminatedModelRequestEndTx(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	session Session,
+	rawPayload []byte,
+) (terminatedEventAction, error) {
+	var payload struct {
+		StartID string `json:"model_request_start_id"`
+	}
+	if len(rawPayload) > 0 {
+		if err := jsonv2.Unmarshal(rawPayload, &payload); err != nil {
+			return terminatedEventReject, nil
+		}
+	}
+	if payload.StartID == "" {
+		return terminatedEventReject, nil
+	}
+	row, err := NewSessionEventMapper(executor).CanSettleModelRequestEnd(ctx, session.WorkspaceUUID, session.UUID, payload.StartID)
+	if err != nil {
+		return terminatedEventReject, err
+	}
+	if !row.HasStart {
+		return terminatedEventReject, nil
+	}
+	if row.HasEnd {
+		return terminatedEventSkip, nil
+	}
+	return terminatedEventAllow, nil
+}
+
+func isSuppressibleModelOutputEvent(eventType string) bool {
+	switch eventType {
+	case "agent.message", "agent.thinking", "agent.tool_use", "agent.mcp_tool_use", "agent.custom_tool_use":
+		return true
+	default:
+		return false
+	}
 }
 
 func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, codeSessionInputStateRow, error) {

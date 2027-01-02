@@ -41,7 +41,7 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 	if err != nil {
 		return err
 	}
-	return s.publishWorkerPublicPayloads(ctx, record.ExternalID, []json.RawMessage{raw})
+	return s.publishWorkerPublicPayloadsForEpoch(ctx, record.ExternalID, record.CurrentWorkerEpoch, []json.RawMessage{raw})
 }
 
 func workerStatusPublicPayload(eventType, eventID string, now time.Time, pending []string) map[string]any {

@@ -46,6 +46,17 @@ func TestActivationReplayPreservesReceiveTimeAcrossInputProcessing(t *testing.T)
 	if queued.messageID != processed.messageID {
 		t.Fatalf("replay changed Worker message ID: %s != %s", queued.messageID, processed.messageID)
 	}
+	livePayload, err := service.publicWorkerPayload(t.Context(), codeSession, event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	livePrepared, err := service.prepareInboundEvent(t.Context(), codeSession, livePayload, "public-session", publicSessionEventStableSeed(event))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if livePrepared.messageID != queued.messageID {
+		t.Fatalf("live/outbox message ID %s != activation message ID %s", livePrepared.messageID, queued.messageID)
+	}
 	for _, inbound := range []preparedInboundEvent{queued, processed} {
 		var payload struct {
 			CreatedAt string `json:"created_at"`

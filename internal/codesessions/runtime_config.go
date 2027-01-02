@@ -12,6 +12,7 @@ type runtimeSkillConfig struct {
 	Description string `json:"description"`
 	Version     string `json:"version"`
 	Path        string `json:"path"`
+	Frontmatter string `json:"frontmatter,omitempty"`
 }
 
 type managedAgentRuntimeConfigSchema struct {

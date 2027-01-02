@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -29,6 +30,7 @@ import (
 // 它不持有 HTTP 鉴权、代理连接或日志状态，因而可以安全地注入非 HTTP 调用方。
 type Service struct {
 	skillReader            SessionSkillReader
+	skillFrontmatterCache  sync.Map
 	sandboxProvisioner     SandboxProvisioner
 	eventPayloads          *eventpayload.Store
 	db                     *db.DB

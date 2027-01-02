@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -86,32 +87,118 @@ func (s *Service) sessionSkillDocuments(ctx context.Context, record db.CodeSessi
 	if err != nil {
 		return nil, err
 	}
-	documents := make([]runtimeSkillDocument, 0, len(selected))
+	if directory != "" {
+		return s.loadSingleSkillDocument(ctx, record, selected, directory)
+	}
+	return s.loadSkillCatalogDocuments(ctx, record, selected)
+}
+
+func (s *Service) loadSingleSkillDocument(ctx context.Context, record db.CodeSession, selected []runtimeSkillConfig, directory string) ([]runtimeSkillDocument, error) {
 	for _, skill := range selected {
 		skillDirectory := path.Base(path.Dir(skill.Path))
-		if directory != "" && directory != skillDirectory {
+		if directory != skillDirectory {
 			continue
 		}
 		if s.skillReader == nil {
 			return nil, errRuntimeSkillsUnavailable
 		}
-		data, err := s.skillReader.ReadSessionSkill(ctx, record.WorkspaceUUID, record.SessionExternalID, path.Base(path.Dir(skill.Path)))
+		data, err := s.skillReader.ReadSessionSkill(ctx, record.WorkspaceUUID, record.SessionExternalID, skillDirectory)
 		if err != nil {
 			return nil, err
 		}
-		document := string(data)
-		if directory == "" {
-			document, err = skillFrontmatter(document)
-			if err != nil {
-				return nil, err
-			}
-		}
-		documents = append(documents, runtimeSkillDocument{skill, document})
+		return []runtimeSkillDocument{{skill, string(data)}}, nil
 	}
-	if directory != "" && len(documents) == 0 {
-		return nil, db.ErrNotFound
+	return nil, db.ErrNotFound
+}
+
+const maxConcurrentSkillCatalogReads = 16
+
+func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeSession, selected []runtimeSkillConfig) ([]runtimeSkillDocument, error) {
+	documents := make([]runtimeSkillDocument, len(selected))
+	type uncachedSkill struct {
+		index     int
+		skill     runtimeSkillConfig
+		directory string
+		cacheKey  string
+	}
+	var uncached []uncachedSkill
+	for i, skill := range selected {
+		if skill.Frontmatter != "" {
+			documents[i] = runtimeSkillDocument{skill, skill.Frontmatter}
+			continue
+		}
+		skillDirectory := path.Base(path.Dir(skill.Path))
+		cacheKey := record.WorkspaceUUID + "\x00" + record.SessionExternalID + "\x00" + skillDirectory + "\x00" + skill.Version
+		if cached, ok := s.skillFrontmatterCache.Load(cacheKey); ok {
+			documents[i] = runtimeSkillDocument{skill, cached.(string)}
+			continue
+		}
+		uncached = append(uncached, uncachedSkill{index: i, skill: skill, directory: skillDirectory, cacheKey: cacheKey})
+	}
+	if len(uncached) == 0 {
+		return documents, nil
+	}
+	if s.skillReader == nil {
+		return nil, errRuntimeSkillsUnavailable
+	}
+	if len(uncached) == 1 {
+		item := uncached[0]
+		doc, err := s.readCachedSkillFrontmatter(ctx, record, item.directory, item.cacheKey)
+		if err != nil {
+			return nil, err
+		}
+		documents[item.index] = runtimeSkillDocument{item.skill, doc}
+		return documents, nil
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	workers := min(maxConcurrentSkillCatalogReads, len(uncached))
+	jobs := make(chan uncachedSkill, len(uncached))
+	for _, item := range uncached {
+		jobs <- item
+	}
+	close(jobs)
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for item := range jobs {
+				if readCtx.Err() != nil {
+					return
+				}
+				doc, err := s.readCachedSkillFrontmatter(readCtx, record, item.directory, item.cacheKey)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+				documents[item.index] = runtimeSkillDocument{item.skill, doc}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return documents, nil
+}
+
+func (s *Service) readCachedSkillFrontmatter(ctx context.Context, record db.CodeSession, directory, cacheKey string) (string, error) {
+	data, err := s.skillReader.ReadSessionSkill(ctx, record.WorkspaceUUID, record.SessionExternalID, directory)
+	if err != nil {
+		return "", err
+	}
+	document, err := skillFrontmatter(string(data))
+	if err != nil {
+		return "", err
+	}
+	s.skillFrontmatterCache.Store(cacheKey, document)
+	return document, nil
 }
 
 func selectRuntimeSkills(skills []runtimeSkillConfig, directories map[string]string, snapshot json.RawMessage, allowLegacyRoot bool) ([]runtimeSkillConfig, error) {

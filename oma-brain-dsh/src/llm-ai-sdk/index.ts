@@ -3,7 +3,7 @@ import { AiSdkAdapter } from "./adapter.ts";
 import type { AiSdkAdapterOptions } from "./route.ts";
 
 export { AiSdkAdapter } from "./adapter.ts";
-export type { AiSdkAdapterOptions, AiSdkRoute } from "./route.ts";
+export type { AiSdkAdapterOptions, AiSdkRoute, PromptProjection, ProjectedWireTool, ToolReferenceOverride } from "./route.ts";
 
 export const name = "llm-ai-sdk";
 export const inject = ["llm"];

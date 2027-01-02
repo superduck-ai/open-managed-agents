@@ -3,6 +3,7 @@ package billing
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 )
 
 type ResponseUsage struct {
@@ -21,11 +22,13 @@ type ResponsePayload struct {
 }
 
 type ResponseOutput struct {
-	ID        string `json:"id"`
-	Type      string `json:"type"`
-	CallID    string `json:"call_id"`
-	Name      string `json:"name"`
-	Arguments string `json:"arguments"`
+	ID        string         `json:"id"`
+	Type      string         `json:"type"`
+	CallID    string         `json:"call_id"`
+	Name      string         `json:"name"`
+	Execution string         `json:"execution"`
+	Status    string         `json:"status"`
+	Arguments jsontext.Value `json:"arguments"`
 	Summary   []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
@@ -34,6 +37,17 @@ type ResponseOutput struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	} `json:"content"`
+}
+
+func (o ResponseOutput) ArgumentsString() (string, bool) {
+	if len(o.Arguments) == 0 {
+		return "", true
+	}
+	var text string
+	if err := json.Unmarshal(o.Arguments, &text); err != nil {
+		return "", false
+	}
+	return text, true
 }
 
 func OpenAIUsage(input, output, cached *int64) (Usage, bool) {
@@ -92,6 +106,13 @@ func ParseResponse(data []byte, streaming bool) (ResponsePayload, []byte, bool, 
 	}
 	if response.ID == "" {
 		return response, nil, false, errResponseMissingID
+	}
+	for _, item := range response.Output {
+		if item.Type == "function_call" {
+			if _, ok := item.ArgumentsString(); !ok {
+				return response, nil, false, errors.New("function_call arguments must be a string")
+			}
+		}
 	}
 	return response, raw, true, nil
 }

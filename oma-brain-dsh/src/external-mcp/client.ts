@@ -23,9 +23,16 @@ export function mcpInvocation(tool: RemoteTool, args: Payload, legacy = false): 
   return legacy ? digest : "v2:" + digest;
 }
 
-export function connectedTools(tools: RemoteTool[]): string {
+export function connectedTools(tools: RemoteTool[], compact = false): string {
+  if (compact) {
+    return JSON.stringify({ status: "connected", available_count: tools.length, refresh_pending: false });
+  }
   return JSON.stringify({tools:tools.map(({name,description}) => ({name,description}))});
 }
+
+const MAX_LIST_TOOLS_PAGES = 100;
+const MAX_LIST_TOOLS_ITEMS = 3000;
+const LIST_TOOLS_DEADLINE_MS = 30_000;
 
 function hasOAuthResourceMetadata(header: string): boolean {
   let oauthChallenge = false;
@@ -52,9 +59,11 @@ export class ExternalMcpClient {
   private oauthRejected = false;
   private rejectedCallSession = false;
   private notForwarded?: string;
+  private lastDiscoveryPartial = false;
 
   get authenticationFailed(): boolean { return this.authenticationRejected; }
   get oauthRequired(): boolean { return this.oauthRejected; }
+  get discoveryPartial(): boolean { return this.lastDiscoveryPartial; }
 
   constructor(readonly server: ExternalServer, fetcher: typeof fetch = fetch) {
     traceHooks.registerMcpServer(server.prefix, server.name);
@@ -101,10 +110,8 @@ export class ExternalMcpClient {
       this.transport = new SSEClientTransport(this.server.url, this.options);
       await this.client.connect(this.transport, { signal, timeout: 30_000 });
     }
-    const { tools } = await this.client.listTools(undefined, {
-      signal,
-      timeout: 30_000,
-    });
+    const { tools, partial } = await this.listAllTools(signal);
+    this.lastDiscoveryPartial = partial;
     return tools
       .filter((tool) => !this.server.disabledTools.has(tool.name))
       .map((tool) => ({
@@ -114,6 +121,53 @@ export class ExternalMcpClient {
         inputSchema: tool.inputSchema,
         ...(tool.annotations?.readOnlyHint === true ? { readOnly: true } : {}),
       }));
+  }
+
+  private async listAllTools(signal: AbortSignal): Promise<{
+    tools: Awaited<ReturnType<Client["listTools"]>>["tools"];
+    partial: boolean;
+  }> {
+    const deadlineAt = Date.now() + LIST_TOOLS_DEADLINE_MS;
+    const seenCursors = new Set<string>();
+    const seenNames = new Set<string>();
+    const collected: Awaited<ReturnType<Client["listTools"]>>["tools"] = [];
+    let cursor: string | undefined;
+    let partial = false;
+
+    for (let page = 0; page < MAX_LIST_TOOLS_PAGES; page++) {
+      signal.throwIfAborted();
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        partial = true;
+        break;
+      }
+      const response = await this.client.request(
+        { method: "tools/list", ...(cursor !== undefined ? { params: { cursor } } : {}) },
+        { signal, timeout: remainingMs },
+      ) as Awaited<ReturnType<Client["listTools"]>>;
+      for (const tool of response.tools) {
+        if (seenNames.has(tool.name)) {
+          throw new Error(`Duplicate MCP tool name across pages: ${tool.name}`);
+        }
+        seenNames.add(tool.name);
+        collected.push(tool);
+        if (collected.length >= MAX_LIST_TOOLS_ITEMS) {
+          partial = Boolean(response.nextCursor);
+          return { tools: collected, partial };
+        }
+      }
+      if (!response.nextCursor) {
+        return { tools: collected, partial: false };
+      }
+      if (seenCursors.has(response.nextCursor)) {
+        throw new Error("Duplicate MCP tools/list pagination cursor detected");
+      }
+      seenCursors.add(response.nextCursor);
+      cursor = response.nextCursor;
+    }
+
+    if (cursor !== undefined) partial = true;
+    return { tools: collected, partial };
   }
 
   async provision(signal: AbortSignal): Promise<void> {
@@ -205,7 +259,7 @@ export class ExternalMcpClient {
     this.transport = new StreamableHTTPClientTransport(this.server.url, this.options);
     try {
       await this.client.connect(this.transport, { signal, timeout: 30_000 });
-      const { tools } = await this.client.listTools(undefined, { signal, timeout: 30_000 });
+      const { tools } = await this.listAllTools(signal);
       const current = tools.find(candidate => candidate.name === tool.remoteName);
       if (!current || this.server.disabledTools.has(current.name) || !isDeepStrictEqual(current.inputSchema, tool.inputSchema))
         return { isError: true, content: [{ type: "text" as const, text: "MCP tool definition changed after session expiration; tool was not replayed." }] };

@@ -2,7 +2,7 @@ import { withAttachmentSession } from "./attachments/remote.ts";
 import type { AttachmentStore } from "@deepseek-ai/dsh-attachment";
 import type { GenerateOptions } from "@deepseek-ai/dsh-llm";
 import type { OmaApi } from "./api.ts";
-import type { AiSdkAdapterOptions } from "./llm-ai-sdk/index.ts";
+import type { AiSdkAdapterOptions, AiSdkRoute, PromptProjection } from "./llm-ai-sdk/index.ts";
 import { omaModelInfo } from "./model-configs.ts";
 import { modelSessionID, omaRoute } from "./model-provider.ts";
 import { logSystemPrompt } from "./prompt/debug.ts";
@@ -12,10 +12,16 @@ interface PiAiReplay {
   blocks?: { thinkingSignature?: string }[];
 }
 
-export function omaModelOptions(api: OmaApi, attachments?: AttachmentStore, currentSession?: () => string | undefined): AiSdkAdapterOptions {
+export function omaModelOptions(
+  api: OmaApi,
+  attachments?: AttachmentStore,
+  currentSession?: () => string | undefined,
+  prepareProjection?: (options: GenerateOptions, route: AiSdkRoute) => Promise<PromptProjection | undefined> | PromptProjection | undefined,
+): AiSdkAdapterOptions {
   return {
     attachments,
     callScope: (request, action) => withAttachmentSession(modelSessionID(request), action),
+    prepareProjection,
     imageInput: (_provider, model) => {
       const id = currentSession?.();
       return id === undefined ? undefined : api.assignment(api.modelSessions.get(id) ?? id).launch.models?.[model]?.image_input;

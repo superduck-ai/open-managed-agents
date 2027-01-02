@@ -5,7 +5,7 @@ import type { JSONSchema7, LanguageModelV4CallOptions, LanguageModelV4Message, L
 import {
   LlmError, attributionHeaders, requiredImageOffload, IMAGE_OFFLOAD_REQUIRED_CODE, type AssistantMessage, type ContentBlock, type GenerateOptions, type ToolResultMessage,
 } from "@deepseek-ai/dsh-llm";
-import type { AiSdkRoute } from "./route.ts";
+import type { AiSdkRoute, PromptProjection } from "./route.ts";
 
 const wireEffortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
 
@@ -27,7 +27,12 @@ interface SignedReasoning {
   reasoningEncryptedContent?: string;
 }
 
-export async function callOptions(options: GenerateOptions, route: AiSdkRoute, attachments?: AttachmentStore): Promise<LanguageModelV4CallOptions> {
+export async function callOptions(
+  options: GenerateOptions,
+  route: AiSdkRoute,
+  attachments?: AttachmentStore,
+  projection?: PromptProjection,
+): Promise<LanguageModelV4CallOptions> {
   const requestedMaxOutputTokens = options.maxTokens ?? route.maxOutputTokens;
   const maxOutputTokens = route.maxOutputTokensLimit === undefined ? requestedMaxOutputTokens
     : Math.min(requestedMaxOutputTokens ?? route.maxOutputTokensLimit, route.maxOutputTokensLimit);
@@ -36,26 +41,42 @@ export async function callOptions(options: GenerateOptions, route: AiSdkRoute, a
     ? { ...message, content: message.content.filter(block => block.type === "text") } : message);
   const images = messages.flatMap(message => message.content).filter((block): block is Extract<ContentBlock, { type: "image" }> => block.type === "image" && !block.offloaded);
   const policy = imagePolicy(route.imageInput);
-  const countOffload = requiredImageOffload(messages, { representation: "base64", maxImages: policy.maxImages }, () => 0);
-  if (countOffload > 0) throw new LlmError("Image count budget exceeded", IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages: countOffload });
-  for (const image of images) {
+  if (images.length > 0) {
+    const countOffload = requiredImageOffload(messages, { representation: "base64", maxImages: policy.maxImages }, () => 0);
+    if (countOffload > 0) throw new LlmError("Image count budget exceeded", IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages: countOffload });
     if (!attachments) throw new LlmError("Image attachment storage is unavailable", "INVALID_ARGS");
-    if (!versions.has(image.attachment.attachmentId)) versions.set(image.attachment.attachmentId,
-      await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), options.signal));
+    const uniqueImages = new Map<string, Extract<ContentBlock, { type: "image" }>>();
+    for (const image of images) {
+      if (!uniqueImages.has(image.attachment.attachmentId)) uniqueImages.set(image.attachment.attachmentId, image);
+    }
+    const loaded = await Promise.all(
+      [...uniqueImages.entries()].map(async ([id, image]) => [
+        id,
+        await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), options.signal),
+      ] as const),
+    );
+    for (const [id, attachment] of loaded) versions.set(id, attachment);
   }
-  const content = await prompt({ ...options, messages }, route, versions);
-  const requestBytes = Buffer.byteLength(JSON.stringify({ prompt: content, tools: options.tools }, (_key, value) => value instanceof Uint8Array ? Buffer.from(value).toString("base64") : value));
-  const imageBytes = images.reduce((sum, block) => sum + 4 * Math.ceil(versions.get(block.attachment.attachmentId)!.bytes / 3), 0);
-  const available = Math.max(0, (route.maxRequestBodyBytes ?? Infinity) - 128 * 1024 - (requestBytes - imageBytes));
-  const offloadImages = requiredImageOffload(messages,
-    { representation: "base64", maxImages: policy.maxImages, maxBytes: Math.min(4 * Math.ceil(policy.maxBytes / 3), available) },
-    block => versions.get(block.attachment.attachmentId)!.bytes);
-  if (offloadImages > 0) throw new LlmError("Image request budget exceeded", IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages });
+  const content = await prompt({ ...options, messages }, route, versions, projection);
+  const projectedTools = projection?.tools !== undefined
+    ? [...projection.tools]
+    : options.tools?.length
+      ? options.tools.map((tool) => ({ type: "function" as const, name: tool.name,
+        description: tool.description, inputSchema: tool.parameters as JSONSchema7 }))
+      : undefined;
+  if (images.length > 0) {
+    const requestBytes = estimateSerializedBytes(content) + estimateSerializedBytes(projectedTools) + 32;
+    const imageBytes = images.reduce((sum, block) => sum + 4 * Math.ceil(versions.get(block.attachment.attachmentId)!.bytes / 3), 0);
+    const available = Math.max(0, (route.maxRequestBodyBytes ?? Infinity) - 128 * 1024 - (requestBytes - imageBytes));
+    const offloadImages = requiredImageOffload(messages,
+      { representation: "base64", maxImages: policy.maxImages, maxBytes: Math.min(4 * Math.ceil(policy.maxBytes / 3), available) },
+      block => versions.get(block.attachment.attachmentId)!.bytes);
+    if (offloadImages > 0) throw new LlmError("Image request budget exceeded", IMAGE_OFFLOAD_REQUIRED_CODE, { offloadImages });
+  }
   return {
     prompt: content,
     headers: attributionHeaders(),
-    ...(options.tools?.length ? { tools: options.tools.map((tool) => ({ type: "function" as const, name: tool.name,
-      description: tool.description, inputSchema: tool.parameters as JSONSchema7 })) } : {}),
+    ...(projectedTools?.length ? { tools: projectedTools } : {}),
     ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.stop?.length ? { stopSequences: options.stop } : {}),
@@ -63,6 +84,34 @@ export async function callOptions(options: GenerateOptions, route: AiSdkRoute, a
     ...providerOptionsFor(options, route),
     ...messageReasoning(options, route),
   };
+}
+
+function estimateSerializedBytes(value: unknown): number {
+  if (value === null || value === undefined) return 4;
+  const kind = typeof value;
+  if (kind === "string") return Buffer.byteLength(value as string, "utf8") + 2;
+  if (kind === "number" || kind === "boolean") return String(value).length;
+  if (value instanceof Uint8Array) return 4 * Math.ceil(value.byteLength / 3) + 2;
+  if (Array.isArray(value)) {
+    let total = 2;
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) total += 1;
+      total += estimateSerializedBytes(value[i]);
+    }
+    return total;
+  }
+  if (kind === "object") {
+    let total = 2;
+    let first = true;
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (item === undefined) continue;
+      if (!first) total += 1;
+      first = false;
+      total += Buffer.byteLength(key, "utf8") + 3 + estimateSerializedBytes(item);
+    }
+    return total;
+  }
+  return 0;
 }
 
 function providerOptionsFor(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "providerOptions"> {
@@ -79,7 +128,12 @@ function messageReasoning(options: GenerateOptions, route: AiSdkRoute): Pick<Lan
   return { reasoning: effort };
 }
 
-async function prompt(options: GenerateOptions, route: AiSdkRoute, versions: Map<string, RequestImageAttachment>): Promise<LanguageModelV4Prompt> {
+async function prompt(
+  options: GenerateOptions,
+  route: AiSdkRoute,
+  versions: Map<string, RequestImageAttachment>,
+  projection?: PromptProjection,
+): Promise<LanguageModelV4Prompt> {
   const system = options.system ? [options.system] : [];
   const toolNames = new Map<string, string>();
   const messages: LanguageModelV4Prompt = [];
@@ -96,8 +150,8 @@ async function prompt(options: GenerateOptions, route: AiSdkRoute, versions: Map
       const images = route.toolImagesAsUser ? content.filter(part => part.type === "file") : [];
       if (images.length) {
         pendingToolImages.push({ type: "text", text: `Image output for tool call ${message.toolCallId}:` }, ...images);
-        messages.push({ role: "tool", content: [toolResult(message, toolNames, content.filter(part => part.type === "text"))] });
-      } else messages.push({ role: "tool", content: [toolResult(message, toolNames, content)] });
+        messages.push({ role: "tool", content: [toolResult(message, toolNames, content.filter(part => part.type === "text"), projection)] });
+      } else messages.push({ role: "tool", content: [toolResult(message, toolNames, content, projection)] });
     }
     else if (message.role === "user") {
       messages.push({ role: "user", content: await Promise.all(message.content.map(block => userPart(block, versions))) });
@@ -105,7 +159,11 @@ async function prompt(options: GenerateOptions, route: AiSdkRoute, versions: Map
     else throw new LlmError(`Unsupported model input role: ${message.role}`, "INVALID_ARGS");
   }
   if (pendingToolImages.length) messages.push({ role: "user", content: pendingToolImages });
-  return system.length ? [{ role: "system", content: system.join("\n\n") }, ...messages] : messages;
+  if (!system.length) return messages;
+  const systemMessage: LanguageModelV4Message = projection?.systemCacheControl && route.replayFormat === "oma-messages-v1"
+    ? { role: "system", content: system.join("\n\n"), providerOptions: { anthropic: { cacheControl: projection.systemCacheControl } } }
+    : { role: "system", content: system.join("\n\n") };
+  return [systemMessage, ...messages];
 }
 
 type UserPart = Extract<LanguageModelV4Message, { role: "user" }>["content"][number];
@@ -156,9 +214,32 @@ function reasoningPart(text: string, replay: SignedReasoning, route: AiSdkRoute)
   return { type: "text", text };
 }
 
-function toolResult(message: ToolResultMessage, toolNames: Map<string, string>, content: UserPart[]): Extract<LanguageModelV4Message, { role: "tool" }>["content"][number] {
+function toolResult(
+  message: ToolResultMessage,
+  toolNames: Map<string, string>,
+  content: UserPart[],
+  projection?: PromptProjection,
+): Extract<LanguageModelV4Message, { role: "tool" }>["content"][number] {
   const value = content.filter(part => part.type === "text").map(part => part.text).join("\n");
-  return { type: "tool-result", toolCallId: message.toolCallId, toolName: toolNames.get(message.toolCallId) ?? "",
+  const toolName = toolNames.get(message.toolCallId) ?? "";
+  if (!message.isError && toolName && projection?.toolResultOverrides) {
+    const refs = projection.toolResultOverrides.get(message.toolCallId);
+    if (refs && refs.length > 0) {
+      return {
+        type: "tool-result",
+        toolCallId: message.toolCallId,
+        toolName,
+        output: {
+          type: "content",
+          value: refs.map(ref => ({
+            type: "custom" as const,
+            providerOptions: { anthropic: { type: "tool-reference", toolName: ref.toolName } },
+          })),
+        },
+      };
+    }
+  }
+  return { type: "tool-result", toolCallId: message.toolCallId, toolName,
     output: message.isError ? { type: "error-text", value }
       : content.some(part => part.type === "file") ? { type: "content", value: content } : { type: "text", value } };
 }

@@ -638,3 +638,31 @@ Provider backend 支持 `responses`，通过原生 OpenAI provider 调用 `/v1/r
 ### Responses 加密推理重放
 
 Responses 使用 `store: false` 时，Brain 将推理块的 `itemId` 与 `reasoningEncryptedContent` 写入重放状态，工具执行后的下一轮和会话恢复均通过 SDK 的 OpenAI provider options 还原。仅 `oma-responses-v1` 格式读取这些字段，避免跨协议重放；Anthropic 签名和隐藏推理仍使用原有状态字段。
+
+## 本地工具发现与冻结工具前缀（SUP-101 / SUP-147）
+
+Brain 在 `oma-brain-dsh/src/tool-search/` 提供默认关闭（`OMA_BRAIN_TOOL_SEARCH_MODE=off`）的双语能力卡本地检索、可插拔 Jev 重排接口与冻结工具前缀投影，不新增公开 CMA `/v1/*` 资源或数据库表。
+
+```mermaid
+flowchart LR
+  UserInput["User Input"] --> Constraints["constraints.ts (Negation & Meta Guard)"]
+  Catalog["ScopedCatalogStore (Skills + MCP)"] --> IndexB["LocalCapabilityIndex (Flat TypedArray BM25F + Concept Lists)"]
+  Constraints --> IndexB
+  IndexB -->|"Top-K & Margin"| Decision["GuardedDecisionRanker (150ms Deadline / Breaker / Shadow)"]
+  Catalog --> IndexC["ProjectionChannelIndex (BLAKE2s-12 Sparse RRF)"]
+  IndexC --> Decision
+  Decision -->|"Verified Output DTO"| Controller["ToolSearchController"]
+  Controller -->|"FrozenPlan (UTF-8 Byte Order)"| Projection["llm-ai-sdk/prompt.ts (deferLoading + Static cacheControl + Trusted tool-reference)"]
+  Projection --> GoProxy["internal/messages (Surgical Byte-Range File Expansion)"]
+```
+
+### 冻结前缀与协议边界
+
+- **冻结工具声明**：首次交互模型请求前由 `buildFrozenPlan` 按完整 wire name 的无符号 UTF-8 字节升序与递归 canonical JSON Schema 固化工具清单；跨轮次、检索、索引重建和常规重试均沿用同一份声明，禁止按 Top-K 动态替换或重排 `tools[]`。
+- **三协议投影**：Messages 在 `messages_references` 模式下为冷 MCP 附加 `providerOptions.anthropic.deferLoading=true`、在静态 system 尾附加 `cacheControl={type:"ephemeral"}`（禁止在 deferred 工具上打断点），并仅对受控 `ToolSearchController` 验证且非错误的搜索调用输出 `tool-reference` 自定义内容块；Chat Completions 与普通 Responses 保持全量冻结函数声明且不发送 Anthropic 专有字段。
+- **服务端字节保真**：`internal/messages/file_reference_content.go` 改为基于 JSON token 偏移量对变动的 `messages[].content` 区间做不相交字节拼接并关闭 HTML 转义，拒绝重复顶层 `messages` 或消息内重复 `content` 键，确保展开 `file_id` 时 `tools`、`system` 及 `<`、`>`、`&`、中文等原始字节零漂移。`internal/billing/openai.go` 与 `internal/messages/responses.go` 在保持 `function_call.arguments` 必须为字符串的同时兼容 `tool_search_call` 对象参数。
+
+### 关键热路径优化
+
+- **0 图请求跳过全量序列化**：`oma-brain-dsh/src/llm-ai-sdk/prompt.ts` 在请求无未卸载图片时跳过整包 `JSON.stringify` 字节测算，有图时并行读取去重附件并以递归字节累加器估算体积。
+- **MCP 分页与 Skill 目录缓存**：`ExternalMcpClient` 统一通过 `listAllTools` 跟随 `nextCursor`（带重复 cursor 检测、30s 期限、100 页与 3,000 条上限）；`internal/codesessions/runtime_skills.go` 支持 `runtime_skills[].frontmatter` 直出、基于 `(workspace, session, directory, version)` 的不可变 frontmatter 缓存与 16 路有界并发冷读。

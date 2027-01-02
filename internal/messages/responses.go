@@ -60,9 +60,22 @@ func (o *responseObservation) responseMessages(response billing.ResponsePayload)
 			continue
 		}
 		if item.Type == "function_call" {
-			block := responseContentBlock{ID: item.CallID, Type: "tool_use", Name: item.Name, Input: json.RawMessage(item.Arguments)}
+			args, ok := item.ArgumentsString()
+			if !ok {
+				o.malformed = true
+				return
+			}
+			block := responseContentBlock{ID: item.CallID, Type: "tool_use", Name: item.Name, Input: json.RawMessage(args)}
 			o.addMessage(index, block)
 			o.result.ToolUseIDs = append(o.result.ToolUseIDs, item.CallID)
+			index++
+			o.stopReason = "tool_use"
+			continue
+		}
+		if item.Type == "tool_search_call" {
+			if item.Execution != "client" || item.CallID == "" {
+				continue
+			}
 			index++
 			o.stopReason = "tool_use"
 			continue

@@ -11,15 +11,39 @@ func (d *DB) GetSessionEventByUUID(ctx context.Context, workspaceUUID, sessionUU
 	return row.event(), mapNoRows(err)
 }
 
+type OAuthConsoleBinding struct {
+	AccountUUID      string `json:"account_uuid,omitempty"`
+	UserUUID         string `json:"user_uuid,omitempty"`
+	UserExternalID   string `json:"user_external_id,omitempty"`
+	OrganizationUUID string `json:"organization_uuid,omitempty"`
+	WorkspaceUUID    string `json:"workspace_uuid,omitempty"`
+	BrowserHash      string `json:"browser_hash"`
+}
+
 type OAuthContinuation struct {
-	PairingProvider string `json:"pairing_provider,omitempty"`
-	InputUUID       string `json:"input_uuid,omitempty"`
-	ChannelID       string `json:"channel_id,omitempty"`
-	SessionUUID     string `json:"session_uuid"`
-	EventUUID       string `json:"event_uuid"`
-	ChannelUUID     string `json:"channel_uuid"`
-	BrowserHash     string `json:"browser_hash"`
-	Identity        bool   `json:"identity,omitzero"`
+	PairingProvider string               `json:"pairing_provider,omitempty"`
+	InputUUID       string               `json:"input_uuid,omitempty"`
+	ChannelID       string               `json:"channel_id,omitempty"`
+	SessionUUID     string               `json:"session_uuid"`
+	EventUUID       string               `json:"event_uuid"`
+	ChannelUUID     string               `json:"channel_uuid"`
+	BrowserHash     string               `json:"browser_hash"`
+	Identity        bool                 `json:"identity,omitzero"`
+	Console         *OAuthConsoleBinding `json:"console,omitempty"`
+}
+
+func (c *OAuthContinuation) IsChannel() bool {
+	if c == nil || c.Console != nil {
+		return false
+	}
+	return c.ChannelUUID != "" || c.SessionUUID != "" || c.InputUUID != "" || c.BrowserHash != ""
+}
+
+func (c *OAuthContinuation) ConsoleBinding() *OAuthConsoleBinding {
+	if c == nil {
+		return nil
+	}
+	return c.Console
 }
 
 func oauthContinuationJSON(value *OAuthContinuation) (*string, error) {

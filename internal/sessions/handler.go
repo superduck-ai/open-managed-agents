@@ -126,7 +126,8 @@ type sendEventsResponse struct {
 }
 
 type sessionCreateRequest struct {
-	identityBinding *db.InsertSessionIdentityParams
+	identityBinding        *db.InsertSessionIdentityParams
+	allowedPersonalVaultID string
 	sessionMutationRequest
 	InitialEvents json.RawMessage `json:"initial_events"`
 	IdentityID    json.RawMessage `json:"identity_id"`

@@ -14,6 +14,15 @@
         deleted_at
     </sql>
 
+    <sql id="excludePersonalChannelVault">
+        NOT EXISTS (
+            SELECT 1
+            FROM channel_user_vaults cuv
+            WHERE cuv.workspace_uuid = vaults.workspace_uuid
+            AND cuv.vault_uuid = vaults.uuid
+        )
+    </sql>
+
     <insert id="Insert" result="returning" resultType="vaultRow">
         INSERT INTO vaults (
             uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid,
@@ -32,6 +41,21 @@
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{externalID}
         AND deleted_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
+    </select>
+
+    <select id="FindPersonalChannelByExternalID" resultType="vaultRow">
+        SELECT <include refid="columns"/>
+        FROM vaults
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{externalID}
+        AND deleted_at IS NULL
+        AND EXISTS (
+            SELECT 1
+            FROM channel_user_vaults cuv
+            WHERE cuv.workspace_uuid = vaults.workspace_uuid
+            AND cuv.vault_uuid = vaults.uuid
+        )
     </select>
 
     <select id="ListActiveByExternalIDs" resultType="vaultReferenceRow">
@@ -56,6 +80,7 @@
             <if test="vaultUUID != ''">OR uuid = #{vaultUUID}</if>
         )
         AND deleted_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
     </select>
 
     <update id="UpdateByExternalID" result="returning" resultType="vaultRow">
@@ -66,6 +91,7 @@
         WHERE workspace_uuid = #{params.WorkspaceUUID}
         AND external_id = #{params.ExternalID}
         AND deleted_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
         RETURNING <include refid="columns"/>
     </update>
 
@@ -76,6 +102,7 @@
         AND external_id = #{externalID}
         AND deleted_at IS NULL
         AND archived_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
         RETURNING <include refid="columns"/>
     </update>
 
@@ -84,6 +111,7 @@
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{externalID}
         AND deleted_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
         FOR UPDATE
     </select>
 
@@ -107,6 +135,7 @@
         FROM vaults
         WHERE workspace_uuid = #{params.WorkspaceUUID}
         AND deleted_at IS NULL
+        AND <include refid="excludePersonalChannelVault"/>
         <if test="!params.IncludeArchived">AND archived_at IS NULL</if>
         <if test="params.Cursor != nil">
             AND (created_at, uuid) &lt; (#{params.Cursor.CreatedAt}, #{params.Cursor.UUID})
@@ -115,6 +144,12 @@
                 WHERE cursor_vault.workspace_uuid = #{params.WorkspaceUUID}
                 AND cursor_vault.uuid = #{params.Cursor.UUID}
                 AND cursor_vault.created_at = #{params.Cursor.CreatedAt}
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM channel_user_vaults cursor_cuv
+                    WHERE cursor_cuv.workspace_uuid = cursor_vault.workspace_uuid
+                    AND cursor_cuv.vault_uuid = cursor_vault.uuid
+                )
             )
         </if>
         ORDER BY created_at DESC, uuid DESC

@@ -179,7 +179,14 @@ func (s *Server) handleEnvOAuthVaultAuthStart(w http.ResponseWriter, r *http.Req
 		writeEnvOAuthStartError(w, http.StatusConflict, envOAuthErrorProviderUnavailable, "")
 		return
 	}
+	flowID, err := ids.New("eof_")
+	if err != nil {
+		writeEnvOAuthStartError(w, http.StatusInternalServerError, envOAuthErrorInvalidRequest, "")
+		return
+	}
+	nonce, continuation := newConsoleOAuthBinding(principal, flowID, principal.OrganizationUUID, workspace.UUID)
 	flow, authorizeURL, err := oauthflows.CreateEnv(r.Context(), s.db, s.vaultSecrets, provider, db.EnvOAuthFlow{
+		ExternalID: flowID, Continuation: continuation,
 		OrganizationUUID: principal.OrganizationUUID, WorkspaceUUID: workspace.UUID,
 		VaultUUID: vault.UUID, VaultExternalID: vault.ExternalID,
 		CredentialExternalID: req.CredentialID, SecretName: secretName, DisplayName: req.DisplayName,
@@ -190,7 +197,18 @@ func (s *Server) handleEnvOAuthVaultAuthStart(w http.ResponseWriter, r *http.Req
 		writeEnvOAuthStartError(w, http.StatusServiceUnavailable, envOAuthErrorProviderUnavailable, "")
 		return
 	}
+	s.setConsoleOAuthNonceCookie(w, r, flow.ExternalID, nonce)
 	httpapi.WriteJSON(w, http.StatusOK, envOAuthVaultAuthStartResponse{OAuthFlowID: flow.ExternalID, AuthorizeURL: authorizeURL})
+}
+
+func (s *Server) writeTerminalEnvOAuthError(w http.ResponseWriter, r *http.Request, flow db.EnvOAuthFlow, errorCode string) {
+	if !flow.Continuation.IsChannel() {
+		s.clearConsoleOAuthNonceCookie(w, r, flow.ExternalID)
+	}
+	writeEnvOAuthCallback(w, envOAuthCallbackPayload{
+		Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
+		VaultID: flow.VaultExternalID, ErrorCode: errorCode,
+	})
 }
 
 func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.Request) {
@@ -207,14 +225,14 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 		writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: state, ErrorCode: envOAuthErrorInvalidRequest})
 		return
 	}
-	if !validChannelOAuthBrowser(r, flow.Continuation) {
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, ErrorCode: envOAuthErrorInvalidRequest})
+	if status, ok := s.authorizeVaultOAuthCallback(r, flow.ExternalID, flow.OrganizationUUID, flow.WorkspaceUUID, flow.Continuation); !ok {
+		writeEnvOAuthCallbackStatus(w, status, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, ErrorCode: envOAuthErrorInvalidRequest})
 		return
 	}
 	switch flow.Status {
 	case "completed":
-		if flow.Continuation == nil {
-			writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorInvalidRequest})
+		if !flow.Continuation.IsChannel() {
+			s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorInvalidRequest)
 			return
 		}
 		s.completeChannelEnvOAuth(w, r, flow, flow.CredentialExternalID)
@@ -230,37 +248,25 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 		if code == "" {
 			code = envOAuthErrorInvalidRequest
 		}
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: code,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, code)
 		return
 	}
 	now := time.Now().UTC()
 	if now.After(flow.ExpiresAt) {
 		s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorInvalidRequest, now)
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorInvalidRequest,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorInvalidRequest)
 		return
 	}
 	if providerError := strings.TrimSpace(r.URL.Query().Get("error")); providerError != "" {
 		s.logger.WarnContext(r.Context(), "env oauth callback provider error", "flow_uuid", flow.UUID, "error_code", envOAuthErrorTokenExchangeFailed)
 		s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorTokenExchangeFailed, now)
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorTokenExchangeFailed,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorTokenExchangeFailed)
 		return
 	}
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	if code == "" {
 		s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorTokenExchangeFailed, now)
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorTokenExchangeFailed,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorTokenExchangeFailed)
 		return
 	}
 	var customProvider *vaultsapi.EnvOAuthCustomProvider
@@ -273,7 +279,7 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 		}
 		if openErr != nil || customProvider == nil {
 			s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorProviderUnavailable, now)
-			writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorProviderUnavailable})
+			s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorProviderUnavailable)
 			return
 		}
 		clientID = customProvider.ClientID
@@ -282,12 +288,12 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 		provider, err = s.resolveEnvOAuthFlowProvider(r.Context(), flow)
 		if err != nil || provider.ClientID == "" || provider.ClientSecret == "" {
 			s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorProviderUnavailable, now)
-			writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorProviderUnavailable})
+			s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorProviderUnavailable)
 			return
 		}
 		if flow.ProviderVersion != provider.Version || flow.ProviderVersion == 0 {
 			s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorInvalidRequest, now)
-			writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorInvalidRequest})
+			s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorInvalidRequest)
 			return
 		}
 		clientID = provider.ClientID
@@ -295,7 +301,7 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 			clientID, err = platformoauth.OpenClientField(r.Context(), s.vaultSecrets, platformoauth.FlowClientIDBinding(flow), flow.ClientIDEnvelope)
 			if err != nil {
 				s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorProviderUnavailable, now)
-				writeEnvOAuthCallback(w, envOAuthCallbackPayload{Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID, VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorProviderUnavailable})
+				s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorProviderUnavailable)
 				return
 			}
 		}
@@ -321,10 +327,7 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 	if err != nil {
 		s.logger.ErrorContext(r.Context(), "exchange env oauth code", "flow_uuid", flow.UUID, "error_code", envOAuthErrorTokenExchangeFailed)
 		s.failEnvOAuthFlow(r.Context(), flow.ExternalID, envOAuthErrorTokenExchangeFailed, now)
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: envOAuthErrorTokenExchangeFailed,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, envOAuthErrorTokenExchangeFailed)
 		return
 	}
 	if flow.Continuation != nil && flow.Continuation.Identity {
@@ -336,17 +339,14 @@ func (s *Server) handleEnvOAuthVaultAuthCallback(w http.ResponseWriter, r *http.
 		errorCode := envOAuthCredentialSaveErrorCode(err)
 		s.logger.ErrorContext(r.Context(), "save env oauth credential", "flow_uuid", flow.UUID, "error", err)
 		s.failEnvOAuthFlow(r.Context(), flow.ExternalID, errorCode, now)
-		writeEnvOAuthCallback(w, envOAuthCallbackPayload{
-			Type: "vault_oauth_complete", Status: "error", FlowID: flow.ExternalID,
-			VaultID: flow.VaultExternalID, ErrorCode: errorCode,
-		})
+		s.writeTerminalEnvOAuthError(w, r, flow, errorCode)
 		return
 	}
 	s.completeChannelEnvOAuth(w, r, flow, credentialID)
 }
 
 func (s *Server) saveEnvOAuthCredential(ctx context.Context, flow db.EnvOAuthFlow, token vaultsapi.OAuthTokenEndpointResult, customProvider *vaultsapi.EnvOAuthCustomProvider, now time.Time) (string, error) {
-	if c := flow.Continuation; c != nil {
+	if c := flow.Continuation; c.IsChannel() {
 		target, err := s.channelService.OAuthContinuationTarget(ctx, flow.WorkspaceUUID, c)
 		if err != nil {
 			return "", err
@@ -580,9 +580,13 @@ func writeEnvOAuthStartError(w http.ResponseWriter, status int, errorCode, flowI
 }
 
 func writeEnvOAuthCallback(w http.ResponseWriter, payload envOAuthCallbackPayload) {
+	writeEnvOAuthCallbackStatus(w, http.StatusOK, payload)
+}
+
+func writeEnvOAuthCallbackStatus(w http.ResponseWriter, status int, payload envOAuthCallbackPayload) {
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
 		payloadJSON = []byte(`{"type":"vault_oauth_complete","status":"error","error_code":"invalid_request"}`)
 	}
-	writeVaultOAuthCallback(w, "env-oauth", payloadJSON, err != nil || payload.Status != "ok")
+	writeVaultOAuthCallbackStatus(w, status, "env-oauth", payloadJSON, err != nil || payload.Status != "ok")
 }

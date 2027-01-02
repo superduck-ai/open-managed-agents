@@ -17,6 +17,9 @@ import (
 )
 
 func (s *Server) loadPlatformSession(r *http.Request) (platformsession.Session, *httpapi.Error) {
+	if s.platformStore == nil {
+		return platformsession.Session{}, platformIdentityUnauthorized()
+	}
 	sessionKey := auth.ExtractPlatformSessionKey(r)
 	if sessionKey == "" {
 		return platformsession.Session{}, platformIdentityUnauthorized()

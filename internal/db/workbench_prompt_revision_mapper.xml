@@ -20,6 +20,17 @@
         LIMIT 1
     </select>
 
+    <select id="FindWorkspaceUUIDByRevision" result="scalar">
+        SELECT p.workspace_uuid
+        FROM workbench_prompt_revisions r
+        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
+        WHERE r.organization_uuid = #{organizationUUID}
+        AND p.organization_uuid = #{organizationUUID}
+        AND r.revision_uuid = #{revisionUUID}
+        ORDER BY r.created_at DESC, r.uuid DESC
+        LIMIT 1
+    </select>
+
     <insert id="Upsert" result="rows">
         WITH target_prompt AS (
             SELECT uuid

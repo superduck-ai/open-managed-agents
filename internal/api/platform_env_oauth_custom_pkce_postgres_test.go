@@ -70,6 +70,7 @@ func TestEnvOAuthCustomPostgres(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
+	f.recordStartCookies(response.OAuthFlowID, recorder)
 	target, err := url.Parse(response.AuthorizeURL)
 	if err != nil || target.Scheme+"://"+target.Host+target.Path != custom.AuthorizeEndpoint || target.Query().Get("scope") != "read" || target.Query().Get("client_id") != "synthetic-custom-client" || target.Query().Get("code_challenge_method") != "S256" {
 		t.Fatal("Custom 授权未使用独立端点/PKCE")

@@ -160,7 +160,7 @@ MCP 授权恢复在开始等待和返回成功前分别检查渠道会话是否�
 
 ## 隔离与扩展
 
-渠道通过 `channel_user_vaults` 保存组织、工作区、渠道类型、应用 ID、操作者与原生 Vault UUID 的关联。身份组合和 Vault UUID 分别唯一；首次创建复用原生 Vault 插入，并与关联在同一事务中提交。新 Vault 使用原生 `vlt_` ID，不增加类型或专属 Vault 服务。已有验收 Vault 通过迁移补关联，不改 ID、凭据或令牌。`00157` 将原关联表重命名为 `channel_user_vaults`，保留 `00156` 历史迁移及现有关联数据。
+渠道通过 `channel_user_vaults` 保存组织、工作区、渠道类型、应用 ID、操作者与原生 Vault UUID 的关联。身份组合和 Vault UUID 分别唯一；首次创建复用原生 Vault 插入，并与关联在同一事务中提交。新 Vault 使用原生 `vlt_` ID，不增加类型或专属 Vault 服务。普通工作区级 Vault 查询与变更（`vault_mapper.xml` 的列表、读取、按标识查找、更新、归档、删除以及 `/v1/vaults`、`/v1/sessions`、`/v1/deployments`、`/v1/channels`、评测任务和控制台 OAuth 发起入口）在存储层统一过滤 `channel_user_vaults`，防止同工作区其他成员或 API Key 枚举、篡改、删除或挂载他人个人 Vault；仅渠道运行时和受信任的渠道会话创建路径通过显式 `GetPersonalChannelVault` 读取个人 Vault。已有验收 Vault 通过迁移补关联，不改 ID、凭据或令牌。`00157` 将原关联表重命名为 `channel_user_vaults`，保留 `00156` 历史迁移及现有关联数据。
 
 渠道通过原生 `vault_ids` 传递挂载。配置任意个人 OAuth 客户端后，私聊和按发送者隔离的群会话均优先使用该发送者的个人 Vault，再使用显式共享挂载。未配置时，私聊保持手动挂载优先，群会话只使用共享挂载。
 

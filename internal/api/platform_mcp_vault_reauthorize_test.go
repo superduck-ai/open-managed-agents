@@ -176,10 +176,33 @@ func testOAuthCallbackSealFailure(t *testing.T, server *Server, credential db.Va
 		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "callback-access", "refresh_token": "callback-refresh", "expires_in": 3600})
 	}))
 	defer upstream.Close()
+	channelBrowser := "reauth-channel-browser-token"
 	createFlow := func() db.MCPOAuthFlow {
 		now := time.Now().UTC()
 		server.cfg.Vault.OAuthServiceBindings = []config.OAuthServiceBindingConfig{{ServiceURL: "https://bridge.example", CredentialTargetURL: credential.CredentialKey}}
-		flow := db.MCPOAuthFlow{UUID: uuid.NewV4().String(), ExternalID: uuid.NewV4().String(), OrganizationUUID: credential.OrganizationUUID, WorkspaceUUID: credential.WorkspaceUUID, VaultUUID: credential.VaultUUID, VaultExternalID: credential.VaultExternalID, UserUUID: uuid.NewV4().String(), MCPServerURL: "https://bridge.example", RedirectURL: "http://localhost/oauth/callback", DisplayName: "reauthorize", AuthorizationEndpoint: upstream.URL, TokenEndpoint: upstream.URL, ClientID: "test-client", ClientCredentialSource: "sealed", TokenEndpointAuthMethod: "none", CodeChallengeMethod: "S256", Status: "pending", CreatedAt: now, UpdatedAt: now, ExpiresAt: now.Add(time.Minute)}
+		flow := db.MCPOAuthFlow{
+			Continuation:            &db.OAuthContinuation{ChannelUUID: uuid.NewV4().String(), BrowserHash: channelOAuthBrowserHash(channelBrowser)},
+			UUID:                    uuid.NewV4().String(),
+			ExternalID:              uuid.NewV4().String(),
+			OrganizationUUID:        credential.OrganizationUUID,
+			WorkspaceUUID:           credential.WorkspaceUUID,
+			VaultUUID:               credential.VaultUUID,
+			VaultExternalID:         credential.VaultExternalID,
+			UserUUID:                uuid.NewV4().String(),
+			MCPServerURL:            "https://bridge.example",
+			RedirectURL:             "http://localhost/oauth/callback",
+			DisplayName:             "reauthorize",
+			AuthorizationEndpoint:   upstream.URL,
+			TokenEndpoint:           upstream.URL,
+			ClientID:                "test-client",
+			ClientCredentialSource:  "sealed",
+			TokenEndpointAuthMethod: "none",
+			CodeChallengeMethod:     "S256",
+			Status:                  "pending",
+			CreatedAt:               now,
+			UpdatedAt:               now,
+			ExpiresAt:               now.Add(time.Minute),
+		}
 		envelope, err := vaultsapi.SealMCPOAuthFlowSecrets(t.Context(), server.vaultSecrets, flow, "", "test-pkce-verifier")
 		if err != nil {
 			t.Fatal(err)
@@ -197,7 +220,9 @@ func testOAuthCallbackSealFailure(t *testing.T, server *Server, credential db.Va
 	}
 	callback := func(flow db.MCPOAuthFlow) string {
 		recorder := httptest.NewRecorder()
-		server.handlePlatformMCPVaultAuthCallback(recorder, httptest.NewRequest(http.MethodGet, "/oauth/callback?state="+flow.ExternalID+"&code=test-code", nil))
+		req := httptest.NewRequest(http.MethodGet, "/oauth/callback?state="+flow.ExternalID+"&code=test-code", nil)
+		req.AddCookie(&http.Cookie{Name: "oma_channel_oauth", Value: channelBrowser})
+		server.handlePlatformMCPVaultAuthCallback(recorder, req)
 		return recorder.Body.String()
 	}
 	failed := createFlow()

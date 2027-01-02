@@ -261,7 +261,11 @@ func (h *workbenchHandler) handleListWorkbenchPromptRevisions(w http.ResponseWri
 		appendRevision(revision, revisionID)
 		hasLatest = true
 	}
-	for _, revisionID := range h.evaluationRevisionIDs(r) {
+	evalRevisionIDs, err := h.evaluationRevisionIDs(r, promptID)
+	if workbenchWritePersistenceError(w, err) {
+		return
+	}
+	for _, revisionID := range evalRevisionIDs {
 		if seenRevisions[revisionID] {
 			continue
 		}
@@ -2205,7 +2209,7 @@ func (h *workbenchHandler) storeEvaluation(r *http.Request, evaluation map[strin
 		if evaluationID == "" {
 			return nil
 		}
-		if err := store.UpsertWorkbenchEvaluation(r.Context(), WorkbenchEvaluationRecord{
+		if err := store.UpsertWorkbenchEvaluation(r.Context(), workbenchWorkspaceUUID(r), WorkbenchEvaluationRecord{
 			OrgUUID:        workbenchOrgUUID(r),
 			RevisionUUID:   revisionID,
 			EvaluationUUID: evaluationID,
@@ -2235,7 +2239,7 @@ func (h *workbenchHandler) storedEvaluations(r *http.Request, revisionID string)
 
 func (h *workbenchHandler) storedEvaluationMaps(r *http.Request, revisionID string) []map[string]any {
 	if store := h.store; store != nil {
-		records, err := store.ListWorkbenchEvaluations(r.Context(), workbenchOrgUUID(r), strings.TrimSpace(revisionID))
+		records, err := store.ListWorkbenchEvaluations(r.Context(), workbenchOrgUUID(r), workbenchWorkspaceUUID(r), strings.TrimSpace(revisionID))
 		if err == nil {
 			evaluations := make([]map[string]any, 0, len(records))
 			for _, record := range records {
@@ -2252,7 +2256,8 @@ func (h *workbenchHandler) storedEvaluationMaps(r *http.Request, revisionID stri
 
 func (h *workbenchHandler) updateEvaluation(r *http.Request, evaluationID string, body map[string]any) (map[string]any, bool, error) {
 	if store := h.store; store != nil {
-		record, err := store.GetWorkbenchEvaluation(r.Context(), workbenchOrgUUID(r), strings.TrimSpace(evaluationID))
+		workspaceUUID := workbenchWorkspaceUUID(r)
+		record, err := store.GetWorkbenchEvaluation(r.Context(), workbenchOrgUUID(r), workspaceUUID, strings.TrimSpace(evaluationID))
 		if err == nil && record != nil {
 			next := h.evaluationWithPatch(r, record.Payload, body)
 			revisionID := strings.TrimSpace(workbenchString(next["revision_id"]))
@@ -2260,7 +2265,7 @@ func (h *workbenchHandler) updateEvaluation(r *http.Request, evaluationID string
 				revisionID = record.RevisionUUID
 				next["revision_id"] = revisionID
 			}
-			if err := store.UpsertWorkbenchEvaluation(r.Context(), WorkbenchEvaluationRecord{
+			if err := store.UpsertWorkbenchEvaluation(r.Context(), workspaceUUID, WorkbenchEvaluationRecord{
 				OrgUUID:        record.OrgUUID,
 				RevisionUUID:   revisionID,
 				EvaluationUUID: record.EvaluationUUID,
@@ -2336,7 +2341,7 @@ func (h *workbenchHandler) deleteEvaluation(r *http.Request, evaluationID string
 		return nil, false, nil
 	}
 	if store := h.store; store != nil {
-		record, err := store.DeleteWorkbenchEvaluation(r.Context(), workbenchOrgUUID(r), strings.TrimSpace(evaluationID))
+		record, err := store.DeleteWorkbenchEvaluation(r.Context(), workbenchOrgUUID(r), workbenchWorkspaceUUID(r), strings.TrimSpace(evaluationID))
 		if err == nil && record != nil {
 			return workbenchCloneMap(record.Payload), true, nil
 		}
@@ -2400,12 +2405,9 @@ func workbenchEvaluationSliceFromStore(key string) []map[string]any {
 	return out
 }
 
-func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request) []string {
+func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request, promptID string) ([]string, error) {
 	if store := h.store; store != nil {
-		revisionIDs, err := store.ListWorkbenchEvaluationRevisionIDs(r.Context(), workbenchOrgUUID(r))
-		if err == nil {
-			return revisionIDs
-		}
+		return store.ListWorkbenchEvaluationRevisionIDs(r.Context(), workbenchOrgUUID(r), workbenchWorkspaceUUID(r), promptID)
 	}
 	workbenchLocalEvaluationMu.Lock()
 	defer workbenchLocalEvaluationMu.Unlock()
@@ -2417,10 +2419,11 @@ func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request) []string {
 		if !ok || !strings.HasPrefix(keyString, prefix) {
 			return true
 		}
-		revisionID := strings.TrimSpace(strings.TrimPrefix(keyString, prefix))
-		if revisionID != "" {
-			seen[revisionID] = true
+		revisionID := strings.TrimPrefix(keyString, prefix)
+		if revisionID == "" || !workbenchLocalRevisionMatchesPrompt(r, promptID, revisionID) {
+			return true
 		}
+		seen[revisionID] = true
 		return true
 	})
 	revisionIDs := make([]string, 0, len(seen))
@@ -2428,7 +2431,14 @@ func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request) []string {
 		revisionIDs = append(revisionIDs, revisionID)
 	}
 	sort.Strings(revisionIDs)
-	return revisionIDs
+	return revisionIDs, nil
+}
+
+func workbenchLocalRevisionMatchesPrompt(r *http.Request, promptID, revisionID string) bool {
+	if _, ok := workbenchLocalRevisions.Load(workbenchRevisionStoreKey(r, promptID, revisionID)); ok {
+		return true
+	}
+	return promptID == workbenchDefaultPromptID && revisionID == workbenchDefaultRevisionID
 }
 
 func workbenchVariableNamesFromEvaluations(evaluations []map[string]any) []any {
@@ -2455,7 +2465,7 @@ func workbenchVariableNamesFromEvaluations(evaluations []map[string]any) []any {
 }
 
 func workbenchEvaluationOrgPrefix(r *http.Request) string {
-	return strings.TrimSpace(chi.URLParam(r, "orgUuid")) + "\x00eval\x00"
+	return strings.TrimSpace(chi.URLParam(r, "orgUuid")) + "\x00" + workbenchWorkspaceUUID(r) + "\x00eval\x00"
 }
 
 func workbenchEvaluationStoreKey(r *http.Request, revisionID string) string {

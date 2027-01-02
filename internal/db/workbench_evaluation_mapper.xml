@@ -9,28 +9,37 @@
         e.updated_at
     </sql>
 
-    <sql id="returningColumns">
-        organization_uuid,
-        revision_uuid,
-        evaluation_uuid,
-        CAST(payload AS text) AS payload_json,
-        created_at,
-        updated_at
+    <sql id="scopedFrom">
+        FROM workbench_evaluations e
+        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
+        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
+        WHERE e.organization_uuid = #{organizationUUID}
+        AND p.organization_uuid = #{organizationUUID}
+        AND p.workspace_uuid = #{workspaceUUID}
     </sql>
 
+    <select id="FindWorkspaceUUIDByEvaluation" result="scalar">
+        SELECT p.workspace_uuid
+        FROM workbench_evaluations e
+        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
+        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
+        WHERE e.organization_uuid = #{organizationUUID}
+        AND p.organization_uuid = #{organizationUUID}
+        AND e.evaluation_uuid = #{evaluationUUID}
+        LIMIT 1
+    </select>
+
     <select id="ListRevisionIDs" resultType="workbenchEvaluationRevisionRow">
-        SELECT DISTINCT revision_uuid
-        FROM workbench_evaluations
-        WHERE organization_uuid = #{organizationUUID}
-        ORDER BY revision_uuid ASC
+        SELECT DISTINCT e.revision_uuid
+        <include refid="scopedFrom"/>
+        AND p.prompt_uuid = #{promptUUID}
+        ORDER BY e.revision_uuid ASC
     </select>
 
     <select id="ListByRevision" resultType="workbenchEvaluationRow">
         SELECT
         <include refid="columns"/>
-        FROM workbench_evaluations e
-        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
-        WHERE e.organization_uuid = #{organizationUUID}
+        <include refid="scopedFrom"/>
         AND r.revision_uuid = #{revisionUUID}
         ORDER BY e.created_at ASC, e.uuid ASC
     </select>
@@ -38,19 +47,21 @@
     <select id="Find" resultType="workbenchEvaluationRow">
         SELECT
         <include refid="columns"/>
-        FROM workbench_evaluations e
-        WHERE e.organization_uuid = #{organizationUUID}
+        <include refid="scopedFrom"/>
         AND e.evaluation_uuid = #{evaluationUUID}
         LIMIT 1
     </select>
 
     <insert id="Upsert" result="rows">
         WITH target_revision AS (
-            SELECT uuid
-            FROM workbench_prompt_revisions
-            WHERE organization_uuid = #{params.OrganizationUUID}
-            AND revision_uuid = #{params.RevisionUUID}
-            ORDER BY created_at DESC, uuid DESC
+            SELECT r.uuid
+            FROM workbench_prompt_revisions r
+            JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
+            WHERE r.organization_uuid = #{params.OrganizationUUID}
+            AND p.organization_uuid = #{params.OrganizationUUID}
+            AND p.workspace_uuid = #{params.WorkspaceUUID}
+            AND r.revision_uuid = #{params.RevisionUUID}
+            ORDER BY r.created_at DESC, r.uuid DESC
             LIMIT 1
         )
         INSERT INTO workbench_evaluations (
@@ -76,14 +87,27 @@
             revision_uuid = EXCLUDED.revision_uuid,
             payload = EXCLUDED.payload,
             updated_at = CURRENT_TIMESTAMP
+        WHERE EXISTS (
+            SELECT 1
+            FROM workbench_prompt_revisions existing_rev
+            JOIN workbench_prompts existing_prompt ON existing_prompt.uuid = existing_rev.prompt_ref_uuid
+            WHERE existing_rev.uuid = workbench_evaluations.revision_ref_uuid
+            AND existing_prompt.organization_uuid = #{params.OrganizationUUID}
+            AND existing_prompt.workspace_uuid = #{params.WorkspaceUUID}
+        )
     </insert>
 
     <delete id="Delete" result="returning" resultType="workbenchEvaluationRow">
         DELETE FROM workbench_evaluations e
-        WHERE e.organization_uuid = #{organizationUUID}
+        USING workbench_prompt_revisions r, workbench_prompts p
+        WHERE e.revision_ref_uuid = r.uuid
+        AND r.prompt_ref_uuid = p.uuid
+        AND e.organization_uuid = #{organizationUUID}
+        AND p.organization_uuid = #{organizationUUID}
+        AND p.workspace_uuid = #{workspaceUUID}
         AND e.evaluation_uuid = #{evaluationUUID}
         RETURNING
-        <include refid="returningColumns"/>
+        <include refid="columns"/>
     </delete>
 
     <delete id="DeleteByOrganization" result="exec">

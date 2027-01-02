@@ -19,7 +19,7 @@ func TestDuplicateVaultIDsRejectedBeforeDatabaseLookup(t *testing.T) {
 		}
 	}()
 	h := &Handler{}
-	_, err := h.normalizeVaultIDs(httptest.NewRequest("POST", "/sessions", nil), auth.Principal{}, json.RawMessage(`["vlt_duplicate","vlt_duplicate"]`))
+	_, err := h.normalizeVaultIDs(httptest.NewRequest("POST", "/sessions", nil), auth.Principal{}, json.RawMessage(`["vlt_duplicate","vlt_duplicate"]`), "")
 	if err == nil || !strings.Contains(err.Error(), "Duplicate vault_id") {
 		t.Fatal("duplicate Vault IDs did not produce an explicit validation error")
 	}

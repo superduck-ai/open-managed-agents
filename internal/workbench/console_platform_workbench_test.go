@@ -607,11 +607,15 @@ func (s *fakeWorkbenchPersistenceStore) GetWorkbenchRevision(context.Context, st
 	return nil, ErrNotFound
 }
 
+func (s *fakeWorkbenchPersistenceStore) GetWorkbenchRevisionWorkspaceUUID(context.Context, string, string) (string, error) {
+	return "", ErrNotFound
+}
+
 func (s *fakeWorkbenchPersistenceStore) UpsertWorkbenchRevision(context.Context, WorkbenchRevisionRecord) error {
 	return nil
 }
 
-func (s *fakeWorkbenchPersistenceStore) ListWorkbenchEvaluationRevisionIDs(context.Context, string) ([]string, error) {
+func (s *fakeWorkbenchPersistenceStore) ListWorkbenchEvaluationRevisionIDs(context.Context, string, string, string) ([]string, error) {
 	return nil, nil
 }
 
@@ -627,19 +631,23 @@ func (s *fakeWorkbenchPersistenceStore) DeleteWorkbenchKV(context.Context, strin
 	return nil
 }
 
-func (s *fakeWorkbenchPersistenceStore) ListWorkbenchEvaluations(context.Context, string, string) ([]WorkbenchEvaluationRecord, error) {
+func (s *fakeWorkbenchPersistenceStore) GetWorkbenchEvaluationWorkspaceUUID(context.Context, string, string) (string, error) {
+	return "", ErrNotFound
+}
+
+func (s *fakeWorkbenchPersistenceStore) ListWorkbenchEvaluations(context.Context, string, string, string) ([]WorkbenchEvaluationRecord, error) {
 	return nil, nil
 }
 
-func (s *fakeWorkbenchPersistenceStore) GetWorkbenchEvaluation(context.Context, string, string) (*WorkbenchEvaluationRecord, error) {
+func (s *fakeWorkbenchPersistenceStore) GetWorkbenchEvaluation(context.Context, string, string, string) (*WorkbenchEvaluationRecord, error) {
 	return nil, ErrNotFound
 }
 
-func (s *fakeWorkbenchPersistenceStore) UpsertWorkbenchEvaluation(context.Context, WorkbenchEvaluationRecord) error {
+func (s *fakeWorkbenchPersistenceStore) UpsertWorkbenchEvaluation(context.Context, string, WorkbenchEvaluationRecord) error {
 	return nil
 }
 
-func (s *fakeWorkbenchPersistenceStore) DeleteWorkbenchEvaluation(context.Context, string, string) (*WorkbenchEvaluationRecord, error) {
+func (s *fakeWorkbenchPersistenceStore) DeleteWorkbenchEvaluation(context.Context, string, string, string) (*WorkbenchEvaluationRecord, error) {
 	return nil, ErrNotFound
 }
 

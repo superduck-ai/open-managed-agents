@@ -126,6 +126,61 @@ func TestRecreatedPersonalVaultRebindsSession(t *testing.T) {
 	}
 }
 
+func TestLegacyPrivateChatUsesInProcessCreatorForFreshAndReplacementSessions(t *testing.T) {
+	var currentSessionID string
+	var currentVaultID string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"id":"` + currentSessionID + `","agent":{"id":"agent_1"},"environment_id":"env_1","vault_ids":["vlt_shared","` + currentVaultID + `"],"metadata":{"chat_type":"p2p","actor_id":"user-a","personal_vault_id":"` + currentVaultID + `","credential_binding_mode":"first_vault","channel_resources":"none"}}`))
+			return
+		}
+		t.Errorf("legacy p2p session creation should not call public HTTP endpoint: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected http create", http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	store := &fakeRuntimeStore{bindings: map[string]string{}}
+	worker, _ := testWorker(t, store, server.URL)
+	worker.record.Mounts = `{"vault_ids":["vlt_shared"]}`
+	personalVault := "vlt_personal_1"
+	worker.supervisor.personalVault = func(context.Context, db.ChannelRecord, string) (string, error) {
+		return personalVault, nil
+	}
+	var calls []db.InsertSessionIdentityParams
+	worker.supervisor.createIdentitySession = func(_ context.Context, _ string, payload []byte, binding db.InsertSessionIdentityParams) (string, error) {
+		var body struct {
+			VaultIDs []string `json:"vault_ids"`
+		}
+		if err := json.Unmarshal(payload, &body); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if !slices.Equal(body.VaultIDs, []string{"vlt_shared", binding.PersonalVaultID}) {
+			t.Fatalf("vault_ids = %v, want [vlt_shared %s]", body.VaultIDs, binding.PersonalVaultID)
+		}
+		if binding.IdentityUUID != "" {
+			t.Fatalf("legacy session unexpectedly populated IdentityUUID = %q", binding.IdentityUUID)
+		}
+		calls = append(calls, binding)
+		currentVaultID = binding.PersonalVaultID
+		currentSessionID = "sesn_legacy_" + binding.PersonalVaultID
+		return currentSessionID, nil
+	}
+
+	got1, err := worker.sessionFor(t.Context(), &channelMessage{ChatID: "oc_1", ChatType: "p2p", UserID: "user-a"}, "chat:oc_1")
+	if err != nil || got1 != "sesn_legacy_vlt_personal_1" {
+		t.Fatalf("fresh legacy session = (%q, %v)", got1, err)
+	}
+	personalVault = "vlt_personal_2"
+	got2, err := worker.sessionFor(t.Context(), &channelMessage{ChatID: "oc_1", ChatType: "p2p", UserID: "user-a"}, "chat:oc_1")
+	if err != nil || got2 != "sesn_legacy_vlt_personal_2" {
+		t.Fatalf("replacement legacy session = (%q, %v)", got2, err)
+	}
+	if len(calls) != 2 || calls[0].PersonalVaultID != "vlt_personal_1" || calls[1].PersonalVaultID != "vlt_personal_2" {
+		t.Fatalf("creator calls = %+v", calls)
+	}
+}
+
 func TestLegacyVaultUpdateDoesNotDiscardMultipleVaults(t *testing.T) {
 	service := testLocalService(&vaultListStore{}, nil, nil, nil)
 	for _, raw := range []string{`{"vault_id":null}`, `{"vault_id":"vault-a"}`} {

@@ -22,16 +22,18 @@ type workbenchEvaluationRevisionRow struct {
 
 type upsertWorkbenchEvaluationParams struct {
 	OrganizationUUID string
+	WorkspaceUUID    string
 	RevisionUUID     string
 	EvaluationUUID   string
 	PayloadJSON      string
 }
 
 type WorkbenchEvaluationMapper interface {
-	ListRevisionIDs(ctx context.Context, organizationUUID string) ([]workbenchEvaluationRevisionRow, error)
-	ListByRevision(ctx context.Context, organizationUUID, revisionUUID string) ([]workbenchEvaluationRow, error)
-	Find(ctx context.Context, organizationUUID, evaluationUUID string) (workbenchEvaluationRow, error)
+	FindWorkspaceUUIDByEvaluation(ctx context.Context, organizationUUID, evaluationUUID string) (string, error)
+	ListRevisionIDs(ctx context.Context, organizationUUID, workspaceUUID, promptUUID string) ([]workbenchEvaluationRevisionRow, error)
+	ListByRevision(ctx context.Context, organizationUUID, workspaceUUID, revisionUUID string) ([]workbenchEvaluationRow, error)
+	Find(ctx context.Context, organizationUUID, workspaceUUID, evaluationUUID string) (workbenchEvaluationRow, error)
 	Upsert(ctx context.Context, params upsertWorkbenchEvaluationParams) (int64, error)
-	Delete(ctx context.Context, organizationUUID, evaluationUUID string) (workbenchEvaluationRow, error)
+	Delete(ctx context.Context, organizationUUID, workspaceUUID, evaluationUUID string) (workbenchEvaluationRow, error)
 	DeleteByOrganization(ctx context.Context, organizationUUID string) error
 }

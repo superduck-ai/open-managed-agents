@@ -541,7 +541,8 @@ func TestPlatformConsoleBackendMigratedRoutes(t *testing.T) {
 			t.Fatalf("registrations = %d, want 1", oauthServer.Registrations())
 		}
 
-		callbackResp := app.platformRequest(t, http.MethodGet, "/oauth/vault/success?state="+url.QueryEscape(flowID)+"&code=oauth-code", nil, cookies)
+		callbackCookies := append(append([]*http.Cookie(nil), cookies...), resp.Cookies()...)
+		callbackResp := app.platformRequest(t, http.MethodGet, "/oauth/vault/success?state="+url.QueryEscape(flowID)+"&code=oauth-code", nil, callbackCookies)
 		defer callbackResp.Body.Close()
 		if callbackResp.StatusCode != http.StatusOK {
 			t.Fatalf("mcp vault auth callback status = %d, want 200: %s", callbackResp.StatusCode, readAll(t, callbackResp.Body))
@@ -598,7 +599,8 @@ func TestPlatformConsoleBackendMigratedRoutes(t *testing.T) {
 		var body map[string]any
 		decodeJSON(t, resp.Body, &body)
 		flowID := stringValue(body["oauth_flow_id"])
-		callbackResp := app.platformRequest(t, http.MethodGet, "/oauth/vault/success?state="+url.QueryEscape(flowID)+"&code=bad-code", nil, cookies)
+		callbackCookies := append(append([]*http.Cookie(nil), cookies...), resp.Cookies()...)
+		callbackResp := app.platformRequest(t, http.MethodGet, "/oauth/vault/success?state="+url.QueryEscape(flowID)+"&code=bad-code", nil, callbackCookies)
 		defer callbackResp.Body.Close()
 		if callbackResp.StatusCode != http.StatusOK {
 			t.Fatalf("mcp vault auth callback status = %d, want 200: %s", callbackResp.StatusCode, readAll(t, callbackResp.Body))

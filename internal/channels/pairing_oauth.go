@@ -277,7 +277,7 @@ func (s *Service) pairingOAuthTarget(ctx context.Context, c *db.OAuthContinuatio
 	if err != nil {
 		return target, w, row, err
 	}
-	vault, err := s.store.GetVault(ctx, current.WorkspaceUUID, v)
+	vault, err := s.store.GetPersonalChannelVault(ctx, current.WorkspaceUUID, v)
 	if err != nil {
 		return target, w, row, err
 	}

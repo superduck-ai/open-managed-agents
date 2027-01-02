@@ -26,7 +26,9 @@ Default 通过 `is_default` 和组织级唯一索引标记；用户按组织身�
 
 所有凭据均检查目标空间状态；Workspace Key 不依赖创建者的成员身份。用户越权或归档空间的新业务请求返回 403；授权管理范围内目标不存在返回 404；默认保护和非法角色操作返回 400。旧角色值与 owner 等别名不再作为新请求接受。
 
-Workbench Prompt 路由按 URL 中的工作区及已存储 Prompt 的 `WorkspaceUUID` 重新授权，覆盖详情、修改、删除、Revision 和 KV 子路由；请求头选中的空间不能替代资源所属空间。创建入口沿用固定 Prompt ID 时，同时检查目标空间和已存储 Prompt 的空间。列表不返回其他空间的固定 Prompt。
+Workbench 路由统一按目标工作区重新授权：除 URL 中的工作区与 Prompt `WorkspaceUUID` 外，8 条无 `workspaceId`/`promptUuid` 的 Evaluation 路由按 `revisionUuid`/`evaluationUuid` 反查所属 Prompt 的 `WorkspaceUUID` 并校验成员关系（未知或未关联目标按 fail-closed 返回 403），`ListWorkbenchEvaluationRevisionIDs` 按工作区与 Prompt 过滤避免跨工作区泄漏；请求头选中的空间不能替代资源所属空间。创建入口沿用固定 Prompt ID 时，同时检查目标空间和已存储 Prompt 的空间。列表不返回其他空间的固定 Prompt。
+
+`GET /api/organizations/{orgUuid}/runtime_cost` 同样不信任未校验的 `?workspace_id=` 查询参数：不指定 `workspace_id` 时强制要求组织管理员权限；指定 `workspace_id` 时按该目标工作区显式校验调用者成员权限（忽略 `X-Workspace-ID` 头部的替代效果），并以规范化后的 `WorkspaceExternalID` 查询用量。
 
 Files 平台预览和缩略图在读取原始或派生对象前，按文件实际 `WorkspaceUUID` 检查最新用户权限。普通成员选择 Default 不能绕过目标空间的成员关系、撤权或归档检查；平台来源使用 ResolvePrincipal 校验实际文件空间，不重新要求操作者成员关系。权限拒绝返回 403，不返回文件内容或成功缓存头；授权查询失败返回 500。
 

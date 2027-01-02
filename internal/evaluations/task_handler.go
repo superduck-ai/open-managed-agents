@@ -240,7 +240,7 @@ func (h *Handler) prepareTask(ctx context.Context, principal auth.Principal, bod
 	if err != nil {
 		return db.EvaluationTask{}, nil, err
 	}
-	_, vaultJSON, err := normalizeVaults(body.VaultIDs)
+	_, vaultJSON, err := h.normalizeTaskVaults(ctx, principal.WorkspaceUUID, body.VaultIDs)
 	if err != nil {
 		return db.EvaluationTask{}, nil, err
 	}
@@ -348,15 +348,27 @@ func normalizeResources(raw json.RawMessage) (json.RawMessage, error) {
 	return append(json.RawMessage(nil), trimmed...), nil
 }
 
-func normalizeVaults(values []string) ([]string, json.RawMessage, error) {
+func (h *Handler) normalizeTaskVaults(ctx context.Context, workspaceUUID string, values []string) ([]string, json.RawMessage, error) {
 	if len(values) == 0 {
 		return nil, json.RawMessage(`[]`), nil
 	}
 	cleaned := make([]string, 0, len(values))
+	seen := make(map[string]struct{}, len(values))
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		if value == "" {
 			return nil, nil, invalidArgument(vaultEmptyMessage, nil)
+		}
+		if _, exists := seen[value]; exists {
+			return nil, nil, invalidArgument(vaultDuplicateMessage, nil)
+		}
+		seen[value] = struct{}{}
+		vault, err := h.store.GetVault(ctx, workspaceUUID, value)
+		if err != nil {
+			return nil, nil, mapStoreError(err, vaultNotFoundMessage, loadFailedMessage)
+		}
+		if vault.ArchivedAt != nil || vault.DeletedAt != nil {
+			return nil, nil, invalidState(archivedVaultMessage, nil)
 		}
 		cleaned = append(cleaned, value)
 	}

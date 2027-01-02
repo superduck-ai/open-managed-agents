@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"strconv"
@@ -186,7 +187,7 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 		metadata["personal_vault_id"] = personalID
 		metadata["oauth_vault_id"] = personalID
 	}
-	created, err := w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, version, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs)
+	created, err := w.createLegacySession(ctx, apiKey, version, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs, personalID)
 	if err != nil {
 		return "", err
 	}
@@ -194,6 +195,20 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 		return "", err
 	}
 	return created, nil
+}
+
+func (w *channelWorker) createLegacySession(ctx context.Context, apiKey string, version int, environmentID, title string, metadata map[string]string, resources []map[string]any, vaultIDs []string, personalID string) (string, error) {
+	if personalID != "" && w.supervisor.createIdentitySession != nil {
+		body, err := json.Marshal(sessionCreationBody(w.record.AgentExternalID, version, environmentID, title, metadata, resources, vaultIDs))
+		if err != nil {
+			return "", err
+		}
+		return w.supervisor.createIdentitySession(ctx, apiKey, body, db.InsertSessionIdentityParams{
+			PersonalVaultID:   personalID,
+			ChannelExternalID: w.record.ExternalID,
+		})
+	}
+	return w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, version, environmentID, title, metadata, resources, vaultIDs)
 }
 
 func channelSessionMetadata(record db.ChannelRecord, msg *channelMessage, scopeKey string, version int) map[string]string {

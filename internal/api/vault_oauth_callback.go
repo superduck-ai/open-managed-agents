@@ -5,7 +5,7 @@ import (
 	"net/http"
 )
 
-func writeVaultOAuthCallback(w http.ResponseWriter, channel string, payload []byte, failed bool) {
+func writeVaultOAuthCallbackStatus(w http.ResponseWriter, status int, channel string, payload []byte, failed bool) {
 	title, message, icon := "授权成功", "窗口将在 3 秒后尝试关闭，也可手动关闭。", "M5 12l4 4L19 6"
 	if failed {
 		icon = "M7 7l10 10M17 7L7 17"
@@ -14,7 +14,7 @@ func writeVaultOAuthCallback(w http.ResponseWriter, channel string, payload []by
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = fmt.Fprintf(w, `<!doctype html>
 <html lang="zh-CN">
 <head>

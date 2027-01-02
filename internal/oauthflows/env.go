@@ -21,9 +21,11 @@ const envFlowTTL = 15 * time.Minute
 
 func CreateEnv(ctx context.Context, store *db.DB, cipher *secrets.Service, provider vaults.EnvOAuthProviderSnapshot, flow db.EnvOAuthFlow) (db.EnvOAuthFlow, string, error) {
 	var err error
-	flow.ExternalID, err = ids.New("eof_")
-	if err != nil {
-		return db.EnvOAuthFlow{}, "", err
+	if flow.ExternalID == "" {
+		flow.ExternalID, err = ids.New("eof_")
+		if err != nil {
+			return db.EnvOAuthFlow{}, "", err
+		}
 	}
 	flow.UUID = uuid.NewV4().String()
 	flow.ProviderVersion, flow.ProviderKey = provider.Version, provider.ProviderKey

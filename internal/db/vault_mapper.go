@@ -55,6 +55,7 @@ type listVaultsMapperParams struct {
 type VaultMapper interface {
 	Insert(ctx context.Context, params insertVaultParams) (vaultRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, externalID string) (vaultRow, error)
+	FindPersonalChannelByExternalID(ctx context.Context, workspaceUUID, externalID string) (vaultRow, error)
 	ListActiveByExternalIDs(ctx context.Context, workspaceUUID string, externalIDs []string) ([]vaultReferenceRow, error)
 	FindByIdentifier(ctx context.Context, workspaceUUID, identifier, vaultUUID string) (vaultRow, error)
 	UpdateByExternalID(ctx context.Context, params updateVaultParams) (vaultRow, error)

@@ -25,6 +25,7 @@ type upsertWorkbenchRevisionParams struct {
 
 type WorkbenchPromptRevisionMapper interface {
 	Find(ctx context.Context, organizationUUID, promptUUID, revisionUUID string) (workbenchRevisionRow, error)
+	FindWorkspaceUUIDByRevision(ctx context.Context, organizationUUID, revisionUUID string) (string, error)
 	Upsert(ctx context.Context, params upsertWorkbenchRevisionParams) (int64, error)
 	DeleteByPromptRefUUID(ctx context.Context, promptRefUUID string) error
 }

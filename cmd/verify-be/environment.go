@@ -12,12 +12,16 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,13 +197,61 @@ func (e *environment) supportsLLMProvidersConfig() bool {
 	if e.backendRef == "" {
 		return true
 	}
-	matches, err := filepath.Glob(filepath.Join(e.directory, "backend-source", "internal", "config", "*.go"))
+	return configSourceSupportsYAMLField(filepath.Join(e.directory, "backend-source", "internal", "config"), "yamlConfig", "llm_providers")
+}
+
+func configSourceSupportsYAMLField(configDir, structName, yamlKey string) bool {
+	matches, err := filepath.Glob(filepath.Join(configDir, "*.go"))
 	if err != nil {
 		return false
 	}
+	fset := token.NewFileSet()
 	for _, path := range matches {
-		data, err := os.ReadFile(path)
-		if err == nil && strings.Contains(string(data), `yaml:"llm_providers"`) {
+		if strings.HasSuffix(path, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			continue
+		}
+		if fileHasStructYAMLTag(file, structName, yamlKey) {
+			return true
+		}
+	}
+	return false
+}
+
+func fileHasStructYAMLTag(file *ast.File, structName, yamlKey string) bool {
+	for _, decl := range file.Decls {
+		genDecl, ok := decl.(*ast.GenDecl)
+		if !ok || genDecl.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range genDecl.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok || typeSpec.Name.Name != structName {
+				continue
+			}
+			structType, ok := typeSpec.Type.(*ast.StructType)
+			if ok && structType.Fields != nil && structHasYAMLTag(structType, yamlKey) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func structHasYAMLTag(structType *ast.StructType, yamlKey string) bool {
+	for _, field := range structType.Fields.List {
+		if field.Tag == nil {
+			continue
+		}
+		rawTag, err := strconv.Unquote(field.Tag.Value)
+		if err != nil {
+			continue
+		}
+		name, _, _ := strings.Cut(reflect.StructTag(rawTag).Get("yaml"), ",")
+		if name == yamlKey {
 			return true
 		}
 	}

@@ -393,23 +393,50 @@ func TestEnvironmentConfigLLMProvidersBaselineCompatibility(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		backendRef string
-		yamlSource string
+		files      map[string]string
 		wantSet    bool
 	}{
-		{"working tree", "", "", true},
-		{"legacy backend-ref omits llm_providers", "origin/main", "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n", false},
-		{"modern backend-ref includes llm_providers", "origin/main", "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n", true},
+		{"working tree", "", nil, true},
+		{
+			"legacy backend-ref omits llm_providers even when optional.go defines it",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go": "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n",
+				"optional.go":   "package config\ntype OptionalConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			false,
+		},
+		{
+			"modern backend-ref includes llm_providers when yamlConfig defines it",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go": "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+				"optional.go":   "package config\ntype OptionalConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			true,
+		},
+		{
+			"test file tag does not trigger llm_providers",
+			"origin/main",
+			map[string]string{
+				"yaml_types.go":      "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n",
+				"yaml_types_test.go": "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n",
+			},
+			false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeDocker(t)
 			directory := t.TempDir()
-			if tc.yamlSource != "" {
+			if len(tc.files) > 0 {
 				cfgDir := filepath.Join(directory, "backend-source", "internal", "config")
 				if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(cfgDir, "yaml_types.go"), []byte(tc.yamlSource), 0o600); err != nil {
-					t.Fatal(err)
+				for name, src := range tc.files {
+					if err := os.WriteFile(filepath.Join(cfgDir, name), []byte(src), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			env := newEnvironment(directory, directory, "test-llm-providers-config")
@@ -434,5 +461,8 @@ func TestEnvironmentConfigLLMProvidersBaselineCompatibility(t *testing.T) {
 				t.Fatalf("llm_providers.allow_insecure=%v, want true", section["allow_insecure"])
 			}
 		})
+	}
+	if !configSourceSupportsYAMLField(filepath.Join("..", "..", "internal", "config"), "yamlConfig", "llm_providers") {
+		t.Fatal("current internal/config yamlConfig must report llm_providers support")
 	}
 }

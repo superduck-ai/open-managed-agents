@@ -64,12 +64,13 @@ type sessionTitleWorker struct {
 
 func (w *sessionTitleWorker) Work(ctx context.Context, job *river.Job[sessionTitleArgs]) error {
 	h := w.handler
+	workerDB := h.db.RiverDB()
 	source := job.Args.SessionTitleSource
-	session, found, err := h.db.GetSessionByUUID(ctx, source.WorkspaceUUID, source.SessionUUID)
+	session, found, err := workerDB.GetSessionByUUID(ctx, source.WorkspaceUUID, source.SessionUUID)
 	if err != nil || !found || !session.NeedsTitle() {
 		return err
 	}
-	event, err := h.db.GetSessionEventByUUID(ctx, source.WorkspaceUUID, source.SessionUUID, source.EventUUID)
+	event, err := workerDB.GetSessionEventByUUID(ctx, source.WorkspaceUUID, source.SessionUUID, source.EventUUID)
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
 	}
@@ -88,7 +89,7 @@ func (w *sessionTitleWorker) Work(ctx context.Context, job *river.Job[sessionTit
 	if err != nil || model.ID == "" {
 		return err
 	}
-	upstream, err := llmproviders.Resolve(ctx, h.db, h.secretService, session.OrganizationUUID, model.ID)
+	upstream, err := llmproviders.Resolve(ctx, workerDB, h.secretService, session.OrganizationUUID, model.ID)
 	if errors.Is(err, llmproviders.ErrNotConfigured) || errors.Is(err, llmproviders.ErrModelNotConfigured) {
 		return nil
 	}
@@ -99,15 +100,15 @@ func (w *sessionTitleWorker) Work(ctx context.Context, job *river.Job[sessionTit
 	if err != nil {
 		return err
 	}
-	return h.saveGeneratedSessionTitle(ctx, session, title)
+	return h.saveGeneratedSessionTitle(ctx, workerDB, session, title)
 }
 
-func (h *Handler) saveGeneratedSessionTitle(ctx context.Context, session db.Session, title string) error {
+func (h *Handler) saveGeneratedSessionTitle(ctx context.Context, database *db.DB, session db.Session, title string) error {
 	event, err := h.sessionUpdatedEvent(session, map[string]any{"title": title})
 	if err != nil {
 		return err
 	}
-	event, saved, err := h.db.SaveGeneratedSessionTitle(ctx, session, title, event)
+	event, saved, err := database.SaveGeneratedSessionTitle(ctx, session, title, event)
 	if saved {
 		h.publishSessionEvents(ctx, []db.SessionEvent{event})
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{event})

@@ -37,7 +37,8 @@ func (w *scheduledDeploymentWorker) Work(ctx context.Context, job *river.Job[dep
 	if err != nil {
 		return river.JobCancel(err)
 	}
-	deployment, err := w.store.database.GetDeployment(ctx, args.WorkspaceUUID, args.DeploymentExternalID)
+	workerDB := w.store.workerDatabase()
+	deployment, err := workerDB.GetDeployment(ctx, args.WorkspaceUUID, args.DeploymentExternalID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return nil
@@ -53,7 +54,7 @@ func (w *scheduledDeploymentWorker) Work(ctx context.Context, job *river.Job[dep
 	}
 	now := time.Now().UTC()
 
-	agent, agentErr := w.store.database.GetAgent(ctx, deployment.WorkspaceUUID, deployment.AgentExternalID)
+	agent, agentErr := workerDB.GetAgent(ctx, deployment.WorkspaceUUID, deployment.AgentExternalID)
 	if errors.Is(agentErr, db.ErrNotFound) || agent.ArchivedAt != nil {
 		return w.applyOccurrence(ctx, db.ApplyScheduledOccurrenceInput{
 			Deployment: deployment, ScheduledAt: scheduledAt, ArchiveDeployment: true,
@@ -63,7 +64,7 @@ func (w *scheduledDeploymentWorker) Work(ctx context.Context, job *river.Job[dep
 		return agentErr
 	}
 
-	memoryStores, referenceFailure, err := validateRunDependencies(ctx, w.store.database, deployment.WorkspaceUUID, deployment)
+	memoryStores, referenceFailure, err := validateRunDependencies(ctx, workerDB, deployment.WorkspaceUUID, deployment)
 	if err != nil {
 		return err
 	}

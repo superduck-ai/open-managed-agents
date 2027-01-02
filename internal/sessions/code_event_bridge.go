@@ -36,6 +36,39 @@ func (h *Handler) PublishBrainClaimFailure(ctx context.Context, claim db.CodeSes
 	return h.publishCodeSessionEvents(ctx, route, payloads, &claim)
 }
 
+func (h *Handler) ReconcileRunningCodeSession(ctx context.Context, codeSession db.CodeSession, payload json.RawMessage) error {
+	if h == nil || len(payload) == 0 {
+		return nil
+	}
+	session, found, err := h.budgetStoreOrDefault().GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return db.ErrNotFound
+	}
+	events, err := h.sessionEventsFromCodeSessionPayload(ctx, session, codeSession.ExternalID, payload, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 {
+		return nil
+	}
+	changes, err := h.db.ReconcileRunningSessionAfterToolClear(ctx, codeSession, events[0])
+	if err != nil {
+		if errors.Is(err, db.ErrInvalidState) {
+			return nil
+		}
+		return err
+	}
+	if len(changes.Events) == 0 {
+		return nil
+	}
+	h.publishSessionEvents(ctx, changes.Events)
+	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
+	return nil
+}
+
 func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessions.CodeSessionStreamRoute, payloads []json.RawMessage, claim *db.CodeSessionClaim) error {
 	if h == nil || len(payloads) == 0 {
 		return nil

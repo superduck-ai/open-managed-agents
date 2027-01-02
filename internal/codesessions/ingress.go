@@ -359,6 +359,22 @@ func (h *Handler) streamCodeSessionWorkerEvents(ctx context.Context, w io.Writer
 				}
 				return
 			}
+			discard, guardErr := h.service.shouldDiscardWorkerControl(ctx, codeSession, epoch, envelope)
+			if guardErr != nil {
+				h.logger.WarnContext(ctx, "validate code session worker control guard", "code_session_id", codeSession.ExternalID, "event_id", envelope.EventID, "error", guardErr)
+				return
+			}
+			if discard {
+				if err := h.service.workerEvents.DoubleAck(ctx, delivery.AckSubject); err != nil {
+					h.logger.WarnContext(ctx, "ack discarded stale worker control event", "code_session_id", codeSession.ExternalID, "event_id", envelope.EventID, "error", err)
+					return
+				}
+				deliveries.untrack(delivery.AckSubject)
+				if envelope.PayloadRef != nil {
+					h.service.triggerPayloadCleanupNow(ctx, envelope.PayloadRef.CleanupJobID)
+				}
+				continue
+			}
 			loaded, loadErr := h.service.loadOffloadedPayload(ctx, envelope)
 			if loadErr != nil {
 				h.logger.ErrorContext(ctx, "load offloaded code session worker event", "code_session_id", codeSession.ExternalID, "event_id", envelope.EventID, "error", loadErr)

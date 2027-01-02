@@ -252,7 +252,11 @@
     <update id="ScheduleRecoveryForCodeSession" result="rows">
         WITH recovery_target AS (
             SELECT sandbox.uuid AS sandbox_uuid, work.uuid AS work_uuid
-            FROM code_sessions code_session
+            FROM sessions s
+            JOIN code_sessions code_session
+            ON code_session.session_uuid = s.uuid
+            AND code_session.organization_uuid = s.organization_uuid
+            AND code_session.workspace_uuid = s.workspace_uuid
             JOIN environment_work work
             ON work.organization_uuid = code_session.organization_uuid
             AND work.workspace_uuid = code_session.workspace_uuid
@@ -278,10 +282,11 @@
             AND code_session.worker_status IN ('idle', 'running', 'requires_action')
             AND code_session.idle_since IS NULL
             AND code_session.deleted_at IS NULL
-            AND EXISTS (SELECT 1 FROM sessions s WHERE s.uuid = code_session.session_uuid
-                AND s.organization_uuid = code_session.organization_uuid AND s.workspace_uuid = code_session.workspace_uuid
-                AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated')
-            FOR UPDATE OF code_session, work, sandbox
+            AND s.deleted_at IS NULL
+            AND s.archived_at IS NULL
+            AND s.status &lt;&gt; 'terminated'
+            ORDER BY s.uuid, code_session.uuid, work.uuid, sandbox.uuid
+            FOR UPDATE OF s, code_session, work, sandbox
         ), failed_sandbox AS (
             UPDATE environment_sandboxes sandbox
             SET state = 'failed',

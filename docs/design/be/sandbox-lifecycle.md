@@ -155,7 +155,7 @@ environments 注册；启动组装一次性注册全部 worker 和队列。Deplo
 - 固定 schedule ID / kind 为 `sandbox_lifecycle_sweep`，UTC 五字段 cron `* * * * *`。
 - 配置一致时启动不重新 upsert，保留数据库 next_run_at；River migrator 管理 river_periodic_job。
 - 一个 sweep 按 UUID 游标分批读取，每批 100 条，避免 OFFSET 漂移和固定第一页阻塞后续记录。
-- 仅注册 `sandbox_lifecycle_sweep` 和 `sandbox_reclaim`，使用 sandbox_lifecycle 队列，当前并发 4。
+- 仅注册 `sandbox_lifecycle_sweep` 和 `sandbox_reclaim`，使用 `sandbox_lifecycle` 队列，当前并发 `2`（总 River 队列并发不超过默认 `RiverMaxConns=16`）。
 - 任务参数只携带稳定 UUID 和租户 scope，不持久化 token、路径、消息 body 或 Provider 返回内容。
 - 同参数的未完成任务去重，completed 不参与去重，避免一次 no-op 阻止后续 idle 周期。
 - Worker 每次执行重新读取策略和业务状态；周期调度、任务重试都不代表业务只会执行一次。
@@ -163,12 +163,14 @@ environments 注册；启动组装一次性注册全部 worker 和队列。Deplo
 若此前运行过带后台唤醒的试验版本，升级前停止旧 worker，并通过 River 管理接口取消遗留的
 `sandbox_wake` 未完成任务；当前版本不保留该 kind 的兼容 worker。
 
-应用 SQL 全部经 Yourbatis Mapper。River 内部表由 River API 管理，应用不直接执行其 SQL，不创建额外连接池。
-River client 使用 `riverdatabasesql.NewWithPgxListener(database.SQLDB(), database.ListenerPool())`，
-启用 PostgreSQL LISTEN/NOTIFY，同时保留 River 默认轮询兜底；migrator 不需要监听，继续使用普通 SQL driver。
-SQL 和事务仍经现有 `database/sql` 包装层，监听复用同一个 pgxpool 获取连接。River 会 hijack 一条专用监听连接，
-它不再计入池的 MaxConns，因此每个运行实例通常比池上限额外占用一条连接。必须先停止 River，再关闭 DB；
-仅关闭连接池不会关闭被 hijack 的连接。部署若使用 PgBouncer，当前共享数据库地址必须支持 session pooling
+应用 SQL 全部经 Yourbatis Mapper。River 内部表由 River API 管理，应用不直接执行其 SQL。
+`oma-server` 为在线 API、River 后台 Worker 与 `LISTEN` 维护 3 个分离的连接池：River client 使用
+`riverdatabasesql.NewWithPgxListener(database.RiverSQLDB(), database.ListenerPool())`，
+后台 Worker 的独立查询通过 `database.RiverDB()`（复用 `RiverSQLDB` 的 Yourbatis 包装层）执行，避免与在线 API 争抢连接；
+调用方 HTTP 事务内的 `InsertTx` 仍运行在调用方 API 事务上。`ListenerPool()` 强制 `statement_timeout=0`，
+River 会从 `ListenerPool()` `Hijack()` 一条专用监听连接（不再计入池的 MaxConns，默认 `2+1`），
+migrator 使用 `RiverSQLDB()` 的普通 SQL driver。必须先停止 River，再关闭 DB；
+仅关闭连接池不会关闭被 hijack 的连接。部署若使用 PgBouncer，`LISTEN` 必须支持 session pooling
 或直连 PostgreSQL，不能使用 transaction pooling 承载 LISTEN。
 正常回收输出结构化 Info 日志。dry-run 每轮 sweep 翻完全部分页后只输出一条 Info 汇总 `idle sandbox reclaim candidates`，字段为 `candidate_count`、`workspace_count`、最多 10 个的 `sample_sandbox_ids` 与 `idle_timeout`；无候选时不输出，也不逐条记录候选，完整候选以数据库查询为准；候选在锁定后失效、目标已消失或完成状态已由其他任务推进时输出 Debug 日志。
 失败交给 River 重试记录，不输出消息或凭据。

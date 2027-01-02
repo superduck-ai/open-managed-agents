@@ -50,6 +50,17 @@ type PayloadReference struct {
 	CleanupJobID string `json:"cleanup_job_id"`
 }
 
+type ControlGuard struct {
+	InterruptEventID  string   `json:"interrupt_event_id,omitempty"`
+	ThreadID          string   `json:"thread_id,omitempty"`
+	BatchMessageIDs   []string `json:"batch_message_ids,omitempty"`
+	WorkerEpoch       int64    `json:"worker_epoch,omitempty"`
+	ToolPublicEventID string   `json:"tool_public_event_id,omitempty"`
+	ToolRequestID     string   `json:"tool_request_id,omitempty"`
+	ToolUseID         string   `json:"tool_use_id,omitempty"`
+	InputEventID      string   `json:"input_event_id,omitempty"`
+}
+
 // EnvelopeV1 retains the Go type name used by callers while version 2 changes
 // transport ownership from PostgreSQL rows to JetStream messages.
 type EnvelopeV1 struct {
@@ -62,6 +73,7 @@ type EnvelopeV1 struct {
 	EventSubtype   string            `json:"event_subtype,omitempty"`
 	Payload        json.RawMessage   `json:"payload,omitempty"`
 	PayloadRef     *PayloadReference `json:"payload_ref,omitempty"`
+	ControlGuard   *ControlGuard     `json:"control_guard,omitempty"`
 	ExpiresAt      time.Time         `json:"expires_at"`
 }
 

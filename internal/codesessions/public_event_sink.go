@@ -22,6 +22,7 @@ type PublicEventSink interface {
 	PublishBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, payloads []json.RawMessage) error
 	PublishCodeSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error
 	PublishCodeSessionStreamEvent(ctx context.Context, route CodeSessionStreamRoute, workerEpoch int64, payload json.RawMessage) error
+	ReconcileRunningCodeSession(ctx context.Context, codeSession db.CodeSession, payload json.RawMessage) error
 }
 
 // SetPublicEventSink 在服务组装阶段注入事件接收端。

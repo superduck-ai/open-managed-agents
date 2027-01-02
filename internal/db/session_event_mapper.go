@@ -107,6 +107,7 @@ type SessionEventMapper interface {
 	FirstUserMessageUUID(ctx context.Context, workspaceUUID, sessionExternalID string) (string, error)
 	FindByUUID(ctx context.Context, workspaceUUID, sessionUUID, eventUUID string) (sessionEventRow, error)
 	HasAcceptedToolControl(ctx context.Context, workspaceUUID, sessionExternalID, publicID, historyID string) (bool, error)
+	CountProcessedTrackedInputs(ctx context.Context, workspaceUUID, sessionUUID string, externalIDs []string) (int64, error)
 	MarkInputProcessed(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string, processedAt time.Time) (sessionEventRow, bool, error)
 	MarkClaimExhaustedInputs(ctx context.Context, codeSessionUUID string) error
 	HasInputAfterClaimExhaustion(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, codeSessionID string) (bool, error)

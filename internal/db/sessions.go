@@ -480,10 +480,13 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 			removal.Session = row.session()
 			changed = true
 		}
+		if err := d.retireSessionCodeSessionsTx(ctx, executor, &removal); err != nil {
+			return err
+		}
 		if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID); err != nil {
 			return err
 		}
-		return d.retireSessionWorkersTx(ctx, executor, &removal)
+		return NewEnvironmentWorkMapper(executor).StopWithoutSandbox(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID)
 	})
 	return removal, changed && err == nil, err
 }
@@ -519,13 +522,16 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 		if _, txErr = eventMapper.SoftDeleteBySession(ctx, workspaceUUID, externalID); txErr != nil {
 			return txErr
 		}
+		if txErr = d.retireSessionCodeSessionsTx(ctx, executor, &removal); txErr != nil {
+			return txErr
+		}
 		if txErr = NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID); txErr != nil {
 			return txErr
 		}
 		if _, txErr = workMapper.StopForDeletedSession(ctx, workspaceUUID, session.EnvironmentExternalID, session.UUID); txErr != nil {
 			return txErr
 		}
-		return d.retireSessionWorkersTx(ctx, executor, &removal)
+		return workMapper.StopWithoutSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID)
 	})
 	return removal, err
 }
@@ -893,6 +899,49 @@ func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID stri
 
 func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
 	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim)
+}
+
+func (d *DB) ReconcileRunningSessionAfterToolClear(ctx context.Context, codeSession CodeSession, event SessionEvent) (SessionEventChanges, error) {
+	var changes SessionEventChanges
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		session, txErr := lockSessionForEvents(ctx, NewSessionMapper(executor), codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+		if txErr != nil {
+			return txErr
+		}
+		if session.ArchivedAt != nil || session.Status != "idle" {
+			return nil
+		}
+		worker, found, txErr := NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, codeSession.ExternalID)
+		if txErr != nil {
+			return txErr
+		}
+		if !found || worker.UUID != codeSession.UUID || worker.SessionUUID != session.UUID ||
+			worker.Status != "active" || worker.CurrentWorkerEpoch != codeSession.CurrentWorkerEpoch ||
+			worker.WorkerStatus != "running" {
+			return nil
+		}
+		latest, found, txErr := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, "")
+		if txErr != nil || !found || latest.EventType != "session.status_idle" {
+			return txErr
+		}
+		var payload sessionStatusPayload
+		if txErr := json.Unmarshal(latest.Payload, &payload); txErr != nil {
+			return txErr
+		}
+		if payload.StopReason == nil || payload.StopReason.Type != "requires_action" {
+			return nil
+		}
+		result, txErr := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{event}, d.RuntimeUSDPerHour())
+		if txErr != nil {
+			return txErr
+		}
+		changes.Events = result.Events
+		return nil
+	})
+	if err != nil {
+		return SessionEventChanges{}, err
+	}
+	return changes, nil
 }
 
 func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim) (SessionEventChanges, error) {

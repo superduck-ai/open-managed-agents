@@ -205,21 +205,25 @@ Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base
 | `TelemetryExportConfig`   | `telemetry_export`   | OTel 导出投递 worker 开关、并发、超时、重试、失败窗口和开发用地址策略；队列为 `nats.telemetry_export_stream` |
 | `BootstrapConfig`         | `bootstrap`          | 本地默认身份和需要 seed 的 API keys                                                      |
 
-### PostgreSQL 连接池默认值
+### PostgreSQL 连接池默认值与全局超时
 
-`database.url` 在 `internal/db` 启动阶段解析为进程级唯一 `pgxpool`（Yourbatis `database/sql` 包装层通过 `stdlib.OpenDBFromPool` 将 `MaxIdleConns` 固定为 `0` 并复用该连接池；River 通过 `ListenerPool()` 复用该连接池并永久 `Hijack()` 一条专用 `LISTEN` 连接，见[沙箱生命周期](./sandbox-lifecycle.md#L168-L173)），不同进程类型使用分离的默认池预算：
+`cmd/oma-server` 通过 `db.OpenServer` 拆分为 3 个职责隔离的 `pgxpool`（Yourbatis `database/sql` 包装层通过 `stdlib.OpenDBFromPool` 将 `MaxIdleConns` 固定为 `0` 并复用对应池；River 通过 `database.RiverSQLDB()` + `database.RiverDB()` 使用独立后台池，并通过 `database.ListenerPool()` 永久 `Hijack()` 一条专用 `LISTEN` 连接，见[沙箱生命周期](./sandbox-lifecycle.md#L166-L174)）；CLI 与维护入口保持单池配置：
 
-| 入口 | 适用进程 | 默认 `pool_max_conns` | 默认 `pool_min_conns` | 默认 `pool_min_idle_conns` | 额外专用连接 |
-| --- | --- | --- | --- | --- | --- |
-| `db.OpenServer` | `cmd/oma-server` 长驻 API 与后台 Worker | `25` | `4` | `0` | River `LISTEN` 额外 `1` 条（单实例最高 `26` 条会话） |
-| `db.Open` / `db.OpenExisting` | `cmd/migrate`、`cmd/platform-admin`、`cmd/transcript-archive`、`cmd/vault-migrate`、`cmd/dev-init` 等短生命周期 CLI 与工具 | `4` | `0` | `0` | 无 |
-| `db.EnsureDatabase`（maintenance 连接） | 首次启动缺库回退建库/建角色 | 固定 `1` | 固定 `0` | 固定 `0` | 无 |
+| 入口 / 池 | 适用路径 | 默认 `max_conns` | 默认 `min_conns` | 默认 `statement_timeout` | 默认 `lock_timeout` | 默认 `idle_in_transaction_session_timeout` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `db.OpenServer` API 池 | `cmd/oma-server` 在线 HTTP API 与调用方事务 | `48` | `4` | `30s` | `5s` | `30s` |
+| `db.OpenServer` River 池 (`RiverSQLDB` / `RiverDB`) | River 队列账务、后台 Worker 业务查询与周期清理 | `16` | `2` | `60s` | `5s` | `30s` |
+| `db.OpenServer` Listener 池 (`ListenerPool`) | River `LISTEN/NOTIFY`（含 `1` 条永久 `Hijack()` 连接） | `2` | `0` | 强制 `0`（禁用） | `5s` | `30s` |
+| `db.Open` / `db.OpenExisting` | `cmd/migrate`、`cmd/platform-admin`、`cmd/transcript-archive`、`cmd/vault-migrate`、`cmd/dev-init` 等短生命周期 CLI | `4` | `0` | `30s` | `5s` | `30s` |
+| `db.Migrate` 临时迁移池 | Goose 迁移与 `CREATE INDEX CONCURRENTLY` | 固定 `1` | 固定 `0` | 固定 `0`（禁用） | `5s` | 固定 `0` |
+| `db.EnsureDatabase` maintenance 池 | 首次启动缺库回退建库/建角色 | 固定 `1` | 固定 `0` | 无注入 | 无注入 | 无注入 |
 
-- 业务入口在 DSN（URL 查询参数或 libpq key-value）未显式设置 `pool_max_conns` / `pool_min_conns` 时套用上表默认值；若只显式设置了更小的 `pool_max_conns`，默认 `pool_min_conns` 会自动钳制为 `min(默认 min, pool_max_conns)`。
-- 显式传入 `pool_max_conns`、`pool_min_conns` 或 `pool_min_idle_conns` 时按 DSN 值生效；需同时设置 `pool_min_conns=0` 且 `pool_min_idle_conns=0`（默认 `0`）才能完全关闭 `oma-server` 的空闲预热连接（只设 `pool_min_conns=0` 但显式设置了非零 `pool_min_idle_conns` 时仍会预热空闲连接）。maintenance 建库连接只执行顺序 DDL，始终强制 `MaxConns=1, MinConns=0, MinIdleConns=0`，不受目标 `database.url` 中更大池参数影响。
-- 启动边界显式校验 `pool_min_conns >= 0`、`pool_min_idle_conns >= 0`、`pool_min_conns <= pool_max_conns` 与 `pool_min_idle_conns <= pool_max_conns`，非法配置在连接数据库前立即失败，不会静默吞错或回退执行建库流程。
-- 多实例与 `postgres:17` 默认预算：默认 `postgres:17`（包括仓库 `docker-compose.yml`）的 `max_connections=100`（扣除 3 个 `superuser_reserved_connections` 后可用 `97`）。因为 River 会通过 `Hijack()` 从池中永久剥离 `1` 条专用 `LISTEN` 连接且不再计入 `pool_max_conns`，单个 `oma-server` 实例最多占用 `26` 条 PostgreSQL 会话：单实例 `26`、双实例 `52`、三实例 `78`，仍为短生命周期 CLI（`migrate` / `platform-admin` / `transcript-archive` 等默认上限 `4`）与运维查询保留 `19` 条连接余量。部署 4 个及以上 `oma-server` 实例，或在高并发集群中通过 DSN 调高 `pool_max_conns`（例如 `40`，含 River 监听共 `41`）时，应同步调大 PostgreSQL `max_connections` 或接入连接池，并始终预留迁移与运维余量；若部署 PgBouncer 等代理，承载 `LISTEN` 的共享连接地址必须使用 session pooling 或直连 PostgreSQL（不能使用 transaction pooling），详见[沙箱生命周期](./sandbox-lifecycle.md#L168-L173)。
-- 空闲连接与关闭语义：`pgxpool` 默认 `pool_min_idle_conns=0`，高负载期间不会在活跃连接之外额外保留空闲连接。对于 `oma-server`（默认 `pool_min_conns=4, pool_min_idle_conns=0`），启动后后台预热至 `4` 条连接；静默期超过 `pool_max_conn_idle_time`（默认 `30m`）的超出连接由健康检查回收，但总连接数维持在 `pool_min_conns` 下限附近并在 `pool_health_check_period`（默认 `1m`）内按需补齐。CLI 入口默认 `pool_min_conns=0, pool_min_idle_conns=0`，不预热多余连接且静默期可回收至零。进程退出时必须先停止 River（释放被 `Hijack()` 的监听连接），再调用 `DB.Close()` 先关闭 Yourbatis `database/sql` 包装层并立即关闭底层 `pgxpool` 释放全部池内连接；仅关闭连接池不会关闭被 `Hijack()` 的监听连接。
+- **配置优先级与校验**：
+  - API 池按 `database.url` 中的 `pool_max_conns` / `pool_min_conns` > YAML `database.{max_conns,min_conns}` > 默认值（`48`/`4`）解析；River 池与 Listener 池忽略 DSN 的 `pool_*` 边界，仅受 `database.{river_max_conns,river_min_conns,listener_max_conns}` 与默认值控制。`database.min_conns` 和 `database.river_min_conns` 使用可选字段，显式配置 `0` 时关闭对应池预热而非回退默认值。
+  - 超时按 DSN 显式参数（或 `options` 中的 `-c key=` / `--key=`）> YAML `database.{statement_timeout,lock_timeout,idle_in_transaction_session_timeout}` > 上表默认值生效；其中 `database.statement_timeout` 仅覆盖 API 池（River 池固定默认 `60s` 除非 DSN 显式覆盖），Listener 池始终强制 `statement_timeout=0` 以避免长连 `LISTEN` 被中断，`db.Migrate` 始终强制 `statement_timeout=0, lock_timeout=5s, idle_in_transaction_session_timeout=0` 以允许并发建索引同时阻止长时间表锁阻塞线上流量。
+  - 启动边界拒绝负数池上限/下限、`min_conns > max_conns`、负数超时及小于 `1ms` 的正超时（防止被截断为 PostgreSQL `0` 导致限流静默失效）。
+- **多实例连接预算**：单个满载 `oma-server` 实例最多占用 `48 (API) + 16 (River) + 2 (Listener) + 1 (Hijack LISTEN) = 67` 条连接（迁移期另临时占用 `1` 条）。默认 `postgres:17` 的 `max_connections=100`（97 可用槽位）仅能满足单实例加短生命周期 CLI；部署 2 个及以上饱和实例（例如 2 实例峰值 `134` 连接）必须相应调高 PostgreSQL `max_connections`（或按实例数调低 `database.max_conns` / `database.river_max_conns`），并始终预留迁移与运维余量。River 总队列并发（含邀请投递共 `14`）受限于 `DefaultRiverMaxConns=16`，保留 2 条连接给 River 心跳与完成回写。若部署 PgBouncer，`LISTEN` 必须直连 PostgreSQL 或使用 session pooling（不能使用 transaction pooling），详见[沙箱生命周期](./sandbox-lifecycle.md#L166-L174)。
+- **空闲连接与关闭语义**：`pgxpool` 默认 `pool_min_idle_conns=0`，连接健康检查周期 `30s`、最长存活 `30m`、空闲回收 `5m`。进程退出时必须先停止 River（释放被 `Hijack()` 的监听连接），再调用 `DB.Close()` 依次关闭 Yourbatis 包装层、`riverSQLDB` 以及 `listenerPool` / `riverPool` / `pool` 三个底层连接池；仅关闭连接池不会关闭被 `Hijack()` 的监听连接。
 
 ### S3 兼容对象存储
 

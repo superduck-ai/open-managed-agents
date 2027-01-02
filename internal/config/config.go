@@ -71,6 +71,50 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
+func validateDatabaseConfig(cfg DatabaseConfig) error {
+	if cfg.MaxConns < 0 {
+		return errors.New("database.max_conns must be >= 0")
+	}
+	if cfg.MinConns != nil {
+		if *cfg.MinConns < 0 {
+			return errors.New("database.min_conns must be >= 0")
+		}
+		if cfg.MaxConns > 0 && *cfg.MinConns > cfg.MaxConns {
+			return fmt.Errorf("database.min_conns (%d) exceeds database.max_conns (%d)", *cfg.MinConns, cfg.MaxConns)
+		}
+	}
+	if cfg.RiverMaxConns < 0 {
+		return errors.New("database.river_max_conns must be >= 0")
+	}
+	if cfg.RiverMinConns != nil {
+		if *cfg.RiverMinConns < 0 {
+			return errors.New("database.river_min_conns must be >= 0")
+		}
+		if cfg.RiverMaxConns > 0 && *cfg.RiverMinConns > cfg.RiverMaxConns {
+			return fmt.Errorf("database.river_min_conns (%d) exceeds database.river_max_conns (%d)", *cfg.RiverMinConns, cfg.RiverMaxConns)
+		}
+	}
+	if cfg.ListenerMaxConns < 0 {
+		return errors.New("database.listener_max_conns must be >= 0")
+	}
+	for _, field := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{name: "database.statement_timeout", value: cfg.StatementTimeout},
+		{name: "database.lock_timeout", value: cfg.LockTimeout},
+		{name: "database.idle_in_transaction_session_timeout", value: cfg.IdleInTransactionSessionTimeout},
+	} {
+		if field.value < 0 {
+			return fmt.Errorf("%s must be >= 0", field.name)
+		}
+		if field.value > 0 && field.value < time.Millisecond {
+			return fmt.Errorf("%s must be at least 1ms when set", field.name)
+		}
+	}
+	return nil
+}
+
 func validateStorageConfig(storage StorageConfig) error {
 	if strings.TrimSpace(storage.Type) == "" {
 		return errors.New("storage.type is required")
@@ -105,6 +149,9 @@ func validate(cfg Config) error {
 	}
 	if strings.TrimSpace(cfg.Database.URL) == "" {
 		return errors.New("database.url is required")
+	}
+	if err := validateDatabaseConfig(cfg.Database); err != nil {
+		return err
 	}
 	if strings.TrimSpace(cfg.Redis.URL) == "" {
 		return errors.New("redis.url is required")

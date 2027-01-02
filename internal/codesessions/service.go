@@ -217,7 +217,11 @@ func (s *Service) QueuePublicSessionEventsWithBatchMessages(ctx context.Context,
 		if event.EventType == "user.interrupt" {
 			interruptEventID = event.ExternalID
 		}
-		payloads = append(payloads, queuedPublicPayload{payload: payload, createdAt: event.CreatedAt, interruptEventID: interruptEventID})
+		trackedEventID := ""
+		if event.EventType == "user.message" {
+			trackedEventID = event.ExternalID
+		}
+		payloads = append(payloads, queuedPublicPayload{payload: payload, createdAt: event.CreatedAt, interruptEventID: interruptEventID, trackedEventID: trackedEventID})
 	}
 	if len(payloads) == 0 && !queued {
 		return nil
@@ -314,6 +318,7 @@ type queuedPublicPayload struct {
 	payload          json.RawMessage
 	createdAt        time.Time
 	interruptEventID string
+	trackedEventID   string
 }
 
 func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
@@ -336,6 +341,8 @@ func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSe
 	wake := false
 	wakeWithoutInterrupts := false
 	rawInterrupts := make([]db.CodeSessionInterruptScope, 0)
+	interruptEventIndex := make([]int, 0)
+	trackedInputEventIDs := make([]string, 0)
 	for _, item := range payloads {
 		prepared, err := s.prepareInboundEvent(ctx, codeSession, item.payload, "public-session", "")
 		if err != nil {
@@ -348,9 +355,13 @@ func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSe
 			wake = true
 			wakeWithoutInterrupts = true
 		}
+		if item.trackedEventID != "" {
+			trackedInputEventIDs = append(trackedInputEventIDs, item.trackedEventID)
+		}
 		if prepared.envelope.EventType == "control_request" {
 			if control, decodeErr := decodeWorkerControlRequestPayload(item.payload); decodeErr == nil && control.Request.Subtype == "interrupt" {
 				rawInterrupts = append(rawInterrupts, db.CodeSessionInterruptScope{EventID: item.interruptEventID, ThreadID: control.SessionThreadID, CreatedAt: item.createdAt})
+				interruptEventIndex = append(interruptEventIndex, len(batch.events)-1)
 				if claimTransport {
 					wake = true
 				}
@@ -359,6 +370,7 @@ func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSe
 	}
 	options := db.CodeSessionHandoffOptions{
 		BatchMessageIDs:       batchMessageIDs,
+		TrackedInputEventIDs:  trackedInputEventIDs,
 		WakeWithoutInterrupts: wakeWithoutInterrupts,
 	}
 	if len(rawInterrupts) > 0 {
@@ -368,10 +380,23 @@ func (s *Service) queuePublicPayloads(ctx context.Context, codeSession db.CodeSe
 		}
 		options.PrimaryThreadID = primaryThreadID
 		options.Interrupts = normalizeInterruptScopes(rawInterrupts, codeSession.ExternalID, primaryThreadID)
+		for i, rawScope := range rawInterrupts {
+			if rawScope.EventID == "" {
+				continue
+			}
+			threadID := rawScope.ThreadID
+			if threadID == codeSession.ExternalID {
+				threadID = primaryThreadID
+			}
+			batch.events[interruptEventIndex[i]].envelope.ControlGuard = &workerevents.ControlGuard{
+				InterruptEventID: rawScope.EventID,
+				ThreadID:         threadID,
+				BatchMessageIDs:  batchMessageIDs,
+			}
+		}
 	}
-	return s.publishInboundHandoff(ctx, codeSession, options, wake, func(_ db.CodeSession, superseded map[string]bool) error {
-		return batch.publishSkipping(ctx, superseded)
-	})
+	_, err := s.handoffActiveCodeSession(ctx, codeSession, options, wake, batch, nil)
+	return err
 }
 
 func (s *Service) resolvePrimaryThreadIDForInterrupt(ctx context.Context, codeSession db.CodeSession) (string, error) {

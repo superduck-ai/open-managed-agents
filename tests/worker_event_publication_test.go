@@ -15,6 +15,7 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -28,36 +29,62 @@ type failingPubAckBroker struct {
 	mu              sync.Mutex
 	failBeforeWrite bool
 	failNext        bool
+	beforeWrite     func(workerevents.EnvelopeV1)
 	published       chan struct{}
 	release         <-chan struct{}
 }
 
 func (b *failingPubAckBroker) Publish(ctx context.Context, messageID string, envelope workerevents.EnvelopeV1) error {
 	b.mu.Lock()
+	beforeWrite := b.beforeWrite
+	b.beforeWrite = nil
 	if b.failBeforeWrite {
 		b.failBeforeWrite = false
 		b.mu.Unlock()
 		return errors.New("injected pre-write broker failure")
 	}
 	b.mu.Unlock()
+	if beforeWrite != nil {
+		beforeWrite(envelope)
+	}
 	if err := b.MemoryBroker.Publish(ctx, messageID, envelope); err != nil {
 		return err
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.failNext {
+	published, release := b.published, b.release
+	failNext := b.failNext
+	if failNext {
 		b.failNext = false
+	}
+	b.mu.Unlock()
+	if failNext {
 		return errors.New("injected ambiguous PubAck failure")
 	}
-	if b.published != nil {
-		close(b.published)
+	if published != nil {
+		close(published)
 		select {
-		case <-b.release:
+		case <-release:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
 	return nil
+}
+
+func assertCodeSessionRowUnlocked(t *testing.T, app *testApp, codeSessionID string) {
+	t.Helper()
+	tx, err := app.pool.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockedID string
+	if err := tx.QueryRow(t.Context(), `SELECT external_id FROM code_sessions WHERE external_id = $1 FOR UPDATE NOWAIT`, codeSessionID).Scan(&lockedID); err != nil {
+		_ = tx.Rollback(t.Context())
+		t.Fatalf("code_sessions row lock must not be held during JetStream publish: %v", err)
+	}
+	if err := tx.Rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDirectWorkerEventPublicationRetriesWithStableMessageID(t *testing.T) {
@@ -142,6 +169,48 @@ func TestActivationWaitsForEveryJetStreamPubAck(t *testing.T) {
 	}
 }
 
+func TestActivationDoesNotHoldCodeSessionRowLockDuringJetStreamPublish(t *testing.T) {
+	app, codeSession := workerEventRegressionFixture(t, newFakeStore("activation-nonlocking-bucket"))
+	codeSessionID := codeSession.ExternalID
+	if _, err := app.pool.Exec(t.Context(), `update code_sessions set status = 'initializing' where external_id = $1`, codeSessionID); err != nil {
+		t.Fatal(err)
+	}
+	codeSession, err := getCodeSession(app, t.Context(), codeSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release := make(chan struct{})
+	broker := &failingPubAckBroker{
+		MemoryBroker: workerevents.NewMemory(),
+		published:    make(chan struct{}),
+		release:      release,
+	}
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	service := newCodeSessionService(app, broker, nil)
+	done := make(chan error, 1)
+	go func() {
+		done <- service.ActivateManagedAgentCodeSession(t.Context(), codeSession)
+	}()
+	<-broker.published
+	assertCodeSessionRowUnlocked(t, app, codeSessionID)
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("ActivateManagedAgentCodeSession: %v", err)
+	}
+	activated, err := getCodeSession(app, t.Context(), codeSessionID)
+	if err != nil || activated.Status != "active" {
+		t.Fatalf("activated status = %q err=%v, want active", activated.Status, err)
+	}
+}
+
 func TestExpiredJetStreamEventTerminatesCodeSessionAndPurgesSubject(t *testing.T) {
 	app := newTestAppWithStore(t, nil, newFakeStore("worker-event-expiry-bucket"))
 	defer app.close()
@@ -213,6 +282,7 @@ func TestToolResponsePublicationClearsPendingOnlyAfterSuccess(t *testing.T) {
 	event := db.SessionEvent{ExternalID: "sevt_confirmation", EventType: "user.tool_confirmation", Payload: json.RawMessage(`{"type":"user.tool_confirmation","tool_use_id":` + quoteJSON(toolID) + `,"result":"allow"}`)}
 	broker := &failingPubAckBroker{MemoryBroker: workerevents.NewMemory(), failNext: true}
 	service := newCodeSessionService(app, broker, nil)
+	service.SetPublicEventSink(sessions.NewHandler(app.cfg, app.db, service, nil, nil, app.vaultSecrets, nil))
 	if err := service.QueuePublicSessionEvents(t.Context(), session, []db.SessionEvent{event}); err == nil {
 		t.Fatal("expected failed publish")
 	}
@@ -220,9 +290,6 @@ func TestToolResponsePublicationClearsPendingOnlyAfterSuccess(t *testing.T) {
 	if err != nil || !strings.Contains(string(current.WorkerExternalMetadata), toolID) {
 		t.Fatal("failed publish lost request")
 	}
-	// Queue a running report behind the publication lock. PostgreSQL hands the
-	// waiting worker the lock as soon as publication commits; it must see the
-	// pending request already cleared, never the old metadata.
 	broker.published = make(chan struct{})
 	release := make(chan struct{})
 	broker.release = release
@@ -236,37 +303,15 @@ func TestToolResponsePublicationClearsPendingOnlyAfterSuccess(t *testing.T) {
 	published := make(chan error, 1)
 	go func() { published <- service.QueuePublicSessionEvents(t.Context(), session, []db.SessionEvent{event}) }()
 	<-broker.published
-	reported := make(chan *http.Response, 1)
-	go func() {
-		reported <- doCodeSessionWorkerRequestWithMethod(t, app, http.MethodPut, worker.ExternalID, "", `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
-	}()
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var waiting bool
-		err := app.pool.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks waiting JOIN pg_locks held USING (pid) WHERE NOT waiting.granted AND held.relation='code_sessions'::regclass)`).Scan(&waiting)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case <-deadline.C:
-			t.Fatal("worker did not wait for publication lock")
-		case <-ticker.C:
-		}
+	assertCodeSessionRowUnlocked(t, app, worker.ExternalID)
+	response := doCodeSessionWorkerRequestWithMethod(t, app, http.MethodPut, worker.ExternalID, "", `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("running report during in-flight publish: %d %s", response.StatusCode, readAll(t, response.Body))
 	}
 	close(release)
 	if err := <-published; err != nil {
 		t.Fatal(err)
-	}
-	response := <-reported
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("running report: %d %s", response.StatusCode, readAll(t, response.Body))
 	}
 
 	current, _, err = app.db.GetCodeSession(t.Context(), worker.ExternalID)
@@ -753,4 +798,313 @@ func TestToolResponseWorkerRotationAndSettlementRaces(t *testing.T) {
 			t.Fatalf("stale automatic policy published %d events want 0", len(broker.Pending(worker.ExternalID)))
 		}
 	})
+
+	t.Run("stale interrupt and replaced control response published across prepare barrier are discarded before SSE delivery", func(t *testing.T) {
+		objects := &payloadFaultStore{fakeStore: newFakeStore("control-barrier-discard")}
+		app := newPayloadIntegrationApp(t, objects)
+		worker, epoch := newPayloadIntegrationSessionWithAgent(t, app, bashAskAgentBody)
+		session, found, err := app.db.GetSession(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
+		if err != nil || !found {
+			t.Fatalf("session: %v", err)
+		}
+		broker := &failingPubAckBroker{MemoryBroker: workerevents.NewMemory()}
+		acks := workerevents.NewMemoryAcknowledgementStore()
+		service := newCodeSessionService(app, broker, acks)
+		sink := sessions.NewHandler(app.cfg, app.db, service, nil, nil, app.vaultSecrets, nil)
+		service.SetPublicEventSink(sink)
+
+		intrChanges, err := app.db.AppendSessionEvents(t.Context(), session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{{
+			UUID:       uuid.NewV4().String(),
+			ExternalID: "sevt_barrier_intr",
+			EventType:  "user.interrupt",
+			Payload:    json.RawMessage(`{"id":"sevt_barrier_intr","type":"user.interrupt"}`),
+			CreatedAt:  time.Now().UTC(),
+		}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		broker.beforeWrite = func(workerevents.EnvelopeV1) {
+			msgB, appendErr := app.db.AppendSessionEvents(t.Context(), session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{{
+				UUID:       uuid.NewV4().String(),
+				ExternalID: "sevt_barrier_turn_b",
+				EventType:  "user.message",
+				Payload:    json.RawMessage(`{"id":"sevt_barrier_turn_b","type":"user.message","content":[{"type":"text","text":"turn B"}]}`),
+				CreatedAt:  time.Now().UTC(),
+			}}, nil)
+			if appendErr != nil {
+				t.Errorf("append turn B inside prepare barrier: %v", appendErr)
+				return
+			}
+			if qErr := service.QueuePublicSessionEvents(t.Context(), session, msgB.Events); qErr != nil {
+				t.Errorf("queue turn B inside prepare barrier: %v", qErr)
+			}
+		}
+		if err := service.QueuePublicSessionEvents(t.Context(), session, intrChanges.Events); err != nil {
+			t.Fatalf("barrier interrupt handoff: %v", err)
+		}
+
+		postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
+			`{"type":"control_request","uuid":"ctrl-1","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-barrier","input":{"command":"echo 1"}}}`))
+		tools := listSessionEvents(t, app, worker.SessionExternalID, "types[]=agent.tool_use", defaultTestKey)
+		toolID := sessionEventStringField(t, tools.Data[0], "id")
+		broker.beforeWrite = func(workerevents.EnvelopeV1) {
+			postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
+				`{"type":"control_request","uuid":"ctrl-2","request_id":"req-2","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-barrier","input":{"command":"echo 2"}}}`))
+		}
+		staleConfirm := db.SessionEvent{
+			ExternalID: "sevt_confirm_req1",
+			EventType:  "user.tool_confirmation",
+			Payload:    json.RawMessage(`{"type":"user.tool_confirmation","tool_use_id":` + quoteJSON(toolID) + `,"result":"allow"}`),
+		}
+		if err := service.QueuePublicSessionEvents(t.Context(), session, []db.SessionEvent{staleConfirm}); !errors.Is(err, db.ErrSessionToolUseNotPending) {
+			t.Fatalf("replaced control across barrier err = %v, want ErrSessionToolUseNotPending", err)
+		}
+
+		router := chi.NewRouter()
+		codesessions.NewHandler(app.cfg, service, nil, nil).RegisterV1Routes(router)
+		streamCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rec := &capturingSSEWriter{header: make(http.Header), onData: func(frame string) {
+			if strings.Contains(frame, "sevt_barrier_turn_b") {
+				cancel()
+			}
+		}}
+		req := httptest.NewRequest(http.MethodGet, "/code/sessions/"+worker.ExternalID+"/worker/events/stream?worker_epoch="+epoch, nil).WithContext(streamCtx)
+		req.Header.Set("Authorization", "Bearer "+codeSessionIngressToken(t, app, worker.ExternalID))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			router.ServeHTTP(rec, req)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-done
+			t.Fatal("timed out waiting for SSE delivery of turn B")
+		}
+		if strings.Contains(rec.body, `"interrupt"`) || strings.Contains(rec.body, `"req-1"`) {
+			t.Fatalf("stale interrupt or replaced control response leaked to worker SSE:\n%s", rec.body)
+		}
+		if !strings.Contains(rec.body, "sevt_barrier_turn_b") {
+			t.Fatalf("turn B missing from worker SSE:\n%s", rec.body)
+		}
+		current, _, err := app.db.GetCodeSession(t.Context(), worker.ExternalID)
+		if err != nil || !strings.Contains(string(current.WorkerExternalMetadata), `"req-2"`) {
+			t.Fatalf("replacement request req-2 was cleared: %s err=%v", string(current.WorkerExternalMetadata), err)
+		}
+	})
+
+	t.Run("fast worker finishing before delayed broker ack leaves no stale wake request", func(t *testing.T) {
+		objects := &payloadFaultStore{fakeStore: newFakeStore("fast-worker-delayed-ack")}
+		app := newPayloadIntegrationApp(t, objects)
+		worker, epochStr := newPayloadIntegrationSessionWithAgent(t, app, bashAskAgentBody)
+		if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{config,worker_transport}', '"claim"'::jsonb, true), worker_lease_expires_at = NULL WHERE external_id = $1`, worker.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+		session, found, err := app.db.GetSession(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
+		if err != nil || !found {
+			t.Fatalf("session: %v", err)
+		}
+		claim, ok, err := app.db.ClaimNextCodeSession(t.Context(), db.ClaimCodeSessionInput{
+			WorkerID: "fast-worker", OAuthAccessTokenHash: "hash", ClaimTTL: 30 * time.Second, LeaseGrace: 10 * time.Second, MaxAttempts: 5, ExhaustedHold: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			if err := app.db.RequestCodeSessionWorker(t.Context(), worker.OrganizationUUID, worker.WorkspaceUUID, worker.ExternalID, ""); err != nil {
+				t.Fatal(err)
+			}
+			claim, ok, err = app.db.ClaimNextCodeSession(t.Context(), db.ClaimCodeSessionInput{
+				WorkerID: "fast-worker", OAuthAccessTokenHash: "hash", ClaimTTL: 30 * time.Second, LeaseGrace: 10 * time.Second, MaxAttempts: 5, ExhaustedHold: time.Minute,
+			})
+			if err != nil || !ok {
+				t.Fatalf("initial claim = (%+v, %t, %v)", claim, ok, err)
+			}
+		}
+		if _, _, err := app.db.RegisterCodeSessionWorkerAtEpoch(t.Context(), worker.ExternalID, claim.WorkerEpoch, db.CodeSessionWorkerBinding{}, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		_ = epochStr
+		msgChanges, err := app.db.AppendSessionEvents(t.Context(), session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{{
+			UUID:       uuid.NewV4().String(),
+			ExternalID: "sevt_fast_turn",
+			EventType:  "user.message",
+			Payload:    json.RawMessage(`{"id":"sevt_fast_turn","type":"user.message","content":[{"type":"text","text":"quick"}]}`),
+			CreatedAt:  time.Now().UTC(),
+		}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release := make(chan struct{})
+		broker := &failingPubAckBroker{
+			MemoryBroker: workerevents.NewMemory(),
+			published:    make(chan struct{}),
+			release:      release,
+		}
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		service := newCodeSessionService(app, broker, nil)
+		service.SetPublicEventSink(sessions.NewHandler(app.cfg, app.db, service, nil, nil, app.vaultSecrets, nil))
+
+		done := make(chan error, 1)
+		go func() {
+			done <- service.QueuePublicSessionEvents(t.Context(), session, msgChanges.Events)
+		}()
+		<-broker.published
+
+		worker, _, err = app.db.GetCodeSession(t.Context(), worker.ExternalID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.db.ProcessSessionInputsForWorker(t.Context(), worker, claim.WorkerEpoch, []string{"sevt_fast_turn"}); err != nil {
+			t.Fatal(err)
+		}
+		runningStatus := "running"
+		if _, err := app.db.UpdateCodeSessionWorkerState(t.Context(), worker.ExternalID, db.UpdateCodeSessionWorkerStateInput{WorkerEpoch: claim.WorkerEpoch, WorkerStatus: &runningStatus}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.pool.Exec(t.Context(), `UPDATE sessions SET status = 'idle' WHERE uuid = $1`, session.UUID); err != nil {
+			t.Fatal(err)
+		}
+		idleStatus := "idle"
+		if _, err := app.db.UpdateCodeSessionWorkerState(t.Context(), worker.ExternalID, db.UpdateCodeSessionWorkerStateInput{WorkerEpoch: claim.WorkerEpoch, WorkerStatus: &idleStatus}); err != nil {
+			t.Fatal(err)
+		}
+		if err := app.db.ReleaseCodeSessionClaim(t.Context(), worker.ExternalID, "fast-worker", claim.WorkerEpoch, db.CodeSessionClaimReleaseIdle); err != nil {
+			t.Fatal(err)
+		}
+
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatalf("delayed ack handoff failed: %v", err)
+		}
+		if staleClaim, claimed, err := app.db.ClaimNextCodeSession(t.Context(), db.ClaimCodeSessionInput{
+			WorkerID: "poll-after-idle", OAuthAccessTokenHash: "hash2", ClaimTTL: 30 * time.Second, LeaseGrace: 10 * time.Second, MaxAttempts: 5, ExhaustedHold: time.Minute,
+		}); err != nil || claimed {
+			t.Fatalf("delayed broker ack left stale wake request: claim=%+v claimed=%t err=%v", staleClaim, claimed, err)
+		}
+	})
+
+	t.Run("delayed running status repair does not reopen an already idle session", func(t *testing.T) {
+		objects := &payloadFaultStore{fakeStore: newFakeStore("delayed-status-repair")}
+		app := newPayloadIntegrationApp(t, objects)
+		worker, epoch := newPayloadIntegrationSessionWithAgent(t, app, bashAskAgentBody)
+		putCodeSessionWorkerState(t, app, worker.ExternalID, `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
+		postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
+			`{"type":"control_request","uuid":"approval-idle","request_id":"req-idle","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-idle","input":{}}}`))
+		postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
+			`{"type":"result","uuid":"end-turn-1","subtype":"success","is_error":false,"result":"done"}`))
+		putCodeSessionWorkerState(t, app, worker.ExternalID, `{"worker_epoch":`+epoch+`,"worker_status":"idle"}`)
+
+		if got := retrieveSession(t, app, worker.SessionExternalID, defaultTestKey).Status; got != "idle" {
+			t.Fatalf("status before delayed reconcile = %q, want idle", got)
+		}
+		staleRunningSnapshot := worker
+		staleRunningSnapshot.WorkerStatus = "running"
+		sink := sessions.NewHandler(app.cfg, app.db, newCodeSessionService(app, workerevents.NewMemory(), nil), nil, nil, app.vaultSecrets, nil)
+		rawRunning := json.RawMessage(`{"id":"sevt_stale_repair","type":"session.status_running","processed_at":"` + time.Now().UTC().Format(time.RFC3339Nano) + `"}`)
+		if err := sink.ReconcileRunningCodeSession(t.Context(), staleRunningSnapshot, rawRunning); err != nil {
+			t.Fatalf("ReconcileRunningCodeSession: %v", err)
+		}
+		if got := retrieveSession(t, app, worker.SessionExternalID, defaultTestKey).Status; got != "idle" {
+			t.Fatalf("delayed status repair reopened idle session: status=%q", got)
+		}
+	})
+
+	t.Run("termination during control publish purges subject while duplicate activation preserves active winner", func(t *testing.T) {
+		objects := &payloadFaultStore{fakeStore: newFakeStore("late-purge-and-winner")}
+		app := newPayloadIntegrationApp(t, objects)
+		worker, epoch := newPayloadIntegrationSessionWithAgent(t, app, bashAskAgentBody)
+		postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
+			`{"type":"control_request","uuid":"ctrl-term","request_id":"req-term","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-term","input":{}}}`))
+		tools := listSessionEvents(t, app, worker.SessionExternalID, "types[]=agent.tool_use", defaultTestKey)
+		toolID := sessionEventStringField(t, tools.Data[0], "id")
+		session, found, err := app.db.GetSession(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
+		if err != nil || !found {
+			t.Fatalf("session: %v", err)
+		}
+		release := make(chan struct{})
+		broker := &failingPubAckBroker{
+			MemoryBroker: workerevents.NewMemory(),
+			published:    make(chan struct{}),
+			release:      release,
+		}
+		service := newCodeSessionService(app, broker, nil)
+		confirm := db.SessionEvent{
+			ExternalID: "sevt_confirm_term",
+			EventType:  "user.tool_confirmation",
+			Payload:    json.RawMessage(`{"type":"user.tool_confirmation","tool_use_id":` + quoteJSON(toolID) + `,"result":"allow"}`),
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- service.QueuePublicSessionEvents(t.Context(), session, []db.SessionEvent{confirm})
+		}()
+		<-broker.published
+		if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET status = 'terminated' WHERE external_id = $1`, worker.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, db.ErrInvalidState) {
+			t.Fatalf("control publish after termination err = %v, want ErrInvalidState", err)
+		}
+		if pending := broker.Pending(worker.ExternalID); len(pending) != 0 {
+			t.Fatalf("terminated subject retained %d late control replies, want 0", len(pending))
+		}
+
+		app2, code2 := workerEventRegressionFixture(t, newFakeStore("activation-winner-preserved"))
+		if _, err := app2.pool.Exec(t.Context(), `UPDATE code_sessions SET status = 'initializing' WHERE external_id = $1`, code2.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+		code2, err = getCodeSession(app2, t.Context(), code2.ExternalID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release2 := make(chan struct{})
+		broker2 := &failingPubAckBroker{
+			MemoryBroker: workerevents.NewMemory(),
+			published:    make(chan struct{}),
+			release:      release2,
+		}
+		service2 := newCodeSessionService(app2, broker2, nil)
+		actDone := make(chan error, 1)
+		go func() {
+			actDone <- service2.ActivateManagedAgentCodeSession(t.Context(), code2)
+		}()
+		<-broker2.published
+		if _, err := app2.pool.Exec(t.Context(), `UPDATE code_sessions SET status = 'active' WHERE external_id = $1`, code2.ExternalID); err != nil {
+			t.Fatal(err)
+		}
+		close(release2)
+		if err := <-actDone; !errors.Is(err, db.ErrNotFound) {
+			t.Fatalf("duplicate activation loser err = %v, want ErrNotFound", err)
+		}
+		if pending := broker2.Pending(code2.ExternalID); len(pending) == 0 {
+			t.Fatal("duplicate activation loser purged active winner subject")
+		}
+	})
+}
+
+type capturingSSEWriter struct {
+	header http.Header
+	body   string
+	onData func(string)
+}
+
+func (w *capturingSSEWriter) Header() http.Header { return w.header }
+func (w *capturingSSEWriter) WriteHeader(int)     {}
+func (w *capturingSSEWriter) Flush()              {}
+func (w *capturingSSEWriter) Write(p []byte) (int, error) {
+	chunk := string(p)
+	w.body += chunk
+	if w.onData != nil {
+		w.onData(chunk)
+	}
+	return len(p), nil
 }

@@ -16,9 +16,6 @@ type activationSnapshot struct {
 	events      []db.SessionEvent
 }
 
-// ActivateManagedAgentCodeSession 在锁外准备对象，在重新锁定并核对完整历史后发布。
-// 准备期间新增的历史会触发重试；发布与 active 切换仍在同一个 Session/Code Session
-// 行锁事务中，不允许 realtime cutover 或 termination 插入其中。
 func (s *Service) ActivateManagedAgentCodeSession(ctx context.Context, codeSession db.CodeSession) (err error) {
 	if s == nil || s.db == nil {
 		return db.ErrNotFound
@@ -77,16 +74,16 @@ func (s *Service) activateSnapshot(ctx context.Context, codeSession db.CodeSessi
 	if err := s.prepareActivation(ctx, snapshot, batch); err != nil {
 		return err
 	}
-	return s.db.WithManagedAgentActivationTx(ctx, func(tx db.ManagedAgentActivationTx) error {
+	if err := batch.publish(ctx); err != nil {
+		return err
+	}
+	err = s.db.WithManagedAgentActivationTx(ctx, func(tx db.ManagedAgentActivationTx) error {
 		current, err := loadActivationSnapshot(ctx, tx, codeSession)
 		if err != nil {
 			return err
 		}
 		if !snapshot.matches(current) {
 			return errActivationSnapshotChanged
-		}
-		if err := batch.publish(ctx); err != nil {
-			return err
 		}
 		activated, err := tx.ActivateCodeSession(ctx, current.codeSession.UUID, time.Now().UTC())
 		if err != nil {
@@ -97,6 +94,10 @@ func (s *Service) activateSnapshot(ctx context.Context, codeSession db.CodeSessi
 		}
 		return nil
 	})
+	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
+		s.purgeRetiredWorkerEvents(ctx, codeSession.ExternalID)
+	}
+	return err
 }
 
 func (s *Service) prepareActivation(ctx context.Context, snapshot activationSnapshot, batch *inboundPublicationBatch) error {

@@ -30,7 +30,6 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 	if !ok {
 		return nil
 	}
-	// Each report is a new fact; the session event transaction drops unchanged status.
 	eventID, err := ids.New("sevt_")
 	if err != nil {
 		return err
@@ -42,6 +41,22 @@ func (s *Service) syncPublicSessionFromWorker(ctx context.Context, record db.Cod
 		return err
 	}
 	return s.publishWorkerPublicPayloads(ctx, record.ExternalID, []json.RawMessage{raw})
+}
+
+func (s *Service) syncRunningSessionAfterToolClear(ctx context.Context, record db.CodeSession) error {
+	if record.SessionExternalID == "" || s.sink == nil {
+		return nil
+	}
+	eventID, err := ids.New("sevt_")
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	raw, err := marshalRaw(workerStatusPublicPayload("session.status_running", eventID, now, nil))
+	if err != nil {
+		return err
+	}
+	return s.sink.ReconcileRunningCodeSession(ctx, record, raw)
 }
 
 func workerStatusPublicPayload(eventType, eventID string, now time.Time, pending []string) map[string]any {

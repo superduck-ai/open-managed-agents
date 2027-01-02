@@ -82,7 +82,9 @@ func TestSandboxReclamationRecoveryWithoutProviderIDOnlyTargetsReclaimed(t *test
 		wantArgumentNames:          []string{"params.CodeSessionExternalID", "params.LastError", "params.TraceParent"},
 		wantSensitiveArgumentNames: []string{"params.LastError"},
 		wantSQLFragments: []string{"sandbox.state = 'stopped'", "sandbox.stop_reason = 'idle_timeout'",
-			"code_session.idle_since IS NULL", "s.archived_at IS NULL", "code_session.external_id = $1"},
+			"code_session.idle_since IS NULL", "s.archived_at IS NULL", "code_session.external_id = $1",
+			"ORDER BY s.uuid, code_session.uuid, work.uuid, sandbox.uuid",
+			"FOR UPDATE OF s, code_session, work, sandbox"},
 	})
 	if containsMapperSQL(bound.SQL, "sandbox.state = 'running'") {
 		t.Fatal("empty provider ID allows recovery of a running sandbox")

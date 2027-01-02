@@ -18,7 +18,7 @@ import (
 const SoftStopTimeout = 10 * time.Second
 
 func Migrate(ctx context.Context, database *db.DB, logger *slog.Logger) error {
-	migrator, err := rivermigrate.New(riverdatabasesql.New(database.SQLDB()), &rivermigrate.Config{Schema: "public", Logger: logging.LoggerOrDefault(logger)})
+	migrator, err := rivermigrate.New(riverdatabasesql.New(database.RiverSQLDB()), &rivermigrate.Config{Schema: "public", Logger: logging.LoggerOrDefault(logger)})
 	if err != nil {
 		return err
 	}
@@ -26,14 +26,15 @@ func Migrate(ctx context.Context, database *db.DB, logger *slog.Logger) error {
 	return err
 }
 
-func NewClient(database *db.DB, logger *slog.Logger, workers *river.Workers, queues map[string]river.QueueConfig) (*river.Client[*sql.Tx], error) {
+func NewClient(database *db.DB, logger *slog.Logger, workers *river.Workers, queues map[string]river.QueueConfig, periodicJobs ...*river.PeriodicJob) (*river.Client[*sql.Tx], error) {
 	return river.NewClient(
-		riverdatabasesql.NewWithPgxListener(database.SQLDB(), database.ListenerPool()),
+		riverdatabasesql.NewWithPgxListener(database.RiverSQLDB(), database.ListenerPool()),
 		&river.Config{
 			Schema:              "public",
 			Middleware:          []rivertype.Middleware{&telemetryMiddleware{}},
 			Workers:             workers,
 			Queues:              queues,
+			PeriodicJobs:        periodicJobs,
 			Logger:              riverClientLogger(logger),
 			JobTimeout:          2 * time.Minute,
 			SoftStopTimeout:     SoftStopTimeout,

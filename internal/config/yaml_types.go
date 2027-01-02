@@ -34,6 +34,14 @@ func (o optional[T]) valueOr(fallback T) T {
 	return fallback
 }
 
+func optionalInt32Pointer(value optional[int32]) *int32 {
+	if !value.set {
+		return nil
+	}
+	v := value.value
+	return &v
+}
+
 type yamlConfig struct {
 	BrainImageAttachments    BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
 	Channels                 ChannelsConfig             `yaml:"channels"`
@@ -107,8 +115,16 @@ func (m *MasterKeyConfig) UnmarshalYAML(node *yaml.Node) error {
 }
 
 type yamlDatabaseConfig struct {
-	URL         string         `yaml:"url"`
-	AutoMigrate optional[bool] `yaml:"auto_migrate"`
+	URL                             string          `yaml:"url"`
+	AutoMigrate                     optional[bool]  `yaml:"auto_migrate"`
+	MaxConns                        int32           `yaml:"max_conns"`
+	MinConns                        optional[int32] `yaml:"min_conns"`
+	RiverMaxConns                   int32           `yaml:"river_max_conns"`
+	RiverMinConns                   optional[int32] `yaml:"river_min_conns"`
+	ListenerMaxConns                int32           `yaml:"listener_max_conns"`
+	StatementTimeout                time.Duration   `yaml:"statement_timeout"`
+	LockTimeout                     time.Duration   `yaml:"lock_timeout"`
+	IdleInTransactionSessionTimeout time.Duration   `yaml:"idle_in_transaction_session_timeout"`
 }
 
 type yamlNATSConfig struct {
@@ -225,8 +241,18 @@ func (input yamlConfig) resolve() Config {
 		OptionalConfigFile:       input.OptionalConfigFile,
 		Env:                      input.Env,
 		Server:                   input.Server,
-		Database:                 DatabaseConfig{URL: input.Database.URL},
-		Redis:                    input.Redis,
+		Database: DatabaseConfig{
+			URL:                             input.Database.URL,
+			MaxConns:                        input.Database.MaxConns,
+			MinConns:                        optionalInt32Pointer(input.Database.MinConns),
+			RiverMaxConns:                   input.Database.RiverMaxConns,
+			RiverMinConns:                   optionalInt32Pointer(input.Database.RiverMinConns),
+			ListenerMaxConns:                input.Database.ListenerMaxConns,
+			StatementTimeout:                input.Database.StatementTimeout,
+			LockTimeout:                     input.Database.LockTimeout,
+			IdleInTransactionSessionTimeout: input.Database.IdleInTransactionSessionTimeout,
+		},
+		Redis: input.Redis,
 		NATS: NATSConfig{
 			WorkerEventStream:     input.NATS.WorkerEventStream,
 			WebhookStream:         input.NATS.WebhookStream,

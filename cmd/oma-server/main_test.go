@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/riverqueue/river"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/listeners"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -191,6 +193,19 @@ func TestApplicationLoggerHonorsLevel(t *testing.T) {
 		newApplicationLogger(logging.NewConsoleHandler(&output, tc.level), runtime, tc.level).Debug("debug probe")
 		if got := bytes.Contains(output.Bytes(), []byte("debug probe")); got != tc.want {
 			t.Fatalf("level %v: debug written = %v, want %v", tc.level, got, tc.want)
+		}
+	}
+}
+
+func TestJobQueuesFitWithinDefaultRiverPool(t *testing.T) {
+	for _, invitationsEnabled := range []bool{false, true} {
+		queues := jobQueues(river.NewWorkers(), nil, config.Config{}, slog.New(slog.DiscardHandler), invitationsEnabled)
+		total := 0
+		for _, q := range queues {
+			total += q.MaxWorkers
+		}
+		if total > db.DefaultRiverMaxConns {
+			t.Fatalf("invitations=%t total River MaxWorkers = %d exceeds DefaultRiverMaxConns (%d)", invitationsEnabled, total, db.DefaultRiverMaxConns)
 		}
 	}
 }

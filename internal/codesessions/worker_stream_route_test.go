@@ -71,3 +71,7 @@ func (s *recordingWorkerStreamSink) PublishCodeSessionStreamEvent(_ context.Cont
 	})
 	return nil
 }
+
+func (s *recordingWorkerStreamSink) ReconcileRunningCodeSession(context.Context, db.CodeSession, json.RawMessage) error {
+	return nil
+}

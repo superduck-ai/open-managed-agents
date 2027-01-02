@@ -4,6 +4,7 @@ package db
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/v2"
 	"errors"
 	"strings"
@@ -18,6 +19,162 @@ import (
 type channelMigrationTarget struct{ secrets.KeyProvider }
 
 func (p channelMigrationTarget) Name() string { return "hashicorp_vault" }
+
+type phaseKeyProvider struct {
+	secrets.KeyProvider
+	phase     string
+	entered   chan struct{}
+	release   <-chan struct{}
+	unwrapErr error
+}
+
+func (p *phaseKeyProvider) WrapDEK(ctx context.Context, dek []byte) (secrets.WrappedKey, error) {
+	if p.phase == "wrap" {
+		p.entered <- struct{}{}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return secrets.WrappedKey{}, ctx.Err()
+		}
+	}
+	return p.KeyProvider.WrapDEK(ctx, dek)
+}
+
+func (p *phaseKeyProvider) UnwrapDEK(ctx context.Context, wrapped secrets.WrappedKey) ([]byte, error) {
+	if p.unwrapErr != nil {
+		return nil, p.unwrapErr
+	}
+	if p.phase == "unwrap" {
+		p.entered <- struct{}{}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return p.KeyProvider.UnwrapDEK(ctx, wrapped)
+}
+
+type channelCredentialResult struct {
+	key string
+	err error
+}
+
+func TestChannelWorkspaceCredentialKMSOutsideWorkspaceLockPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	identity := devIdentityFixture()
+	if err := store.CreateDevIdentity(ctx, identity); err != nil {
+		t.Fatal(err)
+	}
+	baseProvider, err := localkeys.New(localkeys.KeyMaterial{Version: 1, KEK: make([]byte, 32)}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := store.GetActivePlatformUserByEmail(ctx, identity.OrganizationUUID, identity.User.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := platform.CreateConsoleAPIKeyInput{
+		OrgUUID:         identity.OrganizationUUID,
+		WorkspaceUUID:   identity.Workspaces[0].UUID,
+		RuntimeUserUUID: member.UUID,
+	}
+
+	assertWorkspaceUnlocked := func(t *testing.T, phase string) {
+		t.Helper()
+		tx, err := database.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		var displayID string
+		if err := tx.QueryRowContext(ctx, `SELECT external_id FROM workspaces WHERE organization_uuid = $1 AND uuid = $2 FOR UPDATE NOWAIT`, input.OrgUUID, input.WorkspaceUUID).Scan(&displayID); err != nil {
+			t.Fatalf("%s held workspaces FOR UPDATE lock during KMS RPC: %v", phase, err)
+		}
+	}
+
+	runBlocked := func(t *testing.T, phase string, count int) []channelCredentialResult {
+		t.Helper()
+		entered := make(chan struct{}, count)
+		release := make(chan struct{})
+		defer func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}()
+		provider := &phaseKeyProvider{KeyProvider: baseProvider, phase: phase, entered: entered, release: release}
+		cipher := secrets.NewService(provider)
+		results := make(chan channelCredentialResult, count)
+		for range count {
+			go func() {
+				key, err := store.EnsureChannelWorkspaceCredential(ctx, input, cipher)
+				results <- channelCredentialResult{key: key, err: err}
+			}()
+		}
+		for range count {
+			select {
+			case <-entered:
+			case early := <-results:
+				t.Fatalf("%s exited before reaching KMS provider: err=%v", phase, early.err)
+			case <-ctx.Done():
+				t.Fatalf("%s timed out waiting for KMS provider: %v", phase, ctx.Err())
+			}
+		}
+		assertWorkspaceUnlocked(t, phase)
+		close(release)
+		collected := make([]channelCredentialResult, 0, count)
+		for range count {
+			select {
+			case res := <-results:
+				collected = append(collected, res)
+			case <-ctx.Done():
+				t.Fatalf("%s timed out waiting for result: %v", phase, ctx.Err())
+			}
+		}
+		return collected
+	}
+
+	coldResults := runBlocked(t, "wrap", 2)
+	for i, res := range coldResults {
+		if res.err != nil || !strings.HasPrefix(res.key, "sk-ant-api03-") {
+			t.Fatalf("cold create[%d] failed: err=%v validPrefix=%t", i, res.err, strings.HasPrefix(res.key, "sk-ant-api03-"))
+		}
+	}
+	if coldResults[0].key != coldResults[1].key {
+		t.Fatalf("concurrent cold Seal returned mismatched keys: equal=%t", coldResults[0].key == coldResults[1].key)
+	}
+	keys, err := store.ListConsoleAPIKeys(ctx, input.OrgUUID, &input.WorkspaceUUID)
+	if err != nil || len(keys) != 1 {
+		t.Fatalf("concurrent cold Seal persisted %d keys, want 1 (err=%v)", len(keys), err)
+	}
+
+	openResults := runBlocked(t, "unwrap", 1)
+	if openResults[0].err != nil || openResults[0].key != coldResults[0].key {
+		t.Fatalf("steady-state open failed: err=%v equal=%t", openResults[0].err, openResults[0].key == coldResults[0].key)
+	}
+
+	t.Run("failed legacy KMS Open leaves runtime_user_uuid unbound", func(t *testing.T) {
+		if _, err := database.ExecContext(ctx, `UPDATE api_keys SET runtime_user_uuid = NULL WHERE workspace_uuid = $1`, input.WorkspaceUUID); err != nil {
+			t.Fatal(err)
+		}
+		failingCipher := secrets.NewService(&phaseKeyProvider{
+			KeyProvider: baseProvider,
+			unwrapErr:   errors.New("kms unavailable"),
+		})
+		if _, err := store.EnsureChannelWorkspaceCredential(ctx, input, failingCipher); !errors.Is(err, ErrChannelCredentialUnreadable) {
+			t.Fatalf("failed legacy Open error = %v, want ErrChannelCredentialUnreadable", err)
+		}
+		row, found, err := NewChannelCredentialMapper(store.mapperDB).Find(ctx, input.OrgUUID, input.WorkspaceUUID)
+		if err != nil || !found {
+			t.Fatalf("Find after failed legacy Open = (found=%t, err=%v)", found, err)
+		}
+		if row.RuntimeUserUUID != "" {
+			t.Fatalf("failed legacy Open bound runtime_user_uuid = %q, want empty", row.RuntimeUserUUID)
+		}
+	})
+}
 
 func TestChannelWorkspaceCredentialsPostgreSQL(t *testing.T) {
 	ctx, database, store := newCodeSessionClaimTestStore(t)

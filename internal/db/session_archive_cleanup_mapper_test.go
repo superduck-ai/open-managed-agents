@@ -17,7 +17,7 @@ func TestTerminateCodeSessionsBySessionContract(t *testing.T) {
 		wantSQLFragments: []string{
 			"current_worker_epoch = current_worker_epoch + 1", "oauth_access_token_hash = NULL",
 			"worker_lease_expires_at = NULL", "organization_uuid = $1", "workspace_uuid = $2",
-			"session_uuid = $3", "RETURNING external_id",
+			"session_uuid = $3", "ORDER BY uuid", "FOR UPDATE", "RETURNING external_id",
 		},
 	})
 	executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"external_id"}})

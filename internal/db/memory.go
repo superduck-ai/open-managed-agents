@@ -780,13 +780,7 @@ func (d *DB) IsMemoryObjectReferenced(ctx context.Context, workspaceUUID, bucket
 	if key == "" {
 		return false, nil
 	}
-	var referenced bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		var txErr error
-		referenced, txErr = isMemoryObjectReferenced(ctx, NewMemoryMapper(executor), NewMemoryVersionMapper(executor), workspaceUUID, bucket, key, "")
-		return txErr
-	})
-	return referenced, err
+	return isMemoryObjectReferenced(ctx, NewMemoryMapper(d.mapperDB), NewMemoryVersionMapper(d.mapperDB), workspaceUUID, bucket, key, "")
 }
 
 func isMemoryObjectReferenced(

@@ -41,98 +41,60 @@ func TestMemoryRenameAndRedactPreservesLiveContentPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	memUUID := uuid.NewV4().String()
-	memID := "mem_live"
-	v1UUID := uuid.NewV4().String()
-	v1ID := "memver_v1"
-	pathA := "/notes/a.txt"
 	size := int64(12)
 	sha := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	bucket := "test-bucket"
-	k1 := MemoryContentObjectKey(workspaceUUID, storeUUID, memUUID, v1UUID)
-
-	if _, err := storeDB.CreateMemory(ctx, Memory{
-		UUID:                  memUUID,
-		ExternalID:            memID,
-		OrganizationUUID:      orgUUID,
-		WorkspaceUUID:         workspaceUUID,
-		MemoryStoreExternalID: storeID,
-		Path:                  pathA,
-		ContentSizeBytes:      size,
-		ContentSHA256:         sha,
-		S3Bucket:              bucket,
-		S3Key:                 k1,
-		CreatedAt:             now,
-		UpdatedAt:             now,
-	}, MemoryVersion{
-		UUID:             v1UUID,
-		ExternalID:       v1ID,
-		Operation:        "created",
-		Path:             &pathA,
-		ContentSizeBytes: &size,
-		ContentSHA256:    &sha,
-		S3Bucket:         &bucket,
-		S3Key:            &k1,
-		CreatedBy:        actor,
-		CreatedAt:        now,
-	}); err != nil {
-		t.Fatal(err)
+	createFixture := func(memID, verID, path string) (string, string) {
+		t.Helper()
+		memUUID := uuid.NewV4().String()
+		verUUID := uuid.NewV4().String()
+		key := MemoryContentObjectKey(workspaceUUID, storeUUID, memUUID, verUUID)
+		if _, err := storeDB.CreateMemory(ctx, Memory{
+			UUID: memUUID, ExternalID: memID, OrganizationUUID: orgUUID, WorkspaceUUID: workspaceUUID,
+			MemoryStoreExternalID: storeID, Path: path, ContentSizeBytes: size, ContentSHA256: sha,
+			S3Bucket: bucket, S3Key: key, CreatedAt: now, UpdatedAt: now,
+		}, MemoryVersion{
+			UUID: verUUID, ExternalID: verID, Operation: "created", Path: &path,
+			ContentSizeBytes: &size, ContentSHA256: &sha, S3Bucket: &bucket, S3Key: &key, CreatedBy: actor, CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return memUUID, key
 	}
 
-	v2UUID := uuid.NewV4().String()
+	memID, v1ID := "mem_live", "memver_v1"
+	_, k1 := createFixture(memID, v1ID, "/notes/a.txt")
+
 	v2ID := "memver_v2"
 	if _, err := storeDB.MoveMemory(ctx, MoveMemoryInput{
-		WorkspaceUUID:                      workspaceUUID,
-		MemoryStoreExternalID:              storeID,
-		SourceMemoryExternalID:             memID,
-		DestinationPath:                    "/notes/b.txt",
-		SourceVersionUUID:                  v2UUID,
-		SourceVersionExternalID:            v2ID,
-		DestinationDeleteVersionUUID:       uuid.NewV4().String(),
-		DestinationDeleteVersionExternalID: "memver_del_1",
-		Actor:                              actor,
-		Now:                                now.Add(time.Second),
+		WorkspaceUUID: workspaceUUID, MemoryStoreExternalID: storeID, SourceMemoryExternalID: memID,
+		DestinationPath: "/notes/b.txt", SourceVersionUUID: uuid.NewV4().String(), SourceVersionExternalID: v2ID,
+		DestinationDeleteVersionUUID: uuid.NewV4().String(), DestinationDeleteVersionExternalID: "memver_del_1",
+		Actor: actor, Now: now.Add(time.Second),
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	v3UUID := uuid.NewV4().String()
-	v3ID := "memver_v3"
 	if _, err := storeDB.MoveMemory(ctx, MoveMemoryInput{
-		WorkspaceUUID:                      workspaceUUID,
-		MemoryStoreExternalID:              storeID,
-		SourceMemoryExternalID:             memID,
-		DestinationPath:                    "/notes/c.txt",
-		SourceVersionUUID:                  v3UUID,
-		SourceVersionExternalID:            v3ID,
-		DestinationDeleteVersionUUID:       uuid.NewV4().String(),
-		DestinationDeleteVersionExternalID: "memver_del_2",
-		Actor:                              actor,
-		Now:                                now.Add(2 * time.Second),
+		WorkspaceUUID: workspaceUUID, MemoryStoreExternalID: storeID, SourceMemoryExternalID: memID,
+		DestinationPath: "/notes/c.txt", SourceVersionUUID: uuid.NewV4().String(), SourceVersionExternalID: "memver_v3",
+		DestinationDeleteVersionUUID: uuid.NewV4().String(), DestinationDeleteVersionExternalID: "memver_del_2",
+		Actor: actor, Now: now.Add(2 * time.Second),
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	redactedV1, ref1, err := storeDB.RedactMemoryVersion(ctx, workspaceUUID, storeID, v1ID, actor, now.Add(3*time.Second))
-	if err != nil {
-		t.Fatalf("redact v1: %v", err)
-	}
-	if redactedV1.RedactedAt == nil {
-		t.Fatal("v1 should be marked redacted")
-	}
-	if ref1 != nil {
-		t.Fatalf("redacting aliased ancestor v1 scheduled live key %q for deletion", ref1.Key)
-	}
-
-	redactedV2, ref2, err := storeDB.RedactMemoryVersion(ctx, workspaceUUID, storeID, v2ID, actor, now.Add(4*time.Second))
-	if err != nil {
-		t.Fatalf("redact v2: %v", err)
-	}
-	if redactedV2.RedactedAt == nil {
-		t.Fatal("v2 should be marked redacted")
-	}
-	if ref2 != nil {
-		t.Fatalf("redacting aliased ancestor v2 scheduled live key %q for deletion", ref2.Key)
+	for idx, verID := range []string{v1ID, v2ID} {
+		redacted, ref, err := storeDB.RedactMemoryVersion(ctx, workspaceUUID, storeID, verID, actor, now.Add(time.Duration(idx+3)*time.Second))
+		if err != nil {
+			t.Fatalf("redact %s: %v", verID, err)
+		}
+		if redacted.RedactedAt == nil {
+			t.Fatalf("%s should be marked redacted", verID)
+		}
+		if ref != nil {
+			t.Fatalf("redacting aliased ancestor %s scheduled live key %q for deletion", verID, ref.Key)
+		}
 	}
 
 	jobs, err := storeDB.LeaseObjectCleanupJobs(ctx, "test-worker", 10)
@@ -144,70 +106,23 @@ func TestMemoryRenameAndRedactPreservesLiveContentPostgres(t *testing.T) {
 	}
 
 	head, err := storeDB.GetMemory(ctx, workspaceUUID, storeID, memID)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || head.Path != "/notes/c.txt" || head.S3Key != k1 {
+		t.Fatalf("head = %+v, err = %v", head, err)
 	}
-	if head.Path != "/notes/c.txt" || head.S3Key != k1 {
-		t.Fatalf("head = %+v", head)
-	}
-	referenced, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, k1)
-	if err != nil || !referenced {
+	if referenced, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, k1); err != nil || !referenced {
 		t.Fatalf("IsMemoryObjectReferenced(live aliased key) = %v, %v; want true, nil", referenced, err)
 	}
 
-	indepUUID := uuid.NewV4().String()
-	indepID := "mem_indep"
-	iv1UUID := uuid.NewV4().String()
-	iv1ID := "memver_indep_v1"
-	ik1 := MemoryContentObjectKey(workspaceUUID, storeUUID, indepUUID, iv1UUID)
-	indepPath := "/notes/indep-a.txt"
-	if _, err := storeDB.CreateMemory(ctx, Memory{
-		UUID:                  indepUUID,
-		ExternalID:            indepID,
-		OrganizationUUID:      orgUUID,
-		WorkspaceUUID:         workspaceUUID,
-		MemoryStoreExternalID: storeID,
-		Path:                  indepPath,
-		ContentSizeBytes:      size,
-		ContentSHA256:         sha,
-		S3Bucket:              bucket,
-		S3Key:                 ik1,
-		CreatedAt:             now,
-		UpdatedAt:             now,
-	}, MemoryVersion{
-		UUID:             iv1UUID,
-		ExternalID:       iv1ID,
-		Operation:        "created",
-		Path:             &indepPath,
-		ContentSizeBytes: &size,
-		ContentSHA256:    &sha,
-		S3Bucket:         &bucket,
-		S3Key:            &ik1,
-		CreatedBy:        actor,
-		CreatedAt:        now,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	indepID, iv1ID := "mem_indep", "memver_indep_v1"
+	indepUUID, ik1 := createFixture(indepID, iv1ID, "/notes/indep-a.txt")
 	iv2UUID := uuid.NewV4().String()
-	iv2ID := "memver_indep_v2"
 	ik2 := MemoryContentObjectKey(workspaceUUID, storeUUID, indepUUID, iv2UUID)
 	if _, err := storeDB.MoveMemory(ctx, MoveMemoryInput{
-		WorkspaceUUID:                      workspaceUUID,
-		MemoryStoreExternalID:              storeID,
-		SourceMemoryExternalID:             indepID,
-		DestinationPath:                    "/notes/indep-b.txt",
-		SourceVersionUUID:                  iv2UUID,
-		SourceVersionExternalID:            iv2ID,
-		ContentProvided:                    true,
-		ContentSizeBytes:                   size,
-		ContentSHA256:                      sha,
-		S3Bucket:                           bucket,
-		S3Key:                              ik2,
-		BaseVersionExternalID:              iv1ID,
-		DestinationDeleteVersionUUID:       uuid.NewV4().String(),
-		DestinationDeleteVersionExternalID: "memver_del_3",
-		Actor:                              actor,
-		Now:                                now.Add(5 * time.Second),
+		WorkspaceUUID: workspaceUUID, MemoryStoreExternalID: storeID, SourceMemoryExternalID: indepID,
+		DestinationPath: "/notes/indep-b.txt", SourceVersionUUID: iv2UUID, SourceVersionExternalID: "memver_indep_v2",
+		ContentProvided: true, ContentSizeBytes: size, ContentSHA256: sha, S3Bucket: bucket, S3Key: ik2,
+		BaseVersionExternalID: iv1ID, DestinationDeleteVersionUUID: uuid.NewV4().String(),
+		DestinationDeleteVersionExternalID: "memver_del_3", Actor: actor, Now: now.Add(5 * time.Second),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -218,12 +133,10 @@ func TestMemoryRenameAndRedactPreservesLiveContentPostgres(t *testing.T) {
 	if indepRef == nil || indepRef.Key != ik1 {
 		t.Fatalf("independent ancestor redact ref = %+v, want key %q", indepRef, ik1)
 	}
-	referencedOld, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, ik1)
-	if err != nil || referencedOld {
+	if referencedOld, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, ik1); err != nil || referencedOld {
 		t.Fatalf("IsMemoryObjectReferenced(redacted independent key) = %v, %v; want false, nil", referencedOld, err)
 	}
-	referencedNew, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, ik2)
-	if err != nil || !referencedNew {
+	if referencedNew, err := storeDB.IsMemoryObjectReferenced(ctx, workspaceUUID, bucket, ik2); err != nil || !referencedNew {
 		t.Fatalf("IsMemoryObjectReferenced(live independent key) = %v, %v; want true, nil", referencedNew, err)
 	}
 }

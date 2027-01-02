@@ -152,3 +152,40 @@ test("shared byte budget enforces hard ceiling and releases exactly once across 
   expect(exporter.stats().inflightBytes).toBe(0);
   expect(exporter.add(makeSpan(999, "after-close"))).toBe(false);
 });
+
+test("close(0), repeated close, and synchronous send errors release byte budget cleanly", async () => {
+  const budget = new SpanByteBudget(4096);
+  let calls = 0;
+  const syncThrowFetcher = (() => {
+    calls++;
+    throw new Error("sync failure");
+  }) as unknown as typeof fetch;
+
+  const failing = new SpanExporter("http://oma/traces", () => "token", syncThrowFetcher, "cse_sync_err", {
+    maxBatch: 1,
+    budget,
+  });
+  expect(failing.add(makeSpan(1, "sync"))).toBe(true);
+  await failing.flush();
+  expect(calls).toBe(1);
+  expect(budget.usedBytes()).toBe(0);
+  await failing.close(0);
+  await failing.close(0);
+
+  let zeroCloseCalls = 0;
+  const zeroExporter = new SpanExporter(
+    "http://oma/traces",
+    () => "token",
+    (async () => {
+      zeroCloseCalls++;
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch,
+    "cse_zero",
+    { maxBatch: 10, flushDelayMs: 10_000, budget },
+  );
+  expect(zeroExporter.add(makeSpan(2, "queued"))).toBe(true);
+  expect(budget.usedBytes()).toBeGreaterThan(0);
+  await zeroExporter.close(0);
+  expect(zeroCloseCalls).toBe(0);
+  expect(budget.usedBytes()).toBe(0);
+});

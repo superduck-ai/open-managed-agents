@@ -210,21 +210,20 @@ export class SpanExporter {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
+    if (this.cancelled || deadlineMs <= 0) {
+      this.cancelPending();
+      return;
+    }
     const pending = this.flush();
-    let timedOut = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
-        timedOut = true;
         this.cancelPending();
         resolve();
       }, deadlineMs);
     });
     await Promise.race([pending, deadline]);
     clearTimeout(timer);
-    if (timedOut) {
-      this.cancelPending();
-    }
   }
 
   private cancelPending(): void {
@@ -271,18 +270,12 @@ export class SpanExporter {
       if (batch.items.length === 0) break;
       this.inflightCount += batch.items.length;
       this.inflightBytes += batch.bytes;
-      let released = false;
-      const release = () => {
-        if (released) return;
-        released = true;
-        this.inflightCount -= batch.items.length;
-        this.inflightBytes -= batch.bytes;
-        this.budget.release(batch.bytes);
-      };
       try {
         await this.send(batch.items);
       } finally {
-        release();
+        this.inflightCount -= batch.items.length;
+        this.inflightBytes -= batch.bytes;
+        this.budget.release(batch.bytes);
       }
     }
   }
@@ -292,13 +285,13 @@ export class SpanExporter {
     const body = `${ENVELOPE_PREFIX}${batch.join(",")}${ENVELOPE_SUFFIX}`;
     const abortController = new AbortController();
     this.activeAbort = abortController;
-    const signal = AbortSignal.any([abortController.signal, AbortSignal.timeout(this.requestTimeoutMs)]);
+    const timeout = setTimeout(() => abortController.abort(), this.requestTimeoutMs);
     try {
       const response = await this.fetcher(this.url, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token()}` },
         body,
-        signal,
+        signal: abortController.signal,
       });
       if (!response.ok) workerDiagnostic("warn", "trace_export_failed", { session_id: this.sessionId, http_status: response.status });
       await response.body?.cancel();
@@ -307,6 +300,7 @@ export class SpanExporter {
         workerDiagnostic("warn", "trace_export_failed", { session_id: this.sessionId });
       }
     } finally {
+      clearTimeout(timeout);
       if (this.activeAbort === abortController) {
         this.activeAbort = undefined;
       }

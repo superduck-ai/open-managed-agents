@@ -79,6 +79,23 @@ func newOTLPTestRequest(t *testing.T, codeSessionID, token string) *http.Request
 	return request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeCtx))
 }
 
+func issueTestOTLPToken(t *testing.T, service *Service, sessionID string, workerEpoch int64) string {
+	t.Helper()
+	token, err := service.credentials.Issue(SessionCredentialIdentity{
+		SessionID:        sessionID,
+		PublicSessionID:  "sess_" + sessionID,
+		AgentID:          "agent_1",
+		AgentVersion:     1,
+		OrganizationUUID: "11111111-1111-4111-8111-111111111111",
+		WorkspaceUUID:    "22222222-2222-4222-8222-222222222222",
+		WorkerEpoch:      workerEpoch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
 func TestOTLPAdmissionRejectsBeforeDatabaseQuery(t *testing.T) {
 	service := newTestService(t, &db.DB{})
 	handler := NewHandler(config.Config{Observability: config.ObservabilityConfig{Enabled: true}}, service, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -90,19 +107,7 @@ func TestOTLPAdmissionRejectsBeforeDatabaseQuery(t *testing.T) {
 	}
 	defer release()
 
-	token, err := service.credentials.Issue(SessionCredentialIdentity{
-		SessionID:        "cse_other",
-		PublicSessionID:  "sess_other",
-		AgentID:          "agent_1",
-		AgentVersion:     1,
-		OrganizationUUID: "11111111-1111-4111-8111-111111111111",
-		WorkspaceUUID:    "22222222-2222-4222-8222-222222222222",
-		WorkerEpoch:      1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	token := issueTestOTLPToken(t, service, "cse_other", 1)
 	recorder := httptest.NewRecorder()
 	request := newOTLPTestRequest(t, "cse_other", token)
 	_, ok := handler.admitWorkerOTLP(recorder, request, handler.otlpAdmission, true, "unavailable")
@@ -192,18 +197,7 @@ func TestOTLPSharedDBGateBoundsConcurrentQueriesAndReleasesBeforeForward(t *test
 
 	for i := 0; i < burst; i++ {
 		sessionID := fmt.Sprintf("cse_burst_%d", i)
-		token, err := service.credentials.Issue(SessionCredentialIdentity{
-			SessionID:        sessionID,
-			PublicSessionID:  fmt.Sprintf("sess_%d", i),
-			AgentID:          "agent_1",
-			AgentVersion:     1,
-			OrganizationUUID: "11111111-1111-4111-8111-111111111111",
-			WorkspaceUUID:    "22222222-2222-4222-8222-222222222222",
-			WorkerEpoch:      1,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+		token := issueTestOTLPToken(t, service, sessionID, 1)
 		admission := handler.otlpAdmission
 		if i%2 == 1 {
 			admission = handler.traceAdmission
@@ -252,18 +246,7 @@ func TestOTLPSharedDBGateBoundsConcurrentQueriesAndReleasesBeforeForward(t *test
 		t.Fatalf("otlpDBAdmission leaked %d slots", got)
 	}
 
-	tokenFwd, err := service.credentials.Issue(SessionCredentialIdentity{
-		SessionID:        "cse_fwd_1",
-		PublicSessionID:  "sess_fwd_1",
-		AgentID:          "agent_1",
-		AgentVersion:     1,
-		OrganizationUUID: "11111111-1111-4111-8111-111111111111",
-		WorkspaceUUID:    "22222222-2222-4222-8222-222222222222",
-		WorkerEpoch:      1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	tokenFwd := issueTestOTLPToken(t, service, "cse_fwd_1", 1)
 	fwdDone := make(chan int, 1)
 	go func() {
 		rec := httptest.NewRecorder()
@@ -289,6 +272,7 @@ func TestOTLPSharedDBGateBoundsConcurrentQueriesAndReleasesBeforeForward(t *test
 func TestOTLPAdmissionPreservesEpochAndAvailabilitySemantics(t *testing.T) {
 	service := newTestService(t, &db.DB{})
 	handler := NewHandler(config.Config{}, service, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	handler.otlpAdmission = newOTLPAdmission(1, 1)
 	var dbCalls atomic.Int64
 	handler.authorizeOTLPClaims = func(_ context.Context, claims SessionCredentialClaims) error {
 		dbCalls.Add(1)
@@ -297,29 +281,41 @@ func TestOTLPAdmissionPreservesEpochAndAvailabilitySemantics(t *testing.T) {
 		}
 		return nil
 	}
+	handler.loadOTLPCredentialContext = func(_ context.Context, claims SessionCredentialClaims, codeSessionID string) (db.CodeSessionCredentialContext, error) {
+		return db.CodeSessionCredentialContext{
+			OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+			CodeSessionExternalID: codeSessionID, PublicSessionExternalID: claims.PublicSessionID,
+			AgentExternalID: claims.AgentID, AgentVersion: claims.AgentVersion,
+		}, nil
+	}
 
-	t.Run("invalid token skips DB", func(t *testing.T) {
+	t.Run("invalid token skips DB and does not consume victim admission slot", func(t *testing.T) {
 		before := dbCalls.Load()
+		for i := 0; i < 4; i++ {
+			rec := httptest.NewRecorder()
+			req := newOTLPTestRequest(t, "cse_victim", "invalid-token")
+			if _, ok := handler.admitWorkerOTLP(rec, req, handler.otlpAdmission, true, "unavailable"); ok {
+				t.Fatal("expected rejection")
+			}
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("code=%d, want 401", rec.Code)
+			}
+		}
+		if dbCalls.Load() != before {
+			t.Fatalf("invalid tokens triggered %d DB calls", dbCalls.Load()-before)
+		}
 		rec := httptest.NewRecorder()
-		req := newOTLPTestRequest(t, "cse_1", "invalid-token")
-		if _, ok := handler.admitWorkerOTLP(rec, req, handler.traceAdmission, false, "trace export is not enabled"); ok {
-			t.Fatal("expected rejection")
+		req := newOTLPTestRequest(t, "cse_victim", issueTestOTLPToken(t, service, "cse_victim", 2))
+		admitted, ok := handler.admitWorkerOTLP(rec, req, handler.otlpAdmission, true, "unavailable")
+		if !ok {
+			t.Fatalf("legitimate victim request rejected after spoofed tokens: code=%d", rec.Code)
 		}
-		if rec.Code != http.StatusUnauthorized || dbCalls.Load() != before {
-			t.Fatalf("code=%d dbCalls=%d, want 401 and 0 DB calls", rec.Code, dbCalls.Load()-before)
-		}
+		admitted.release()
 	})
 
 	t.Run("stale epoch returns 409 even when feature unavailable", func(t *testing.T) {
-		tok, err := service.credentials.Issue(SessionCredentialIdentity{
-			SessionID: "cse_1", PublicSessionID: "sess_1", AgentID: "agent_1", AgentVersion: 1,
-			OrganizationUUID: "11111111-1111-4111-8111-111111111111", WorkspaceUUID: "22222222-2222-4222-8222-222222222222", WorkerEpoch: 1,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		rec := httptest.NewRecorder()
-		req := newOTLPTestRequest(t, "cse_1", tok)
+		req := newOTLPTestRequest(t, "cse_1", issueTestOTLPToken(t, service, "cse_1", 1))
 		if _, ok := handler.admitWorkerOTLP(rec, req, handler.traceAdmission, false, "trace export is not enabled"); ok {
 			t.Fatal("expected 409 rejection")
 		}
@@ -329,20 +325,33 @@ func TestOTLPAdmissionPreservesEpochAndAvailabilitySemantics(t *testing.T) {
 	})
 
 	t.Run("valid epoch returns 503 when feature unavailable", func(t *testing.T) {
-		tok, err := service.credentials.Issue(SessionCredentialIdentity{
-			SessionID: "cse_2", PublicSessionID: "sess_2", AgentID: "agent_1", AgentVersion: 1,
-			OrganizationUUID: "11111111-1111-4111-8111-111111111111", WorkspaceUUID: "22222222-2222-4222-8222-222222222222", WorkerEpoch: 2,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
 		rec := httptest.NewRecorder()
-		req := newOTLPTestRequest(t, "cse_2", tok)
+		req := newOTLPTestRequest(t, "cse_2", issueTestOTLPToken(t, service, "cse_2", 2))
 		if _, ok := handler.admitWorkerOTLP(rec, req, handler.traceAdmission, false, "trace export is not enabled"); ok {
 			t.Fatal("expected 503 rejection")
 		}
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("code=%d, want 503", rec.Code)
+		}
+	})
+
+	t.Run("panic during DB check releases admission and DB semaphore slots", func(t *testing.T) {
+		prevAuth := handler.authorizeOTLPClaims
+		handler.authorizeOTLPClaims = func(context.Context, SessionCredentialClaims) error {
+			panic("simulated db panic")
+		}
+		defer func() { handler.authorizeOTLPClaims = prevAuth }()
+		func() {
+			defer func() { _ = recover() }()
+			rec := httptest.NewRecorder()
+			req := newOTLPTestRequest(t, "cse_panic", issueTestOTLPToken(t, service, "cse_panic", 2))
+			_, _ = handler.admitWorkerOTLP(rec, req, handler.otlpAdmission, true, "unavailable")
+		}()
+		if got := len(handler.otlpDBAdmission); got != 0 {
+			t.Fatalf("otlpDBAdmission leaked %d slots after panic", got)
+		}
+		if got := len(handler.otlpAdmission.global); got != 0 {
+			t.Fatalf("otlpAdmission leaked %d slots after panic", got)
 		}
 	})
 }

@@ -3,18 +3,13 @@ package porttunnel_test
 import (
 	"context"
 	"io"
-	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/superduck-ai/open-managed-agents/internal/config"
-	"github.com/superduck-ai/open-managed-agents/internal/portgateway"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
-	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 )
 
 func TestClusterReplacementRetiresActiveOwner(t *testing.T) {
@@ -106,59 +101,7 @@ func TestClusterReplacementRetiresActiveOwner(t *testing.T) {
 }
 
 func TestClusterTakeoverWithoutNotificationEvictsOnLookup(t *testing.T) {
-	redisClient := porttunnel.StartTestRedis(t)
-	codec, err := sessionports.NewLabelCodec([]byte("01234567890123456789012345678901"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	ports := config.SessionPortsConfig{
-		HostPattern: "*.preview.localhost", URLScheme: "http", WakeTimeout: 2 * time.Second,
-		ResponseIdleTimeout: 5 * time.Second, MaxRequestBodyBytes: 1 << 20, StripCookieNames: []string{"sessionKey"},
-	}
-	settings := sessionports.NewWithCodec(ports, 0, codec)
-	app := startClusterApp(t)
-	address, err := settings.URL(gatewaySessionUUID, porttunnel.LocalPort(t, app.server))
-	if err != nil {
-		t.Fatal(err)
-	}
-	host := strings.TrimSuffix(strings.TrimPrefix(address, "http://"), "/")
-
-	startNoNotifyInstance := func(name string) *clusterInstance {
-		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-		instance := &clusterInstance{name: name, sandbox: &gatewaySandboxes{}, settings: settings}
-		instance.forward = httptest.NewUnstartedServer(http.NotFoundHandler())
-		t.Cleanup(instance.forward.Close)
-		instance.owner = instance.forward.Listener.Addr().String() + "#" + name
-		owners := porttunnel.NewRedisOwnerStore(redisClient)
-		signer := porttunnel.NewForwardSigner(settings.ForwardKey())
-		var gateway *portgateway.Gateway
-		instance.public = porttunnel.StartTunnelServer(t, porttunnel.TunnelServerOptions{
-			Owner:    instance.owner,
-			Owners:   owners,
-			Notifier: nil,
-			Fallback: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gateway.Middleware(http.NotFoundHandler()).ServeHTTP(w, r)
-			}),
-		})
-		forwardServer := porttunnel.NewForwardServer(instance.public.Registry, signer, ports.MaxRequestBodyBytes, ports.ResponseIdleTimeout, logger)
-		instance.forward.Config = forwardServer.HTTPServer()
-		forwardHandler := instance.forward.Config.Handler
-		instance.forward.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			instance.hits.Add(1)
-			forwardHandler.ServeHTTP(w, r)
-		})
-		instance.forward.Start()
-		instance.router = porttunnel.NewClusterRouter(instance.public.Registry, owners, porttunnel.NewForwardClient(signer), logger)
-		gateway = portgateway.New(portgateway.Deps{
-			Settings: settings, Config: ports, SandboxTimeout: 30 * time.Second,
-			Store: &gatewayStore{}, Router: instance.router, Sandboxes: instance.sandbox, Logger: logger,
-		})
-		return instance
-	}
-
-	c := &cluster{redis: redisClient, app: app, host: host}
-	c.a = startNoNotifyInstance("a")
-	c.b = startNoNotifyInstance("b")
+	c := startClusterWithOptions(t, porttunnel.Limits{}, false)
 
 	clientA := c.a.public.Connect(t)
 	wsConn, wsResp, err := c.dialer(c.a).Dial("ws://"+c.host+"/ws", nil)

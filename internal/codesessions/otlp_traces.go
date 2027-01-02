@@ -25,7 +25,9 @@ func (h *Handler) traceExportSettings(ctx context.Context, organizationUUID, wor
 	if !dbAdmitted {
 		return nil
 	}
+	defer releaseDB()
 	dbCtx, dbCancel := h.otlpDBContext(ctx)
+	defer dbCancel()
 	coverage, err := h.traceExporter.Coverage(dbCtx, organizationUUID, workspaceUUID)
 	dbCancel()
 	releaseDB()
@@ -71,19 +73,25 @@ func (h *Handler) handleCodeSessionWorkerTraces(w http.ResponseWriter, r *http.R
 		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
 		return
 	}
+	defer releaseDB()
 	dbCtx, dbCancel := h.otlpDBContext(r.Context())
+	defer dbCancel()
 	primary, _, err := h.db.GetPrimarySessionThreadExternalID(dbCtx, credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
 	if err != nil {
-		dbCancel()
-		releaseDB()
 		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
 		return
 	}
 	threads, err := h.db.ListSessionThreads(dbCtx, credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
-	dbCancel()
-	releaseDB()
 	if err != nil {
 		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
+		return
+	}
+	destinations, destErr := h.traceExporter.Destinations(dbCtx, credentialContext.OrganizationUUID, credentialContext.WorkspaceUUID)
+	dbCancel()
+	releaseDB()
+	if destErr != nil {
+		h.logger.WarnContext(r.Context(), "export code session spans", "code_session_id", admitted.codeSessionID, "error", destErr)
+		writeOTLPStatus(w, protocol, http.StatusServiceUnavailable, "trace export queue is unavailable", "")
 		return
 	}
 	childIDs := make([]string, 0, len(threads))
@@ -92,11 +100,11 @@ func (h *Handler) handleCodeSessionWorkerTraces(w http.ResponseWriter, r *http.R
 			childIDs = append(childIDs, thread.ExternalID)
 		}
 	}
-	rejected, err := h.traceExporter.Export(r.Context(), telemetryexport.Source{
+	rejected, err := h.traceExporter.ExportToDestinations(r.Context(), telemetryexport.Source{
 		OrganizationUUID: credentialContext.OrganizationUUID, WorkspaceUUID: credentialContext.WorkspaceUUID,
 		WorkspaceID: credentialContext.WorkspaceExternalID, SessionID: credentialContext.PublicSessionExternalID,
 		CodeSessionID: credentialContext.CodeSessionExternalID, PrimaryThreadID: primary, SubagentThreadIDs: childIDs, AgentID: credentialContext.AgentExternalID,
-	}, request)
+	}, request, destinations)
 	if err != nil {
 		h.logger.WarnContext(r.Context(), "export code session spans", "code_session_id", admitted.codeSessionID, "error", err)
 		writeOTLPStatus(w, protocol, http.StatusServiceUnavailable, "trace export queue is unavailable", "")

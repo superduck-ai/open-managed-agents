@@ -58,7 +58,6 @@ func NewForwardClient(signer *ForwardSigner) *ForwardClient {
 type remoteTunnel struct {
 	client          *ForwardClient
 	owner           string
-	signerOwner     string
 	address         string
 	codeSessionUUID string
 	release         func(owner string)
@@ -134,11 +133,7 @@ func (t *remoteTunnel) signedHeader(method, path string, request forwardRequest)
 	}
 	header := http.Header{}
 	header.Set(forwardRequestHeader, encoded)
-	signerOwner := t.signerOwner
-	if signerOwner == "" {
-		signerOwner = ownerInstance(t.owner)
-	}
-	header.Set(forwardSignatureHeader, t.client.signer.sign(method, path, signerOwner, encoded))
+	header.Set(forwardSignatureHeader, t.client.signer.sign(method, path, ownerInstance(t.owner), encoded))
 	return header, nil
 }
 

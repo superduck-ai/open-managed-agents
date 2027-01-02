@@ -57,9 +57,16 @@ type cluster struct {
 }
 
 func startCluster(t *testing.T, limits porttunnel.Limits) *cluster {
+	return startClusterWithOptions(t, limits, true)
+}
+
+func startClusterWithOptions(t *testing.T, limits porttunnel.Limits, withNotifier bool) *cluster {
 	t.Helper()
 	redisClient := porttunnel.StartTestRedis(t)
-	connection := porttunnel.StartTestNATS(t)
+	var connection *nats.Conn
+	if withNotifier {
+		connection = porttunnel.StartTestNATS(t)
+	}
 	codec, err := sessionports.NewLabelCodec(bytes.Repeat([]byte{5}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -90,12 +97,16 @@ func startClusterInstance(t *testing.T, name string, settings *sessionports.Sett
 	instance.owner = instance.forward.Listener.Addr().String() + "#" + name
 	owners := porttunnel.NewRedisOwnerStore(redisClient)
 	signer := porttunnel.NewForwardSigner(settings.ForwardKey())
+	var notifier porttunnel.OnlineNotifier
+	if connection != nil {
+		notifier = porttunnel.NewNATSOnlineNotifier(connection)
+	}
 	var gateway *portgateway.Gateway
 	instance.public = porttunnel.StartTunnelServer(t, porttunnel.TunnelServerOptions{
 		Limits:   limits,
 		Owner:    instance.owner,
 		Owners:   owners,
-		Notifier: porttunnel.NewNATSOnlineNotifier(connection),
+		Notifier: notifier,
 		Fallback: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gateway.Middleware(http.NotFoundHandler()).ServeHTTP(w, r)
 		}),

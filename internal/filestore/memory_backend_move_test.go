@@ -12,33 +12,34 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
+func newMoveTestBackend(objects map[string][]byte, store *recordingMemoryStore) (*memoryPathBackend, *[]string) {
+	store.mounts = []db.SessionMemoryMount{{
+		SessionExternalID:     "sess_1",
+		MemoryStoreExternalID: "memstore_1",
+		MemoryStoreUUID:       "store-uuid",
+		MountPath:             "/mnt/memory/slug",
+		Access:                "read_write",
+	}}
+	var deletedKeys []string
+	return &memoryPathBackend{
+		memories: store,
+		store:    newInMemoryTestBlobStore(objects, &deletedKeys),
+		now:      func() time.Time { return time.Unix(1, 0).UTC() },
+	}, &deletedKeys
+}
+
 func TestMoveFileLeavesDestinationWhenRenameFails(t *testing.T) {
 	t.Parallel()
 
-	objects := map[string][]byte{
-		"key-src": []byte("source body"),
-	}
-	var deletedKeys []string
-	blobStore := newInMemoryTestBlobStore(objects, &deletedKeys)
+	objects := map[string][]byte{"key-src": []byte("source body")}
 	store := &recordingMemoryStore{
 		byPath: map[string]db.Memory{
 			"/notes/a.txt": {UUID: "src-uuid", ExternalID: "mem_src", Path: "/notes/a.txt", S3Key: "key-src", CurrentVersionExternalID: "memver_1"},
 			"/notes/b.txt": {UUID: "dst-uuid", ExternalID: "mem_dst", Path: "/notes/b.txt", S3Key: "key-dst", CurrentVersionExternalID: "memver_2"},
 		},
-		mounts: []db.SessionMemoryMount{{
-			SessionExternalID:     "sess_1",
-			MemoryStoreExternalID: "memstore_1",
-			MemoryStoreUUID:       "store-uuid",
-			MountPath:             "/mnt/memory/slug",
-			Access:                "read_write",
-		}},
 		updateErr: errors.New("rename failed"),
 	}
-	backend := &memoryPathBackend{
-		memories: store,
-		store:    blobStore,
-		now:      func() time.Time { return time.Unix(1, 0).UTC() },
-	}
+	backend, deletedKeys := newMoveTestBackend(objects, store)
 
 	_, apiErr := backend.moveFile(
 		context.Background(),
@@ -55,8 +56,8 @@ func TestMoveFileLeavesDestinationWhenRenameFails(t *testing.T) {
 	if _, found, err := store.GetMemoryByPath(context.Background(), "ws", "memstore_1", "/notes/a.txt"); err != nil || !found {
 		t.Fatal("source should remain when rename fails")
 	}
-	if len(deletedKeys) != 1 || deletedKeys[0] == "key-src" {
-		t.Fatalf("failed rename should clean up only staged key, deleted=%v", deletedKeys)
+	if len(*deletedKeys) != 1 || (*deletedKeys)[0] == "key-src" {
+		t.Fatalf("failed rename should clean up only staged key, deleted=%v", *deletedKeys)
 	}
 	if _, exists := objects["key-src"]; !exists {
 		t.Fatal("failed rename deleted source key")
@@ -66,35 +67,17 @@ func TestMoveFileLeavesDestinationWhenRenameFails(t *testing.T) {
 func TestMoveFileCopiesContentToIndependentObjectKey(t *testing.T) {
 	t.Parallel()
 
-	objects := map[string][]byte{
-		"workspaces/ws/memory_stores/store-uuid/memories/src-uuid/versions/v1/content": []byte("live memory content"),
-	}
-	var deletedKeys []string
-	blobStore := newInMemoryTestBlobStore(objects, &deletedKeys)
+	srcKey := "workspaces/ws/memory_stores/store-uuid/memories/src-uuid/versions/v1/content"
+	objects := map[string][]byte{srcKey: []byte("live memory content")}
 	store := &recordingMemoryStore{
 		byPath: map[string]db.Memory{
 			"/notes/a.txt": {
-				UUID:                     "src-uuid",
-				ExternalID:               "mem_src",
-				Path:                     "/notes/a.txt",
-				CurrentVersionExternalID: "memver_v1",
-				S3Bucket:                 "filestore-test",
-				S3Key:                    "workspaces/ws/memory_stores/store-uuid/memories/src-uuid/versions/v1/content",
+				UUID: "src-uuid", ExternalID: "mem_src", Path: "/notes/a.txt",
+				CurrentVersionExternalID: "memver_v1", S3Bucket: "filestore-test", S3Key: srcKey,
 			},
 		},
-		mounts: []db.SessionMemoryMount{{
-			SessionExternalID:     "sess_1",
-			MemoryStoreExternalID: "memstore_1",
-			MemoryStoreUUID:       "store-uuid",
-			MountPath:             "/mnt/memory/slug",
-			Access:                "read_write",
-		}},
 	}
-	backend := &memoryPathBackend{
-		memories: store,
-		store:    blobStore,
-		now:      func() time.Time { return time.Unix(2, 0).UTC() },
-	}
+	backend, _ := newMoveTestBackend(objects, store)
 
 	_, apiErr := backend.moveFile(
 		context.Background(),
@@ -105,16 +88,13 @@ func TestMoveFileCopiesContentToIndependentObjectKey(t *testing.T) {
 	if apiErr != nil {
 		t.Fatalf("moveFile error = %v", apiErr)
 	}
-	if !store.lastMove.ContentProvided {
-		t.Fatal("moveFile must provide independent copied object content")
-	}
-	if store.lastMove.S3Key == "" || store.lastMove.S3Key == "workspaces/ws/memory_stores/store-uuid/memories/src-uuid/versions/v1/content" {
-		t.Fatalf("moveFile reused source object key %q", store.lastMove.S3Key)
+	if !store.lastMove.ContentProvided || store.lastMove.S3Key == "" || store.lastMove.S3Key == srcKey {
+		t.Fatalf("moveFile did not allocate independent key: %+v", store.lastMove)
 	}
 	if store.lastMove.BaseVersionExternalID != "memver_v1" {
 		t.Fatalf("BaseVersionExternalID = %q, want memver_v1", store.lastMove.BaseVersionExternalID)
 	}
-	delete(objects, "workspaces/ws/memory_stores/store-uuid/memories/src-uuid/versions/v1/content")
+	delete(objects, srcKey)
 	if string(objects[store.lastMove.S3Key]) != "live memory content" {
 		t.Fatalf("moved object content after v1 deletion = %q", string(objects[store.lastMove.S3Key]))
 	}
@@ -123,44 +103,20 @@ func TestMoveFileCopiesContentToIndependentObjectKey(t *testing.T) {
 func TestMoveFileRetriesOnConcurrentEditVersionConflict(t *testing.T) {
 	t.Parallel()
 
-	objects := map[string][]byte{
-		"key-v1": []byte("v1"),
-		"key-v2": []byte("v2 updated"),
-	}
-	var deletedKeys []string
-	blobStore := newInMemoryTestBlobStore(objects, &deletedKeys)
+	objects := map[string][]byte{"key-v1": []byte("v1"), "key-v2": []byte("v2 updated")}
 	store := &recordingMemoryStore{
 		byPath: map[string]db.Memory{
 			"/notes/a.txt": {
-				UUID:                     "src-uuid",
-				ExternalID:               "mem_src",
-				Path:                     "/notes/a.txt",
-				CurrentVersionExternalID: "memver_v1",
-				S3Bucket:                 "filestore-test",
-				S3Key:                    "key-v1",
+				UUID: "src-uuid", ExternalID: "mem_src", Path: "/notes/a.txt",
+				CurrentVersionExternalID: "memver_v1", S3Bucket: "filestore-test", S3Key: "key-v1",
 			},
 		},
-		mounts: []db.SessionMemoryMount{{
-			SessionExternalID:     "sess_1",
-			MemoryStoreExternalID: "memstore_1",
-			MemoryStoreUUID:       "store-uuid",
-			MountPath:             "/mnt/memory/slug",
-			Access:                "read_write",
-		}},
 		conflictOnceTo: &db.Memory{
-			UUID:                     "src-uuid",
-			ExternalID:               "mem_src",
-			Path:                     "/notes/a.txt",
-			CurrentVersionExternalID: "memver_v2",
-			S3Bucket:                 "filestore-test",
-			S3Key:                    "key-v2",
+			UUID: "src-uuid", ExternalID: "mem_src", Path: "/notes/a.txt",
+			CurrentVersionExternalID: "memver_v2", S3Bucket: "filestore-test", S3Key: "key-v2",
 		},
 	}
-	backend := &memoryPathBackend{
-		memories: store,
-		store:    blobStore,
-		now:      func() time.Time { return time.Unix(3, 0).UTC() },
-	}
+	backend, deletedKeys := newMoveTestBackend(objects, store)
 
 	_, apiErr := backend.moveFile(
 		context.Background(),
@@ -171,11 +127,8 @@ func TestMoveFileRetriesOnConcurrentEditVersionConflict(t *testing.T) {
 	if apiErr != nil {
 		t.Fatalf("moveFile retry error = %v", apiErr)
 	}
-	if store.moveCalls != 2 {
-		t.Fatalf("moveCalls = %d, want 2", store.moveCalls)
-	}
-	if len(deletedKeys) != 1 {
-		t.Fatalf("expected stale uploaded object to be cleaned up, deleted=%v", deletedKeys)
+	if store.moveCalls != 2 || len(*deletedKeys) != 1 {
+		t.Fatalf("moveCalls = %d, deleted=%v; want 2 calls and 1 cleaned key", store.moveCalls, *deletedKeys)
 	}
 	if string(objects[store.lastMove.S3Key]) != "v2 updated" {
 		t.Fatalf("final moved content = %q, want %q", string(objects[store.lastMove.S3Key]), "v2 updated")

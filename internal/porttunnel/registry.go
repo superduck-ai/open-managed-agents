@@ -26,6 +26,7 @@ type Router interface {
 type registryEntry struct {
 	conn      *Conn
 	owner     string
+	claimed   bool
 	stopWatch func()
 }
 
@@ -55,7 +56,7 @@ func (r *Registry) register(conn *Conn) {
 	connOwner := formatConnOwner(r.owner, uuid.NewString())
 	r.mu.Lock()
 	previous := r.conns[key]
-	r.conns[key] = registryEntry{conn: conn, owner: connOwner}
+	r.conns[key] = registryEntry{conn: conn, owner: connOwner, claimed: r.owners == nil}
 	waiters := r.waiters[key]
 	delete(r.waiters, key)
 	r.mu.Unlock()
@@ -71,8 +72,10 @@ func (r *Registry) register(conn *Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
 	defer cancel()
 	if r.owners != nil {
+		var claimedCh chan struct{}
 		if r.notifier != nil {
-			r.startTakeoverWatch(key, conn, connOwner)
+			claimedCh = make(chan struct{})
+			r.startTakeoverWatch(key, conn, connOwner, claimedCh)
 		}
 		if !r.isCurrent(key, conn) {
 			return
@@ -85,6 +88,12 @@ func (r *Registry) register(conn *Conn) {
 			}
 			return
 		}
+		if !r.markClaimed(key, conn) {
+			return
+		}
+		if claimedCh != nil {
+			close(claimedCh)
+		}
 	}
 	if r.notifier != nil && r.isCurrent(key, conn) {
 		if err := r.notifier.Publish(key, connOwner); err != nil {
@@ -93,7 +102,19 @@ func (r *Registry) register(conn *Conn) {
 	}
 }
 
-func (r *Registry) startTakeoverWatch(key string, conn *Conn, connOwner string) {
+func (r *Registry) markClaimed(key string, conn *Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entry, ok := r.conns[key]
+	if !ok || entry.conn != conn || conn.Err() != nil {
+		return false
+	}
+	entry.claimed = true
+	r.conns[key] = entry
+	return true
+}
+
+func (r *Registry) startTakeoverWatch(key string, conn *Conn, connOwner string, claimed <-chan struct{}) {
 	updates, unsubscribe, err := r.notifier.Subscribe(key)
 	if err != nil {
 		r.logger.Warn("subscribe session port tunnel takeover", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
@@ -120,6 +141,13 @@ func (r *Registry) startTakeoverWatch(key string, conn *Conn, connOwner string) 
 
 	go func() {
 		defer stop()
+		select {
+		case <-claimed:
+		case <-stopCh:
+			return
+		case <-conn.Done():
+			return
+		}
 		for {
 			select {
 			case <-stopCh:
@@ -217,6 +245,9 @@ func (r *Registry) refreshOwners(ctx context.Context) {
 	r.mu.Lock()
 	snapshot := make([]ownedConn, 0, len(r.conns))
 	for key, entry := range r.conns {
+		if !entry.claimed {
+			continue
+		}
 		snapshot = append(snapshot, ownedConn{key: key, conn: entry.conn, owner: entry.owner})
 	}
 	r.mu.Unlock()
@@ -240,18 +271,18 @@ func (r *Registry) refreshOwners(ctx context.Context) {
 	}
 }
 
-func (r *Registry) lookupLocal(codeSessionUUID string) (*Conn, string, bool) {
+func (r *Registry) lookupLocal(codeSessionUUID string) (*Conn, string, bool, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	entry, ok := r.conns[codeSessionUUID]
 	if !ok || entry.conn == nil || entry.conn.Err() != nil {
-		return nil, "", false
+		return nil, "", false, false
 	}
-	return entry.conn, entry.owner, true
+	return entry.conn, entry.owner, entry.claimed, true
 }
 
 func (r *Registry) Lookup(_ context.Context, codeSessionUUID string) (Tunnel, error) {
-	conn, _, ok := r.lookupLocal(codeSessionUUID)
+	conn, _, _, ok := r.lookupLocal(codeSessionUUID)
 	if !ok {
 		return nil, ErrNoTunnel
 	}

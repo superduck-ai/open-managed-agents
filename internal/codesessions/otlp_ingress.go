@@ -157,25 +157,25 @@ func (h *Handler) admitWorkerOTLP(w http.ResponseWriter, r *http.Request, admiss
 		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
 		return otlpWorkerRequest{}, false
 	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			release()
+		}
+	}()
 	releaseDB, dbAdmitted := h.acquireOTLPDB()
 	if !dbAdmitted {
-		release()
 		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
 		return otlpWorkerRequest{}, false
 	}
+	defer releaseDB()
 	dbCtx, dbCancel := h.otlpDBContext(r.Context())
-	authErr := h.authorizeOTLPWorker(dbCtx, claims)
-	if authErr != nil {
-		dbCancel()
-		releaseDB()
-		release()
+	defer dbCancel()
+	if authErr := h.authorizeOTLPWorker(dbCtx, claims); authErr != nil {
 		h.writeOTLPDatabaseError(w, r, protocol, codeSessionID, authErr)
 		return otlpWorkerRequest{}, false
 	}
 	if !available {
-		dbCancel()
-		releaseDB()
-		release()
 		writeOTLPStatus(w, protocol, http.StatusServiceUnavailable, unavailable, "")
 		return otlpWorkerRequest{}, false
 	}
@@ -183,15 +183,14 @@ func (h *Handler) admitWorkerOTLP(w http.ResponseWriter, r *http.Request, admiss
 	dbCancel()
 	releaseDB()
 	if err != nil {
-		release()
 		h.writeOTLPDatabaseError(w, r, protocol, codeSessionID, err)
 		return otlpWorkerRequest{}, false
 	}
 	if !credentialContextMatchesClaims(credentialContext, claims) {
-		release()
 		writeOTLPStatus(w, protocol, http.StatusUnauthorized, "session ingress identity no longer matches the active code session", "")
 		return otlpWorkerRequest{}, false
 	}
+	transferred = true
 	return otlpWorkerRequest{codeSessionID: codeSessionID, protocol: protocol, credentialContext: credentialContext, release: release}, true
 }
 

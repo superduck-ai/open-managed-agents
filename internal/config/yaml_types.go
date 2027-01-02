@@ -292,8 +292,6 @@ func (input yamlConfig) resolve() Config {
 		cfg.Bootstrap.SeedAPIKeys = input.Bootstrap.SeedAPIKeys.value
 	} else if cfg.Env == EnvironmentDev {
 		setDefaultSeedAPIKeys(&cfg)
-	} else {
-		cfg.Bootstrap.SeedAPIKeys = nil
 	}
 	return cfg
 }

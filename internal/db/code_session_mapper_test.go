@@ -113,6 +113,13 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 				"SELECT COUNT(*)", "current_worker_epoch = $4", "status = 'active'",
 			},
 		}},
+		{"sandbox credential issue", mapperBuilderContract{
+			statement: codeSessionMapperFindCredentialForSandboxIssueStatement,
+			bound:     buildCodeSessionMapperFindCredentialForSandboxIssue(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),
+			wantID:    "CodeSessionMapper.FindCredentialForSandboxIssue", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"codeSessionExternalID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"JOIN environment_work work", "JOIN environment_sandboxes sandbox", "sandbox.state IN ('creating', 'running')", "sandbox.uuid = $4"},
+		}},
 		{"active sandbox credential", mapperBuilderContract{
 			statement: codeSessionMapperCountActiveSandboxStatement,
 			bound:     buildCodeSessionMapperCountActiveSandbox(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),

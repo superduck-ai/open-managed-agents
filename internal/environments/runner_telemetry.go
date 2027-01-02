@@ -133,6 +133,20 @@ func (e runnerStageError) Error() string {
 	return e.err.Error()
 }
 
+func (e runnerStageError) Unwrap() error {
+	return e.err
+}
+
+func (r *runnerRun) runStage(ctx context.Context, stage string, fn func(context.Context) error) error {
+	stageCtx, end := r.startStage(ctx, stage)
+	err := fn(stageCtx)
+	end(err)
+	if err != nil {
+		return runnerStageError{stage: stage, err: err}
+	}
+	return nil
+}
+
 func (r *runnerRun) parallel(ctx context.Context, stages []runnerStage) error {
 	r.closeStage(nil)
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -140,6 +154,11 @@ func (r *runnerRun) parallel(ctx context.Context, stages []runnerStage) error {
 		group.Go(func() error {
 			stageCtx, end := r.startStage(groupCtx, stage.name)
 			err := stage.run(stageCtx)
+			var stageErr runnerStageError
+			if errors.As(err, &stageErr) {
+				end(nil)
+				return stageErr
+			}
 			end(err)
 			if err != nil {
 				return runnerStageError{stage: stage.name, err: err}

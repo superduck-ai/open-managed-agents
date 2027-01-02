@@ -416,6 +416,30 @@ func (d *DB) RequeueEnvironmentWorkIfRecoverable(ctx context.Context, work Envir
 	return rowsAffected == 1, err
 }
 
+type EnvironmentSandboxFailResult struct {
+	Failed         bool
+	Requeued       bool
+	SharedProvider bool
+	Replaced       bool
+}
+
+func pendingReplacementState(
+	ctx context.Context,
+	mapper EnvironmentSandboxMapper,
+	organizationUUID, workspaceUUID, workUUID, sandboxUUID, providerSandboxID string,
+) (bool, bool, error) {
+	if organizationUUID == "" || workUUID == "" {
+		return false, false, nil
+	}
+	pending, found, err := mapper.FindPendingForWork(ctx, organizationUUID, workspaceUUID, workUUID)
+	if err != nil {
+		return false, false, err
+	}
+	replaced := found && pending.UUID != sandboxUUID
+	sharedProvider := replaced && providerSandboxID != "" && pending.ProviderSandboxID != nil && *pending.ProviderSandboxID == providerSandboxID
+	return replaced, sharedProvider, nil
+}
+
 func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 	ctx context.Context,
 	sandbox EnvironmentSandbox,
@@ -423,22 +447,37 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 	providerSandboxID string,
 	cause error,
 	retryAt time.Time,
-) (bool, error) {
-	requeued := false
+) (EnvironmentSandboxFailResult, error) {
+	var result EnvironmentSandboxFailResult
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sandboxMapper := NewEnvironmentSandboxMapper(executor)
 		workMapper := NewEnvironmentWorkMapper(executor)
-		now := time.Now().UTC()
-		message := cause.Error()
-		if err := sandboxMapper.UpdateState(ctx, environmentSandboxStateParams{
-			WorkspaceUUID:     sandbox.WorkspaceUUID,
-			ExternalID:        sandbox.ExternalID,
-			State:             "failed",
-			ProviderSandboxID: optionalEnvironmentString(providerSandboxID),
-			LastError:         &message,
-			StoppedAt:         &now,
-		}); err != nil {
+		if _, _, err := sandboxMapper.LockOwnerSession(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID); err != nil {
 			return err
+		}
+		replaced, sharedProvider, err := pendingReplacementState(ctx, sandboxMapper, work.OrganizationUUID, sandbox.WorkspaceUUID, work.UUID, sandbox.UUID, providerSandboxID)
+		if err != nil {
+			return err
+		}
+		result.Replaced = replaced
+		result.SharedProvider = sharedProvider
+		failedRows, err := sandboxMapper.FailOwned(ctx, environmentSandboxFailParams{
+			WorkspaceUUID:     sandbox.WorkspaceUUID,
+			SandboxUUID:       sandbox.UUID,
+			ExternalID:        sandbox.ExternalID,
+			ProviderSandboxID: optionalEnvironmentString(providerSandboxID),
+			LastError:         cause.Error(),
+			StoppedAt:         time.Now().UTC(),
+		})
+		if err != nil {
+			return err
+		}
+		if failedRows != 1 {
+			return nil
+		}
+		result.Failed = true
+		if replaced {
+			return nil
 		}
 		rowsAffected, err := workMapper.RequeueIfRecoverable(ctx, environmentWorkRecoveryRetryParams{
 			OrganizationUUID: work.OrganizationUUID,
@@ -450,10 +489,13 @@ func (d *DB) FailEnvironmentSandboxAndRequeueRecovery(
 		if err != nil {
 			return err
 		}
-		requeued = rowsAffected == 1
+		result.Requeued = rowsAffected == 1
 		return nil
 	})
-	return requeued, err
+	if err != nil {
+		return EnvironmentSandboxFailResult{}, err
+	}
+	return result, nil
 }
 
 func (d *DB) EnvironmentWorkStats(ctx context.Context, workspaceUUID string, environmentExternalID string) (EnvironmentWorkStats, error) {
@@ -506,16 +548,93 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 }
 
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
+	_, err := d.updateEnvironmentSandboxState(ctx, workspaceUUID, externalID, state, providerSandboxID, lastError, stoppedAt)
+	return err
+}
+
+func (d *DB) BindEnvironmentSandboxProvider(ctx context.Context, workspaceUUID, externalID, providerSandboxID string) (bool, error) {
+	return d.updateEnvironmentSandboxState(ctx, workspaceUUID, externalID, "creating", &providerSandboxID, nil, nil)
+}
+
+func (d *DB) updateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) (bool, error) {
+	attemptedCommit := false
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		if err := mapper.UpdateState(ctx, environmentSandboxStateParams{
+			WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
+			ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
+		}); err != nil {
+			return err
+		}
+		attemptedCommit = true
+		return nil
+	})
+	return attemptedCommit, err
+}
+
+func (d *DB) MarkBrainSandboxRunning(ctx context.Context, workspaceUUID, sandboxUUID, externalID, providerSandboxID string) error {
+	now := time.Now().UTC()
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
 		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
 			return err
 		}
-		return mapper.UpdateState(ctx, environmentSandboxStateParams{
-			WorkspaceUUID: workspaceUUID, ExternalID: externalID, State: state,
-			ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
+		rowsAffected, err := mapper.MarkBrainRunning(ctx, environmentSandboxMarkRunningParams{
+			WorkspaceUUID:     workspaceUUID,
+			SandboxUUID:       sandboxUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			ToolCallReadyAt:   now,
 		})
+		if err != nil {
+			return err
+		}
+		if rowsAffected != 1 {
+			return ErrInvalidState
+		}
+		return nil
 	})
+}
+
+func (d *DB) RetireCreatingEnvironmentSandbox(
+	ctx context.Context,
+	organizationUUID, workspaceUUID, workUUID, sandboxUUID, externalID, providerSandboxID, lastError string,
+) (bool, bool, error) {
+	var retired, sharedProvider bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		rowsAffected, err := mapper.RetireCreating(ctx, environmentSandboxRetireCreatingParams{
+			WorkspaceUUID:     workspaceUUID,
+			SandboxUUID:       sandboxUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			LastError:         lastError,
+		})
+		if err != nil {
+			return err
+		}
+		retired = rowsAffected == 1
+		if providerSandboxID == "" {
+			return nil
+		}
+		_, sharedProvider, err = pendingReplacementState(ctx, mapper, organizationUUID, workspaceUUID, workUUID, sandboxUUID, providerSandboxID)
+		return err
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return retired, sharedProvider, nil
+}
+
+func (d *DB) GetEnvironmentSandboxStopStatus(ctx context.Context, workspaceUUID, externalID string) (string, bool, error) {
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindStopStatus(ctx, workspaceUUID, externalID)
+	return row.State, found, err
 }
 
 type EnvironmentSandboxForceStopClaim string

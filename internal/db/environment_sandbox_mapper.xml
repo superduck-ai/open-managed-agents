@@ -94,6 +94,73 @@
             AND (sandbox.state &lt;&gt; 'stopped' OR sandbox.stop_reason IS DISTINCT FROM 'session_archived')
     </update>
 
+    <update id="MarkBrainRunning" result="rows">
+        WITH target AS (
+            SELECT sandbox.uuid AS sandbox_uuid
+            FROM environment_sandboxes sandbox
+            JOIN environment_work work
+              ON work.uuid = sandbox.work_uuid
+             AND work.organization_uuid = sandbox.organization_uuid
+             AND work.workspace_uuid = sandbox.workspace_uuid
+             AND work.state = 'active'
+             AND work.deleted_at IS NULL
+            JOIN sessions s
+              ON s.uuid = work.session_uuid
+             AND s.organization_uuid = work.organization_uuid
+             AND s.workspace_uuid = work.workspace_uuid
+             AND s.archived_at IS NULL
+             AND s.deleted_at IS NULL
+             AND s.status &lt;&gt; 'terminated'
+            WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID}
+              AND sandbox.uuid = #{params.SandboxUUID}
+              AND sandbox.external_id = #{params.ExternalID}
+              AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
+              AND sandbox.state = 'creating'
+              AND sandbox.stop_reason IS DISTINCT FROM 'session_archived'
+            FOR UPDATE OF work, sandbox
+        )
+        UPDATE environment_sandboxes sandbox
+        SET state = 'running',
+            tool_call_ready_at = COALESCE(sandbox.tool_call_ready_at, #{params.ToolCallReadyAt}),
+            updated_at = NOW()
+        FROM target
+        WHERE sandbox.uuid = target.sandbox_uuid
+    </update>
+
+    <update id="RetireCreating" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'failed',
+            last_error = #{params.LastError,sensitive=true},
+            stopped_at = COALESCE(stopped_at, NOW()),
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND uuid = #{params.SandboxUUID}
+          AND external_id = #{params.ExternalID}
+          AND provider_sandbox_id = #{params.ProviderSandboxID}
+          AND state = 'creating'
+          AND stop_reason IS DISTINCT FROM 'session_archived'
+    </update>
+
+    <update id="FailOwned" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'failed',
+            provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, provider_sandbox_id),
+            last_error = #{params.LastError,sensitive=true},
+            stopped_at = COALESCE(stopped_at, #{params.StoppedAt}),
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND uuid = #{params.SandboxUUID}
+          AND external_id = #{params.ExternalID}
+          AND state IN ('creating', 'running')
+          AND stop_reason IS DISTINCT FROM 'session_archived'
+          <if test="params.ProviderSandboxID != nil">
+              AND (provider_sandbox_id IS NULL OR provider_sandbox_id = #{params.ProviderSandboxID})
+          </if>
+          <if test="params.ProviderSandboxID == nil">
+              AND provider_sandbox_id IS NULL
+          </if>
+    </update>
+
     <update id="ClaimStopping" result="rows">
         UPDATE environment_sandboxes
         SET state = 'stopping',

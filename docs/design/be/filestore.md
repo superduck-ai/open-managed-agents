@@ -161,13 +161,15 @@ OMA 在 Managed Agent 的 `appendSystemPrompt` 中同步声明这组公开路径
 
 Runner 在启动 rclone 前创建 `/mnt/session/outputs` → `/mnt/user-data/outputs` 软链，使标准输出路径与既有挂载共享同一 namespace 和缓存。已有相同软链可复用，空目录可替换；普通文件、非空目录或其他目标软链会使启动失败并触发既有 Sandbox 清理，不覆盖数据。Runner 不为五个固定盘单独准备挂载目录；`rclone-filestore multimount` 在内部对每个 destination 执行 `MkdirAll`。有 memory store 时 Runner 会先 `mkdir -p /mnt/memory`，再启动 rclone。镜像和 Environment Manager 不得创建 skill 软链，也不会复制或解压 archive；destination 无法创建时，由 multimount 启动或 ready 阶段失败并进入统一 Sandbox 清理。
 
-Runner 先通过 E2B Files API 完整写入强类型 JSON，再将 `/tmp/rclone-mount-config.json` 权限设置为 `0600`。文件写入完成后才直接执行固定镜像命令，不使用 stdin bootstrap、临时文件或 shell trap：
+Runner 先通过 E2B Files API 完整写入强类型 JSON 到 `/tmp/rclone-mount-config.json`，随后在单条后台启动命令内以 `0700` 创建状态目录 `/tmp/rclone-mounts`、清理可能残留的旧 RC socket、将配置文件权限设为 `0600`，再启动固定镜像命令（不使用 stdin bootstrap、临时副本或 shell trap）：
 
 ```bash
-/opt/rclone/rclone-filestore multimount --config /tmp/rclone-mount-config.json
+mkdir -p -m 0700 '/tmp/rclone-mounts' && chmod 0700 '/tmp/rclone-mounts' && rm -f '/tmp/rclone-mounts/rc.sock' && chmod 0600 '/tmp/rclone-mount-config.json' && RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache' RCLONE_VFS_WRITE_BACK=200ms '/opt/rclone/rclone-filestore' multimount --config '/tmp/rclone-mount-config.json' --rc --rc-addr 'unix:///tmp/rclone-mounts/rc.sock' --rc-no-auth
 ```
 
-Runner 启动 rclone 后只使用 E2B Files API 探测 `/tmp/rclone-mounts/ready`，每 `50ms` 一次，最长 `20s`，不执行 Sandbox shell wait 命令，也不探测进程 PID。ready 后立即删除包含 Token 的配置文件；删除命令失败时最多重试三次，并用 E2B Files API 验证文件是否已经不存在。三次都无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox；残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
+Brain 模式下启动 `environment-manager` 时同步导出 `RCLONE_RC_SOCKET='/tmp/rclone-mounts/rc.sock'`，配合 `RCLONE_VFS_WRITE_BACK=200ms` 暴露本地 Unix Domain Socket RC 接口；非 Brain 模式不导出该变量。`rclone-filestore` 必须支持上述 `--rc` 参数（不支持时进程无法就绪，由 ready 阶段 fail-closed 终止 Sandbox）。FAT 实测确认当前 `rclone-filestore v1.75.0-DEV` 在 `rc.sock` 暴露 `/core/version`，而 `POST /vfs/flush` 返回 `404`；当前由 `RCLONE_VFS_WRITE_BACK=200ms` 缩短异步回写延迟（并非同步上传屏障），外部 Manager RC flush 方法对齐归属 `environment-manager-rs` PR #20。
+
+Runner 启动 rclone 后通过单条 Sandbox shell 命令（`rcloneWaitAndCleanupCommand`）轮询 `/tmp/rclone-mounts/ready`（首次等待 `55ms`，前 20 次每 `5ms`、之后每 `10ms`，外层超时 `20s + 5s` 宽限，不探测进程 PID），并在 ready 出现后就地删除包含 Token 的 `/tmp/rclone-mount-config.json`。若就地删除返回退出码 `125`，Runner 才回退到最多三次删除重试，并在失败时用 E2B Files API 验证文件是否已不存在；三次仍无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox。残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
 
 ```mermaid
 sequenceDiagram
@@ -183,17 +185,21 @@ sequenceDiagram
     R->>E: Create Sandbox
     R->>D: Resolve trusted filesystem scope
     R->>R: Issue filesystem RW and readonly tokens
-    R->>E: Write 0600 rclone config
-    R->>E: Remove legacy skill symlink and create mountpoint
-    R->>E: Start fixed rclone binary
-    loop Every 50ms, up to 20s
-        R->>E: Files.Exists(/tmp/rclone-mounts/ready)
+    alt Brain fast path (no package provisioning)
+        par Filestore mount
+            R->>E: Write rclone config JSON, prepare outputs alias, start rclone-filestore (RC)
+            R->>E: Shell wait /tmp/rclone-mounts/ready and delete config in-place (fallback up to 3 retries)
+        and Manager prestart
+            R->>M: Start Environment Manager over stdin and await ready wake
+        end
+        R->>D: Join readiness, then MarkBrainSandboxRunning (running + tool_call_ready_at)
+    else Serial path (non-Brain or package provisioning)
+        R->>E: Write rclone config JSON, prepare outputs alias, start rclone-filestore (RC)
+        R->>E: Shell wait /tmp/rclone-mounts/ready and delete config in-place (fallback up to 3 retries)
+        R->>D: Mark running / heartbeat Work and create local Code Session (if needed)
+        R->>M: Start Environment Manager over stdin
+        R->>D: Brain awaits ready & MarkBrainSandboxRunning; otherwise publish runtime metadata
     end
-    R->>E: Delete token config, retry up to 3 times
-    R->>R: Mark running and heartbeat Work
-    R->>D: Create local Code Session
-    R->>M: Start Environment Manager
-    R->>D: Atomically publish Session and Work runtime metadata
 ```
 
 Session 与 Deployment File resource 的公开合同固定为：
@@ -231,9 +237,9 @@ Input attach 在同一 Yourbatis 事务内创建新的 `files` 行，复制源 F
 通用 Filestore move、overwrite、copy、file remove 和包含 Input 的目录 mutation 均拒绝；`sessions.resources.delete(sesrsc_...)` 在同一事务中退休 Resource 与独立 File 元数据，Source File 和其他实例保持不变，不投递共享对象删除任务。活动引用继续保护 Source File 与输入实例。主干允许将 Output 作为 Input 源；引用期间禁止覆盖或删除源 Output，Session 清理保留 pending 任务，最后一个引用退休后再回收对象。Skill Archive Source 仍由既有只读边界保护。
 
 
-Environment Manager 不再接收 `type=file` resource。它只在 rclone ready 后看到已经完成的 `/uploads` 文件系统视图；File 的下载、路径投影或内容刷新均不属于 Environment Manager 职责。
+Environment Manager 不再接收 `type=file` resource。串行路径下它在 rclone ready 后启动；Brain 并行快路径下它与 rclone 并行启动，但在 rclone ready 且 Manager 就绪汇合（推进 `running`）前不派发任何工具调用，因此工具执行始终看到已完成的 `/uploads` 文件系统视图；File 的下载、路径投影或内容刷新均不属于 Environment Manager 职责。
 
-Provider Sandbox 创建前的普通启动失败会停止 Environment Work，且不会创建 Sandbox 或 Code Session；创建后的身份解析、rclone 启动、ready、heartbeat 或 Environment Manager 启动失败会把 Sandbox 标记为 `failed`、停止 Environment Work 并 Kill provider Sandbox。Code Session 只在 rclone ready、Sandbox running 和首次 heartbeat 成功之后创建；首次创建时 Environment Manager 启动或运行时 metadata 原子发布失败会将新 Code Session 标记为 `terminated`、清除 OAuth hash 与 worker lease，再 Kill Sandbox。若 Work 仍能关联到唯一 active durable Code Session，则按丢失 Sandbox 的恢复启动处理：保留该 Code Session、延迟重新排队 Work，只清理本次 replacement Sandbox。ready 失败路径会 best-effort 删除 Token 配置；ready 后的配置删除按上面的有限重试与告警处理，不使已就绪 Sandbox 失败。对外错误保留稳定阶段 sentinel，服务日志只记录阶段和错误类型，不包含 Token 或完整配置。
+Provider Sandbox 创建前的普通启动失败会停止 Environment Work，且不会创建 Sandbox 或 Code Session；创建后的身份解析、rclone 启动、ready、heartbeat 或 Environment Manager 启动失败会把 Sandbox 标记为 `failed`、停止 Environment Work 并 Kill provider Sandbox。非 Brain / 串行路径下，Code Session 与 Environment Manager 在 rclone ready、Sandbox running 与首次 heartbeat 成功之后启动；Brain 快路径（无需现场安装软件包）复用已创建的 durable Code Session，并与 rclone 并行经 stdin 启动 Environment Manager，在挂载与 Manager 均就绪后才推进 `running` 并持久化 `tool_call_ready_at`——若挂载失败或超时则取消并行阶段、不派发任何工具调用并统一清理 Sandbox。首次创建时 Environment Manager 启动或运行时 metadata 原子发布失败会将新 Code Session 标记为 `terminated`、清除 OAuth hash 与 worker lease，再 Kill Sandbox。若 Work 仍能关联到唯一 active durable Code Session，则按丢失 Sandbox 的恢复启动处理：保留该 Code Session、延迟重新排队 Work，只清理本次 replacement Sandbox。ready 失败路径会 best-effort 删除 Token 配置；ready 后的配置删除按上面的有限重试与告警处理，不使已就绪 Sandbox 失败。对外错误保留稳定阶段 sentinel，服务日志只记录阶段和错误类型，不包含 Token 或完整配置。
 
 ## 数据模型
 

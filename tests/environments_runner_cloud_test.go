@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -278,8 +279,11 @@ func TestEnvironmentRunnerLaunchesManagedAgentCloudSession(t *testing.T) {
 	if len(provider.rcloneLaunches) != 1 {
 		t.Fatalf("rclone launches = %d, want 1", len(provider.rcloneLaunches))
 	}
-	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-config-chmod", "rclone-start", "rclone-ready", "rclone-config-cleanup", "environment-manager"}; !slices.Equal(got, want) {
+	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-start", "rclone-ready", "environment-manager"}; !slices.Equal(got, want) {
 		t.Fatalf("sandbox operation order = %#v, want %#v", got, want)
+	}
+	if !strings.Contains(provider.rcloneLaunches[0].command, "chmod 0600 '/tmp/rclone-mount-config.json'") {
+		t.Fatalf("rclone start command missing chmod 0600: %q", provider.rcloneLaunches[0].command)
 	}
 	if len(provider.writes) != 1 || provider.writes[0].path != "/tmp/rclone-mount-config.json" {
 		t.Fatalf("rclone config writes = %#v, want one config file", provider.writes)
@@ -721,7 +725,7 @@ func TestEnvironmentRunnerKillsSandboxWhenRcloneReadyFails(t *testing.T) {
 	if !processed {
 		t.Fatal("runner did not process queued session work")
 	}
-	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-config-chmod", "rclone-start", "rclone-ready", "rclone-config-cleanup"}; !slices.Equal(got, want) {
+	if got, want := provider.operations, []string{"outputs-alias", "rclone-config-write", "rclone-start", "rclone-ready", "rclone-config-cleanup"}; !slices.Equal(got, want) {
 		t.Fatalf("sandbox operation order = %#v, want %#v", got, want)
 	}
 	if len(provider.launches) != 0 {
@@ -1263,6 +1267,7 @@ func TestEnvironmentRunnerDoesNotCreateCodeSessionWhenResolveFails(t *testing.T)
 }
 
 type recordingRunnerProvider struct {
+	mu                        sync.Mutex
 	sandboxID                 string
 	resolveErr                error
 	commandErr                error
@@ -1349,13 +1354,19 @@ func (p *recordingRunnerProvider) Resolve(env db.Environment, work *db.Environme
 	if work != nil {
 		record.metadata = append(json.RawMessage(nil), work.Metadata...)
 	}
-	if p.resolveErr != nil {
+	p.mu.Lock()
+	resolveErr := p.resolveErr
+	if resolveErr != nil {
 		p.resolves = append(p.resolves, record)
-		return e2bruntime.Resolution{}, p.resolveErr
+		p.mu.Unlock()
+		return e2bruntime.Resolution{}, resolveErr
 	}
+	p.mu.Unlock()
 	resolution, err := e2bruntime.NewProvider(config.E2BConfig{Template: "fake-template"}).Resolve(env, work)
 	if err != nil {
+		p.mu.Lock()
 		p.resolves = append(p.resolves, record)
+		p.mu.Unlock()
 		return e2bruntime.Resolution{}, err
 	}
 	if resolution.Metadata == nil {
@@ -1363,21 +1374,29 @@ func (p *recordingRunnerProvider) Resolve(env db.Environment, work *db.Environme
 	}
 	resolution.Metadata["resolved_before_launch"] = "true"
 	record.resolution = resolution
+	p.mu.Lock()
 	p.resolves = append(p.resolves, record)
+	p.mu.Unlock()
 	return resolution, nil
 }
 
 func (p *recordingRunnerProvider) Create(_ context.Context, _ db.Environment, work *db.EnvironmentWork, resolution e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
-	if p.beforeCreate != nil {
-		p.beforeCreate()
+	p.mu.Lock()
+	beforeCreate := p.beforeCreate
+	sandboxID := p.sandboxID
+	p.mu.Unlock()
+	if beforeCreate != nil {
+		beforeCreate()
 	}
 	if work != nil {
+		p.mu.Lock()
 		p.creates = append(p.creates, recordedSandboxCreate{
 			metadata:   append(json.RawMessage(nil), work.Metadata...),
 			resolution: resolution,
 		})
+		p.mu.Unlock()
 	}
-	return e2bruntime.Sandbox{ID: p.sandboxID}, nil
+	return e2bruntime.Sandbox{ID: sandboxID}, nil
 }
 
 func (p *recordingRunnerProvider) SetTimeout(context.Context, string, time.Duration) error {
@@ -1385,7 +1404,9 @@ func (p *recordingRunnerProvider) SetTimeout(context.Context, string, time.Durat
 }
 
 func (p *recordingRunnerProvider) Kill(_ context.Context, sandboxID string) error {
+	p.mu.Lock()
 	p.kills = append(p.kills, sandboxID)
+	p.mu.Unlock()
 	return nil
 }
 
@@ -1398,11 +1419,6 @@ func (p *recordingRunnerProvider) WriteFileFrom(ctx context.Context, sandboxID, 
 }
 
 func (p *recordingRunnerProvider) WriteFile(_ context.Context, sandboxID, path string, data []byte) error {
-	p.writes = append(p.writes, recordedSandboxWrite{
-		sandboxID: sandboxID,
-		path:      path,
-		data:      append([]byte(nil), data...),
-	})
 	operation := "write:" + path
 	switch path {
 	case "/tmp/rclone-mount-config.json":
@@ -1410,36 +1426,52 @@ func (p *recordingRunnerProvider) WriteFile(_ context.Context, sandboxID, path s
 	case "/mnt/memory/MEMORY.md":
 		operation = "memory-markdown-write"
 	}
+	p.mu.Lock()
+	p.writes = append(p.writes, recordedSandboxWrite{
+		sandboxID: sandboxID,
+		path:      path,
+		data:      append([]byte(nil), data...),
+	})
 	p.operations = append(p.operations, operation)
-	if p.failOperation == operation {
-		return p.runCommandFailure
+	failOp, failErr := p.failOperation, p.runCommandFailure
+	p.mu.Unlock()
+	if failOp == operation {
+		return failErr
 	}
 	return nil
 }
 
 func (p *recordingRunnerProvider) FileExists(_ context.Context, sandboxID, path string) (bool, error) {
-	if sandboxID != p.sandboxID {
+	p.mu.Lock()
+	expectedID := p.sandboxID
+	if sandboxID != expectedID {
+		p.mu.Unlock()
 		return false, fmt.Errorf("probe ready file in wrong sandbox: %s", sandboxID)
 	}
 	if path != "/tmp/rclone-mounts/ready" {
+		p.mu.Unlock()
 		return false, fmt.Errorf("probe unexpected ready file: %s", path)
 	}
 	p.operations = append(p.operations, "rclone-ready")
-	if p.failOperation == "rclone-ready" {
-		if p.beforeRunFailure != nil {
-			p.beforeRunFailure()
+	failOp, beforeFail, failErr := p.failOperation, p.beforeRunFailure, p.runCommandFailure
+	p.mu.Unlock()
+	if failOp == "rclone-ready" {
+		if beforeFail != nil {
+			beforeFail()
 		}
-		return false, p.runCommandFailure
+		return false, failErr
 	}
 	return true, nil
 }
 
 func (p *recordingRunnerProvider) RunCommand(_ context.Context, sandboxID string, request e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+	request.Stdin = append([]byte(nil), request.Stdin...)
+	p.mu.Lock()
 	if sandboxID != p.sandboxID {
 		p.commands = append(p.commands, recordedSandboxCommand{sandboxID: sandboxID, request: request})
+		p.mu.Unlock()
 		return e2bruntime.CommandResult{}, nil
 	}
-	request.Stdin = append([]byte(nil), request.Stdin...)
 	p.commands = append(p.commands, recordedSandboxCommand{sandboxID: sandboxID, request: request})
 	operation := "command:other"
 	switch {
@@ -1447,51 +1479,65 @@ func (p *recordingRunnerProvider) RunCommand(_ context.Context, sandboxID string
 		operation = "command:provision"
 	case strings.HasPrefix(request.Command, "mkdir -p ") && strings.Contains(request.Command, "/mnt/memory"):
 		operation = "memory-root-mkdir"
+	case strings.HasPrefix(request.Command, "mount -o remount,bind,ro ") && strings.Contains(request.Command, "/mnt/memory"):
+		operation = "memory-root-protect"
 	case strings.HasPrefix(request.Command, "mkdir -p ") && strings.Contains(request.Command, "/mnt/session/outputs"):
 		operation = "outputs-alias"
 	case strings.HasPrefix(request.Command, "chmod 0600 "):
 		operation = "rclone-config-chmod"
+	case strings.Contains(request.Command, "/tmp/rclone-mounts/ready"):
+		operation = "rclone-ready"
 	case strings.HasPrefix(request.Command, "rm -f ") && strings.Contains(request.Command, "rclone-mount-config.json"):
 		operation = "rclone-config-cleanup"
 	}
 	p.operations = append(p.operations, operation)
+	afterCmd, cmdErr, failOp, beforeFail, failErr := p.afterCommand, p.commandErr, p.failOperation, p.beforeRunFailure, p.runCommandFailure
+	p.mu.Unlock()
 	if operation == "command:provision" {
-		if p.afterCommand != nil {
-			p.afterCommand()
+		if afterCmd != nil {
+			afterCmd()
 		}
-		if p.commandErr != nil {
-			return e2bruntime.CommandResult{}, p.commandErr
+		if cmdErr != nil {
+			return e2bruntime.CommandResult{}, cmdErr
 		}
 		return e2bruntime.CommandResult{
 			ExitCode: 0,
 			Stdout:   []byte(`{"version":1,"status":"succeeded","package_count":7,"duration_ms":1}`),
 		}, nil
 	}
-	if operation == p.failOperation {
-		return e2bruntime.CommandResult{}, p.runCommandFailure
+	if operation == failOp {
+		if beforeFail != nil {
+			beforeFail()
+		}
+		return e2bruntime.CommandResult{}, failErr
 	}
 	return e2bruntime.CommandResult{}, nil
 }
 
 func (p *recordingRunnerProvider) StartBackgroundCommand(_ context.Context, sandboxID string, command string, stdin []byte) error {
-	if sandboxID != p.sandboxID {
-		p.launches = append(p.launches, recordedSandboxLaunch{sandboxID: sandboxID, command: "wrong sandbox: " + command})
-		return nil
-	}
 	launch := recordedSandboxLaunch{
 		sandboxID: sandboxID,
 		command:   command,
 		stdin:     append([]byte(nil), stdin...),
 	}
+	p.mu.Lock()
+	if sandboxID != p.sandboxID {
+		p.launches = append(p.launches, recordedSandboxLaunch{sandboxID: sandboxID, command: "wrong sandbox: " + command})
+		p.mu.Unlock()
+		return nil
+	}
 	if strings.Contains(command, "/opt/rclone/rclone-filestore") {
 		p.rcloneLaunches = append(p.rcloneLaunches, launch)
 		p.operations = append(p.operations, "rclone-start")
+		p.mu.Unlock()
 		return nil
 	}
 	p.launches = append(p.launches, launch)
 	p.operations = append(p.operations, "environment-manager")
-	if p.failOperation == "environment-manager" {
-		return p.runCommandFailure
+	failOp, failErr := p.failOperation, p.runCommandFailure
+	p.mu.Unlock()
+	if failOp == "environment-manager" {
+		return failErr
 	}
 	return nil
 }

@@ -121,15 +121,17 @@ flowchart TD
 
 | 路径 | 所有者 | 生命周期 |
 | --- | --- | --- |
-| `/tmp/rclone-mount-config.json` | Runner/rclone | E2B Files API 写入后设为 `0600`，ready 后最多重试三次删除 |
+| `/tmp/rclone-mount-config.json` | Runner/rclone | E2B Files API 写入，启动命令设为 `0600`，ready 后由就地命令删除（失败回退最多重试三次） |
 | `/tmp/rclone-mounts/ready` | rclone-filestore | 配置中的全部 mount（五个固定盘 + N 个 memory）ready 后创建 |
+| `/tmp/rclone-mounts/rc.sock` | rclone-filestore | 位于 `0700` 目录下的本地 Unix Domain Socket（`--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth`），Brain 模式向 Manager 导出 `RCLONE_RC_SOCKET` |
+| `/tmp/rclone-mounts/cache` | rclone-filestore | `RCLONE_CACHE_DIR` 本地 VFS 缓存目录，配合 `RCLONE_VFS_WRITE_BACK=200ms` |
 | `/mnt/memory` | Runner | 有 memory store 时 `mkdir -p` 出的本地盘；不是 Filestore mount |
 | `/mnt/memory/MEMORY.md` | Runner | rclone ready 后由 E2B Files API 写入；只在本 Session 有效 |
 | `/etc/apt/oma-upstream-proxy/ca-bundle.crt` | Manager 启动命令 | MITM 开启时每次启动原子覆盖（系统 CA + 代理根，`0644`）；MITM 关闭时删除 |
 | `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` | Manager 启动命令 | 与 bundle 成对：先写 bundle 后写 conf，先删 conf 后删 bundle |
 | `/tmp/claude-code-sessions/<session>/apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
 
-Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 只通过 E2B Files API 每 `50ms` 探测 ready marker，最长 `20s`，不探测 rclone PID。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。
+Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 以 `RCLONE_CACHE_DIR=/tmp/rclone-mounts/cache`、`RCLONE_VFS_WRITE_BACK=200ms` 及 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 通过单条 shell 命令（`rcloneWaitAndCleanupCommand`，外层超时 `20s + 5s` 宽限）轮询 `/tmp/rclone-mounts/ready` 并在就绪后就地删除配置文件，不探测 rclone PID；仅在就地删除失败（退出码 `125`）时回退到最多三次删除重试与 Files API 校验。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。Brain 模式下 Manager 启动命令导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`；FAT 实测确认当前 `rclone-filestore v1.75.0-DEV` 在 `rc.sock` 暴露 `/core/version`，而 `POST /vfs/flush` 返回 `404`（当前 `RCLONE_VFS_WRITE_BACK=200ms` 已保障写后即时可见，外部 Manager RC flush 对齐归属 `environment-manager-rs` PR #20）。
 
 ## 固定文件系统视图
 
@@ -160,27 +162,34 @@ File resource 不新增独立 FUSE mount，也不创建逐文件软链接。reso
 ```mermaid
 flowchart TD
     R["Resolve trusted Session filesystem scope"] --> A["Create E2B Sandbox"]
-    A --> M{"Session has memory stores?"}
+    A --> P{"Brain fast path (no package provisioning)?"}
+    P -->|yes| B1["Parallel: prepare outputs/memory + start rclone-filestore (RC) + shell wait & cleanup"]
+    P -->|yes| B2["Parallel: start Environment Manager via stdin + wait ready wake"]
+    B1 -->|"mount error / 20s timeout"| F["Cancel sibling, dispatch no tools, fail work & kill Sandbox"]
+    B2 -->|"start / ready error"| F
+    B1 --> BJ["Join: all mounts ready (5+N) & Manager ready"]
+    B2 --> BJ
+    BJ --> BR["Mark Sandbox running + tool_call_ready_at"]
+    P -->|no| M{"Session has memory stores?"}
     M -->|yes| K["mkdir -p /mnt/memory"]
     M -->|no| O["Prepare standard outputs alias"]
     K --> O
-    O -->|conflicting path| F["Fail work and kill Sandbox"]
-    O -->|ready| W["Write config and chmod 0600"]
-    W --> B["Start fixed rclone-filestore binary"]
-    B --> C{"All configured mounts ready (5+N)?"}
-    C -->|"probe error / 20s timeout"| F["Fail work and kill Sandbox"]
-    C -->|"yes"| D["Delete token config, retry up to 3 times"]
-    D --> MD{"N > 0?"}
-    MD -->|yes| WMD["Write /mnt/memory/MEMORY.md"]
-    MD -->|no| G["Mark Sandbox running and heartbeat Work"]
+    O -->|conflicting path| F
+    O -->|ready| W["Write config"]
+    W --> B["Start rclone-filestore (chmod 0600 + RC)"]
+    B --> C{"Shell wait ready (5+N) & delete config?"}
+    C -->|"error / 20s timeout"| F
+    C -->|"yes"| MD{"N > 0?"}
+    MD -->|yes| WMD["Write /mnt/memory/MEMORY.md + remount ro"]
+    MD -->|no| G["Mark Sandbox running / heartbeat Work"]
     WMD --> G
-    G --> I["Create local Code Session"]
+    G --> I["Create local Code Session (if needed)"]
     I --> AP["Configure or clean apt CA trust (failure only warns)"]
-    AP --> H["Start Environment Manager"]
-    H --> J["Publish runtime metadata atomically"]
+    AP --> H["Start Environment Manager via stdin"]
+    H --> J["Brain: wait ready & mark running + tool_call_ready_at; otherwise publish metadata"]
 ```
 
-File resource 与 `/uploads` entry 的一致性由 resource 写事务负责，Runner 不在启动时修复 namespace。Environment Manager 不能先于 rclone ready 启动；身份解析、启动或 ready 错误进入统一失败清理。ready 后配置删除失败会有限重试并记录脱敏告警，不会杀掉已经就绪的 Sandbox；outputs token 在协议层只允许写 `/outputs`。
+File resource 与 `/uploads` entry 的一致性由 resource 写事务负责，Runner 不在启动时修复 namespace。非 Brain 模式及需要现场安装软件包的串行场景下，Environment Manager 仍在 rclone ready 之后启动；Brain 模式无额外包安装需求时，Manager 与 filestore 并行启动（startup JSON 统一经 stdin 传入，不落盘），在全部挂载就绪且 Manager 首次领取就绪后汇合再将沙箱置为 `running` 并写入 `tool_call_ready_at`，确保任何工具调用在挂载完成前都不会被派发。挂载或 ready 失败时并行分支取消同组阶段、不派发任何工具调用并统一清理 Sandbox。shell 就地配置删除失败（退出码 `125`）时回退有限重试与 Files API 校验并记录脱敏告警，不会杀掉已经就绪的 Sandbox；outputs token 在协议层只允许写 `/outputs`。
 
 ## 镜像验收
 
@@ -197,7 +206,7 @@ File resource 与 `/uploads` entry 的一致性由 resource 写事务负责，Ru
 4. 只通过 Files API 上传对象并给 Session 添加 File resource，不在测试侧直接写 Filestore；确认 resource 写入已创建 `/uploads/workspace/data.csv` 的数据库引用，启动后可通过 `/mnt/session/uploads/workspace/data.csv` 读取且写入失败。
 5. 正常路径 ready 后 `/tmp/rclone-mount-config.json` 不存在；模拟删除失败时确认最多重试三次、记录脱敏告警且 Sandbox 继续运行。日志和进程命令行不包含 Filestore Token，outputs token 不能写入其他 source。
 6. 镜像不得预置 `/root/.claude/skills` 软链；`rclone-filestore multimount` 负责创建 destination，Environment Manager 启动后不得创建软链或产生 `/workspace/skills` 解压副本。
-7. ready 探测失败或 `20s` 内未出现 marker 均不会启动 Environment Manager，并会终止 Sandbox。
+7. 串行路径（非 Brain 模式或需要现场安装软件包）在 ready 等待失败或 `20s` 内未出现 marker 时不会启动 Environment Manager，并终止 Sandbox；Brain 并行快路径在挂载失败或超时时取消并行阶段、绝不推进 `running`（无任何工具调用派发），并终止清理 Sandbox。具体 shell 等待与就地删除合同见 [filestore.md](filestore.md)。
 8. 有 memory store 时 ready 后存在 `/mnt/memory/MEMORY.md`；无 store 时不创建 `/mnt/memory`。Memory mount 或 `MEMORY.md` 写入失败与固定盘失败一样 fail-closed。跨 Session 寿命见 `tests/environments_memory_sandbox_e2e_test.go`。
 
 Token 绑定当前 Sandbox 且不含墙钟有效期，长生命周期 Sandbox 无需续签；Sandbox 停止，或 Session 终止、归档、删除后服务端拒绝该 token。

@@ -28,6 +28,7 @@ type ManagedAgentCreateInput struct {
 // ManagedAgentCreateResult 只在创建链路内短暂携带两份明文凭证，调用方应立即交给
 // environment-manager 的文件描述符合同，不能写入数据库或 session metadata。
 type ManagedAgentCreateResult struct {
+	CodeSessionUUID     string
 	CodeSessionID       string
 	PublicSessionID     string
 	SDKURLPath          string
@@ -169,6 +170,7 @@ func (s *Service) managedAgentCreateResult(
 		return ManagedAgentCreateResult{}, err
 	}
 	return ManagedAgentCreateResult{
+		CodeSessionUUID:     credentialContext.CodeSessionUUID,
 		CodeSessionID:       credentialContext.CodeSessionExternalID,
 		PublicSessionID:     credentialContext.PublicSessionExternalID,
 		SDKURLPath:          "/v1/code/sessions/" + credentialContext.CodeSessionExternalID,
@@ -198,8 +200,6 @@ func (s *Service) convertSessionEventToInbound(
 	)
 }
 
-// TerminateManagedAgentCodeSession revokes a Code Session created for a
-// sandbox launch that failed before the runtime became usable.
 func (s *Service) TerminateManagedAgentCodeSession(
 	ctx context.Context,
 	session db.Session,
@@ -258,11 +258,8 @@ func (s *Service) managedAgentRuntimeConfig(ctx context.Context, session db.Sess
 }
 
 func (s *Service) SandboxIngressToken(ctx context.Context, session db.Session, codeSessionID, sandboxUUID string) (string, error) {
-	credentials, err := s.db.GetCodeSessionCredentialContextForIssue(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID)
+	credentials, err := s.db.GetCodeSessionCredentialContextForSandboxIssue(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID, sandboxUUID)
 	if err != nil {
-		return "", err
-	}
-	if err := s.db.ValidateCodeSessionSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID, sandboxUUID); err != nil {
 		return "", err
 	}
 	return s.credentials.IssueSandbox(sessionCredentialIdentity(credentials, 0), sandboxUUID)

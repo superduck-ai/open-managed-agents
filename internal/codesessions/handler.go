@@ -56,6 +56,9 @@ type Handler struct {
 	brainClaims               BrainClaimAuthenticator
 	webTools                  *webtools.Client
 	imageAttachments          *brainattachments.Handler
+	authSandboxClaim          func(context.Context, string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error)
+	claimToolCalls            func(context.Context, db.SandboxToolCallScope, int) ([]db.SandboxToolCall, error)
+	touchToolCallReady        func(context.Context, db.SandboxToolCallScope) error
 }
 
 // TunnelInvoker is implemented by the Tunnel DataPlane. Named Runtime Gateway

@@ -325,6 +325,14 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 		WorkspaceUUID: params.WorkspaceUUID, ExternalID: params.ExternalID, State: "running",
 		ProviderSandboxID: params.ProviderSandboxID, LastError: params.LastError, StoppedAt: &now,
 	}
+	markRunningParams := environmentSandboxMarkRunningParams{
+		WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+		ProviderSandboxID: "sandbox_test", ToolCallReadyAt: now,
+	}
+	retireParams := environmentSandboxRetireCreatingParams{
+		WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+		ProviderSandboxID: "sandbox_test", LastError: "force stopped",
+	}
 	recoveryParams := environmentSandboxRecoveryParams{
 		CodeSessionExternalID: "codesession_test",
 		ProviderSandboxID:     "sandbox_test",
@@ -353,7 +361,68 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{
 				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
 			},
-			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived"},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived",
+			},
+		}},
+		{"mark brain running", mapperBuilderContract{
+			statement: environmentSandboxMapperMarkBrainRunningStatement,
+			bound:     buildEnvironmentSandboxMapperMarkBrainRunning(yourbatis.DialectPostgres, markRunningParams),
+			wantID:    "EnvironmentSandboxMapper.MarkBrainRunning", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID", "params.ProviderSandboxID", "params.ToolCallReadyAt",
+			},
+			wantSQLFragments: []string{
+				"WITH target AS", "work.state = 'active'", "sandbox.state = 'creating'", "FOR UPDATE OF work, sandbox",
+				"SET state = 'running'", "tool_call_ready_at = COALESCE(sandbox.tool_call_ready_at, $5)",
+			},
+		}},
+		{"retire creating", mapperBuilderContract{
+			statement: environmentSandboxMapperRetireCreatingStatement,
+			bound:     buildEnvironmentSandboxMapperRetireCreating(yourbatis.DialectPostgres, retireParams),
+			wantID:    "EnvironmentSandboxMapper.RetireCreating", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.LastError", "params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID", "params.ProviderSandboxID",
+			},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "SET state = 'failed'", "uuid = $3", "provider_sandbox_id = $5", "state = 'creating'",
+			},
+		}},
+		{"fail owned with provider", mapperBuilderContract{
+			statement: environmentSandboxMapperFailOwnedStatement,
+			bound: buildEnvironmentSandboxMapperFailOwned(yourbatis.DialectPostgres, environmentSandboxFailParams{
+				WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+				ProviderSandboxID: params.ProviderSandboxID, LastError: "mount failed", StoppedAt: now,
+			}),
+			wantID: "EnvironmentSandboxMapper.FailOwned", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID", "params.ProviderSandboxID",
+			},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "SET state = 'failed'", "state IN ('creating', 'running')",
+				"provider_sandbox_id IS NULL OR provider_sandbox_id = $7",
+			},
+		}},
+		{"fail owned unbound", mapperBuilderContract{
+			statement: environmentSandboxMapperFailOwnedStatement,
+			bound: buildEnvironmentSandboxMapperFailOwned(yourbatis.DialectPostgres, environmentSandboxFailParams{
+				WorkspaceUUID: params.WorkspaceUUID, SandboxUUID: params.UUID, ExternalID: params.ExternalID,
+				LastError: "create failed", StoppedAt: now,
+			}),
+			wantID: "EnvironmentSandboxMapper.FailOwned", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{
+				"params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID",
+			},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments: []string{
+				"UPDATE environment_sandboxes", "SET state = 'failed'", "state IN ('creating', 'running')",
+				"provider_sandbox_id IS NULL",
+			},
 		}},
 		{"claim stopping", mapperBuilderContract{
 			statement: environmentSandboxMapperClaimStoppingStatement,

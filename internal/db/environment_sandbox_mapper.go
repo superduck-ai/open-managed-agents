@@ -54,6 +54,31 @@ type environmentSandboxStateParams struct {
 	StoppedAt         *time.Time
 }
 
+type environmentSandboxMarkRunningParams struct {
+	WorkspaceUUID     string
+	SandboxUUID       string
+	ExternalID        string
+	ProviderSandboxID string
+	ToolCallReadyAt   time.Time
+}
+
+type environmentSandboxRetireCreatingParams struct {
+	WorkspaceUUID     string
+	SandboxUUID       string
+	ExternalID        string
+	ProviderSandboxID string
+	LastError         string
+}
+
+type environmentSandboxFailParams struct {
+	WorkspaceUUID     string
+	SandboxUUID       string
+	ExternalID        string
+	ProviderSandboxID *string
+	LastError         string
+	StoppedAt         time.Time
+}
+
 type environmentSandboxForceStopParams struct {
 	WorkspaceUUID     string
 	ExternalID        string
@@ -78,6 +103,9 @@ type EnvironmentSandboxMapper interface {
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
+	MarkBrainRunning(ctx context.Context, params environmentSandboxMarkRunningParams) (int64, error)
+	RetireCreating(ctx context.Context, params environmentSandboxRetireCreatingParams) (int64, error)
+	FailOwned(ctx context.Context, params environmentSandboxFailParams) (int64, error)
 	ClaimStopping(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)
 	FindStopStatus(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxStopStatusRow, bool, error)
 	RecordStoppingError(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)

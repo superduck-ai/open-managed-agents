@@ -42,7 +42,13 @@ type sandboxToolCallRow struct {
 	FinishedAt         *time.Time `db:"finished_at"`
 }
 
+type sandboxClaimAuthRow struct {
+	CodeSessionUUID string `db:"code_session_uuid"`
+	SandboxState    string `db:"sandbox_state"`
+}
+
 type SandboxToolCallMapper interface {
+	AuthenticateClaim(ctx context.Context, scope SandboxToolCallScope) (sandboxClaimAuthRow, error)
 	LockParent(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	LockCode(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	MarkReady(ctx context.Context, scope SandboxToolCallScope) (int64, error)

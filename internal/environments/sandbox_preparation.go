@@ -10,9 +10,13 @@ import (
 
 const sandboxPreparationMaxAge = 3 * time.Minute
 
-func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) (context.Context, func(), error) {
-	if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
-		return nil, nil, err
+func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) (context.Context, func(), sandboxBindState, error) {
+	attemptedCommit, err := r.db.BindEnvironmentSandboxProvider(ctx, record.WorkspaceUUID, record.ExternalID, providerID)
+	if err != nil {
+		if !attemptedCommit {
+			return nil, nil, sandboxBindConfirmedUnbound, err
+		}
+		return nil, nil, sandboxBindCommitUncertain, err
 	}
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, record.CreatedAt.Add(sandboxPreparationMaxAge))
 	ttl := r.cfg.E2B.SandboxTimeout
@@ -34,9 +38,9 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	})
 	if err != nil {
 		cancelPreparation()
-		return nil, nil, err
+		return nil, nil, sandboxBindUnknown, err
 	}
-	return leaseCtx, func() { stopLease(); cancelPreparation() }, nil
+	return leaseCtx, func() { stopLease(); cancelPreparation() }, sandboxBindUnknown, nil
 }
 
 func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) error {

@@ -235,7 +235,7 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.CodeSession.SandboxAPIBaseURL), "/")
 }
 
-func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte) string {
+func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte, skipGitConfig bool) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -261,9 +261,16 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config, ups
 		"export GIT_CONFIG_VALUE_2=ssh://git@github.com/",
 	}
 	if cfg.EnvironmentRunner.AgentMode == "brain" {
-		commandParts = append(commandParts, "export ENVRUNNER_SKIP_CLAUDE_CODE=true", "export MCP_ALLOWED_HOSTS=")
+		commandParts = append(commandParts,
+			"export ENVRUNNER_SKIP_CLAUDE_CODE=true",
+			"export MCP_ALLOWED_HOSTS=",
+			"export RCLONE_RC_SOCKET="+shellQuote(rcloneRCSocketPath),
+		)
 	} else {
 		commandParts = append(commandParts, "if [ ! -x "+shellQuote(claudePath)+" ]; then printf '%s\\n' "+shellQuote("Claude binary missing or not executable: "+claudePath)+" >&2; exit 1; fi")
+	}
+	if skipGitConfig {
+		commandParts = append(commandParts, "export SKIP_GIT_CONFIG=true")
 	}
 	if cfg.SessionPorts.Enabled() {
 		commandParts = append(commandParts, "export TUNNEL_ENABLED=true")

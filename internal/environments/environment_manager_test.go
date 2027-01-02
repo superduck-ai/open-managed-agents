@@ -278,7 +278,7 @@ func TestBuildEnvironmentManagerPayloadAndCommand(t *testing.T) {
 		t.Fatalf("environment leaked upstream model credentials: %#v", environment)
 	}
 
-	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg, nil)
+	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg, nil, false)
 	for _, want := range []string{
 		"environment-manager binary missing or not executable: /usr/local/bin/environment-manager",
 		"Claude binary missing or not executable: /opt/claude path/bin/claude",
@@ -592,15 +592,27 @@ func testGitRepository(raw json.RawMessage) *db.SessionResourceGitHubRepository 
 func TestEnvironmentManagerShellCommandExportsTunnelOnlyWhenSessionPortsEnabled(t *testing.T) {
 	cfg := config.Config{}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	if command := environmentManagerShellCommand("cse_disabled", cfg, nil); strings.Contains(command, "TUNNEL_ENABLED") {
+	if command := environmentManagerShellCommand("cse_disabled", cfg, nil, false); strings.Contains(command, "TUNNEL_ENABLED") {
 		t.Fatalf("disabled session ports exported tunnel flag:\n%s", command)
 	}
 	cfg.SessionPorts.HostPattern = "*.preview.localhost"
-	command := environmentManagerShellCommand("cse_enabled", cfg, nil)
+	command := environmentManagerShellCommand("cse_enabled", cfg, nil, false)
 	if !strings.Contains(command, "\nexport TUNNEL_ENABLED=true\n") {
 		t.Fatalf("enabled session ports did not export tunnel flag:\n%s", command)
 	}
 	if strings.Index(command, "TUNNEL_ENABLED") > strings.Index(command, "exec ") {
 		t.Fatal("tunnel flag exported after exec")
+	}
+}
+
+func TestEnvironmentManagerShellCommandExportsRcloneRCSocketInBrainMode(t *testing.T) {
+	cfg := config.Config{}
+	if command := environmentManagerShellCommand("cse_claude", cfg, nil, false); strings.Contains(command, "RCLONE_RC_SOCKET") {
+		t.Fatalf("non-brain mode exported RCLONE_RC_SOCKET:\n%s", command)
+	}
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	command := environmentManagerShellCommand("cse_brain", cfg, nil, false)
+	if !strings.Contains(command, "\nexport RCLONE_RC_SOCKET='/tmp/rclone-mounts/rc.sock'\n") {
+		t.Fatalf("brain mode did not export RCLONE_RC_SOCKET:\n%s", command)
 	}
 }

@@ -2,6 +2,7 @@ package codesessions
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/agents"
@@ -75,7 +76,7 @@ func isValidCustomToolInputSchema(raw json.RawMessage) bool {
 	var schema struct {
 		Type string `json:"type"`
 	}
-	return json.Unmarshal(raw, &schema) == nil && schema.Type == "object"
+	return jsonv2.Unmarshal(raw, &schema) == nil && schema.Type == "object"
 }
 
 func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {

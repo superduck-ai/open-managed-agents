@@ -687,9 +687,6 @@ func toolPermissionPublicPayloads(codeSessionID string, payload *workerControlRe
 	if request.ToolName == "" || request.ToolUseID == "" || request.RequestID == "" {
 		return request, nil, nil
 	}
-	if isDeniedCustomTool(identity, permission) {
-		return request, nil, nil
-	}
 	now := time.Now().UTC()
 	request, toolRaw, err := toolCallPublicPayload(codeSessionID, request, identity, permission, now)
 	if err != nil {

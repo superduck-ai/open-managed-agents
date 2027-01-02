@@ -135,6 +135,7 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		`{"tools":[{"type":"custom","name":"webhook_list"}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"array"}}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"Type":"object"}}]}`,
 	} {
 		tools, err := runtimeRootToolsets(json.RawMessage(malformed))
 		if err != nil {
@@ -146,6 +147,17 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		if gotPerm, _ := resolveToolPermissionFromAgentSnapshot(json.RawMessage(malformed), "webhook_list"); gotPerm != resolvedToolPermissionDeny {
 			t.Fatalf("malformed snapshot %s permission = %s, want deny", malformed, gotPerm)
 		}
+	}
+
+	mixedCaseSchema := `{"type":"object","TYPE":42,"properties":{"body":{}}}`
+	mixedCaseRecord := db.CodeSession{Metadata: json.RawMessage(`{"config":{"tools":[{"type":"custom","name":"webhook_case","description":"Case sensitive schema","input_schema":` + mixedCaseSchema + `}]}}`)}
+	mixedCaseCtx, err := sessionContextFromCodeSession(mixedCaseRecord, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedCaseTools := mixedCaseCtx["custom_tools"].([]runtimeCustomTool)
+	if len(mixedCaseTools) != 1 || mixedCaseTools[0].Name != "webhook_case" || string(mixedCaseTools[0].InputSchema) != mixedCaseSchema {
+		t.Fatalf("case-sensitive valid custom tool dropped: %#v", mixedCaseTools)
 	}
 
 	bashPerm, bashIdentity := resolveToolPermissionFromAgentSnapshot(snapshot, "Bash")

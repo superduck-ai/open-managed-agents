@@ -320,7 +320,7 @@ func (h *Handler) updateStore(w http.ResponseWriter, r *http.Request, storeID st
 		return
 	}
 	name := current.Name
-	if len(body.Name) > 0 {
+	if len(body.Name) > 0 && !isJSONNull(body.Name) {
 		name, err = parseRequiredRawString(body.Name, "name")
 		if err != nil {
 			writeBadRequest(w, r, err)
@@ -690,16 +690,18 @@ func (h *Handler) updateMemory(w http.ResponseWriter, r *http.Request, storeID, 
 		writeBadRequest(w, r, err)
 		return
 	}
-	content, contentPresent, err := parseOptionalContent(body.Content, "content")
+	content, contentState, err := parseOptionalContent(body.Content, "content")
 	if err != nil {
 		writeBadRequest(w, r, err)
 		return
 	}
-	path, pathPresent, err := parseOptionalMemoryPath(body.Path, "path")
+	path, pathState, err := parseOptionalMemoryPath(body.Path, "path")
 	if err != nil {
 		writeBadRequest(w, r, err)
 		return
 	}
+	contentPresent := contentState == fieldValue
+	pathPresent := pathState == fieldValue
 	expectedHash, err := parsePrecondition(body.Precondition)
 	if err != nil {
 		writeBadRequest(w, r, err)
@@ -1203,16 +1205,24 @@ func parseRawString(raw json.RawMessage, name string) (string, error) {
 	return value, nil
 }
 
+type nullableFieldState uint8
+
+const (
+	fieldAbsent nullableFieldState = iota
+	fieldNull
+	fieldValue
+)
+
 func parseRequiredContent(raw json.RawMessage, name string) (string, error) {
 	if len(raw) == 0 {
 		return "", fmt.Errorf("%s is required", name)
 	}
 	if isJSONNull(raw) {
-		return "", fmt.Errorf("%s cannot be null", name)
+		return "", nil
 	}
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", fmt.Errorf("%s must be a string", name)
+		return "", fmt.Errorf("%s must be a string or null", name)
 	}
 	if len([]byte(value)) > db.MaxMemoryContentBytes {
 		return "", fmt.Errorf("%s must be at most 102400 bytes", name)
@@ -1220,35 +1230,38 @@ func parseRequiredContent(raw json.RawMessage, name string) (string, error) {
 	return value, nil
 }
 
-func parseOptionalContent(raw json.RawMessage, name string) (string, bool, error) {
+func parseOptionalContent(raw json.RawMessage, name string) (string, nullableFieldState, error) {
 	if len(raw) == 0 {
-		return "", false, nil
+		return "", fieldAbsent, nil
 	}
 	if isJSONNull(raw) {
-		return "", false, fmt.Errorf("%s cannot be null", name)
+		return "", fieldNull, nil
 	}
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", false, fmt.Errorf("%s must be a string", name)
+		return "", fieldAbsent, fmt.Errorf("%s must be a string or null", name)
 	}
 	if len([]byte(value)) > db.MaxMemoryContentBytes {
-		return "", false, fmt.Errorf("%s must be at most 102400 bytes", name)
+		return "", fieldAbsent, fmt.Errorf("%s must be at most 102400 bytes", name)
 	}
-	return value, true, nil
+	return value, fieldValue, nil
 }
 
-func parseOptionalMemoryPath(raw json.RawMessage, name string) (string, bool, error) {
+func parseOptionalMemoryPath(raw json.RawMessage, name string) (string, nullableFieldState, error) {
 	if len(raw) == 0 {
-		return "", false, nil
+		return "", fieldAbsent, nil
+	}
+	if isJSONNull(raw) {
+		return "", fieldNull, nil
 	}
 	path, err := parseRequiredRawString(raw, name)
 	if err != nil {
-		return "", false, err
+		return "", fieldAbsent, err
 	}
 	if err := memorypath.Validate(path); err != nil {
-		return "", false, err
+		return "", fieldAbsent, err
 	}
-	return path, true, nil
+	return path, fieldValue, nil
 }
 
 func parsePrecondition(raw json.RawMessage) (*string, error) {
@@ -1321,18 +1334,7 @@ func patchMetadata(current json.RawMessage, raw json.RawMessage) (json.RawMessag
 }
 
 func validateMetadata(metadata map[string]string) error {
-	if len(metadata) > 16 {
-		return errors.New("metadata must contain at most 16 keys")
-	}
-	for key, value := range metadata {
-		if key == "" || len([]byte(key)) > 64 {
-			return errors.New("metadata keys must be between 1 and 64 bytes")
-		}
-		if len([]byte(value)) > 512 {
-			return errors.New("metadata values must be at most 512 bytes")
-		}
-	}
-	return nil
+	return httpapi.ValidateMetadataRuneLimits(metadata, 16, "metadata must contain at most 16 keys")
 }
 
 func validateStoreName(value string) error {

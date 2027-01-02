@@ -13,7 +13,8 @@ func TestQuickstartPackageMetadataLimit(t *testing.T) {
 		valid bool
 	}{
 		{name: "ordinary over limit", key: "ordinary", value: strings.Repeat("a", 513)},
-		{name: "ordinary multibyte over limit", key: "ordinary", value: strings.Repeat("é", 257)},
+		{name: "ordinary multibyte over limit", key: "ordinary", value: strings.Repeat("é", 513)},
+		{name: "ordinary multibyte at limit", key: "ordinary", value: strings.Repeat("é", 512), valid: true},
 		{name: "reserved over limit", key: "quickstart_environment_packages", value: strings.Repeat("x", (1<<20)+1)},
 		{name: "reserved multibyte over limit", key: "quickstart_environment_packages", value: strings.Repeat("é", (1<<19)+1)},
 		{name: "ordinary at limit", key: "ordinary", value: strings.Repeat("a", 512), valid: true},

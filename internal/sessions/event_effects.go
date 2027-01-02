@@ -21,7 +21,7 @@ func changedSessionFields(before, after db.Session) map[string]any {
 		fields["metadata"] = agentsnapshot.RawJSONValue(after.Metadata, map[string]any{})
 	}
 	if !agentsnapshot.SameRawJSON(before.AgentSnapshot, after.AgentSnapshot) {
-		fields["agent"] = agentsnapshot.RawJSONValue(after.AgentSnapshot, nil)
+		fields["agent"] = agentsnapshot.RawJSONValue(agentsnapshot.EnsureExecutionIdentity(after.AgentSnapshot), nil)
 	}
 	if !agentsnapshot.SameRawJSON(before.Budget, after.Budget) {
 		fields["budget"] = agentsnapshot.RawJSONValue(after.Budget, nil)

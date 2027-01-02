@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agentsnapshot"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/common/jsonx"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -54,21 +55,22 @@ type Handler struct {
 }
 
 type agentResponse struct {
-	ID          string          `json:"id"`
-	ArchivedAt  *string         `json:"archived_at"`
-	CreatedAt   string          `json:"created_at"`
-	Description *string         `json:"description"`
-	MCPServers  json.RawMessage `json:"mcp_servers"`
-	Metadata    json.RawMessage `json:"metadata"`
-	Model       json.RawMessage `json:"model"`
-	Multiagent  json.RawMessage `json:"multiagent"`
-	Name        string          `json:"name"`
-	Skills      json.RawMessage `json:"skills"`
-	System      *string         `json:"system"`
-	Tools       json.RawMessage `json:"tools"`
-	Type        string          `json:"type"`
-	UpdatedAt   string          `json:"updated_at"`
-	Version     int             `json:"version"`
+	ID                string          `json:"id"`
+	ArchivedAt        *string         `json:"archived_at"`
+	CreatedAt         string          `json:"created_at"`
+	Description       *string         `json:"description"`
+	ExecutionIdentity json.RawMessage `json:"execution_identity"`
+	MCPServers        json.RawMessage `json:"mcp_servers"`
+	Metadata          json.RawMessage `json:"metadata"`
+	Model             json.RawMessage `json:"model"`
+	Multiagent        json.RawMessage `json:"multiagent"`
+	Name              string          `json:"name"`
+	Skills            json.RawMessage `json:"skills"`
+	System            *string         `json:"system"`
+	Tools             json.RawMessage `json:"tools"`
+	Type              string          `json:"type"`
+	UpdatedAt         string          `json:"updated_at"`
+	Version           int             `json:"version"`
 }
 
 type pageResponse struct {
@@ -84,16 +86,17 @@ type searchRequest struct {
 }
 
 type agentMutationRequest struct {
-	Name        json.RawMessage `json:"name"`
-	Description json.RawMessage `json:"description"`
-	System      json.RawMessage `json:"system"`
-	Model       json.RawMessage `json:"model"`
-	MCPServers  json.RawMessage `json:"mcp_servers"`
-	Metadata    json.RawMessage `json:"metadata"`
-	Multiagent  json.RawMessage `json:"multiagent"`
-	Skills      json.RawMessage `json:"skills"`
-	Tools       json.RawMessage `json:"tools"`
-	Version     json.RawMessage `json:"version"`
+	Name              json.RawMessage `json:"name"`
+	Description       json.RawMessage `json:"description"`
+	ExecutionIdentity json.RawMessage `json:"execution_identity"`
+	System            json.RawMessage `json:"system"`
+	Model             json.RawMessage `json:"model"`
+	MCPServers        json.RawMessage `json:"mcp_servers"`
+	Metadata          json.RawMessage `json:"metadata"`
+	Multiagent        json.RawMessage `json:"multiagent"`
+	Skills            json.RawMessage `json:"skills"`
+	Tools             json.RawMessage `json:"tools"`
+	Version           json.RawMessage `json:"version"`
 }
 
 type agentState struct {
@@ -445,6 +448,9 @@ func (h *Handler) stateFromCreate(r *http.Request, principal auth.Principal, age
 		return agentState{}, err
 	}
 	state.Name = name
+	if err := validateExecutionIdentity(body.ExecutionIdentity); err != nil {
+		return agentState{}, err
+	}
 	if len(body.Model) == 0 {
 		return agentState{}, errors.New("model is required")
 	}
@@ -489,6 +495,9 @@ func (h *Handler) stateFromCreate(r *http.Request, principal auth.Principal, age
 }
 
 func (h *Handler) stateFromUpdate(r *http.Request, principal auth.Principal, current db.Agent, body *agentMutationRequest) (agentState, error) {
+	if err := validateExecutionIdentity(body.ExecutionIdentity); err != nil {
+		return agentState{}, err
+	}
 	modelRaw := append(json.RawMessage(nil), current.Model...)
 	if len(body.Model) > 0 {
 		model, err := h.normalizeConfiguredModel(
@@ -912,22 +921,40 @@ func validMCPServerURL(value string) bool {
 		parsed.IsAbs() && parsed.Hostname() != "" && parsed.User == nil && parsed.Fragment == ""
 }
 
+func validateExecutionIdentity(raw json.RawMessage) error {
+	if len(raw) == 0 || httpapi.IsJSONNull(raw) {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return errors.New("execution_identity must be an object or null")
+	}
+	identityType, err := requiredRawString(fields["type"], "execution_identity.type")
+	if err != nil {
+		return err
+	}
+	if identityType != "service_account" {
+		return errors.New("execution_identity.type must be service_account")
+	}
+	if len(fields) != 1 {
+		return errors.New("execution_identity contains unsupported fields")
+	}
+	return nil
+}
+
 func validateMetadata(metadata map[string]string) error {
-	if len(metadata) > 16 {
-		return errors.New("metadata must contain at most 16 keys")
+	if err := httpapi.ValidateMetadataEntryLimit(metadata, 16, "metadata must contain at most 16 keys"); err != nil {
+		return err
 	}
 	for key, value := range metadata {
-		if key == "" || len(key) > 64 {
-			return errors.New("metadata keys must be between 1 and 64 characters")
-		}
 		if key == quickstartEnvironmentPackagesMetadataKey {
 			if len(value) > maxQuickstartPackageMetadataBytes {
 				return errors.New("quickstart_environment_packages metadata must be at most 1048576 bytes")
 			}
 			continue
 		}
-		if len(value) > 512 {
-			return errors.New("metadata values must be at most 512 characters")
+		if err := httpapi.ValidateMetadataKeyValueLengths(key, value); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1355,20 +1382,21 @@ func responsesFromAgents(records []db.Agent) []agentResponse {
 
 func responseFromAgent(agent db.Agent) agentResponse {
 	return agentResponse{
-		ID:          agent.ExternalID,
-		ArchivedAt:  httpapi.OptionalTime(agent.ArchivedAt),
-		CreatedAt:   httpapi.FormatTime(agent.CreatedAt),
-		Description: agent.Description,
-		MCPServers:  httpapi.RawOr(agent.MCPServers, `[]`),
-		Metadata:    httpapi.RawOr(agent.Metadata, `{}`),
-		Model:       httpapi.RawOr(agent.Model, `{}`),
-		Multiagent:  httpapi.RawOr(agent.Multiagent, `null`),
-		Name:        agent.Name,
-		Skills:      httpapi.RawOr(agent.Skills, `[]`),
-		System:      agent.System,
-		Tools:       httpapi.RawOr(agent.Tools, `[]`),
-		Type:        "agent",
-		UpdatedAt:   httpapi.FormatTime(agent.UpdatedAt),
-		Version:     agent.CurrentVersion,
+		ID:                agent.ExternalID,
+		ArchivedAt:        httpapi.OptionalTime(agent.ArchivedAt),
+		CreatedAt:         httpapi.FormatTime(agent.CreatedAt),
+		Description:       agent.Description,
+		ExecutionIdentity: agentsnapshot.DefaultExecutionIdentity(),
+		MCPServers:        httpapi.RawOr(agent.MCPServers, `[]`),
+		Metadata:          httpapi.RawOr(agent.Metadata, `{}`),
+		Model:             httpapi.RawOr(agent.Model, `{}`),
+		Multiagent:        httpapi.RawOr(agent.Multiagent, `null`),
+		Name:              agent.Name,
+		Skills:            httpapi.RawOr(agent.Skills, `[]`),
+		System:            agent.System,
+		Tools:             httpapi.RawOr(agent.Tools, `[]`),
+		Type:              "agent",
+		UpdatedAt:         httpapi.FormatTime(agent.UpdatedAt),
+		Version:           agent.CurrentVersion,
 	}
 }

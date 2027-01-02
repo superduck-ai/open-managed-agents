@@ -83,8 +83,9 @@ type environmentWorkStopRequest struct {
 }
 
 type deleteResponse struct {
-	ID   string `json:"id"`
-	Type string `json:"type"`
+	ID            string `json:"id"`
+	EnvironmentID string `json:"environment_id"`
+	Type          string `json:"type"`
 }
 
 // SessionWorkData is the stable public identity envelope for Session Work.
@@ -378,7 +379,7 @@ func (h *Handler) deleteRoute(w http.ResponseWriter, r *http.Request) error {
 		return internalError("Could not delete environment", fmt.Errorf("delete environment %q: %w", environmentID, err))
 	}
 	h.enqueueWebhook(r.Context(), principal, "environment.deleted", environmentID, time.Now().UTC())
-	httpapi.WriteJSON(w, http.StatusOK, deleteResponse{ID: environmentID, Type: "environment_deleted"})
+	httpapi.WriteJSON(w, http.StatusOK, deleteResponse{ID: environmentID, EnvironmentID: environmentID, Type: "environment_deleted"})
 	return nil
 }
 
@@ -1139,18 +1140,7 @@ func patchMetadata(current json.RawMessage, raw json.RawMessage) (json.RawMessag
 }
 
 func validateMetadata(metadata map[string]string) error {
-	if len(metadata) > 16 {
-		return errors.New("metadata may contain at most 16 entries")
-	}
-	for key, value := range metadata {
-		if key == "" || len(key) > 64 {
-			return errors.New("metadata keys must be between 1 and 64 characters")
-		}
-		if len(value) > 512 {
-			return errors.New("metadata values must be at most 512 characters")
-		}
-	}
-	return nil
+	return httpapi.ValidateMetadataRuneLimits(metadata, 16, "metadata may contain at most 16 entries")
 }
 
 func stringArray(raw json.RawMessage, name string) ([]string, error) {
@@ -1212,8 +1202,8 @@ func parseLimit(r *http.Request) (int, error) {
 		return 20, nil
 	}
 	limit, err := strconv.Atoi(raw)
-	if err != nil || limit < 1 || limit > 100 {
-		return 0, errors.New("limit must be between 1 and 100")
+	if err != nil || limit < 1 || limit > 1000 {
+		return 0, errors.New("limit must be between 1 and 1000")
 	}
 	return limit, nil
 }

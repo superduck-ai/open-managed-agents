@@ -362,12 +362,18 @@ func (d *DB) HeartbeatEnvironmentWork(ctx context.Context, workspaceUUID string,
 			return mapNoRows(err)
 		}
 		current := currentRow.work()
+		nextState := current.State
+		if nextState == "stopping" || nextState == "stopped" {
+			currentTTL := 0
+			if current.HeartbeatTTLSeconds != nil {
+				currentTTL = *current.HeartbeatTTLSeconds
+			}
+			result = workHeartbeatResult(current, currentTTL, false, format)
+			return nil
+		}
 		if !matchesExpectedHeartbeat(current.LatestHeartbeatAt, expectedLastHeartbeat, format) {
 			return ErrPreconditionFailed
 		}
-
-		nextState := current.State
-		leaseExtended := nextState != "stopping" && nextState != "stopped"
 		if nextState == "queued" || nextState == "starting" {
 			nextState = "active"
 		}
@@ -378,14 +384,7 @@ func (d *DB) HeartbeatEnvironmentWork(ctx context.Context, workspaceUUID string,
 		if err != nil {
 			return mapNoRows(err)
 		}
-		updated := updatedRow.work()
-		lastHeartbeat := ""
-		if updated.LatestHeartbeatAt != nil {
-			lastHeartbeat = format(*updated.LatestHeartbeatAt)
-		}
-		result = WorkHeartbeatResult{
-			Work: updated, TTLSeconds: ttlSeconds, LeaseExtended: leaseExtended, LastHeartbeat: lastHeartbeat,
-		}
+		result = workHeartbeatResult(updatedRow.work(), ttlSeconds, true, format)
 		return nil
 	})
 	return result, err
@@ -785,6 +784,16 @@ func normalizedHeartbeatTTL(ttlSeconds int) int {
 		return 300
 	}
 	return ttlSeconds
+}
+
+func workHeartbeatResult(work EnvironmentWork, ttlSeconds int, leaseExtended bool, format func(time.Time) string) WorkHeartbeatResult {
+	lastHeartbeat := ""
+	if work.LatestHeartbeatAt != nil {
+		lastHeartbeat = format(*work.LatestHeartbeatAt)
+	}
+	return WorkHeartbeatResult{
+		Work: work, TTLSeconds: ttlSeconds, LeaseExtended: leaseExtended, LastHeartbeat: lastHeartbeat,
+	}
 }
 
 func matchesExpectedHeartbeat(latest *time.Time, expected string, format func(time.Time) string) bool {

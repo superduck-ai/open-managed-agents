@@ -557,7 +557,7 @@ func (h *Handler) responseFromSessionWithResources(r *http.Request, session db.S
 	}
 	return sessionResponse{
 		ID:                 session.ExternalID,
-		Agent:              httpapi.RawOr(session.AgentSnapshot, `{}`),
+		Agent:              agentsnapshot.EnsureExecutionIdentity(session.AgentSnapshot),
 		ArchivedAt:         httpapi.OptionalTime(session.ArchivedAt),
 		Budget:             jsonx.Default(session.Budget, "null"),
 		CreatedAt:          httpapi.FormatTime(session.CreatedAt),
@@ -579,7 +579,7 @@ func (h *Handler) responseFromSessionWithResources(r *http.Request, session db.S
 func responseFromThread(thread db.SessionThread) threadResponse {
 	return threadResponse{
 		ID:             thread.ExternalID,
-		Agent:          httpapi.RawOr(thread.AgentSnapshot, `{}`),
+		Agent:          agentsnapshot.EnsureExecutionIdentity(thread.AgentSnapshot),
 		ArchivedAt:     httpapi.OptionalTime(thread.ArchivedAt),
 		CreatedAt:      httpapi.FormatTime(thread.CreatedAt),
 		ParentThreadID: thread.ParentThreadExternalID,

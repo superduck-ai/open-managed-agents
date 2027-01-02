@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/superduck-ai/open-managed-agents/internal/common/jsonx"
 )
@@ -68,6 +69,28 @@ func NormalizeMetadata(raw json.RawMessage, validate MetadataValidator) (json.Ra
 func ValidateMetadataEntryLimit(metadata map[string]string, max int, message string) error {
 	if len(metadata) > max {
 		return errors.New(message)
+	}
+	return nil
+}
+
+func ValidateMetadataKeyValueLengths(key, value string) error {
+	if key == "" || utf8.RuneCountInString(key) > 64 {
+		return errors.New("metadata keys must be between 1 and 64 characters")
+	}
+	if utf8.RuneCountInString(value) > 512 {
+		return errors.New("metadata values must be at most 512 characters")
+	}
+	return nil
+}
+
+func ValidateMetadataRuneLimits(metadata map[string]string, maxEntries int, entryLimitMessage string) error {
+	if err := ValidateMetadataEntryLimit(metadata, maxEntries, entryLimitMessage); err != nil {
+		return err
+	}
+	for key, value := range metadata {
+		if err := ValidateMetadataKeyValueLengths(key, value); err != nil {
+			return err
+		}
 	}
 	return nil
 }

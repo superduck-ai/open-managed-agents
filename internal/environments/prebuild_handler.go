@@ -57,7 +57,7 @@ func (h *Handler) updateEnvironment(ctx context.Context, workspace, id string, b
 func (h *Handler) applyEnvironmentMutation(current db.Environment, body environmentMutationRequest) (db.Environment, error) {
 	next := current
 	var err error
-	if len(body.Name) > 0 {
+	if len(body.Name) > 0 && !isJSONNull(body.Name) {
 		next.Name, err = parseRequiredRawString(body.Name, "name")
 		if err != nil {
 			return db.Environment{}, invalidRequest(err)

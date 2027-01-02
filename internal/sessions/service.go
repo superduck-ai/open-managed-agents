@@ -1025,7 +1025,7 @@ func (h *Handler) deleteResourceRoute(w http.ResponseWriter, r *http.Request) er
 		}
 		return mapResourceLoadError(err, resourceID)
 	}
-	httpapi.WriteJSON(w, http.StatusOK, deleteResponse{ID: resourceID, Type: "session_resource_deleted"})
+	httpapi.WriteJSON(w, http.StatusOK, deleteResourceResponse{ID: resourceID, SessionResourceID: resourceID, Type: "session_resource_deleted"})
 	return nil
 }
 

@@ -1,3 +1,4 @@
+import { memo, useMemo } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
@@ -33,7 +34,7 @@ hljs.registerLanguage('typescript', typescript);
 
 hljs.registerLanguage('yaml', yamlLanguage);
 
-export function SyntaxCodeBlock({
+export const SyntaxCodeBlock = memo(function SyntaxCodeBlock({
   value,
   language,
   maxHeightClassName,
@@ -42,7 +43,7 @@ export function SyntaxCodeBlock({
   language?: string;
   maxHeightClassName?: string;
 }) {
-  const highlightLanguage = normalizeHighlightLanguage(language, value);
+  const highlightLanguage = useMemo(() => normalizeHighlightLanguage(language, value), [language, value]);
   return (
     <pre
       data-testid="session-trace-code-block"
@@ -55,7 +56,7 @@ export function SyntaxCodeBlock({
       <HighlightedCode code={value} language={highlightLanguage} />
     </pre>
   );
-}
+});
 
 export function codeFormatLanguage(format: CodeFormat): HighlightLanguage {
   return format === 'YAML' ? 'yaml' : 'json';
@@ -91,7 +92,7 @@ export function normalizeHighlightLanguage(language: string | undefined, value: 
   return looksLikeJson(value) ? 'json' : 'plaintext';
 }
 
-export function HighlightedCode({
+export const HighlightedCode = memo(function HighlightedCode({
   code,
   language,
   className,
@@ -101,6 +102,7 @@ export function HighlightedCode({
   className?: string;
 }) {
   const codeLanguage = language === 'bash-yaml' ? 'bash' : language;
+  const html = useMemo(() => highlightCodeHtml(code, language), [code, language]);
   return (
     <code
       className={clsx(
@@ -108,10 +110,10 @@ export function HighlightedCode({
         className,
         codeLanguage !== 'plaintext' && `language-${codeLanguage}`,
       )}
-      dangerouslySetInnerHTML={{ __html: highlightCodeHtml(code, language) }}
+      dangerouslySetInnerHTML={{ __html: html }}
     />
   );
-}
+});
 
 export function highlightCodeHtml(code: string, language: HighlightLanguage): string {
   if (language === 'plaintext') {

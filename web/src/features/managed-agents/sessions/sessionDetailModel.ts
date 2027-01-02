@@ -514,14 +514,68 @@ export function nearestSessionEventEntry<T extends SessionEventListEntry>(
   }, entries[0]);
 }
 
-export function scrollSessionEntryIntoView(scroller: HTMLDivElement | null, entryId: string) {
+const sessionVirtualScrollHandlers = new WeakMap<HTMLDivElement, (entryId: string) => boolean>();
+
+export function registerSessionScrollToEntry(
+  scroller: HTMLDivElement | null,
+  handler: ((entryId: string) => boolean) | null,
+) {
+  if (!scroller) return;
+  if (handler) {
+    sessionVirtualScrollHandlers.set(scroller, handler);
+  } else {
+    sessionVirtualScrollHandlers.delete(scroller);
+  }
+}
+
+export function sessionEntryOffsetInScroller(
+  scroller: HTMLDivElement,
+  node: HTMLElement,
+  scrollerRect = scroller.getBoundingClientRect(),
+) {
+  const nodeRect = node.getBoundingClientRect();
+  if (scrollerRect.height > 0 || nodeRect.height > 0 || nodeRect.top !== 0 || scrollerRect.top !== 0) {
+    return {
+      top: nodeRect.top - scrollerRect.top + scroller.scrollTop,
+      height: Math.max(nodeRect.height, node.offsetHeight, 1),
+    };
+  }
+  return {
+    top: node.offsetTop,
+    height: Math.max(node.offsetHeight, 1),
+  };
+}
+
+export function scrollToSessionEntry(
+  scroller: HTMLDivElement | null,
+  entryId: string,
+  applyScroll: (target: HTMLElement, container: HTMLDivElement) => void,
+) {
   if (!scroller) {
     return;
   }
-  const target = Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
-    (node) => node.getAttribute('data-event-id') === entryId,
-  );
-  target?.scrollIntoView({ block: 'center' });
+  const findTarget = () =>
+    Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
+      (node) => node.getAttribute('data-event-id') === entryId,
+    );
+  const direct = findTarget();
+  if (direct) {
+    applyScroll(direct, scroller);
+    return;
+  }
+  const scrolled = sessionVirtualScrollHandlers.get(scroller)?.(entryId) ?? false;
+  if (scrolled && typeof window !== 'undefined') {
+    window.requestAnimationFrame(() => {
+      const nextTarget = findTarget();
+      if (nextTarget) {
+        applyScroll(nextTarget, scroller);
+      }
+    });
+  }
+}
+
+export function scrollSessionEntryIntoView(scroller: HTMLDivElement | null, entryId: string) {
+  scrollToSessionEntry(scroller, entryId, (target) => target.scrollIntoView({ block: 'center' }));
 }
 
 export function truncateLaneLabel(label: string) {

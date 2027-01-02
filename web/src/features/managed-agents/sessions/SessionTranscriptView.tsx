@@ -1,11 +1,18 @@
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { useSessionFiles } from './SessionFileContext';
-import { sessionMessageOutputFiles } from './sessionOutputModel';
+import { sessionMessageOutputFiles, type SessionOutputFile } from './sessionOutputModel';
 import { SessionOutputFileList } from './SessionOutputFiles';
 import { type QuickstartSessionEvent, type SessionEventListEntry } from '../types';
 import { useI18n } from '../../../shared/i18n';
 import { Message, MessageContent } from '../../../shared/ui/message';
 import { MessageScrollerItem } from '../../../shared/ui/message-scroller';
-import { sessionEventEntryMatchesSelectedId, sessionEventEntrySelectionId } from './sessionDetailModel';
+import {
+  registerSessionScrollToEntry,
+  sessionEventEntryMatchesSelectedId,
+  sessionEventEntryRowId,
+  sessionEventEntrySelectionId,
+  sessionEventEntrySourceIds,
+} from './sessionDetailModel';
 import { TranscriptRow, TranscriptSpeakerHeader } from './sessionTraceRows';
 import { InProgressChip, MetaStrip, SynchronizedShimmerText } from './sessionTimeline';
 import {
@@ -16,7 +23,7 @@ import {
   type SessionTranscriptIteration,
 } from './sessionTranscriptModel';
 import clsx from 'clsx';
-import { type ReactNode } from 'react';
+import { memo, type ReactNode, type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   sessionEventElapsedTime,
   sessionEventKey,
@@ -25,17 +32,76 @@ import {
   sessionSubagentName,
 } from './sessionTraceModel';
 
-export function SessionTranscriptView({
+const TRANSCRIPT_VIRTUALIZE_THRESHOLD = 40;
+const TRANSCRIPT_VIRTUAL_ESTIMATE_PX = 140;
+const TRANSCRIPT_VIRTUAL_OVERSCAN = 6;
+const EMPTY_FILES: SessionOutputFile[] = [];
+const NOOP_HOVER = () => {};
+
+function blockMatchesId(block: SessionTranscriptBlock, targetId: string | null) {
+  if (!targetId) return false;
+  if (block.kind !== 'agent') {
+    return sessionEventEntryMatchesSelectedId(block.entry, targetId);
+  }
+  return block.iterations.some((iteration) =>
+    iteration.entries.some((entry) => sessionEventEntryMatchesSelectedId(entry, targetId)),
+  );
+}
+
+function indexBlockEventIds(block: SessionTranscriptBlock, blockIndex: number, map: Map<string, number>) {
+  const addEntry = (entry: SessionEventListEntry) => {
+    map.set(entry.id, blockIndex);
+    map.set(sessionEventEntryRowId(entry), blockIndex);
+    const sel = sessionEventEntrySelectionId(entry);
+    if (sel) map.set(sel, blockIndex);
+    for (const sourceId of sessionEventEntrySourceIds(entry)) {
+      map.set(sourceId, blockIndex);
+    }
+  };
+  if (block.kind !== 'agent') {
+    addEntry(block.entry);
+    return;
+  }
+  for (const iteration of block.iterations) {
+    for (const entry of iteration.entries) {
+      addEntry(entry);
+    }
+  }
+}
+
+function useScrollerViewportHeight(scrollerRef?: RefObject<HTMLDivElement | null>) {
+  const [height, setHeight] = useState(() => scrollerRef?.current?.clientHeight ?? 0);
+  useLayoutEffect(() => {
+    const scroller = scrollerRef?.current;
+    if (!scroller) {
+      setHeight(0);
+      return;
+    }
+    const update = () => {
+      const next = scroller.clientHeight;
+      setHeight((current) => (current === next ? current : next));
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(scroller);
+    return () => observer.disconnect();
+  }, [scrollerRef]);
+  return height;
+}
+
+export const SessionTranscriptView = memo(function SessionTranscriptView({
   entries,
   visibleEntries = entries,
   hoveredEventId = null,
   selectedEntryId,
-  onHoverEvent = () => {},
+  onHoverEvent = NOOP_HOVER,
   onSelectEntry,
   threadNameById,
   onThreadClick,
   openModelRequest = null,
   traceStartMs = 0,
+  scrollerRef,
 }: {
   entries: SessionEventListEntry[];
   visibleEntries?: SessionEventListEntry[];
@@ -47,21 +113,212 @@ export function SessionTranscriptView({
   onThreadClick: (threadId: string, processedAtMs: number, eventType: string) => void;
   openModelRequest?: QuickstartSessionEvent | null;
   traceStartMs?: number;
+  scrollerRef?: RefObject<HTMLDivElement | null>;
 }) {
   const { msg } = useI18n();
   const generatingLabel = msg('managedAgents.sessions.trace.generatingEllipsis', 'Generating…');
   const sessionFiles = useSessionFiles();
-  const filesByMessage = sessionMessageOutputFiles(
-    entries,
-    sessionFiles?.files ?? [],
-    Boolean(sessionFiles?.running || openModelRequest),
+  const sessionFileList = sessionFiles?.files ?? EMPTY_FILES;
+  const sessionRunning = Boolean(sessionFiles?.running || openModelRequest);
+  const filesByMessage = useMemo(
+    () => sessionMessageOutputFiles(entries, sessionFileList, sessionRunning),
+    [entries, sessionFileList, sessionRunning],
   );
-  const visibleIds = new Set(visibleEntries.map((entry) => entry.id));
-  const transcriptBlocks = buildSessionTranscriptBlocks(entries);
-  const blocks = filterSessionTranscriptBlocks(transcriptBlocks, (entry) => visibleIds.has(entry.id));
-  const showEmptyOpenTurn =
-    openModelRequest !== null &&
-    !transcriptBlocks.some((block) => block.kind === 'agent' && sessionTranscriptBlockIsOpen(block));
+  const transcriptBlocks = useMemo(() => buildSessionTranscriptBlocks(entries), [entries]);
+  const blocks = useMemo(() => {
+    if (visibleEntries === entries) {
+      return transcriptBlocks;
+    }
+    const visibleIds = new Set(visibleEntries.map((entry) => entry.id));
+    return filterSessionTranscriptBlocks(transcriptBlocks, (entry) => visibleIds.has(entry.id));
+  }, [entries, transcriptBlocks, visibleEntries]);
+  const showEmptyOpenTurn = useMemo(
+    () =>
+      openModelRequest !== null &&
+      !transcriptBlocks.some((block) => block.kind === 'agent' && sessionTranscriptBlockIsOpen(block)),
+    [openModelRequest, transcriptBlocks],
+  );
+  const scrollerHeight = useScrollerViewportHeight(scrollerRef);
+  const shouldVirtualize =
+    blocks.length > TRANSCRIPT_VIRTUALIZE_THRESHOLD && scrollerHeight > 0 && Boolean(scrollerRef);
+  const prevRenderedBlocksRef = useRef(0);
+  const alignEndOnMount = prevRenderedBlocksRef.current === 0;
+  useEffect(() => {
+    prevRenderedBlocksRef.current = blocks.length;
+  }, [blocks.length]);
+  const workspaceId = sessionFiles?.workspaceId ?? '';
+  const activeFilesByMessage = sessionFiles && filesByMessage.size > 0 ? filesByMessage : undefined;
+  const openTurn = showEmptyOpenTurn ? (
+    <MessageScrollerItem
+      messageId={`pending-${sessionEventKey(openModelRequest!)}`}
+      className={blocks.length === 0 ? undefined : 'mt-[6px]'}
+    >
+      <PendingModelRequestTurn
+        event={openModelRequest!}
+        generatingLabel={generatingLabel}
+        traceStartMs={traceStartMs}
+        onSelectEntry={onSelectEntry}
+      />
+    </MessageScrollerItem>
+  ) : null;
+
+  const sharedBlockProps: TranscriptBlockSharedProps = {
+    filesByMessage: activeFilesByMessage,
+    workspaceId,
+    onHoverEvent,
+    onSelectEntry,
+    threadNameById,
+    onThreadClick,
+    generatingLabel,
+  };
+
+  if (shouldVirtualize && scrollerRef) {
+    return (
+      <>
+        <VirtualizedTranscriptBlocks
+          alignEndOnMount={alignEndOnMount}
+          blocks={blocks}
+          scrollerRef={scrollerRef}
+          selectedEntryId={selectedEntryId}
+          hoveredEventId={hoveredEventId}
+          {...sharedBlockProps}
+        />
+        {openTurn}
+      </>
+    );
+  }
+
+  return (
+    <>
+      {blocks.map((block, index) => (
+        <SessionTranscriptBlockItem
+          key={block.id}
+          block={block}
+          isFirst={index === 0}
+          selectedEntryId={blockMatchesId(block, selectedEntryId) ? selectedEntryId : null}
+          hoveredEventId={blockMatchesId(block, hoveredEventId) ? hoveredEventId : null}
+          {...sharedBlockProps}
+        />
+      ))}
+      {openTurn}
+    </>
+  );
+});
+
+type TranscriptBlockSharedProps = {
+  filesByMessage?: Map<string, SessionOutputFile[]>;
+  workspaceId: string;
+  onHoverEvent: (entryId: string | null) => void;
+  onSelectEntry: (entryId: string | null) => void;
+  threadNameById: Map<string, string>;
+  onThreadClick: (threadId: string, processedAtMs: number, eventType: string) => void;
+  generatingLabel: string;
+};
+
+const VirtualizedTranscriptBlocks = memo(function VirtualizedTranscriptBlocks({
+  alignEndOnMount,
+  blocks,
+  scrollerRef,
+  selectedEntryId,
+  hoveredEventId,
+  ...sharedBlockProps
+}: TranscriptBlockSharedProps & {
+  alignEndOnMount: boolean;
+  blocks: SessionTranscriptBlock[];
+  scrollerRef: RefObject<HTMLDivElement | null>;
+  selectedEntryId: string | null;
+  hoveredEventId: string | null;
+}) {
+  const blockIndexByEventId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (let index = 0; index < blocks.length; index += 1) {
+      indexBlockEventIds(blocks[index], index, map);
+    }
+    return map;
+  }, [blocks]);
+
+  const virtualizer = useVirtualizer({
+    count: blocks.length,
+    getScrollElement: () => scrollerRef.current,
+    estimateSize: () => TRANSCRIPT_VIRTUAL_ESTIMATE_PX,
+    overscan: TRANSCRIPT_VIRTUAL_OVERSCAN,
+    getItemKey: (index) => blocks[index]?.id ?? index,
+  });
+
+  const initialEndAlignedRef = useRef(!alignEndOnMount);
+  useLayoutEffect(() => {
+    if (!initialEndAlignedRef.current && blocks.length > 0) {
+      initialEndAlignedRef.current = true;
+      virtualizer.scrollToIndex(blocks.length - 1, { align: 'end' });
+    }
+  }, [blocks.length, virtualizer]);
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    registerSessionScrollToEntry(scroller, (entryId) => {
+      const targetIndex = blockIndexByEventId.get(entryId);
+      if (targetIndex === undefined) return false;
+      virtualizer.scrollToIndex(targetIndex, { align: 'start' });
+      return true;
+    });
+    return () => registerSessionScrollToEntry(scroller, null);
+  }, [blockIndexByEventId, scrollerRef, virtualizer]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+  return (
+    <div
+      data-testid="session-transcript-virtual-list"
+      style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative', width: '100%' }}
+    >
+      {virtualItems.map((virtualItem) => {
+        const block = blocks[virtualItem.index];
+        if (!block) return null;
+        return (
+          <div
+            key={virtualItem.key}
+            data-index={virtualItem.index}
+            ref={virtualizer.measureElement}
+            style={{
+              position: 'absolute',
+              top: 0,
+              left: 0,
+              width: '100%',
+              transform: `translateY(${virtualItem.start}px)`,
+            }}
+          >
+            <SessionTranscriptBlockItem
+              block={block}
+              isFirst={virtualItem.index === 0}
+              selectedEntryId={blockMatchesId(block, selectedEntryId) ? selectedEntryId : null}
+              hoveredEventId={blockMatchesId(block, hoveredEventId) ? hoveredEventId : null}
+              {...sharedBlockProps}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+const SessionTranscriptBlockItem = memo(function SessionTranscriptBlockItem({
+  block,
+  isFirst,
+  selectedEntryId,
+  hoveredEventId,
+  filesByMessage,
+  workspaceId,
+  onHoverEvent,
+  onSelectEntry,
+  threadNameById,
+  onThreadClick,
+  generatingLabel,
+}: TranscriptBlockSharedProps & {
+  block: SessionTranscriptBlock;
+  isFirst: boolean;
+  selectedEntryId: string | null;
+  hoveredEventId: string | null;
+}) {
   const renderEntry = (entry: SessionEventListEntry, presentation: 'standalone' | 'iteration') => {
     const entryId = sessionEventEntrySelectionId(entry);
     const hovered = sessionEventEntryMatchesSelectedId(entry, hoveredEventId);
@@ -90,101 +347,76 @@ export function SessionTranscriptView({
   };
 
   const renderOutputFiles = (entry: SessionEventListEntry) =>
-    sessionFiles && filesByMessage.has(entry.id) ? (
-      <SessionOutputFileList
-        key={entry.id}
-        files={filesByMessage.get(entry.id)!}
-        workspaceId={sessionFiles.workspaceId}
-      />
+    filesByMessage?.has(entry.id) ? (
+      <SessionOutputFileList key={entry.id} files={filesByMessage.get(entry.id)!} workspaceId={workspaceId} />
     ) : null;
 
-  return (
-    <>
-      {blocks.map((block, index) => {
-        if (block.kind === 'user') {
-          return (
-            <MessageScrollerItem key={block.id} messageId={block.id} className={index === 0 ? 'mt-1.5' : 'mt-3'}>
-              <Message align="end" data-transcript-block="user" className="items-start">
-                <MessageContent className="w-auto max-w-[92%] gap-0 sm:max-w-[80%]">
-                  {renderEntry(block.entry, 'standalone')}
-                </MessageContent>
-              </Message>
-            </MessageScrollerItem>
-          );
-        }
-        if (block.kind === 'standalone') {
-          const alignment = sessionTranscriptStandaloneMessageAlignment(block.entry);
-          if (alignment) {
-            return (
-              <MessageScrollerItem key={block.id} messageId={block.id} className={index === 0 ? 'mt-1.5' : 'mt-3'}>
-                <Message align={alignment} data-transcript-block="standalone-message" className="items-start">
-                  <MessageContent
-                    className={clsx('gap-0', alignment === 'end' ? 'w-auto max-w-[92%] sm:max-w-[80%]' : 'w-full')}
-                  >
-                    {renderEntry(block.entry, 'standalone')}
-                  </MessageContent>
-                </Message>
-                {renderOutputFiles(block.entry)}
-              </MessageScrollerItem>
-            );
-          }
-          return (
-            <MessageScrollerItem key={block.id} messageId={block.id} className="mt-1.5 py-0.5">
-              {renderEntry(block.entry, 'standalone')}
-            </MessageScrollerItem>
-          );
-        }
-        const selected = block.iterations.some((iteration) =>
-          iteration.entries.some((entry) => sessionEventEntryMatchesSelectedId(entry, selectedEntryId)),
-        );
-        const open = sessionTranscriptBlockIsOpen(block);
-        return (
-          <MessageScrollerItem key={block.id} messageId={block.id} className={index === 0 ? undefined : 'mt-[6px]'}>
-            <Message
-              align="start"
-              data-transcript-block="agent"
-              data-open={open || undefined}
-              data-entering={open || undefined}
-              className="-mx-[10px] w-[calc(100%+20px)] items-start px-[10px] py-[2px]"
+  if (block.kind === 'user') {
+    return (
+      <MessageScrollerItem messageId={block.id} className={isFirst ? 'mt-1.5' : 'mt-3'}>
+        <Message align="end" data-transcript-block="user" className="items-start">
+          <MessageContent className="w-auto max-w-[92%] gap-0 sm:max-w-[80%]">
+            {renderEntry(block.entry, 'standalone')}
+          </MessageContent>
+        </Message>
+      </MessageScrollerItem>
+    );
+  }
+  if (block.kind === 'standalone') {
+    const alignment = sessionTranscriptStandaloneMessageAlignment(block.entry);
+    if (alignment) {
+      return (
+        <MessageScrollerItem messageId={block.id} className={isFirst ? 'mt-1.5' : 'mt-3'}>
+          <Message align={alignment} data-transcript-block="standalone-message" className="items-start">
+            <MessageContent
+              className={clsx('gap-0', alignment === 'end' ? 'w-auto max-w-[92%] sm:max-w-[80%]' : 'w-full')}
             >
-              <MessageContent className="w-full gap-0">
-                <TranscriptSpeakerHeader
-                  label={block.speakerLabel}
-                  speaker="agent"
-                  processedAtMs={block.headerEntry.processedAtMs}
-                  relativeTime={block.headerEntry.relativeTime}
-                  selected={selected}
-                  onSelect={() => onSelectEntry(sessionEventEntrySelectionId(block.headerEntry))}
-                />
-                <div className="mt-[3px]">
-                  {block.iterations.map((iteration) => (
-                    <TranscriptIteration key={iteration.id} iteration={iteration} generatingLabel={generatingLabel}>
-                      {iteration.entries.map((entry) => renderEntry(entry, 'iteration'))}
-                    </TranscriptIteration>
-                  ))}
-                </div>
-              </MessageContent>
-            </Message>
-            {block.iterations.flatMap((iteration) => iteration.entries).map(renderOutputFiles)}
-          </MessageScrollerItem>
-        );
-      })}
-      {showEmptyOpenTurn ? (
-        <MessageScrollerItem
-          messageId={`pending-${sessionEventKey(openModelRequest)}`}
-          className={blocks.length === 0 ? undefined : 'mt-[6px]'}
-        >
-          <PendingModelRequestTurn
-            event={openModelRequest}
-            generatingLabel={generatingLabel}
-            traceStartMs={traceStartMs}
-            onSelectEntry={onSelectEntry}
-          />
+              {renderEntry(block.entry, 'standalone')}
+            </MessageContent>
+          </Message>
+          {renderOutputFiles(block.entry)}
         </MessageScrollerItem>
-      ) : null}
-    </>
+      );
+    }
+    return (
+      <MessageScrollerItem messageId={block.id} className="mt-1.5 py-0.5">
+        {renderEntry(block.entry, 'standalone')}
+      </MessageScrollerItem>
+    );
+  }
+  const selected = Boolean(selectedEntryId);
+  const open = sessionTranscriptBlockIsOpen(block);
+  return (
+    <MessageScrollerItem messageId={block.id} className={isFirst ? undefined : 'mt-[6px]'}>
+      <Message
+        align="start"
+        data-transcript-block="agent"
+        data-open={open || undefined}
+        data-entering={open || undefined}
+        className="-mx-[10px] w-[calc(100%+20px)] items-start px-[10px] py-[2px]"
+      >
+        <MessageContent className="w-full gap-0">
+          <TranscriptSpeakerHeader
+            label={block.speakerLabel}
+            speaker="agent"
+            processedAtMs={block.headerEntry.processedAtMs}
+            relativeTime={block.headerEntry.relativeTime}
+            selected={selected}
+            onSelect={() => onSelectEntry(sessionEventEntrySelectionId(block.headerEntry))}
+          />
+          <div className="mt-[3px]">
+            {block.iterations.map((iteration) => (
+              <TranscriptIteration key={iteration.id} iteration={iteration} generatingLabel={generatingLabel}>
+                {iteration.entries.map((entry) => renderEntry(entry, 'iteration'))}
+              </TranscriptIteration>
+            ))}
+          </div>
+        </MessageContent>
+      </Message>
+      {filesByMessage ? block.iterations.flatMap((iteration) => iteration.entries).map(renderOutputFiles) : null}
+    </MessageScrollerItem>
   );
-}
+});
 
 function PendingModelRequestTurn({
   event,

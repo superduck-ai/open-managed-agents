@@ -36,8 +36,9 @@ import {
 import { copyText } from '../utils';
 import clsx from 'clsx';
 import { ArrowUp, Loader2, Search, Timer, X } from 'lucide-react';
-import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
-import { SessionDetailDeltaFramesContext } from './sessionDetailData';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { sessionDeltaFrameDeltaCount } from '../api';
+import { useSessionDeltaFrame } from './sessionDetailData';
 import { formatSessionDuration, sessionEventThreadId } from './sessionDetailModel';
 import { ApprovalChip, OutcomeStatusChip, SynchronizedShimmerText } from './sessionTimeline';
 import {
@@ -630,8 +631,7 @@ export function BatchDetailPanel({ entry }: { entry: ToolBatchEntry }) {
 
 export function DebugDetailPanel({ entry }: { entry: Exclude<SessionEventListEntry, IdleGapEntry> }) {
   const { msg } = useI18n();
-  const deltaFrames = useContext(SessionDetailDeltaFramesContext);
-  const frame = deltaFrames[entry.displayEvent.id];
+  const frame = useSessionDeltaFrame(entry.displayEvent.id);
   const supportsDeltas = entry.type === 'agent.message' || entry.type === 'agent.thinking';
   const [view, setView] = useState<'raw' | 'deltas'>('raw');
   const activeView = view === 'deltas' && frame ? 'deltas' : 'raw';
@@ -657,9 +657,7 @@ export function DebugDetailPanel({ entry }: { entry: Exclude<SessionEventListEnt
           {frame ? (
             <TabsTrigger value="deltas" className="h-5 px-2 text-xs">
               {msg('managedAgents.sessions.trace.deltas', 'Deltas')}
-              {entry.type === 'agent.message'
-                ? ` (${frame.frames.filter((event) => sessionEventType(event) === 'event_delta').length})`
-                : ''}
+              {entry.type === 'agent.message' ? ` (${sessionDeltaFrameDeltaCount(frame)})` : ''}
             </TabsTrigger>
           ) : (
             <Tooltip>
@@ -689,8 +687,8 @@ export function DebugDetailPanel({ entry }: { entry: Exclude<SessionEventListEnt
 
 export function LiveMessageContent({ displayEvent }: { displayEvent: DisplayEvent }) {
   const { msg } = useI18n();
-  const deltaFrames = useContext(SessionDetailDeltaFramesContext);
-  const liveEvent = deltaFrames[displayEvent.id]?.message ?? displayEvent.event;
+  const deltaFrame = useSessionDeltaFrame(displayEvent.id);
+  const liveEvent = deltaFrame?.message ?? displayEvent.event;
   const value = sessionEventIsThinking(liveEvent)
     ? sessionThinkingText(liveEvent)
     : sessionEventTranscriptText(liveEvent) ||
@@ -714,8 +712,8 @@ export function LiveMessageContent({ displayEvent }: { displayEvent: DisplayEven
 
 export function ThinkingEventDetail({ entry }: { entry: DisplayEventEntry }) {
   const { msg } = useI18n();
-  const deltaFrames = useContext(SessionDetailDeltaFramesContext);
-  const liveEvent = deltaFrames[entry.displayEvent.id]?.message ?? entry.event;
+  const deltaFrame = useSessionDeltaFrame(entry.displayEvent.id);
+  const liveEvent = deltaFrame?.message ?? entry.event;
   const thinkingText = sessionThinkingText(liveEvent);
   return (
     <div className="px-5 py-4">

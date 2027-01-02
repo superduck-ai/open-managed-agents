@@ -17,8 +17,8 @@ import {
 import { compactEntityId, numericValueFromKeys, toRecord } from '../utils';
 import clsx from 'clsx';
 import { ArrowLeft, ArrowRight, ChevronRight, Timer, Wrench } from 'lucide-react';
-import { type MouseEvent as ReactMouseEvent, type ReactNode, useContext } from 'react';
-import { SessionDetailDeltaFramesContext } from './sessionDetailData';
+import { type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { useSessionDeltaFrame } from './sessionDetailData';
 import { formatSessionDuration } from './sessionDetailModel';
 import { sessionTranscriptEntryDurationMs } from './sessionTranscriptModel';
 import { HeaderRow, InProgressChip, MetaStrip, OutcomeStatusChip, SynchronizedShimmerText } from './sessionTimeline';
@@ -887,8 +887,8 @@ export function LiveRowPreview({
   msg: I18nMsg;
   compact?: boolean;
 }) {
-  const deltaFrames = useContext(SessionDetailDeltaFramesContext);
-  const liveEvent = deltaFrames[displayEvent.id]?.message ?? displayEvent.event;
+  const deltaFrame = useSessionDeltaFrame(displayEvent.id);
+  const liveEvent = deltaFrame?.message ?? displayEvent.event;
   const family = sessionEventFamily(liveEvent);
   const label = sessionEventLabel(liveEvent, family, msg);
   const value = sessionEventIsThinking(liveEvent)

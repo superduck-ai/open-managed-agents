@@ -51,7 +51,7 @@ export function sessionTranscriptEntryDurationMs(entry: SessionEventListEntry): 
 
 export function buildSessionTranscriptBlocks(entries: SessionEventListEntry[]): SessionTranscriptBlock[] {
   const blocks: SessionTranscriptBlock[] = [];
-  const bracketIds = entries.map((_, index) => sessionTranscriptEffectiveBracketId(entries, index));
+  const bracketIds = computeSessionTranscriptBracketIds(entries);
   let agentBlock: Extract<SessionTranscriptBlock, { kind: 'agent' }> | null = null;
 
   const flushAgentBlock = () => {
@@ -145,25 +145,30 @@ export function filterSessionTranscriptBlocks(
   return visibleBlocks;
 }
 
-function sessionTranscriptEffectiveBracketId(entries: SessionEventListEntry[], index: number) {
-  const direct = sessionTranscriptEntryBracketId(entries[index]);
-  if (direct || !sessionTranscriptEntryIsThinking(entries[index])) {
-    return direct;
+function computeSessionTranscriptBracketIds(entries: SessionEventListEntry[]) {
+  const bracketIds = new Array<string>(entries.length);
+  let nextBracketId = '';
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (sessionTranscriptEntryIsBoundary(entry)) {
+      bracketIds[index] = '';
+      nextBracketId = '';
+      continue;
+    }
+    const direct = sessionTranscriptEntryBracketId(entry);
+    if (direct) {
+      bracketIds[index] = direct;
+      nextBracketId = direct;
+      continue;
+    }
+    if (sessionTranscriptEntryIsThinking(entry)) {
+      bracketIds[index] = nextBracketId;
+      continue;
+    }
+    bracketIds[index] = '';
+    nextBracketId = '';
   }
-  for (let nextIndex = index + 1; nextIndex < entries.length; nextIndex += 1) {
-    const next = entries[nextIndex];
-    if (sessionTranscriptEntryIsBoundary(next)) {
-      return '';
-    }
-    const nextBracket = sessionTranscriptEntryBracketId(next);
-    if (nextBracket) {
-      return nextBracket;
-    }
-    if (!sessionTranscriptEntryIsThinking(next)) {
-      return '';
-    }
-  }
-  return '';
+  return bracketIds;
 }
 
 export function sessionTranscriptEntryBracketId(entry: SessionEventListEntry) {

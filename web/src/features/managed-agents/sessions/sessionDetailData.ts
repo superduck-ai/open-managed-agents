@@ -2,8 +2,8 @@ import {
   cleanupIncompleteSessionStreamEvents,
   mergeSessionStreamFrame,
   reconcileIncompleteSessionStreamEvents,
+  sessionDetailDeltaFrameById,
   sessionDetailEventCacheKey,
-  sessionDetailDeltaFrames,
   sessionDetailScopeEvents,
   sessionIncompleteStreamEventIds,
   sessionStreamBackoff,
@@ -15,13 +15,20 @@ import {
   streamSessionEvents,
   syncSessionEventHistory,
 } from '../api';
-import { type QuickstartSessionEvent, type SessionDetailDeltaFrames, type SessionThreadApiResponse } from '../types';
+import { type QuickstartSessionEvent, type SessionThreadApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { sessionEventType } from './sessionTraceModel';
 import { type QueryClient, queryOptions, skipToken, useQueries, useQueryClient } from '@tanstack/react-query';
-import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createSessionDeltaStore,
+  SessionDeltaStoreContext,
+  SessionDetailDeltaFramesContext,
+  type SessionDeltaStore,
+  useSessionDeltaFrame,
+} from './sessionDeltaStore';
 
-export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaFrames>({});
+export { SessionDeltaStoreContext, SessionDetailDeltaFramesContext, useSessionDeltaFrame, type SessionDeltaStore };
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
 
@@ -90,16 +97,50 @@ export function useSessionDetailEventData({
         }))
       : [],
   });
-  const bump = useCallback(() => setVersion((value) => value + 1), []);
+  const scopeThreadIdsRef = useRef(scopeThreadIds);
+  scopeThreadIdsRef.current = scopeThreadIds;
+  const deltaStore = useMemo(
+    () =>
+      createSessionDeltaStore((eventId) =>
+        sessionId
+          ? sessionDetailDeltaFrameById(queryClient, workspaceId, sessionId, scopeThreadIdsRef.current, eventId)
+          : undefined,
+      ),
+    [queryClient, sessionId, workspaceId],
+  );
+  useEffect(() => () => deltaStore.dispose(), [deltaStore]);
+  useEffect(() => {
+    deltaStore.flushAll();
+  }, [deltaStore, scopeKey]);
+  const bump = useCallback(() => {
+    deltaStore.flushAll();
+    setVersion((value) => value + 1);
+  }, [deltaStore]);
+  const notifyDelta = useCallback(
+    (eventId: string) => {
+      deltaStore.markDirty(eventId);
+    },
+    [deltaStore],
+  );
   const appendPrimaryEvents = useCallback(
     (events: QuickstartSessionEvent[]) => {
       if (!sessionId) {
         return;
       }
-      events.forEach((event) => mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', event));
-      bump();
+      let historyChanged = false;
+      events.forEach((event) => {
+        const result = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, '', event);
+        if (result.kind === 'delta') {
+          notifyDelta(result.eventId);
+        } else if (result.kind === 'history') {
+          historyChanged = true;
+        }
+      });
+      if (historyChanged) {
+        bump();
+      }
     },
-    [bump, queryClient, sessionId, workspaceId],
+    [bump, notifyDelta, queryClient, sessionId, workspaceId],
   );
 
   const [queueHistory] = useState(createChildHistoryQueue);
@@ -186,6 +227,7 @@ export function useSessionDetailEventData({
       threadId: '',
       signal: controller.signal,
       onCacheChange: bump,
+      onDeltaChange: notifyDelta,
       onHistorySynced: () => {
         bump();
         setLoading(false);
@@ -223,6 +265,7 @@ export function useSessionDetailEventData({
       threadId: streamThreadId,
       signal: controller.signal,
       onCacheChange: bump,
+      onDeltaChange: notifyDelta,
       onHistorySynced: () => setChildLoading(false),
     })
       .catch((streamError: unknown) => {
@@ -240,14 +283,10 @@ export function useSessionDetailEventData({
     () => (sessionId ? sessionDetailScopeEvents(queryClient, workspaceId, sessionId, scopeThreadIds) : []),
     [queryClient, scopeKey, sessionId, version, workspaceId],
   );
-  const deltaFrames = useMemo(
-    () => (sessionId ? sessionDetailDeltaFrames(queryClient, workspaceId, sessionId, scopeThreadIds) : {}),
-    [queryClient, scopeKey, sessionId, version, workspaceId],
-  );
 
   return {
     events,
-    deltaFrames,
+    deltaStore,
     loading,
     childLoading: childLoading || Boolean(selectedHistory?.isLoading),
     error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
@@ -263,6 +302,7 @@ export async function runSessionEventStreamLoop({
   threadId,
   signal,
   onCacheChange,
+  onDeltaChange,
   onHistorySynced,
   onPrimaryEvent,
   onConnectionChange,
@@ -273,6 +313,7 @@ export async function runSessionEventStreamLoop({
   threadId: string;
   signal: AbortSignal;
   onCacheChange: () => void;
+  onDeltaChange?: (eventId: string) => void;
   onHistorySynced?: () => void;
   onPrimaryEvent?: (event: QuickstartSessionEvent) => void;
   onConnectionChange?: (connected: boolean) => void;
@@ -347,7 +388,18 @@ export async function runSessionEventStreamLoop({
             });
         },
         onEvent: (event) => {
-          mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
+          const merged = mergeSessionStreamFrame(queryClient, workspaceId, sessionId, threadId, event);
+          if (merged.kind === 'delta') {
+            if (!threadId) {
+              onPrimaryEvent?.(event);
+            }
+            if (onDeltaChange) {
+              onDeltaChange(merged.eventId);
+            } else {
+              onCacheChange();
+            }
+            return;
+          }
           const incompletePreviewIds = sessionIncompleteStreamEventIds(queryClient, workspaceId, sessionId, threadId);
           if (sessionEventType(event).endsWith('status_idle') && incompletePreviewIds.size) {
             scheduleIdleReconciliation(incompletePreviewIds);
@@ -357,7 +409,9 @@ export async function runSessionEventStreamLoop({
           if (!threadId) {
             onPrimaryEvent?.(event);
           }
-          onCacheChange();
+          if (merged.kind === 'history') {
+            onCacheChange();
+          }
         },
       });
       // Let a completed scan settle, but never hold a closed stream open for a stalled page.

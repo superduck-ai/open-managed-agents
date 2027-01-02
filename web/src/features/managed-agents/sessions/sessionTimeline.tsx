@@ -22,6 +22,7 @@ import { SessionExecutionStateBadge } from './SessionExecutionStateBadge';
 import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
+  memo,
   type MutableRefObject,
   type MouseEvent as ReactMouseEvent,
   type ReactElement,
@@ -38,9 +39,12 @@ import { createPortal } from 'react-dom';
 import {
   formatCompactTokenCount,
   formatSessionDuration,
+  scrollToSessionEntry,
+  sessionEntryOffsetInScroller,
   sessionTokenUsageTitle,
   truncateLaneLabel,
 } from './sessionDetailModel';
+import { SessionTimelineTickCanvas, shouldUseTimelineCanvas } from './sessionTimelineCanvas';
 import { hasWallClockMs } from './sessionTraceModel';
 import { outcomeStatusChipClass, outcomeStatusLabel } from './sessionTraceRows';
 
@@ -151,7 +155,7 @@ export function SessionSummaryChip({
   );
 }
 
-export function EventsMinimap({
+export const EventsMinimap = memo(function EventsMinimap({
   lanes,
   activeLane,
   selectedEntryId,
@@ -216,9 +220,13 @@ export function EventsMinimap({
   const [hoveredLaneId, setHoveredLaneId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [windowRange, setWindowRange] = useState({ leftPct: 1, widthPct: 98 });
-  const hoveredTick = ticks.find((tick) => tick.id === hoveredTickId);
+  const ticksByLane = useMemo(() => groupTimelineTicksByLane(ticks), [ticks]);
+  const hoveredTick = useMemo(
+    () => (hoveredTickId ? ticks.find((tick) => tick.id === hoveredTickId) : undefined),
+    [hoveredTickId, ticks],
+  );
   const pointedTickId = hoveredTickId ?? hoveredEventId;
-  const activeLaneTicks = useMemo(() => ticks.filter((tick) => tick.lane.id === activeLane), [activeLane, ticks]);
+  const activeLaneTicks = useMemo(() => ticksByLane.get(activeLane) ?? [], [activeLane, ticksByLane]);
   const selectableActiveLaneTicks = useMemo(
     () => activeLaneTicks.filter((tick) => isTimelineTickSelectable(tick, visibleIds, true)),
     [activeLaneTicks, visibleIds],
@@ -230,6 +238,11 @@ export function EventsMinimap({
     [activeLaneIndex, lanes, ticks],
   );
   const idleWindows = useMemo(() => buildSessionTimelineIdleWindows(ticks), [ticks]);
+  const activeLaneTicksRef = useRef(activeLaneTicks);
+  activeLaneTicksRef.current = activeLaneTicks;
+  const visibleIdsRef = useRef(visibleIds);
+  visibleIdsRef.current = visibleIds;
+  const activeTrackWidth = trackBaseWidth * zoom;
 
   useEffect(() => {
     if (!hasOpenTick) {
@@ -322,6 +335,8 @@ export function EventsMinimap({
     },
     [zoom],
   );
+  const revealTimelineTickRef = useRef(revealTimelineTick);
+  revealTimelineTickRef.current = revealTimelineTick;
 
   const seekToTick = useCallback(
     (tick: SessionTimelineTick) => {
@@ -406,40 +421,66 @@ export function EventsMinimap({
     if (!scroller) {
       return;
     }
-    const handleScroll = () => {
+    let rafId: number | null = null;
+    const measureScroll = () => {
+      rafId = null;
       if (sessionTimelineNow() < suppressScrollSeekUntilRef.current) {
         return;
       }
-      const visibleEntryIds = visibleSessionEntryIds(scroller);
-      const laneTicks = activeLaneTicks.filter((tick) => isTimelineTickSelectable(tick, visibleIds, true));
+      const laneTicks = activeLaneTicksRef.current.filter((tick) =>
+        isTimelineTickSelectable(tick, visibleIdsRef.current, true),
+      );
       if (!laneTicks.length) {
         return;
       }
       const atStart = scroller.scrollTop <= 2;
       const atEnd = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
       let firstTick = atStart ? laneTicks[0] : atEnd ? laneTicks[laneTicks.length - 1] : null;
+      let visibleEntryIds: Set<string> | null = null;
       if (!firstTick) {
-        firstTick = laneTicks.find((tick) => visibleEntryIds.has(tick.rowId)) ?? laneTicks[0];
+        visibleEntryIds = visibleSessionEntryIds(scroller);
+        firstTick = laneTicks.find((tick) => visibleEntryIds!.has(tick.rowId)) ?? laneTicks[0];
       }
       if (!firstTick) {
         return;
       }
       if (isMultiLane) {
-        revealTimelineTick(firstTick);
+        revealTimelineTickRef.current(firstTick);
         return;
       }
-      const lastVisibleTick = [...laneTicks].reverse().find((tick) => visibleEntryIds.has(tick.rowId)) ?? firstTick;
+      if (!visibleEntryIds) {
+        visibleEntryIds = visibleSessionEntryIds(scroller);
+      }
+      let lastVisibleTick = firstTick;
+      for (let index = laneTicks.length - 1; index >= 0; index -= 1) {
+        if (visibleEntryIds.has(laneTicks[index].rowId)) {
+          lastVisibleTick = laneTicks[index];
+          break;
+        }
+      }
       const leftPct = clampTimelinePct(firstTick.leftPct);
       const rightPct = clampTimelinePct(lastVisibleTick.leftPct + lastVisibleTick.widthPct);
-      setWindowRange({
-        leftPct,
-        widthPct: Math.max(0.8, rightPct - leftPct),
-      });
+      const widthPct = Math.max(0.8, rightPct - leftPct);
+      setWindowRange((current) =>
+        current.leftPct === leftPct && current.widthPct === widthPct ? current : { leftPct, widthPct },
+      );
     };
-    handleScroll();
+    const handleScroll = () => {
+      if (rafId !== null) return;
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        rafId = window.requestAnimationFrame(measureScroll);
+      } else {
+        measureScroll();
+      }
+    };
     scroller.addEventListener('scroll', handleScroll, { passive: true });
-    return () => scroller.removeEventListener('scroll', handleScroll);
-  }, [activeLaneTicks, isMultiLane, revealTimelineTick, scrollerRef, suppressScrollSeekUntilRef, visibleIds]);
+    return () => {
+      scroller.removeEventListener('scroll', handleScroll);
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [isMultiLane, scrollerRef, suppressScrollSeekUntilRef]);
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     setHoveredPointerClientX(event.clientX);
@@ -745,15 +786,13 @@ export function EventsMinimap({
               data-minimap-track-state="active"
             >
               <SessionTimelineIdleWash laneId={activeLane} windows={idleWindows} />
-              {ticks.map((tick) => (
-                <SessionTimelineTickMark
-                  key={tick.id}
-                  tick={tick}
-                  selected={tick.id === selectedEntryId}
-                  hovered={tick.id === pointedTickId}
-                  hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
-                />
-              ))}
+              <SessionTimelineLaneTicks
+                ticks={ticks}
+                selectedEntryId={selectedEntryId}
+                pointedTickId={pointedTickId}
+                visibleIds={visibleIds}
+                trackWidthPx={activeTrackWidth}
+              />
             </div>
           ) : (
             lanes.map((lane, index) => (
@@ -783,17 +822,13 @@ export function EventsMinimap({
                 <span className="pointer-events-none sticky left-0 z-10 ml-0.5 inline-flex h-4 max-w-[180px] items-center truncate rounded-sm bg-background/90 px-1 text-xs leading-4 text-foreground shadow-sm transition-opacity duration-150 ease-out motion-reduce:transition-none group-hover/lane:opacity-0">
                   {truncateLaneLabel(lane.label)}
                 </span>
-                {ticks
-                  .filter((tick) => tick.lane.id === lane.id)
-                  .map((tick) => (
-                    <SessionTimelineTickMark
-                      key={tick.id}
-                      tick={tick}
-                      selected={tick.id === selectedEntryId}
-                      hovered={tick.id === pointedTickId}
-                      hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
-                    />
-                  ))}
+                <SessionTimelineLaneTicks
+                  ticks={ticksByLane.get(lane.id) ?? []}
+                  selectedEntryId={selectedEntryId}
+                  pointedTickId={pointedTickId}
+                  visibleIds={visibleIds}
+                  trackWidthPx={activeTrackWidth}
+                />
               </div>
             ))
           )}
@@ -832,6 +867,50 @@ export function EventsMinimap({
         />
       )}
     </div>
+  );
+});
+
+function SessionTimelineLaneTicks({
+  ticks,
+  selectedEntryId,
+  pointedTickId,
+  visibleIds,
+  trackWidthPx,
+}: {
+  ticks: SessionTimelineTick[];
+  selectedEntryId: string | null;
+  pointedTickId: string | null;
+  visibleIds?: Set<string>;
+  trackWidthPx: number;
+}) {
+  const useCanvas = shouldUseTimelineCanvas(ticks.length);
+  const domTicks = useCanvas
+    ? ticks.filter(
+        (tick) =>
+          tick.type !== 'status_idle' && (tick.open || tick.id === selectedEntryId || tick.id === pointedTickId),
+      )
+    : ticks;
+  return (
+    <>
+      {useCanvas ? (
+        <SessionTimelineTickCanvas
+          ticks={ticks}
+          selectedEntryId={selectedEntryId}
+          pointedTickId={pointedTickId}
+          visibleIds={visibleIds}
+          trackWidthPx={trackWidthPx}
+        />
+      ) : null}
+      {domTicks.map((tick) => (
+        <SessionTimelineTickMark
+          key={tick.id}
+          tick={tick}
+          selected={tick.id === selectedEntryId}
+          hovered={tick.id === pointedTickId}
+          hidden={Boolean(visibleIds && !visibleIds.has(tick.id))}
+        />
+      ))}
+    </>
   );
 }
 
@@ -883,27 +962,49 @@ type SessionTimelineIdleWindow = {
   widthPct: number;
 };
 
+function groupTimelineTicksByLane(ticks: SessionTimelineTick[]) {
+  const byLane = new Map<string, SessionTimelineTick[]>();
+  for (let index = 0; index < ticks.length; index += 1) {
+    const tick = ticks[index];
+    const list = byLane.get(tick.lane.id);
+    if (list) list.push(tick);
+    else byLane.set(tick.lane.id, [tick]);
+  }
+  return byLane;
+}
+
 export function buildSessionTimelineIdleWindows(ticks: SessionTimelineTick[]): SessionTimelineIdleWindow[] {
-  const laneIds = new Set(ticks.map((tick) => tick.lane.id));
-  return [...laneIds].flatMap((laneId) => {
-    const laneTicks = ticks.filter((tick) => tick.lane.id === laneId).sort((left, right) => left.ms - right.ms);
-    return laneTicks.flatMap((tick, index) => {
-      if (tick.type !== 'status_idle') return [];
-      if ((tick.durationMs ?? 0) >= SESSION_TIMELINE_IDLE_WINDOW_MIN_MS) {
-        return [{ id: tick.id, laneId, leftPct: tick.leftPct, widthPct: tick.widthPct }];
+  const byLane = groupTimelineTicksByLane(ticks);
+  const windows: SessionTimelineIdleWindow[] = [];
+  byLane.forEach((laneTicks, laneId) => {
+    laneTicks.sort((left, right) => left.ms - right.ms);
+    let nextRunning: SessionTimelineTick | null = null;
+    const laneWindows: SessionTimelineIdleWindow[] = [];
+    for (let index = laneTicks.length - 1; index >= 0; index -= 1) {
+      const tick = laneTicks[index];
+      if (tick.type === 'status_running') {
+        nextRunning = tick;
+        continue;
       }
-      const runningTick = laneTicks.slice(index + 1).find((candidate) => candidate.type === 'status_running');
-      if (!runningTick || runningTick.ms - tick.ms < SESSION_TIMELINE_IDLE_WINDOW_MIN_MS) return [];
-      return [
-        {
-          id: `${tick.id}:${runningTick.id}`,
+      if (tick.type !== 'status_idle') continue;
+      if ((tick.durationMs ?? 0) >= SESSION_TIMELINE_IDLE_WINDOW_MIN_MS) {
+        laneWindows.push({ id: tick.id, laneId, leftPct: tick.leftPct, widthPct: tick.widthPct });
+        continue;
+      }
+      if (nextRunning && nextRunning.ms - tick.ms >= SESSION_TIMELINE_IDLE_WINDOW_MIN_MS) {
+        laneWindows.push({
+          id: `${tick.id}:${nextRunning.id}`,
           laneId,
           leftPct: tick.leftPct,
-          widthPct: Math.max(0, runningTick.leftPct - tick.leftPct),
-        },
-      ];
-    });
+          widthPct: Math.max(0, nextRunning.leftPct - tick.leftPct),
+        });
+      }
+    }
+    for (let index = laneWindows.length - 1; index >= 0; index -= 1) {
+      windows.push(laneWindows[index]);
+    }
   });
+  return windows;
 }
 
 function SessionTimelineIdleWash({ laneId, windows }: { laneId: string; windows: SessionTimelineIdleWindow[] }) {
@@ -931,9 +1032,20 @@ export function buildSessionTimelineMessageLinks(
   const laneIndexById = new Map(lanes.map((lane, index) => [lane.id, index]));
   const laneCenter = (index: number) =>
     sessionTimelineLaneTop(index, activeLaneIndex) + sessionTimelineLaneHeight(index, activeLaneIndex) / 2;
-  const receivedTicks = ticks.filter((tick) => tick.threadMessage?.direction === 'received');
+  const receivedByPair = new Map<string, SessionTimelineTick[]>();
+  for (let index = 0; index < ticks.length; index += 1) {
+    const tick = ticks[index];
+    if (tick.threadMessage?.direction !== 'received') continue;
+    const pairKey = `${tick.lane.id}\0${tick.threadMessage.laneId}`;
+    const bucket = receivedByPair.get(pairKey);
+    if (bucket) bucket.push(tick);
+    else receivedByPair.set(pairKey, [tick]);
+  }
+  receivedByPair.forEach((bucket) => bucket.sort((left, right) => left.ms - right.ms));
   const usedReceivedTickIds = new Set<string>();
-  return ticks.flatMap((tick) => {
+  const links: SessionTimelineMessageLink[] = [];
+  for (let index = 0; index < ticks.length; index += 1) {
+    const tick = ticks[index];
     const message = tick.threadMessage;
     const currentLaneIndex = laneIndexById.get(tick.lane.id);
     const connectedLaneIndex = message ? laneIndexById.get(message.laneId) : undefined;
@@ -944,27 +1056,34 @@ export function buildSessionTimelineMessageLinks(
       connectedLaneIndex === undefined ||
       currentLaneIndex === connectedLaneIndex
     ) {
-      return [];
+      continue;
     }
-    const receivedTick = receivedTicks
-      .filter(
-        (candidate) =>
-          !usedReceivedTickIds.has(candidate.id) &&
-          candidate.lane.id === message.laneId &&
-          candidate.threadMessage?.laneId === tick.lane.id &&
-          candidate.ms >= tick.ms,
-      )
-      .sort((left, right) => left.ms - right.ms)[0];
-    if (receivedTick) usedReceivedTickIds.add(receivedTick.id);
+    const candidates = receivedByPair.get(`${message.laneId}\0${tick.lane.id}`);
+    let receivedTick: SessionTimelineTick | undefined;
+    if (candidates?.length) {
+      let low = 0;
+      let high = candidates.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (candidates[mid].ms < tick.ms) low = mid + 1;
+        else high = mid;
+      }
+      for (let cursor = low; cursor < candidates.length; cursor += 1) {
+        if (!usedReceivedTickIds.has(candidates[cursor].id)) {
+          receivedTick = candidates[cursor];
+          usedReceivedTickIds.add(receivedTick.id);
+          break;
+        }
+      }
+    }
     const fromX = clampTimelinePct(tick.leftPct + tick.widthPct);
     const toX = receivedTick ? receivedTick.leftPct : timelineTickCenterPct(tick);
-    return [
-      {
-        id: receivedTick ? `${receivedTick.id}:${tick.id}` : tick.id,
-        path: sessionTimelineMessageLinkPath(fromX, toX, laneCenter(currentLaneIndex), laneCenter(connectedLaneIndex)),
-      },
-    ];
-  });
+    links.push({
+      id: receivedTick ? `${receivedTick.id}:${tick.id}` : tick.id,
+      path: sessionTimelineMessageLinkPath(fromX, toX, laneCenter(currentLaneIndex), laneCenter(connectedLaneIndex)),
+    });
+  }
+  return links;
 }
 
 function sessionTimelineMessageLinkPath(fromX: number, toX: number, fromY: number, toY: number) {
@@ -1169,9 +1288,10 @@ export function visibleSessionEntryIds(scroller: HTMLDivElement) {
   const ids = new Set<string>();
   const top = scroller.scrollTop;
   const bottom = top + scroller.clientHeight;
+  const scrollerRect = scroller.getBoundingClientRect();
   scroller.querySelectorAll<HTMLElement>('[data-event-id]').forEach((node) => {
-    const nodeTop = node.offsetTop;
-    const nodeBottom = nodeTop + Math.max(node.offsetHeight, 1);
+    const { top: nodeTop, height } = sessionEntryOffsetInScroller(scroller, node, scrollerRect);
+    const nodeBottom = nodeTop + height;
     if (nodeBottom >= top && nodeTop <= bottom) {
       const id = node.getAttribute('data-event-id');
       if (id) {
@@ -1183,15 +1303,10 @@ export function visibleSessionEntryIds(scroller: HTMLDivElement) {
 }
 
 export function scrollSessionEntryToOffset(scroller: HTMLDivElement | null, entryId: string) {
-  if (!scroller) {
-    return;
-  }
-  const target = Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
-    (node) => node.getAttribute('data-event-id') === entryId,
-  );
-  if (target) {
-    scroller.scrollTop = Math.max(0, target.offsetTop - 16);
-  }
+  scrollToSessionEntry(scroller, entryId, (target, container) => {
+    const { top } = sessionEntryOffsetInScroller(container, target);
+    container.scrollTop = Math.max(0, top - 16);
+  });
 }
 
 export function sessionTimelineNow() {
@@ -1342,46 +1457,83 @@ function sessionTimelineTimeScale(
   durations: number[],
   trackWidthPx: number,
 ) {
-  const domainStart = Math.min(...items.map((item) => item.processedAtMs));
-  const domainEnd = Math.max(
-    domainStart + 10_000,
-    ...items.map((item, index) => item.processedAtMs + durations[index]),
-  );
-  const points = [
-    ...new Set([
-      domainStart,
-      domainEnd,
-      ...items.flatMap((item, index) => [item.processedAtMs, item.processedAtMs + durations[index]]),
-    ]),
-  ].sort((left, right) => left - right);
-  const spans = points.slice(1).map((point, index) => point - points[index]);
-  const idleRanges = items.flatMap((item, index) =>
-    item.type === 'status_idle' && durations[index] > 0
-      ? [[item.processedAtMs, item.processedAtMs + durations[index]] as const]
-      : [],
-  );
-  const activeRanges = items.flatMap((item, index) =>
-    item.type !== 'status_idle' && durations[index] > 0
-      ? [[item.processedAtMs, item.processedAtMs + durations[index]] as const]
-      : [],
-  );
-  const idleSpans = spans.map((span, index) => {
-    const midpoint = points[index] + span / 2;
-    const insideIdle = idleRanges.some(([start, end]) => start < midpoint && midpoint < end);
-    const insideActive = activeRanges.some(([start, end]) => start < midpoint && midpoint < end);
-    return insideIdle && !insideActive;
-  });
+  let domainStart = Infinity;
+  let maxEnd = -Infinity;
+  const rawPoints = new Array<number>(items.length * 2 + 2);
+  const sweepEvents: Array<{ time: number; idleDelta: number; activeDelta: number }> = [];
+  let pointCursor = 2;
+
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    const start = item.processedAtMs;
+    const duration = durations[index];
+    const end = start + duration;
+    if (start < domainStart) domainStart = start;
+    if (end > maxEnd) maxEnd = end;
+    rawPoints[pointCursor++] = start;
+    rawPoints[pointCursor++] = end;
+    if (duration > 0) {
+      if (item.type === 'status_idle') {
+        sweepEvents.push({ time: start, idleDelta: 1, activeDelta: 0 });
+        sweepEvents.push({ time: end, idleDelta: -1, activeDelta: 0 });
+      } else {
+        sweepEvents.push({ time: start, idleDelta: 0, activeDelta: 1 });
+        sweepEvents.push({ time: end, idleDelta: 0, activeDelta: -1 });
+      }
+    }
+  }
+
+  const domainEnd = Math.max(domainStart + 10_000, maxEnd);
+  rawPoints[0] = domainStart;
+  rawPoints[1] = domainEnd;
+  rawPoints.sort((left, right) => left - right);
+
+  const points: number[] = [];
+  for (let index = 0; index < rawPoints.length; index += 1) {
+    const value = rawPoints[index];
+    if (index === 0 || value !== rawPoints[index - 1]) {
+      points.push(value);
+    }
+  }
+
+  sweepEvents.sort((left, right) => left.time - right.time);
+  const spanCount = Math.max(0, points.length - 1);
+  const spans = new Array<number>(spanCount);
+  const idleSpans = new Array<boolean>(spanCount);
+  let sweepCursor = 0;
+  let idleCount = 0;
+  let activeCount = 0;
+  let activeDuration = 0;
+  let idleSpanCount = 0;
+
+  for (let index = 0; index < spanCount; index += 1) {
+    const spanStart = points[index];
+    const span = points[index + 1] - spanStart;
+    spans[index] = span;
+    while (sweepCursor < sweepEvents.length && sweepEvents[sweepCursor].time <= spanStart) {
+      idleCount += sweepEvents[sweepCursor].idleDelta;
+      activeCount += sweepEvents[sweepCursor].activeDelta;
+      sweepCursor += 1;
+    }
+    const isIdle = idleCount > 0 && activeCount === 0;
+    idleSpans[index] = isIdle;
+    if (isIdle) {
+      idleSpanCount += 1;
+    } else {
+      activeDuration += span;
+    }
+  }
+
   const fixedIdleWidth = 11;
-  const activeDuration = spans.reduce((total, span, index) => total + (idleSpans[index] ? 0 : span), 0);
   const innerWidth = Math.max(1, trackWidthPx * 0.98);
-  const activeWidth = Math.max(1, innerWidth - idleSpans.filter(Boolean).length * fixedIdleWidth);
+  const activeWidth = Math.max(1, innerWidth - idleSpanCount * fixedIdleWidth);
   const activePxPerMs = activeWidth / Math.max(1, activeDuration);
   const offsetByMs = new Map<number, number>([[points[0], 0]]);
   let total = 0;
-  spans.forEach((span, index) => {
-    total += idleSpans[index] ? fixedIdleWidth : span * activePxPerMs;
+  for (let index = 0; index < spanCount; index += 1) {
+    total += idleSpans[index] ? fixedIdleWidth : spans[index] * activePxPerMs;
     offsetByMs.set(points[index + 1], total);
-  });
+  }
   return { offsetByMs, total: Math.max(1, total) };
 }
 
@@ -1411,15 +1563,6 @@ export function LaneTabStrip({
   const { msg } = useI18n();
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const [scrollState, setScrollState] = useState({ canScroll: false, left: false, right: false });
-  const timelineTicks = useMemo(() => buildTimelineTicks(timeline ?? []), [timeline]);
-  const selectedTick = selectedEntryId ? (timelineTicks.find((tick) => tick.id === selectedEntryId) ?? null) : null;
-  const activeTick =
-    selectedTick ??
-    timelineTicks.find(
-      (tick) => tick.lane.id === activeLane && isTimelineTickSelectable(tick, timelineVisibleIds, false),
-    ) ??
-    null;
-  const activeAnchorPct = activeTick ? timelineTickCenterPct(activeTick) : 1;
   const activeLaneTabValue = laneTabValue(activeLane);
 
   const refreshScrollState = useCallback(() => {
@@ -1465,6 +1608,15 @@ export function LaneTabStrip({
     if (laneId === activeLane) {
       return;
     }
+    const timelineTicks = buildTimelineTicks(timeline ?? []);
+    const selectedTick = selectedEntryId ? (timelineTicks.find((tick) => tick.id === selectedEntryId) ?? null) : null;
+    const activeTick =
+      selectedTick ??
+      timelineTicks.find(
+        (tick) => tick.lane.id === activeLane && isTimelineTickSelectable(tick, timelineVisibleIds, false),
+      ) ??
+      null;
+    const activeAnchorPct = activeTick ? timelineTickCenterPct(activeTick) : 1;
     const targetTick = nearestTimelineTickForLane(timelineTicks, laneId, activeAnchorPct, timelineVisibleIds);
     onChange(laneId, targetTick?.id ?? null);
   };

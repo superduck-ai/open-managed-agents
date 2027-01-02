@@ -46,6 +46,7 @@ import {
   type SessionMessageContentBlock,
   type QuickstartStreamEvent,
   type SessionApiResponse,
+  type SessionDetailDeltaFrame,
   type SessionDetailDeltaFrames,
   type SessionDetailEventCache,
   type SessionEventCachePatch,
@@ -1002,21 +1003,87 @@ export function sessionDetailDeltaFramesKey(workspaceId: string, sessionId: stri
   return ['managed-agents', 'session-detail-delta-frames', workspaceId, sessionId, threadId] as const;
 }
 
+const sessionEventArrayIndexCache = new WeakMap<QuickstartSessionEvent[], Map<string, number>>();
+const sessionCacheIncompleteIdsCache = new WeakMap<SessionDetailEventCache, Set<string>>();
+const sessionCacheEndedEventIdsCache = new WeakMap<SessionDetailEventCache, Set<string>>();
+const sessionDeltaFrameMetaCache = new WeakMap<
+  QuickstartSessionEvent[],
+  { completed: boolean; deltaCount: number; length: number }
+>();
+
+function sessionEventIndexMap(events: QuickstartSessionEvent[]) {
+  let indexById = sessionEventArrayIndexCache.get(events);
+  if (!indexById) {
+    indexById = new Map<string, number>();
+    for (let index = 0; index < events.length; index += 1) {
+      const id = sessionStableEventId(events[index]);
+      if (id) {
+        indexById.set(id, index);
+      }
+    }
+    sessionEventArrayIndexCache.set(events, indexById);
+  }
+  return indexById;
+}
+
+function sessionCacheEndedEventIds(cache: SessionDetailEventCache) {
+  let endedIds = sessionCacheEndedEventIdsCache.get(cache);
+  if (!endedIds) {
+    endedIds = new Set<string>();
+    for (const event of cache.events) {
+      if (sessionEventType(event) === 'span.model_request_end' && Array.isArray(event.event_ids)) {
+        for (const id of event.event_ids) {
+          if (typeof id === 'string') endedIds.add(id);
+        }
+      }
+    }
+    sessionCacheEndedEventIdsCache.set(cache, endedIds);
+  }
+  return endedIds;
+}
+
+function sessionDeltaFrameMeta(frame: SessionDetailDeltaFrame) {
+  let meta = sessionDeltaFrameMetaCache.get(frame.frames);
+  if (!meta || meta.length !== frame.frames.length) {
+    let completed = false;
+    let deltaCount = 0;
+    for (const item of frame.frames) {
+      if (sessionFinalAgentEventId(item) !== null) completed = true;
+      if (sessionEventType(item) === 'event_delta') deltaCount += 1;
+    }
+    meta = { completed, deltaCount, length: frame.frames.length };
+    sessionDeltaFrameMetaCache.set(frame.frames, meta);
+  }
+  return meta;
+}
+
+export function sessionDeltaFrameDeltaCount(frame: SessionDetailDeltaFrame) {
+  return sessionDeltaFrameMeta(frame).deltaCount;
+}
+
+export type SessionStreamFrameMergeResult =
+  { kind: 'delta'; eventId: string } | { kind: 'history'; eventId?: string } | { kind: 'none' };
+
 export function mergeSessionEventCache(
   cache: SessionDetailEventCache | undefined,
   incoming: QuickstartSessionEvent[],
   patch: SessionEventCachePatch = {},
 ): SessionDetailEventCache {
   const current = cache ?? emptySessionDetailEventCache();
-  const indexById = new Map<string, number>();
-  current.events.forEach((event, index) => {
-    const id = sessionStableEventId(event);
-    if (id) {
-      indexById.set(id, index);
-    }
-  });
-
+  const baseIndexById = sessionEventIndexMap(current.events);
+  let indexById = baseIndexById;
   let nextEvents: QuickstartSessionEvent[] | null = null;
+  let copiedIndex = false;
+  const ensureMutable = () => {
+    if (!nextEvents) {
+      nextEvents = [...current.events];
+    }
+    if (!copiedIndex) {
+      indexById = new Map(baseIndexById);
+      copiedIndex = true;
+    }
+  };
+
   for (const event of incoming) {
     const id = sessionStableEventId(event);
     if (!id) {
@@ -1024,16 +1091,16 @@ export function mergeSessionEventCache(
     }
     const existingIndex = indexById.get(id);
     if (existingIndex === undefined) {
-      nextEvents = nextEvents ?? [...current.events];
-      indexById.set(id, nextEvents.length);
-      nextEvents.push(event);
+      ensureMutable();
+      indexById.set(id, nextEvents!.length);
+      nextEvents!.push(event);
       continue;
     }
     const events = nextEvents ?? current.events;
     const existing = events[existingIndex];
     if (sessionIncomingEventShouldReplace(existing, event)) {
-      nextEvents = nextEvents ?? [...current.events];
-      nextEvents[existingIndex] = event;
+      ensureMutable();
+      nextEvents![existingIndex] = event;
     }
   }
 
@@ -1042,8 +1109,12 @@ export function mergeSessionEventCache(
   if (nextEvents === null && syncedThrough === current.syncedThrough && historyComplete === current.historyComplete) {
     return current;
   }
+  const finalEvents = nextEvents ?? current.events;
+  if (nextEvents !== null) {
+    sessionEventArrayIndexCache.set(finalEvents, indexById);
+  }
   return {
-    events: nextEvents ?? current.events,
+    events: finalEvents,
     syncedThrough,
     historyComplete,
   };
@@ -1134,15 +1205,32 @@ export async function syncSessionEventHistory({
             syncedThrough: nextPage ?? page,
           });
           if (initialPage !== null) return merged;
-          const byId = new Map(merged.events.map((event) => [sessionStableEventId(event), event]));
+          if (historyOrder.length === merged.events.length) {
+            let alreadyOrdered = true;
+            for (let index = 0; index < historyOrder.length; index += 1) {
+              if (sessionStableEventId(merged.events[index]) !== historyOrder[index]) {
+                alreadyOrdered = false;
+                break;
+              }
+            }
+            if (alreadyOrdered) return merged;
+          }
+          const indexById = sessionEventIndexMap(merged.events);
+          const ordered: QuickstartSessionEvent[] = [];
+          for (const id of historyOrder) {
+            const eventIndex = indexById.get(id);
+            if (eventIndex !== undefined) {
+              ordered.push(merged.events[eventIndex]);
+            }
+          }
+          for (const event of merged.events) {
+            if (!historyIds.has(sessionStableEventId(event) ?? '')) {
+              ordered.push(event);
+            }
+          }
           return {
             ...merged,
-            events: [
-              ...historyOrder
-                .map((id) => byId.get(id))
-                .filter((event): event is QuickstartSessionEvent => Boolean(event)),
-              ...merged.events.filter((event) => !historyIds.has(sessionStableEventId(event) ?? '')),
-            ],
+            events: ordered,
           };
         });
         response.data.forEach((event) => {
@@ -1177,11 +1265,10 @@ export function mergeSessionStreamFrame(
   sessionId: string,
   threadId: string,
   event: QuickstartSessionEvent,
-) {
+): SessionStreamFrameMergeResult {
   const eventType = sessionEventType(event);
   if (eventType === 'event_start' || eventType === 'event_delta') {
-    mergeSessionDeltaFrame(queryClient, workspaceId, sessionId, threadId, event);
-    return;
+    return mergeSessionDeltaFrame(queryClient, workspaceId, sessionId, threadId, event);
   }
   const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
   queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) => mergeSessionEventCache(cache, [event]));
@@ -1201,6 +1288,7 @@ export function mergeSessionStreamFrame(
   if (eventType.endsWith('status_terminated')) {
     cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
   }
+  return { kind: 'history', eventId: finalId ?? sessionStableEventId(event) ?? undefined };
 }
 
 function sessionFinalAgentEventId(event: QuickstartSessionEvent) {
@@ -1219,24 +1307,36 @@ function reconcileSessionDeltaFrame(
 ) {
   const deltaKey = sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId);
   queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => {
-    if (!cache?.[eventId]) {
+    const existingFrame = cache?.[eventId];
+    if (!existingFrame) {
       return cache;
     }
-    const completed = queryClient
-      .getQueryData<SessionDetailEventCache>(sessionDetailEventCacheKey(workspaceId, sessionId, threadId))
-      ?.events.find((event) => sessionStableEventId(event) === eventId && sessionFinalAgentEventId(event) !== null);
+    const eventCache = queryClient.getQueryData<SessionDetailEventCache>(
+      sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
+    );
+    const completedIndex = eventCache ? sessionEventIndexMap(eventCache.events).get(eventId) : undefined;
+    const candidate = completedIndex !== undefined ? eventCache?.events[completedIndex] : undefined;
+    const completed = candidate && sessionFinalAgentEventId(candidate) !== null ? candidate : undefined;
     if (completed) {
+      const meta = sessionDeltaFrameMeta(existingFrame);
+      const nextFrames = meta.completed
+        ? [
+            ...existingFrame.frames.filter((frame) => ['event_start', 'event_delta'].includes(sessionEventType(frame))),
+            completed,
+          ]
+        : [...existingFrame.frames, completed];
+      const nextFrame: SessionDetailDeltaFrame = {
+        message: completed,
+        frames: nextFrames,
+      };
+      sessionDeltaFrameMetaCache.set(nextFrames, {
+        completed: true,
+        deltaCount: meta.deltaCount,
+        length: nextFrames.length,
+      });
       return {
         ...cache,
-        [eventId]: {
-          message: completed,
-          frames: [
-            ...cache[eventId].frames.filter((frame) =>
-              ['event_start', 'event_delta'].includes(sessionEventType(frame)),
-            ),
-            completed,
-          ],
-        },
+        [eventId]: nextFrame,
       };
     }
     const next = { ...cache };
@@ -1251,54 +1351,56 @@ export function mergeSessionDeltaFrame(
   sessionId: string,
   threadId: string,
   event: QuickstartSessionEvent,
-) {
+): SessionStreamFrameMergeResult {
   const deltaKey = sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId);
   if (sessionEventType(event) === 'event_start') {
     const started = sessionStreamingMessageFromStart(event, threadId);
     const id = sessionStableEventId(started);
     if (!id) {
-      return;
+      return { kind: 'none' };
     }
     const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
-    const completed = queryClient
-      .getQueryData<SessionDetailEventCache>(cacheKey)
-      ?.events.some(
-        (cached) =>
-          (sessionStableEventId(cached) === id && sessionFinalAgentEventId(cached) !== null) ||
-          (sessionEventType(cached) === 'span.model_request_end' &&
-            Array.isArray(cached.event_ids) &&
-            cached.event_ids.includes(id)),
-      );
-    if (completed) {
-      return;
+    const eventCache = queryClient.getQueryData<SessionDetailEventCache>(cacheKey);
+    if (eventCache) {
+      const existingIndex = sessionEventIndexMap(eventCache.events).get(id);
+      const existing = existingIndex !== undefined ? eventCache.events[existingIndex] : undefined;
+      const completed =
+        (existing !== undefined && sessionFinalAgentEventId(existing) !== null) ||
+        sessionCacheEndedEventIds(eventCache).has(id);
+      if (completed) {
+        return { kind: 'none' };
+      }
     }
+    const nextFrame: SessionDetailDeltaFrame = { message: started, frames: [event] };
+    sessionDeltaFrameMetaCache.set(nextFrame.frames, { completed: false, deltaCount: 0, length: 1 });
     queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => ({
       ...(cache ?? {}),
-      [id]: { message: started, frames: [event] },
+      [id]: nextFrame,
     }));
     queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) =>
       mergeSessionEventCache(cache, [{ ...started, processed_at: null, is_streaming: true }]),
     );
-    return;
+    return { kind: 'history', eventId: id };
   }
 
   const eventId = typeof event.event_id === 'string' ? event.event_id : '';
   if (!eventId) {
-    return;
+    return { kind: 'none' };
   }
-  queryClient.setQueryData<SessionDetailDeltaFrames>(deltaKey, (cache) => {
-    const current = cache?.[eventId];
-    if (!current || current.frames.some((frame) => sessionFinalAgentEventId(frame) !== null)) {
-      return cache ?? {};
-    }
-    return {
-      ...(cache ?? {}),
-      [eventId]: {
-        message: sessionStreamingMessageFromDelta(current.message, event),
-        frames: [...current.frames, event],
-      },
-    };
-  });
+  const cache = queryClient.getQueryData<SessionDetailDeltaFrames>(deltaKey);
+  const current = cache?.[eventId];
+  if (!current) {
+    return { kind: 'none' };
+  }
+  const meta = sessionDeltaFrameMeta(current);
+  if (meta.completed) {
+    return { kind: 'none' };
+  }
+  current.message = sessionStreamingMessageFromDelta(current.message, event);
+  current.frames.push(event);
+  meta.deltaCount += 1;
+  meta.length = current.frames.length;
+  return { kind: 'delta', eventId };
 }
 
 export function sessionStreamingMessageFromStart(
@@ -1394,16 +1496,42 @@ export function sessionIncompleteStreamEventIds(
   workspaceId: string,
   sessionId: string,
   threadId = '',
-) {
+): ReadonlySet<string> {
   const cache = queryClient.getQueryData<SessionDetailEventCache>(
     sessionDetailEventCacheKey(workspaceId, sessionId, threadId),
   );
-  return new Set(
-    cache?.events
-      .filter(sessionEventIsIncompleteStreamPreview)
-      .map(sessionStableEventId)
-      .filter((eventId): eventId is string => Boolean(eventId)),
-  );
+  if (!cache) {
+    return new Set<string>();
+  }
+  let cached = sessionCacheIncompleteIdsCache.get(cache);
+  if (!cached) {
+    cached = new Set<string>();
+    for (const event of cache.events) {
+      if (sessionEventIsIncompleteStreamPreview(event)) {
+        const id = sessionStableEventId(event);
+        if (id) cached.add(id);
+      }
+    }
+    sessionCacheIncompleteIdsCache.set(cache, cached);
+  }
+  return cached;
+}
+
+export function sessionDetailDeltaFrameById(
+  queryClient: QueryClient,
+  workspaceId: string,
+  sessionId: string,
+  threadIds: string[],
+  eventId: string,
+): SessionDetailDeltaFrame | undefined {
+  for (let index = threadIds.length - 1; index >= 0; index -= 1) {
+    const frames = queryClient.getQueryData<SessionDetailDeltaFrames>(
+      sessionDetailDeltaFramesKey(workspaceId, sessionId, threadIds[index]),
+    );
+    const frame = frames?.[eventId];
+    if (frame) return frame;
+  }
+  return undefined;
 }
 
 export async function reconcileIncompleteSessionStreamEvents(

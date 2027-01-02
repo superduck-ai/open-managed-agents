@@ -1,4 +1,4 @@
-import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { ResourceIdButton } from '../components/ResourceIdButton';
 import { SessionExecutionStateBadge } from './SessionExecutionStateBadge';
@@ -119,7 +119,7 @@ function SessionResourceDownload({
   );
 }
 
-export function SessionInspector({
+export const SessionInspector = memo(function SessionInspector({
   activeTab,
   activeLane,
   events,
@@ -172,18 +172,22 @@ export function SessionInspector({
     return activeToolLane ? lanes.filter((lane) => lane.group === activeToolLane.group) : [];
   }, [activeToolLane, lanes, toolScope]);
   const scopedToolEvents = useMemo(() => {
+    if (activeTab !== 'tools') return [];
     if (toolScope === 'all') return events;
     const allowedEvents = new Set(scopedToolLanes.flatMap((lane) => eventsByLaneId.get(lane.id) ?? []));
     return events.filter((event) => allowedEvents.has(event));
-  }, [events, eventsByLaneId, scopedToolLanes, toolScope]);
+  }, [activeTab, events, eventsByLaneId, scopedToolLanes, toolScope]);
   const scopedToolAgent = related.agent;
   const toolRows = useMemo(
-    () => buildInspectorToolRows(scopedToolEvents, scopedToolAgent),
-    [scopedToolAgent, scopedToolEvents],
+    () => (activeTab === 'tools' ? buildInspectorToolRows(scopedToolEvents, scopedToolAgent) : []),
+    [activeTab, scopedToolAgent, scopedToolEvents],
   );
   const threadRows = useMemo(
-    () => buildInspectorThreadRows(lanes, eventsByLaneId, sessionStatusIsLive(session.status)),
-    [eventsByLaneId, lanes, session.status],
+    () =>
+      activeTab === 'threads'
+        ? buildInspectorThreadRows(lanes, eventsByLaneId, sessionStatusIsLive(session.status))
+        : [],
+    [activeTab, eventsByLaneId, lanes, session.status],
   );
   useEffect(() => {
     const selectedTab = tabsListRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
@@ -328,7 +332,7 @@ export function SessionInspector({
       </Tabs>
     </aside>
   );
-}
+});
 
 type SessionInspectorEntities = {
   agent: AgentApiResponse | null;

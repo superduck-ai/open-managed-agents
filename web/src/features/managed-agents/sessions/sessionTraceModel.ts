@@ -41,15 +41,26 @@ import {
   sessionToolResultWasInterrupted,
 } from './sessionExecutionState';
 
+const canonicalDisplayEventCache = new WeakMap<QuickstartSessionEvent, QuickstartSessionEvent>();
+const debugJsonCache = new WeakMap<QuickstartSessionEvent, string>();
+
 export function sessionCanonicalDisplayEvent(event: QuickstartSessionEvent): QuickstartSessionEvent {
+  const cached = canonicalDisplayEventCache.get(event);
+  if (cached) {
+    return cached;
+  }
   const currentType = sessionEventType(event);
   if (!sessionIsToolResultEvent(event) && currentType !== 'event' && currentType !== 'system.message') {
+    canonicalDisplayEventCache.set(event, event);
     return event;
   }
   const payload = sessionSerializedCanonicalPayload(event);
-  if (!payload) return event;
+  if (!payload) {
+    canonicalDisplayEventCache.set(event, event);
+    return event;
+  }
   delete payload.created_at;
-  return {
+  const result = {
     ...payload,
     processed_at: payload.processed_at ?? event.processed_at,
     session_id: payload.session_id ?? event.session_id,
@@ -57,6 +68,8 @@ export function sessionCanonicalDisplayEvent(event: QuickstartSessionEvent): Qui
     thread_id: payload.thread_id ?? event.thread_id,
     _wrapped_event_id: event.id,
   };
+  canonicalDisplayEventCache.set(event, result);
+  return result;
 }
 
 function sessionSerializedCanonicalPayload(event: QuickstartSessionEvent) {
@@ -384,6 +397,7 @@ export function buildSessionEventEntries(
     traceEntriesByRawKey.set(rawKey, list);
   });
 
+  const seenTraceEntryIds = new Set<string>();
   rawEvents.forEach((event) => {
     const type = sessionEventType(event);
     if (type === 'session.status_idle' && !sessionIsResultEvent(event)) {
@@ -397,14 +411,16 @@ export function buildSessionEventEntries(
         entries.push(idleGapEntry(lastIdleAt, traceEntry.createdAtMs, traceStartMs));
         lastIdleAt = 0;
       }
+      seenTraceEntryIds.add(traceEntry.id);
       entries.push(transcriptEntryFromTraceEntry(traceEntry, traceStartMs, msg));
     });
   });
 
   traceEntries.forEach((entry) => {
-    if (entries.some((candidate) => 'traceEntry' in candidate && candidate.traceEntry.id === entry.id)) {
+    if (seenTraceEntryIds.has(entry.id)) {
       return;
     }
+    seenTraceEntryIds.add(entry.id);
     entries.push(transcriptEntryFromTraceEntry(entry, traceStartMs, msg));
   });
 
@@ -2676,9 +2692,12 @@ export function contentBlockText(block: unknown): string {
 }
 
 export function sessionEventDebugJson(event: QuickstartSessionEvent) {
-  const json = JSON.stringify(event, null, 2);
-  if (json.length <= 5000) {
-    return json;
+  const cached = debugJsonCache.get(event);
+  if (cached !== undefined) {
+    return cached;
   }
-  return `${json.slice(0, 5000)}\n... truncated`;
+  const json = JSON.stringify(event, null, 2);
+  const formatted = json.length <= 5000 ? json : `${json.slice(0, 5000)}\n... truncated`;
+  debugJsonCache.set(event, formatted);
+  return formatted;
 }

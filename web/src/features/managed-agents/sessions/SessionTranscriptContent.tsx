@@ -4,7 +4,9 @@ import { sessionFilePreviewKind } from './sessionFilePreviewModel';
 import { sessionOutputFileForPath } from './sessionOutputModel';
 import { useSessionFileDownload } from './useSessionFileDownload';
 import {
+  memo,
   useEffect,
+  useMemo,
   useState,
   createElement,
   isValidElement,
@@ -18,6 +20,7 @@ import { SyntaxCodeBlock } from '../components/CodeBlocks';
 import { parseTranscriptCode } from './sessionTraceModel';
 
 const TRANSCRIPT_TEXT_LIMIT = 50_000;
+const TRANSCRIPT_REMARK_PLUGINS = [remarkGfm];
 const transcriptHeadingClassName = 'text-sm font-semibold leading-5 text-foreground';
 
 function transcriptHeading(tag: 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6') {
@@ -166,16 +169,16 @@ const transcriptMarkdownUrlTransform: UrlTransform = (value, key) => {
   return '';
 };
 
-export function TranscriptContent({ value }: { value: string }) {
-  const code = value.length <= TRANSCRIPT_TEXT_LIMIT ? parseTranscriptCode(value) : null;
+export const TranscriptContent = memo(function TranscriptContent({ value }: { value: string }) {
+  const code = useMemo(() => (value.length <= TRANSCRIPT_TEXT_LIMIT ? parseTranscriptCode(value) : null), [value]);
   if (code) {
     return <SyntaxCodeBlock value={code.value} language={code.language} />;
   }
 
   return <MarkdownTranscriptContent value={value} />;
-}
+});
 
-export function MarkdownTranscriptContent({ value }: { value: string }) {
+export const MarkdownTranscriptContent = memo(function MarkdownTranscriptContent({ value }: { value: string }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
   const truncated = value.length > TRANSCRIPT_TEXT_LIMIT;
@@ -186,7 +189,7 @@ export function MarkdownTranscriptContent({ value }: { value: string }) {
       className="flex flex-col gap-1.5 whitespace-normal text-sm leading-5 text-foreground"
     >
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={TRANSCRIPT_REMARK_PLUGINS}
         skipHtml
         urlTransform={transcriptMarkdownUrlTransform}
         components={transcriptMarkdownComponents}
@@ -207,4 +210,4 @@ export function MarkdownTranscriptContent({ value }: { value: string }) {
       ) : null}
     </div>
   );
-}
+});

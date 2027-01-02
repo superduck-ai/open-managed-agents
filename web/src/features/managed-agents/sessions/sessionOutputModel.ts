@@ -34,6 +34,9 @@ export function sessionMessageOutputFiles(
   files: SessionOutputFile[],
   running: boolean,
 ) {
+  if (!files.length || !entries.length) {
+    return new Map<string, SessionOutputFile[]>();
+  }
   const turns: SessionEventListEntry[][] = [];
   for (const entry of entries) {
     if ('displayEvent' in entry && entry.displayEvent.type === 'user') turns.push([]);

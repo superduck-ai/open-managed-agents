@@ -33,12 +33,7 @@ func (h *Handler) RegisterTitleWorker(workers *river.Workers, client *river.Clie
 	}
 	river.AddWorker(workers, &sessionTitleWorker{
 		handler: h,
-		client: &http.Client{
-			Timeout: 20 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
+		client:  llmproviders.NewHTTPClientWithConfig(20*time.Second, h.cfg.LLMProviders),
 	})
 }
 

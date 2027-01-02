@@ -36,7 +36,7 @@ func (s evaluationSessionControl) Archive(ctx context.Context, principal auth.Pr
 }
 
 func newEvaluationHandler(deps ServerDeps, sessions *sessionsapi.Handler, logger *slog.Logger) *evaluations.Handler {
-	model := evaluations.NewRubricModel(deps.DB, deps.VaultSecrets)
+	model := evaluations.NewRubricModelWithConfig(deps.DB, deps.VaultSecrets, deps.Config.LLMProviders)
 	runner := deps.EvaluationRunner
 	if runner == nil {
 		runner = evaluations.NewTaskRunner(deps.DB, logger).WithRubricModel(model)

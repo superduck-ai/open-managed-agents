@@ -30,12 +30,7 @@ const (
 	envOAuthRedirectPath = "/oauth/vault/env-success"
 )
 
-var envOAuthTokenHTTPClient = &http.Client{
-	Timeout: envOAuthHTTPTimeout,
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
-}
+var envOAuthTokenHTTPClient = newPublicOAuthHTTPClient(envOAuthHTTPTimeout)
 
 type envOAuthNetworkingInput struct {
 	Type         string   `json:"type"`

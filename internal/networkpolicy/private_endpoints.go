@@ -26,12 +26,17 @@ func NewPrivateNetworkPolicy(hosts []string) (PrivateNetworkPolicy, error) {
 	return policy, nil
 }
 
-func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool {
+func (p PrivateNetworkPolicy) HasHost(host string) bool {
 	normalized, err := NormalizeHost(host)
-	if err != nil || port != "443" {
+	if err != nil {
 		return false
 	}
-	if _, ok := p.hosts[normalized]; !ok {
+	_, ok := p.hosts[normalized]
+	return ok
+}
+
+func (p PrivateNetworkPolicy) AllowsAddress(host string, address netip.Addr) bool {
+	if !p.HasHost(host) {
 		return false
 	}
 	address = address.Unmap()
@@ -44,4 +49,11 @@ func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool
 		}
 	}
 	return false
+}
+
+func (p PrivateNetworkPolicy) Allows(host, port string, address netip.Addr) bool {
+	if port != "443" {
+		return false
+	}
+	return p.AllowsAddress(host, address)
 }

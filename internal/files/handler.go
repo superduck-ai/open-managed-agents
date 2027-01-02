@@ -324,7 +324,7 @@ func (h *Handler) consoleFileContent(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "File is not previewable"))
 		return
 	}
-	h.writeStoredFile(w, r, record)
+	h.writeStoredObject(w, r, record, false)
 }
 
 func (h *Handler) consoleFileMetadata(w http.ResponseWriter, r *http.Request) {
@@ -395,8 +395,14 @@ func (h *Handler) visibleFile(w http.ResponseWriter, r *http.Request, workspaceU
 	return db.FileRecord{}, false
 }
 
-func previewableImage(mime string) bool {
-	switch mime {
+const (
+	fileContentSecurityPolicy = "default-src 'none'; sandbox"
+	fallbackDownloadMimeType  = "application/octet-stream"
+	fallbackDownloadFilename  = "file"
+)
+
+func previewableImage(mimeType string) bool {
+	switch mimeType {
 	case "image/png", "image/jpeg", "image/gif", "image/webp":
 		return true
 	default:
@@ -404,7 +410,80 @@ func previewableImage(mime string) bool {
 	}
 }
 
+func isActiveWebMediaType(mediaType string) bool {
+	switch mediaType {
+	case "text/html",
+		"application/xhtml+xml",
+		"image/svg+xml",
+		"text/xml",
+		"application/xml",
+		"text/javascript",
+		"application/javascript",
+		"application/x-javascript",
+		"text/ecmascript",
+		"application/ecmascript",
+		"application/x-shockwave-flash",
+		"text/xsl",
+		"application/xslt+xml":
+		return true
+	default:
+		return strings.HasSuffix(mediaType, "+xml") || strings.HasSuffix(mediaType, "+html")
+	}
+}
+
+func safePreviewContentType(raw string) (string, bool) {
+	mediaType, _, err := mime.ParseMediaType(raw)
+	if err == nil && previewableImage(mediaType) {
+		return mediaType, true
+	}
+	return fallbackDownloadMimeType, false
+}
+
+func safeDownloadContentType(raw string) string {
+	mediaType, params, err := mime.ParseMediaType(raw)
+	if err != nil || mediaType == "" || isActiveWebMediaType(mediaType) {
+		return fallbackDownloadMimeType
+	}
+	if formatted := mime.FormatMediaType(mediaType, params); formatted != "" {
+		return formatted
+	}
+	return mediaType
+}
+
+func sanitizeDispositionFilename(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if r == '/' || r == '\\' {
+			b.WriteByte('_')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := b.String()
+	if cleaned == "" {
+		return fallbackDownloadFilename
+	}
+	return cleaned
+}
+
+func attachmentContentDisposition(filename string) string {
+	formatted := mime.FormatMediaType("attachment", map[string]string{
+		"filename": sanitizeDispositionFilename(filename),
+	})
+	if formatted == "" {
+		return "attachment"
+	}
+	return formatted
+}
+
 func (h *Handler) writeStoredFile(w http.ResponseWriter, r *http.Request, record db.FileRecord) {
+	h.writeStoredObject(w, r, record, true)
+}
+
+func (h *Handler) writeStoredObject(w http.ResponseWriter, r *http.Request, record db.FileRecord, forceAttachment bool) {
 	object, err := h.store.Open(r.Context(), record.S3Key, nil)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "get object", "error", err)
@@ -413,7 +492,18 @@ func (h *Handler) writeStoredFile(w http.ResponseWriter, r *http.Request, record
 	}
 	defer object.Body.Close()
 
-	w.Header().Set("Content-Type", record.MimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", fileContentSecurityPolicy)
+	if forceAttachment {
+		w.Header().Set("Content-Type", safeDownloadContentType(record.MimeType))
+		w.Header().Set("Content-Disposition", attachmentContentDisposition(record.Filename))
+	} else {
+		safeType, inlineAllowed := safePreviewContentType(record.MimeType)
+		w.Header().Set("Content-Type", safeType)
+		if !inlineAllowed {
+			w.Header().Set("Content-Disposition", attachmentContentDisposition(record.Filename))
+		}
+	}
 	w.Header().Set("Content-Length", strconv.FormatInt(record.SizeBytes, 10))
 	w.WriteHeader(http.StatusOK)
 	copied, copyErr := io.Copy(w, object.Body)

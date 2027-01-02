@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
@@ -66,7 +67,11 @@ type LLMRubricModel struct {
 }
 
 func NewRubricModel(database *db.DB, secretService *secrets.Service) *LLMRubricModel {
-	return &LLMRubricModel{database: database, secrets: secretService, client: llmproviders.NewHTTPClient(120 * time.Second)}
+	return NewRubricModelWithConfig(database, secretService, config.LLMProvidersConfig{})
+}
+
+func NewRubricModelWithConfig(database *db.DB, secretService *secrets.Service, llmCfg config.LLMProvidersConfig) *LLMRubricModel {
+	return &LLMRubricModel{database: database, secrets: secretService, client: llmproviders.NewHTTPClientWithConfig(120*time.Second, llmCfg)}
 }
 
 func (m *LLMRubricModel) Complete(ctx context.Context, request CompletionRequest) (Completion, error) {

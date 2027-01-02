@@ -1438,6 +1438,9 @@ func (a *testApp) platformAPIRequest(t *testing.T, host, method, path string, bo
 	}
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
+		if cookie.Name == "sessionKey" && method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions && req.Header.Get("X-CSRF-Token") == "" {
+			req.Header.Set("X-CSRF-Token", auth.PlatformCSRFToken(cookie.Value))
+		}
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {

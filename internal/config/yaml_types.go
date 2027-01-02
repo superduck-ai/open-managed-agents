@@ -39,6 +39,7 @@ type yamlConfig struct {
 	Channels                 ChannelsConfig             `yaml:"channels"`
 	LLMProviderPresetsFile   string                     `yaml:"llm_provider_presets_file"`
 	LLMModelCapabilitiesFile string                     `yaml:"llm_model_capabilities_file"`
+	LLMProviders             LLMProvidersConfig         `yaml:"llm_providers"`
 	OptionalConfigFile       string                     `yaml:"optional_config_file"`
 	WebTools                 WebToolsConfig             `yaml:"web_tools"`
 	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
@@ -152,11 +153,12 @@ type yamlBootstrapConfig struct {
 func newYAMLConfig() yamlConfig {
 	defaults := defaultConfig()
 	return yamlConfig{
-		Channels: defaults.Channels,
-		Env:      defaults.Env,
-		Server:   defaults.Server,
-		Database: yamlDatabaseConfig{URL: defaults.Database.URL},
-		Redis:    defaults.Redis,
+		LLMProviders: defaults.LLMProviders,
+		Channels:     defaults.Channels,
+		Env:          defaults.Env,
+		Server:       defaults.Server,
+		Database:     yamlDatabaseConfig{URL: defaults.Database.URL},
+		Redis:        defaults.Redis,
 		NATS: yamlNATSConfig{
 			WorkerEventStream:     defaults.NATS.WorkerEventStream,
 			WebhookStream:         defaults.NATS.WebhookStream,
@@ -222,6 +224,7 @@ func (input yamlConfig) resolve() Config {
 		Channels:                 input.Channels,
 		LLMProviderPresetsFile:   input.LLMProviderPresetsFile,
 		LLMModelCapabilitiesFile: input.LLMModelCapabilitiesFile,
+		LLMProviders:             input.LLMProviders,
 		OptionalConfigFile:       input.OptionalConfigFile,
 		Env:                      input.Env,
 		Server:                   input.Server,

@@ -54,10 +54,10 @@ type llmProviderResponse struct {
 	Scope       string                      `json:"scope,omitempty"`
 }
 
-func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store, settings config.OptionalLLMProvidersConfig) {
+func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store, settings config.OptionalLLMProvidersConfig, llmCfg config.LLMProvidersConfig) {
 	registerConsoleLLMProviderPresets(r, presetsFile)
 	registerConsoleLLMModelCapabilities(r, capabilities)
-	discovery := providerModelDiscovery{client: llmproviders.NewHTTPClient(15 * time.Second), capabilities: capabilities, settings: settings}
+	discovery := providerModelDiscovery{client: llmproviders.NewHTTPClientWithConfig(15*time.Second, llmCfg), capabilities: capabilities, settings: settings}
 	r.Route("/llm_provider", func(r chi.Router) {
 		r.Get("/", getConsoleOrganizationLLMProvider(database))
 		r.Put("/", putConsoleOrganizationLLMProvider(database, secretService, capabilities))

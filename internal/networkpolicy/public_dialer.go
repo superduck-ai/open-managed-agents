@@ -13,6 +13,7 @@ var ErrNonPublicAddress = errors.New("destination resolved to a non-public addre
 
 type PublicDialer struct {
 	AllowInsecure bool
+	PrivatePolicy PrivateNetworkPolicy
 	Lookup        func(context.Context, string) ([]net.IPAddr, error)
 	Dial          func(context.Context, string, string) (net.Conn, error)
 }
@@ -48,7 +49,8 @@ func (d PublicDialer) DialContext(ctx context.Context, network, address string) 
 	if d.AllowInsecure {
 		return d.Dial(ctx, network, address)
 	}
-	if port != "443" {
+	privateHost := d.PrivatePolicy.HasHost(host)
+	if !privateHost && port != "443" {
 		return nil, ErrNonPublicAddress
 	}
 	var candidates []net.IPAddr
@@ -60,22 +62,26 @@ func (d PublicDialer) DialContext(ctx context.Context, network, address string) 
 			return nil, err
 		}
 	}
-	var public []netip.Addr
+	var allowed []netip.Addr
 	for _, candidate := range candidates {
 		ip, ok := netip.AddrFromSlice(candidate.IP)
-		if ok && candidate.Zone == "" && PublicAddress(ip) {
-			public = append(public, ip.Unmap())
+		if !ok || candidate.Zone != "" {
+			continue
+		}
+		unmapped := ip.Unmap()
+		if PublicAddress(unmapped) || (privateHost && d.PrivatePolicy.AllowsAddress(host, unmapped)) {
+			allowed = append(allowed, unmapped)
 		}
 	}
 	var failures []error
-	for index, ip := range public {
+	for index, ip := range allowed {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		attemptCtx := ctx
 		cancel := func() {}
 		if deadline, ok := ctx.Deadline(); ok {
-			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(public)-index))
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(allowed)-index))
 		}
 		conn, err := d.Dial(attemptCtx, network, net.JoinHostPort(ip.String(), port))
 		cancel()

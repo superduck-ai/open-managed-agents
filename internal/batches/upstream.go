@@ -36,6 +36,10 @@ type HTTPUpstreamClient struct {
 }
 
 func NewHTTPUpstreamClient(database *db.DB, secretService *secrets.Service, cfg config.BatchConfig) *HTTPUpstreamClient {
+	return NewHTTPUpstreamClientWithLLMConfig(database, secretService, cfg, config.LLMProvidersConfig{})
+}
+
+func NewHTTPUpstreamClientWithLLMConfig(database *db.DB, secretService *secrets.Service, cfg config.BatchConfig, llmCfg config.LLMProvidersConfig) *HTTPUpstreamClient {
 	timeout := cfg.UpstreamTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
@@ -43,7 +47,7 @@ func NewHTTPUpstreamClient(database *db.DB, secretService *secrets.Service, cfg 
 	return &HTTPUpstreamClient{
 		database: database,
 		secrets:  secretService,
-		client:   llmproviders.NewHTTPClient(timeout),
+		client:   llmproviders.NewHTTPClientWithConfig(timeout, llmCfg),
 	}
 }
 

@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 
 	"github.com/go-chi/chi/v5"
@@ -38,8 +40,9 @@ type workbenchAccount struct {
 	DisplayName  *string
 }
 
-func RegisterOrgWorkbenchRoutes(r chi.Router, store OrganizationStore, secretService *secrets.Service, logger *slog.Logger, calculator *billing.Calculator) {
+func RegisterOrgWorkbenchRoutes(r chi.Router, store OrganizationStore, secretService *secrets.Service, logger *slog.Logger, calculator *billing.Calculator, llmCfg config.LLMProvidersConfig) {
 	handler := newWorkbenchHandler(store, secretService, logger)
+	handler.client = llmproviders.NewHTTPClientWithConfig(0, llmCfg)
 	handler.client.Transport = &metering.Transport{Base: handler.client.Transport, Store: handler.database, Calculator: calculator, Source: "workbench", Logger: handler.logger}
 	handler.registerRoutes(r)
 }

@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 )
 
 const DefaultAPIKey = "sk-ant-local-default"
@@ -170,6 +172,9 @@ func validate(cfg Config) error {
 		return err
 	}
 	if err := validateEnvironmentManagerArtifact(cfg.EnvironmentRunner.ManagerArtifact); err != nil {
+		return err
+	}
+	if err := validateLLMProvidersConfig(cfg.LLMProviders); err != nil {
 		return err
 	}
 	return validateCodeSessionUpstreamProxyMITMConfig(cfg.CodeSession)
@@ -631,6 +636,23 @@ func validateOpenObserveConfig(cfg OpenObserveConfig) error {
 
 // validateCodeSessionUpstreamProxyMITMConfig 只在 MITM 开启时校验稳定私钥输入合同：
 // 私钥必须配置为已存在的普通文件，且不会被本服务改写；MITM 关闭时该配置保持休眠。
+func validateLLMProvidersConfig(cfg LLMProvidersConfig) error {
+	seen := make(map[string]struct{}, len(cfg.AllowedPrivateHosts))
+	for i, raw := range cfg.AllowedPrivateHosts {
+		prefix := fmt.Sprintf("llm_providers.allowed_private_hosts[%d]", i)
+		host, err := networkpolicy.NormalizeHost(raw)
+		if err != nil {
+			return fmt.Errorf("%s: %w", prefix, err)
+		}
+		if _, ok := seen[host]; ok {
+			return fmt.Errorf("%s %q is duplicated", prefix, host)
+		}
+		seen[host] = struct{}{}
+		cfg.AllowedPrivateHosts[i] = host
+	}
+	return nil
+}
+
 func validateCodeSessionUpstreamProxyMITMConfig(cfg CodeSessionConfig) error {
 	if !cfg.UpstreamProxyMITMEnabled {
 		return nil

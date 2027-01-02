@@ -84,6 +84,16 @@
         AND deleted_at IS NULL
     </select>
 
+    <select id="FindByExternalIDs" resultType="sessionEventRow">
+        SELECT <include refid="columns"/>
+        FROM session_events
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND session_uuid = #{sessionUUID}
+        AND external_id IN
+        <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">#{externalID}</foreach>
+        AND deleted_at IS NULL
+    </select>
+
     <select id="FindPrimaryEventByExternalID" result="optional" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events
@@ -266,7 +276,7 @@
     <select id="FindLatestTurnStart" result="optional" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
+        WHERE workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID}
           AND event_type IN ('session.thread_status_running', 'session.thread_status_rescheduled')
           AND payload-&gt;&gt;'session_thread_id' = #{threadID}
           AND deleted_at IS NULL
@@ -276,7 +286,7 @@
     <select id="FindLatestSessionRunning" result="optional" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
+        WHERE workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID}
           AND event_type = 'session.status_running'
           AND deleted_at IS NULL
         ORDER BY id DESC LIMIT 1
@@ -285,7 +295,7 @@
     <select id="FindLatestStatus" result="optional" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
+        WHERE workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID}
           AND deleted_at IS NULL
         <choose>
             <when test="threadID != ''">
@@ -434,6 +444,7 @@
         WHERE organization_uuid = #{organizationUUID}
           AND workspace_uuid = #{workspaceUUID}
           AND session_uuid = #{sessionUUID}
+          AND event_type IN ('user.message', 'user.interrupt', 'user.custom_tool_result', 'user.tool_confirmation', 'user.tool_result')
           AND deleted_at IS NULL
         ORDER BY created_at ASC, id ASC
     </select>
@@ -529,7 +540,7 @@
               AND interrupted.processed_at &gt;= (
                   SELECT started.processed_at FROM session_events started
                   WHERE started.workspace_uuid = #{workspaceUUID}
-                    AND started.session_external_id = #{sessionExternalID}
+                    AND started.session_uuid = #{sessionUUID}
                     AND started.event_type IN ('session.thread_status_running', 'session.thread_status_rescheduled')
                     AND started.payload-&gt;&gt;'session_thread_id' = #{threadID}
                     AND started.deleted_at IS NULL

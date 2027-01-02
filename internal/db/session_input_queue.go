@@ -13,7 +13,7 @@ func rejectPausedSessionInput(ctx context.Context, executor yourbatis.Executor, 
 	if primary.Status != "idle" || !slices.ContainsFunc(events, func(event SessionEvent) bool { return event.EventType == "user.message" }) {
 		return nil
 	}
-	status, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, primary.ExternalID)
+	status, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, primary.ExternalID)
 	if err != nil || !found {
 		return err
 	}

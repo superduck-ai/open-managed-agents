@@ -65,11 +65,12 @@ func (d *DB) SaveGeneratedSessionTitle(ctx context.Context, session Session, tit
 		if err != nil || count == 0 {
 			return err
 		}
-		primary, err := NewSessionThreadMapper(executor).FindPrimary(ctx, current.WorkspaceUUID, current.ExternalID)
+		primary, err := NewSessionThreadMapper(executor).FindPrimaryBySessionUUIDWithoutActivity(ctx, current.WorkspaceUUID, current.UUID)
 		if err != nil {
 			return err
 		}
-		write, err := insertSessionEventTx(ctx, executor, &current, primary.thread(), event, d.RuntimeUSDPerHour())
+		primaryThread := primary.thread()
+		write, err := insertSessionEventTx(ctx, executor, &current, primaryThread, map[string]string{primaryThread.ExternalID: primaryThread.UUID}, event, d.RuntimeUSDPerHour())
 		stored, saved = write.Event, write.Inserted
 		return err
 	})

@@ -7,15 +7,23 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionUsageMapper -sql ./session_usage_mapper.xml -out ./session_usage_mapper.sqlmap.gen.go -dialect postgres
 
 type sessionUsageTotalsRow struct {
-	ModelRequestEndCount     int64 `db:"model_request_end_count"`
-	ListCostCents            int64 `db:"list_cost_cents"`
-	InputTokens              int64 `db:"input_tokens"`
-	OutputTokens             int64 `db:"output_tokens"`
-	CacheReadInputTokens     int64 `db:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64 `db:"cache_creation_input_tokens"`
-	CacheWrite5mTokens       int64 `db:"cache_write_5m_tokens"`
-	CacheWrite1hTokens       int64 `db:"cache_write_1h_tokens"`
-	WebSearchRequests        int64 `db:"web_search_requests"`
+	ModelRequestEndCount      int64  `db:"model_request_end_count"`
+	ListCostCents             int64  `db:"list_cost_cents"`
+	InputTokens               int64  `db:"input_tokens"`
+	OutputTokens              int64  `db:"output_tokens"`
+	CacheReadInputTokens      int64  `db:"cache_read_input_tokens"`
+	CacheCreationInputTokens  int64  `db:"cache_creation_input_tokens"`
+	CacheWrite5mTokens        int64  `db:"cache_write_5m_tokens"`
+	CacheWrite1hTokens        int64  `db:"cache_write_1h_tokens"`
+	WebSearchRequests         int64  `db:"web_search_requests"`
+	ExactDecimalModelCostUSD  string `db:"exact_decimal_model_cost_usd"`
+	FallbackModelRequestCount int64  `db:"fallback_model_request_count"`
+}
+
+type sessionModelCostSummaryRow struct {
+	ExactDecimalModelCostUSD  string `db:"exact_decimal_model_cost_usd"`
+	FallbackModelRequestCount int64  `db:"fallback_model_request_count"`
+	HasToolResult             bool   `db:"has_tool_result"`
 }
 
 type webSearchDayRow struct {
@@ -40,22 +48,25 @@ type sessionModelPayloadRow struct {
 
 type sessionUsageTotalsParams struct {
 	WorkspaceUUID     string
+	SessionUUID       string
 	SessionExternalID string
 	ThreadExternalID  string
 }
 
 type SessionUsageMapper interface {
 	SumUsageTotals(ctx context.Context, params sessionUsageTotalsParams) (sessionUsageTotalsRow, bool, error)
+	SumSessionModelCostSummary(ctx context.Context, params sessionUsageTotalsParams) (sessionModelCostSummaryRow, bool, error)
 	SumActiveSeconds(ctx context.Context, params sessionUsageTotalsParams) (float64, error)
 	SumModelRequestMilliseconds(ctx context.Context, params sessionUsageTotalsParams) (int64, error)
 	CountWebSearches(ctx context.Context, query UsageQuery) ([]webSearchDayRow, error)
 	ListSessionToolPrices(ctx context.Context, params sessionUsageTotalsParams) ([]toolPriceCountRow, error)
-	ListSessionModelPayloads(ctx context.Context, params sessionUsageTotalsParams) ([]sessionModelPayloadRow, error)
+	ListFallbackSessionModelPayloads(ctx context.Context, params sessionUsageTotalsParams) ([]sessionModelPayloadRow, error)
 }
 
-func usageTotalsParams(workspaceUUID, sessionExternalID, threadExternalID string) sessionUsageTotalsParams {
+func usageTotalsParams(workspaceUUID, sessionUUID, sessionExternalID, threadExternalID string) sessionUsageTotalsParams {
 	return sessionUsageTotalsParams{
 		WorkspaceUUID:     workspaceUUID,
+		SessionUUID:       sessionUUID,
 		SessionExternalID: sessionExternalID,
 		ThreadExternalID:  threadExternalID,
 	}

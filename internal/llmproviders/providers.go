@@ -204,7 +204,8 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
 		cloned := base.Clone()
-		cloned.MaxIdleConnsPerHost = 32
+		cloned.MaxIdleConns = 1024
+		cloned.MaxIdleConnsPerHost = 512
 		transport = cloned
 	}
 	return &http.Client{

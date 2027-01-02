@@ -31,6 +31,8 @@ type EventSubscription struct {
 	connection    *streamConnection
 	replay        []sessionStreamEvent
 	replayHistory []sessionStreamEvent
+	replayCursor  string
+	replayMore    bool
 	cursorID      string
 	replayed      bool
 	ctx           context.Context
@@ -91,6 +93,33 @@ func (s *EventSubscription) ReceiveUntil(ctx context.Context, wake <-chan time.T
 	return s.receive(ctx, wake)
 }
 
+func (s *EventSubscription) nextReplayEvent(ctx context.Context) (StreamEvent, bool, error) {
+	for {
+		if len(s.replay) == 0 && s.replayMore {
+			if err := s.fetchNextReplayPage(ctx); err != nil {
+				return StreamEvent{}, false, err
+			}
+		}
+		if len(s.replay) == 0 {
+			return StreamEvent{}, false, nil
+		}
+		event := s.replay[0]
+		s.replay = s.replay[1:]
+		if len(s.replay) == 0 && s.replayMore {
+			if err := s.fetchNextReplayPage(ctx); err != nil {
+				return StreamEvent{}, false, err
+			}
+		}
+		event.Replaying = len(s.replay) > 0
+		if s.connection.accepts(event) {
+			if s.replayHistory == nil {
+				s.connection.rememberReplayedEvent(s.cursorID, event)
+			}
+			return event, true, nil
+		}
+	}
+}
+
 func (s *EventSubscription) receive(ctx context.Context, heartbeat <-chan time.Time) (StreamEvent, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -104,14 +133,12 @@ func (s *EventSubscription) receive(ctx context.Context, heartbeat <-chan time.T
 			return StreamEvent{}, ErrStreamHeartbeat
 		default:
 		}
-		if len(s.replay) > 0 {
-			event := s.replay[0]
-			s.replay = s.replay[1:]
-			event.Replaying = len(s.replay) > 0
-			if s.connection.accepts(event) {
-				return event, nil
-			}
-			continue
+		event, ok, err := s.nextReplayEvent(ctx)
+		if err != nil {
+			return StreamEvent{}, err
+		}
+		if ok {
+			return event, nil
 		}
 		if !s.replayed {
 			s.connection.rememberReplay(s.cursorID, s.replayHistory)
@@ -192,21 +219,41 @@ func (s *EventSubscription) initializeReplay(ctx context.Context, waitForInput b
 		}
 		return s.replayInput(ctx, event)
 	}
-	replay, err := s.handler.loadStreamReplay(ctx, s.workspaceUUID, s.sessionID, s.connection, s.cursorID)
-	s.replay, s.replayHistory = replay, replay
-	return err
+	if s.cursorID == "" {
+		return nil
+	}
+	if err := s.handler.validateStreamReplayCursor(ctx, s.workspaceUUID, s.sessionID, s.connection, s.cursorID); err != nil {
+		return err
+	}
+	s.replayCursor = s.cursorID
+	s.replayMore = true
+	return s.fetchNextReplayPage(ctx)
+}
+
+func (s *EventSubscription) fetchNextReplayPage(ctx context.Context) error {
+	for s.replayMore && len(s.replay) == 0 {
+		page, nextCursor, more, err := s.handler.loadStreamReplayPage(ctx, s.workspaceUUID, s.sessionID, s.connection, s.replayCursor)
+		if err != nil {
+			return err
+		}
+		s.replay = page
+		s.replayCursor = nextCursor
+		s.replayMore = more
+	}
+	return nil
 }
 
 func (s *EventSubscription) replayInput(ctx context.Context, anchor sessionStreamEvent) error {
-	replay, err := s.handler.loadStreamReplay(ctx, s.workspaceUUID, s.sessionID, s.connection, s.cursorID)
-	if err != nil {
+	if err := s.handler.validateStreamReplayCursor(ctx, s.workspaceUUID, s.sessionID, s.connection, s.cursorID); err != nil {
 		return err
 	}
 	s.waitingInput = false
 	s.inputBoundary = anchor.ProcessedAt
 	s.replayed = false
 	s.connection.replayedEventIDs = nil
-	s.replay = append([]sessionStreamEvent{anchor}, replay...)
-	s.replayHistory = s.replay
+	s.replayHistory = nil
+	s.replay = []sessionStreamEvent{anchor}
+	s.replayCursor = s.cursorID
+	s.replayMore = true
 	return nil
 }

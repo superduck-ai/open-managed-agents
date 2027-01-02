@@ -37,15 +37,15 @@ type WebSearchDay struct {
 }
 
 func (d *DB) SumSessionUsageTotals(ctx context.Context, workspaceUUID, sessionExternalID string) (SessionUsageTotals, error) {
-	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, sessionExternalID, ""), true)
+	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, "", sessionExternalID, ""), true)
 }
 
 func (d *DB) SumSessionCostTotals(ctx context.Context, workspaceUUID, sessionExternalID string) (SessionUsageTotals, error) {
-	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, sessionExternalID, ""), false)
+	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, "", sessionExternalID, ""), false)
 }
 
 func (d *DB) SumSessionThreadUsageTotals(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (SessionUsageTotals, error) {
-	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, sessionExternalID, threadExternalID), false)
+	return sumUsageTotals(ctx, d.mapperDB, usageTotalsParams(workspaceUUID, "", sessionExternalID, threadExternalID), false)
 }
 
 func (d *DB) CountWebSearches(ctx context.Context, query UsageQuery) ([]WebSearchDay, error) {
@@ -64,6 +64,18 @@ func (d *DB) CountWebSearches(ctx context.Context, query UsageQuery) ([]WebSearc
 }
 
 func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params sessionUsageTotalsParams, includeActiveSeconds bool) (SessionUsageTotals, error) {
+	var sessionRow sessionRow
+	var sessionFound bool
+	if params.SessionUUID == "" {
+		var err error
+		sessionRow, sessionFound, err = NewSessionMapper(executor).FindByExternalIDWithoutActivity(ctx, params.WorkspaceUUID, params.SessionExternalID)
+		if err != nil {
+			return SessionUsageTotals{}, err
+		}
+		if sessionFound {
+			params.SessionUUID = sessionRow.UUID
+		}
+	}
 	mapper := NewSessionUsageMapper(executor)
 	row, _, err := mapper.SumUsageTotals(ctx, params)
 	if err != nil {
@@ -86,9 +98,11 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 	var payloads []sessionModelPayloadRow
 	var modelRequestMilliseconds int64
 	if row.ModelRequestEndCount > 0 {
-		payloads, err = mapper.ListSessionModelPayloads(ctx, params)
-		if err != nil {
-			return SessionUsageTotals{}, err
+		if row.FallbackModelRequestCount > 0 {
+			payloads, err = mapper.ListFallbackSessionModelPayloads(ctx, params)
+			if err != nil {
+				return SessionUsageTotals{}, err
+			}
 		}
 		modelRequestMilliseconds, err = mapper.SumModelRequestMilliseconds(ctx, params)
 		if err != nil {
@@ -107,7 +121,7 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 		ActiveSeconds:            activeSeconds,
 		ModelRequestMilliseconds: modelRequestMilliseconds,
 	}
-	model, tool := sessionUsageParts(payloads, prices)
+	model, tool := sessionUsageParts(row.ExactDecimalModelCostUSD, payloads, prices)
 	totals.ModelCostUSD = billing.FormatDollars(model)
 	totals.ToolCostUSD = billing.FormatDollars(tool)
 	dollars := new(big.Rat).Add(model, tool)
@@ -115,12 +129,14 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 		totals.ListCostUSD = billing.FormatDollars(dollars)
 		return totals, nil
 	}
-	session, found, err := NewSessionMapper(executor).FindByExternalIDWithoutActivity(ctx, params.WorkspaceUUID, params.SessionExternalID)
-	if err != nil || !found {
-		totals.ListCostUSD = billing.FormatDollars(dollars)
-		return totals, err
+	if !sessionFound {
+		sessionRow, sessionFound, err = NewSessionMapper(executor).FindByExternalIDWithoutActivity(ctx, params.WorkspaceUUID, params.SessionExternalID)
+		if err != nil || !sessionFound {
+			totals.ListCostUSD = billing.FormatDollars(dollars)
+			return totals, err
+		}
 	}
-	totals.SessionActiveMilliseconds, totals.RuntimeCostUSD = usageDurations(session.session().Usage)
+	totals.SessionActiveMilliseconds, totals.RuntimeCostUSD = usageDurations(sessionRow.session().Usage)
 	if runtime, ok := new(big.Rat).SetString(totals.RuntimeCostUSD); ok && runtime.Sign() > 0 {
 		dollars.Add(dollars, runtime)
 	}
@@ -128,8 +144,13 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 	return totals, nil
 }
 
-func sessionUsageParts(payloads []sessionModelPayloadRow, prices []toolPriceCountRow) (*big.Rat, *big.Rat) {
+func sessionUsageParts(exactDecimalModelUSD string, payloads []sessionModelPayloadRow, prices []toolPriceCountRow) (*big.Rat, *big.Rat) {
 	model := new(big.Rat)
+	if exactDecimalModelUSD != "" {
+		if amount, ok := new(big.Rat).SetString(exactDecimalModelUSD); ok && amount.Sign() > 0 {
+			model.Add(model, amount)
+		}
+	}
 	tool := new(big.Rat)
 	for _, row := range payloads {
 		model.Add(model, modelRequestDollars(row.Payload))
@@ -140,18 +161,28 @@ func sessionUsageParts(payloads []sessionModelPayloadRow, prices []toolPriceCoun
 	return model, tool
 }
 
-func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionExternalID string, usage json.RawMessage) (json.RawMessage, error) {
+func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionUUID, sessionExternalID string, usage json.RawMessage) (json.RawMessage, error) {
 	mapper := NewSessionUsageMapper(executor)
-	params := usageTotalsParams(workspaceUUID, sessionExternalID, "")
-	payloads, err := mapper.ListSessionModelPayloads(ctx, params)
+	params := usageTotalsParams(workspaceUUID, sessionUUID, sessionExternalID, "")
+	summary, _, err := mapper.SumSessionModelCostSummary(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	prices, err := mapper.ListSessionToolPrices(ctx, params)
-	if err != nil {
-		return nil, err
+	var payloads []sessionModelPayloadRow
+	if summary.FallbackModelRequestCount > 0 {
+		payloads, err = mapper.ListFallbackSessionModelPayloads(ctx, params)
+		if err != nil {
+			return nil, err
+		}
 	}
-	model, tool := sessionUsageParts(payloads, prices)
+	var prices []toolPriceCountRow
+	if summary.HasToolResult {
+		prices, err = mapper.ListSessionToolPrices(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+	}
+	model, tool := sessionUsageParts(summary.ExactDecimalModelCostUSD, payloads, prices)
 	dollars := new(big.Rat).Add(model, tool)
 	_, runtime := usageDurations(usage)
 	if amount, ok := new(big.Rat).SetString(runtime); ok && amount.Sign() > 0 {
@@ -207,7 +238,7 @@ func checkSessionBudget(ctx context.Context, executor yourbatis.Executor, sessio
 	if limit == 0 {
 		return nil
 	}
-	totals, err := sumUsageTotals(ctx, executor, usageTotalsParams(session.WorkspaceUUID, session.ExternalID, ""), true)
+	totals, err := sumUsageTotals(ctx, executor, usageTotalsParams(session.WorkspaceUUID, session.UUID, session.ExternalID, ""), true)
 	if err != nil {
 		return err
 	}

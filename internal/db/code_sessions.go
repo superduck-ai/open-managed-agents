@@ -772,7 +772,7 @@ func (d *DB) UpdateCodeSessionWorkerState(ctx context.Context, codeSessionExtern
 			return ErrWorkerEpochMismatch
 		}
 		if input.RequiredThreadID != "" {
-			thread, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, current.WorkspaceUUID, current.SessionExternalID, input.RequiredThreadID)
+			thread, err := NewSessionThreadMapper(executor).FindByExternalIDWithoutActivity(ctx, current.WorkspaceUUID, current.SessionUUID, input.RequiredThreadID)
 			if err != nil {
 				return mapNoRows(err)
 			}

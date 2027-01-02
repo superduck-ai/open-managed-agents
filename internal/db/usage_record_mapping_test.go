@@ -20,7 +20,10 @@ func TestModelRequestDollarsKeepsSixPlaces(t *testing.T) {
 }
 
 func TestSessionUsageDollarsAddsRecordedToolPrice(t *testing.T) {
-	_, tool := sessionUsageParts(nil, []toolPriceCountRow{{CNY: "5", Per: "1000", Exchange: "7.2", Searches: 2}})
+	model, tool := sessionUsageParts("0.012500", nil, []toolPriceCountRow{{CNY: "5", Per: "1000", Exchange: "7.2", Searches: 2}})
+	if got := billing.FormatDollars(model); got != "0.012500" {
+		t.Fatalf("model dollars = %s", got)
+	}
 	if got := billing.FormatDollars(tool); got != "0.001389" {
 		t.Fatalf("tool dollars = %s", got)
 	}

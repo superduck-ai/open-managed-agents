@@ -245,14 +245,14 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 
 func (s *Service) modelRequestThread(ctx context.Context, codeSession db.CodeSession, agentID string) (string, error) {
 	if agentID == "" {
-		primary, found, err := s.db.GetPrimarySessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+		primary, _, err := s.db.ListSessionThreadIdentitiesBySessionUUID(ctx, codeSession.WorkspaceUUID, codeSession.SessionUUID)
 		if err != nil {
 			return "", err
 		}
-		if !found {
+		if primary == "" {
 			return "", db.ErrNotFound
 		}
-		return primary.ExternalID, nil
+		return primary, nil
 	}
 	// CCR task_started and HTTP requests travel independently. Wait before dispatch,
 	// so a delayed task mapping never sends a child request into the primary lane.

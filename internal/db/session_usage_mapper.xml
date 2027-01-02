@@ -5,6 +5,26 @@
 
 <mapper namespace="SessionUsageMapper">
     <select id="SumUsageTotals" result="optional" resultType="sessionUsageTotalsRow">
+        WITH web_search AS (
+            SELECT COUNT(*) AS requests
+            FROM session_events result
+            JOIN session_events call
+                ON call.workspace_uuid = result.workspace_uuid
+                AND call.session_external_id = result.session_external_id
+                AND call.event_type = 'agent.tool_use'
+                AND call.deleted_at IS NULL
+                AND call.external_id = COALESCE(result.tool_use_id, CASE WHEN result.payload_blob_uuid IS NULL THEN result.payload->>'tool_use_id' END)
+                AND call.payload->>'name' = 'web_search'
+            WHERE result.workspace_uuid = #{params.WorkspaceUUID}
+            <choose>
+                <when test="params.SessionUUID != ''">AND result.session_uuid = #{params.SessionUUID}</when>
+                <otherwise>AND result.session_external_id = #{params.SessionExternalID}</otherwise>
+            </choose>
+            AND result.event_type = 'agent.tool_result'
+            AND result.deleted_at IS NULL
+            AND COALESCE(result.payload->>'is_error', 'false') &lt;&gt; 'true'
+            AND (#{params.ThreadExternalID} = '' OR result.thread_external_id = #{params.ThreadExternalID})
+        )
         SELECT
             COUNT(*) AS model_request_end_count,
             COALESCE(SUM(CASE WHEN e.payload->'billing'->>'list_cost' ~ '^[0-9]+$'
@@ -21,26 +41,18 @@
                 THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_5m_input_tokens' AS bigint) END), 0) AS cache_write_5m_tokens,
             COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' ~ '^[0-9]+$'
                 THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' AS bigint) END), 0) AS cache_write_1h_tokens,
-            (
-                SELECT COUNT(*)
-                FROM session_events result
-                JOIN session_events call
-                    ON call.workspace_uuid = result.workspace_uuid
-                    AND call.session_external_id = result.session_external_id
-                    AND call.event_type = 'agent.tool_use'
-                    AND call.deleted_at IS NULL
-                    AND call.external_id = COALESCE(result.tool_use_id, CASE WHEN result.payload_blob_uuid IS NULL THEN result.payload->>'tool_use_id' END)
-                    AND call.payload->>'name' = 'web_search'
-                WHERE result.workspace_uuid = #{params.WorkspaceUUID}
-                AND result.session_external_id = #{params.SessionExternalID}
-                AND result.event_type = 'agent.tool_result'
-                AND result.deleted_at IS NULL
-                AND COALESCE(result.payload->>'is_error', 'false') &lt;&gt; 'true'
-                AND (#{params.ThreadExternalID} = '' OR result.thread_external_id = #{params.ThreadExternalID})
-            ) AS web_search_requests
+            (SELECT requests FROM web_search) AS web_search_requests,
+            CAST(COALESCE(SUM(CASE WHEN e.payload->'billing'->>'currency' = 'USD'
+                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$'
+                THEN CAST(e.payload->'billing'->>'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
+            COUNT(*) FILTER (WHERE NOT (e.payload->'billing'->>'currency' = 'USD'
+                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')) AS fallback_model_request_count
         FROM session_events e
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
-        AND e.session_external_id = #{params.SessionExternalID}
+        <choose>
+            <when test="params.SessionUUID != ''">AND e.session_uuid = #{params.SessionUUID}</when>
+            <otherwise>AND e.session_external_id = #{params.SessionExternalID}</otherwise>
+        </choose>
         AND e.event_type = 'span.model_request_end'
         AND e.deleted_at IS NULL
         <if test="params.ThreadExternalID != ''">
@@ -69,7 +81,10 @@
             AND s.external_id = e.payload->>'model_request_start_id'
             AND s.deleted_at IS NULL
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
-        AND e.session_external_id = #{params.SessionExternalID}
+        <choose>
+            <when test="params.SessionUUID != ''">AND e.session_uuid = #{params.SessionUUID}</when>
+            <otherwise>AND e.session_external_id = #{params.SessionExternalID}</otherwise>
+        </choose>
         AND e.event_type = 'span.model_request_end'
         AND e.deleted_at IS NULL
         <if test="params.ThreadExternalID != ''">
@@ -119,20 +134,60 @@
             AND call.external_id = COALESCE(result.tool_use_id, CASE WHEN result.payload_blob_uuid IS NULL THEN result.payload->>'tool_use_id' END)
             AND call.payload->>'name' = 'web_search'
         WHERE result.workspace_uuid = #{params.WorkspaceUUID}
-        AND result.session_external_id = #{params.SessionExternalID}
+        <choose>
+            <when test="params.SessionUUID != ''">AND result.session_uuid = #{params.SessionUUID}</when>
+            <otherwise>AND result.session_external_id = #{params.SessionExternalID}</otherwise>
+        </choose>
         AND result.event_type = 'agent.tool_result'
         AND result.deleted_at IS NULL
         AND COALESCE(result.payload->>'is_error', 'false') &lt;&gt; 'true'
         AND (#{params.ThreadExternalID} = '' OR result.thread_external_id = #{params.ThreadExternalID})
         GROUP BY 1, 2, 3
     </select>
-    <select id="ListSessionModelPayloads" resultType="sessionModelPayloadRow">
+    <select id="SumSessionModelCostSummary" result="optional" resultType="sessionModelCostSummaryRow">
+        WITH tool_check AS (
+            SELECT EXISTS (
+                SELECT 1
+                FROM session_events r
+                WHERE r.workspace_uuid = #{params.WorkspaceUUID}
+                <choose>
+                    <when test="params.SessionUUID != ''">AND r.session_uuid = #{params.SessionUUID}</when>
+                    <otherwise>AND r.session_external_id = #{params.SessionExternalID}</otherwise>
+                </choose>
+                AND r.event_type = 'agent.tool_result'
+                AND r.deleted_at IS NULL
+                AND COALESCE(r.payload->>'is_error', 'false') &lt;&gt; 'true'
+            ) AS has_tool_result
+        )
+        SELECT
+            CAST(COALESCE(SUM(CASE WHEN e.payload->'billing'->>'currency' = 'USD'
+                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$'
+                THEN CAST(e.payload->'billing'->>'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
+            COUNT(*) FILTER (WHERE NOT (e.payload->'billing'->>'currency' = 'USD'
+                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')) AS fallback_model_request_count,
+            (SELECT has_tool_result FROM tool_check) AS has_tool_result
+        FROM session_events e
+        WHERE e.workspace_uuid = #{params.WorkspaceUUID}
+        <choose>
+            <when test="params.SessionUUID != ''">AND e.session_uuid = #{params.SessionUUID}</when>
+            <otherwise>AND e.session_external_id = #{params.SessionExternalID}</otherwise>
+        </choose>
+        AND e.event_type = 'span.model_request_end'
+        AND e.deleted_at IS NULL
+    </select>
+
+    <select id="ListFallbackSessionModelPayloads" resultType="sessionModelPayloadRow">
         SELECT payload
         FROM session_events e
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
-        AND e.session_external_id = #{params.SessionExternalID}
+        <choose>
+            <when test="params.SessionUUID != ''">AND e.session_uuid = #{params.SessionUUID}</when>
+            <otherwise>AND e.session_external_id = #{params.SessionExternalID}</otherwise>
+        </choose>
         AND e.event_type = 'span.model_request_end'
         AND e.deleted_at IS NULL
+        AND NOT (e.payload->'billing'->>'currency' = 'USD'
+            AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')
         <if test="params.ThreadExternalID != ''">
             AND e.thread_external_id = #{params.ThreadExternalID}
         </if>

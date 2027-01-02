@@ -25,6 +25,9 @@ type sessionStreamEvent struct {
 	Payload           json.RawMessage `json:"payload"`
 	ProcessedAt       time.Time       `json:"processed_at,omitempty"`
 	Replaying         bool            `json:"-"`
+	previewParsed     bool
+	previewType       string
+	previewID         string
 }
 
 type codeSessionStreamFanout struct {

@@ -7,7 +7,10 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-const brainWorkSubject = "oma.brain.work.available"
+const (
+	brainWorkSubject = "oma.brain.work.available"
+	brainWorkQueue   = "oma.brain.claimers"
+)
 
 type BrainWorkSignal interface {
 	NotifyBrainWork(ctx context.Context) error
@@ -20,7 +23,7 @@ func (b *JetStreamBroker) NotifyBrainWork(context.Context) error {
 
 func (b *JetStreamBroker) SubscribeBrainWork(ctx context.Context) (<-chan struct{}, error) {
 	signals := make(chan struct{}, 1)
-	subscription, err := b.connection.Subscribe(brainWorkSubject, func(*nats.Msg) { signalBrainWork(signals) })
+	subscription, err := b.connection.QueueSubscribe(brainWorkSubject, brainWorkQueue, func(*nats.Msg) { signalBrainWork(signals) })
 	if err != nil {
 		return nil, err
 	}

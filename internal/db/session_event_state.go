@@ -45,7 +45,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	thread := primary
 	if isThread && source.StatusThreadID != "" && source.StatusThreadID != primary.ExternalID {
-		row, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, source.StatusThreadID)
+		row, err := NewSessionThreadMapper(executor).FindByExternalIDWithoutActivity(ctx, session.WorkspaceUUID, session.UUID, source.StatusThreadID)
 		if err != nil {
 			return nil, mapNoRows(err)
 		}
@@ -190,12 +190,12 @@ func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, s
 				return nil, false, err
 			}
 		}
-		start, found, err := mapper.FindLatestTurnStart(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID)
+		start, found, err := mapper.FindLatestTurnStart(ctx, session.WorkspaceUUID, session.UUID, thread.ExternalID)
 		if err != nil || (found && start.ProcessedAt != nil && source.ProcessedAt.Before(*start.ProcessedAt)) {
 			return nil, false, err
 		}
 		if thread.Status == "idle" {
-			previous, found, err := mapper.FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID)
+			previous, found, err := mapper.FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, thread.ExternalID)
 			if err != nil {
 				return nil, false, err
 			}
@@ -205,14 +205,14 @@ func resolveIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, s
 		}
 		return reason, true, nil
 	}
-	pending, err := mapper.HasInputBlockingIdle(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID, source.ProcessedAt)
+	pending, err := mapper.HasInputBlockingIdle(ctx, session.WorkspaceUUID, session.UUID, session.ExternalID, thread.ExternalID, source.ProcessedAt)
 	if err != nil || pending {
 		return nil, false, err
 	}
 	if thread.Status != "idle" {
 		return reason, true, nil
 	}
-	previous, found, err := mapper.FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, thread.ExternalID)
+	previous, found, err := mapper.FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, thread.ExternalID)
 	if err != nil || !found {
 		return reason, true, err
 	}
@@ -236,14 +236,14 @@ func trackPrimaryThreadStatus(primary *SessionThread, event SessionEvent) {
 	}
 }
 
-func sessionStatusAfterThread(threads []sessionThreadRow, threadID, status string) string {
+func sessionStatusAfterThread(threads []sessionThreadStatusRow, threadID, status string) string {
 	for i := range threads {
 		if threads[i].ExternalID == threadID {
 			threads[i].Status = status
 		}
 	}
 	for _, active := range []string{"running", "rescheduling", "idle"} {
-		if slices.ContainsFunc(threads, func(thread sessionThreadRow) bool { return thread.Status == active }) {
+		if slices.ContainsFunc(threads, func(thread sessionThreadStatusRow) bool { return thread.Status == active }) {
 			return active
 		}
 	}
@@ -329,15 +329,14 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 		return true, nil
 	}
 	if event.EventType == "session.usage" {
-		// Usage closes a turn: skip repeated idle reports and idles while another thread still runs.
 		if session.Status == "idle" {
 			return false, nil
 		}
-		threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
+		threads, err := NewSessionThreadMapper(executor).ListStatusBySessionUUID(ctx, session.WorkspaceUUID, session.UUID)
 		if err != nil {
 			return false, err
 		}
-		return !slices.ContainsFunc(threads, func(t sessionThreadRow) bool { return t.Status == "running" || t.Status == "rescheduling" }), nil
+		return !slices.ContainsFunc(threads, func(t sessionThreadStatusRow) bool { return t.Status == "running" || t.Status == "rescheduling" }), nil
 	}
 	status, isThread := maevents.ThreadStatus(event.EventType)
 	current, threadID := session.Status, ""
@@ -346,11 +345,15 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 		if threadID == "" {
 			threadID = primary.ExternalID
 		}
-		row, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
-		if err != nil {
-			return false, mapNoRows(err)
+		if threadID == primary.ExternalID {
+			current = primary.Status
+		} else {
+			row, err := NewSessionThreadMapper(executor).FindByExternalIDWithoutActivity(ctx, session.WorkspaceUUID, session.UUID, threadID)
+			if err != nil {
+				return false, mapNoRows(err)
+			}
+			current = row.Status
 		}
-		current = row.Status
 	} else {
 		var isStatus bool
 		status, isStatus = maevents.SessionStatus(event.EventType)
@@ -358,11 +361,11 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 			return true, nil
 		}
 		if status == "idle" {
-			threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
+			threads, err := NewSessionThreadMapper(executor).ListStatusBySessionUUID(ctx, session.WorkspaceUUID, session.UUID)
 			if err != nil {
 				return false, err
 			}
-			if slices.ContainsFunc(threads, func(t sessionThreadRow) bool { return t.Status == "running" || t.Status == "rescheduling" }) {
+			if slices.ContainsFunc(threads, func(t sessionThreadStatusRow) bool { return t.Status == "running" || t.Status == "rescheduling" }) {
 				return false, nil
 			}
 		}
@@ -373,7 +376,7 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 	if status != "idle" {
 		return false, nil
 	}
-	previous, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
+	previous, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, threadID)
 	if err != nil {
 		return false, err
 	}
@@ -402,7 +405,7 @@ func closeSessionRunningInterval(ctx context.Context, executor yourbatis.Executo
 	if session.Status != "running" {
 		return nil
 	}
-	started, found, err := NewSessionEventMapper(executor).FindLatestSessionRunning(ctx, session.WorkspaceUUID, session.ExternalID)
+	started, found, err := NewSessionEventMapper(executor).FindLatestSessionRunning(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil || !found || started.ProcessedAt == nil {
 		return err
 	}
@@ -472,7 +475,7 @@ func primaryIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, s
 	if status != "idle" || thread.ExternalID == primary.ExternalID {
 		return reason, nil
 	}
-	latest, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, primary.ExternalID)
+	latest, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, primary.ExternalID)
 	if err != nil || !found || latest.EventType != "session.thread_status_idle" {
 		return reason, err
 	}
@@ -490,7 +493,7 @@ func sessionStatusAfterSourceTx(ctx context.Context, executor yourbatis.Executor
 	if _, isThread := maevents.ThreadStatus(eventType); !isThread {
 		return status, nil
 	}
-	threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
+	threads, err := NewSessionThreadMapper(executor).ListStatusBySessionUUID(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil {
 		return "", err
 	}

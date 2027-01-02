@@ -272,9 +272,9 @@ func TestSessionTableMappersBuildDynamicPages(t *testing.T) {
 
 func TestSessionEventMapperLatestStatus(t *testing.T) {
 	for _, threadID := range []string{"sthr_primary", ""} {
-		bound := buildSessionEventMapperFindLatestStatus(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", threadID)
-		names := []string{"workspaceUUID", "sessionExternalID"}
-		fragments := []string{"workspace_uuid = $1", "session_external_id = $2", "deleted_at IS NULL", "ORDER BY id DESC LIMIT 1"}
+		bound := buildSessionEventMapperFindLatestStatus(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid", threadID)
+		names := []string{"workspaceUUID", "sessionUUID"}
+		fragments := []string{"workspace_uuid = $1", "session_uuid = $2", "deleted_at IS NULL", "ORDER BY id DESC LIMIT 1"}
 		if threadID != "" {
 			names = append(names, "threadID")
 			fragments = append(fragments, "payload->>'session_thread_id' = $3", "'session.thread_status_idle'")
@@ -337,12 +337,12 @@ func TestSessionRunningIntervalSQL(t *testing.T) {
 		wantSensitiveArgumentNames: []string{"usage", "usage"},
 		wantSQLFragments:           []string{"SET usage = CAST($1 AS jsonb), updated_at = NOW()", "usage IS DISTINCT FROM CAST($4 AS jsonb)"},
 	})
-	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "ses_test")
+	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid")
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperFindLatestSessionRunningStatement, bound: found,
 		wantID: "SessionEventMapper.FindLatestSessionRunning", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID"},
-		wantSQLFragments:  []string{"event_type = 'session.status_running'", "ORDER BY id DESC LIMIT 1"},
+		wantArgumentNames: []string{"workspaceUUID", "sessionUUID"},
+		wantSQLFragments:  []string{"session_uuid = $2", "event_type = 'session.status_running'", "ORDER BY id DESC LIMIT 1"},
 	})
 	usage := buildSessionEventMapperListRuntimeUsagePoints(yourbatis.DialectPostgres, runtimeUsageQuery{OrganizationUUID: "org"})
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -411,10 +411,10 @@ func TestSessionEventCursorExistsMapper(t *testing.T) {
 func TestSessionEventMapperLatestTurnStart(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperFindLatestTurnStartStatement,
-		bound:     buildSessionEventMapperFindLatestTurnStart(yourbatis.DialectPostgres, "workspace-uuid", "ses_test", "sthr_primary"),
+		bound:     buildSessionEventMapperFindLatestTurnStart(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid", "sthr_primary"),
 		wantID:    "SessionEventMapper.FindLatestTurnStart", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "threadID"},
-		wantSQLFragments:  []string{"workspace_uuid = $1", "session_external_id = $2", "payload->>'session_thread_id' = $3", "deleted_at IS NULL", "'session.thread_status_running'", "'session.thread_status_rescheduled'", "ORDER BY id DESC LIMIT 1"},
+		wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "threadID"},
+		wantSQLFragments:  []string{"workspace_uuid = $1", "session_uuid = $2", "payload->>'session_thread_id' = $3", "deleted_at IS NULL", "'session.thread_status_running'", "'session.thread_status_rescheduled'", "ORDER BY id DESC LIMIT 1"},
 	})
 }
 
@@ -437,10 +437,10 @@ func TestSessionEventQueueMapperContracts(t *testing.T) {
 		},
 		{
 			statement: sessionEventMapperHasInputBlockingIdleStatement,
-			bound:     buildSessionEventMapperHasInputBlockingIdle(yourbatis.DialectPostgres, "workspace", "session", "thread", now),
+			bound:     buildSessionEventMapperHasInputBlockingIdle(yourbatis.DialectPostgres, "workspace", "session-uuid", "session", "thread", now),
 			wantID:    "SessionEventMapper.HasInputBlockingIdle", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "threadID", "workspaceUUID", "sessionExternalID", "threadID", "at", "workspaceUUID", "sessionExternalID", "threadID"},
-			wantSQLFragments:  []string{"workspace_uuid = $1", "session_external_id = $2", "thread_external_id = $3", "processed_at IS NULL", "deleted_at IS NULL", "NOT pending.claim_exhausted", "failed.thread_uuid = pending.thread_uuid", "failed.payload->>'session_thread_id' = pending.thread_external_id", "failed.id > pending.id", "failed.payload->'stop_reason'->>'type' = 'retries_exhausted'", "interrupted.event_type = 'user.interrupt'", "interrupted.processed_at <= $7", "started.payload->>'session_thread_id' = $10", "ORDER BY started.id DESC LIMIT 1", "AS blocks_idle"},
+			wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "threadID", "workspaceUUID", "sessionExternalID", "threadID", "at", "workspaceUUID", "sessionUUID", "threadID"},
+			wantSQLFragments:  []string{"workspace_uuid = $1", "session_external_id = $2", "thread_external_id = $3", "processed_at IS NULL", "deleted_at IS NULL", "NOT pending.claim_exhausted", "failed.thread_uuid = pending.thread_uuid", "failed.payload->>'session_thread_id' = pending.thread_external_id", "failed.id > pending.id", "failed.payload->'stop_reason'->>'type' = 'retries_exhausted'", "interrupted.event_type = 'user.interrupt'", "interrupted.processed_at <= $7", "started.session_uuid = $9", "started.payload->>'session_thread_id' = $10", "ORDER BY started.id DESC LIMIT 1", "AS blocks_idle"},
 		},
 		{
 			statement: sessionEventMapperMarkInputProcessedStatement,

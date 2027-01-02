@@ -188,19 +188,43 @@ func (o *responseObservation) Write(data []byte) (int, error) {
 		}
 		return len(data), nil
 	}
-	for _, b := range data {
-		if b != '\n' {
-			o.line = append(o.line, b)
-			if len(o.buffer)+len(o.line) > maxFrameBytes {
+	remaining := data
+	for len(remaining) > 0 {
+		nl := bytes.IndexByte(remaining, '\n')
+		if nl < 0 {
+			if len(o.buffer)+len(o.line)+len(remaining) > maxFrameBytes {
 				o.malformed = true
 				o.result.ErrorType = "observation_limit"
 				o.buffer = nil
 				o.line = nil
 				break
 			}
-			continue
+			o.line = append(o.line, remaining...)
+			break
 		}
-		line := bytes.TrimSuffix(o.line, []byte{'\r'})
+		chunk := remaining[:nl]
+		remaining = remaining[nl+1:]
+		var line []byte
+		if len(o.line) == 0 {
+			if len(o.buffer)+len(chunk) > maxFrameBytes {
+				o.malformed = true
+				o.result.ErrorType = "observation_limit"
+				o.buffer = nil
+				break
+			}
+			line = chunk
+		} else {
+			if len(o.buffer)+len(o.line)+len(chunk) > maxFrameBytes {
+				o.malformed = true
+				o.result.ErrorType = "observation_limit"
+				o.buffer = nil
+				o.line = nil
+				break
+			}
+			o.line = append(o.line, chunk...)
+			line = o.line
+		}
+		line = bytes.TrimSuffix(line, []byte{'\r'})
 		if len(line) == 0 {
 			if len(o.buffer) > 0 {
 				o.observeFrame(o.buffer)

@@ -14,7 +14,7 @@ import (
 
 func TestAgentExecutionIdentityResponseAndMutationContract(t *testing.T) {
 	now := time.Date(2026, time.December, 31, 0, 0, 0, 0, time.UTC)
-	response := responseFromAgent(db.Agent{
+	agent := db.Agent{
 		ExternalID:     "agent_contract_1",
 		CurrentVersion: 1,
 		Name:           "default-agent",
@@ -25,8 +25,8 @@ func TestAgentExecutionIdentityResponseAndMutationContract(t *testing.T) {
 		Tools:          json.RawMessage(`[]`),
 		CreatedAt:      now,
 		UpdatedAt:      now,
-	})
-	raw, err := json.Marshal(response)
+	}
+	raw, err := json.Marshal(responseFromAgent(agent))
 	if err != nil {
 		t.Fatalf("marshal agent response: %v", err)
 	}
@@ -34,97 +34,65 @@ func TestAgentExecutionIdentityResponseAndMutationContract(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatalf("unmarshal agent response: %v", err)
 	}
-	identity, ok := decoded["execution_identity"].(map[string]any)
-	if !ok || identity["type"] != "service_account" {
+	if identity, ok := decoded["execution_identity"].(map[string]any); !ok || identity["type"] != "service_account" {
 		t.Fatalf("agent response execution_identity = %#v, want {\"type\":\"service_account\"}", decoded["execution_identity"])
 	}
 
 	handler := NewHandler(nil, nil, nil)
-	for _, tc := range []struct {
-		name string
-		body string
-	}{
-		{
-			name: "unsupported aws_role rejected on create",
-			body: `{"name":"default-agent","model":{"id":"default/claude-sonnet-4-6"},"execution_identity":{"type":"aws_role","role_arn":"arn:aws:iam::123456789012:role/test"}}`,
-		},
-		{
-			name: "non-object execution_identity rejected on create",
-			body: `{"name":"default-agent","model":{"id":"default/claude-sonnet-4-6"},"execution_identity":"service_account"}`,
-		},
-		{
-			name: "extra field on service_account rejected on create",
-			body: `{"name":"default-agent","model":{"id":"default/claude-sonnet-4-6"},"execution_identity":{"type":"service_account","extra":"nope"}}`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
-			req = req.WithContext(auth.WithPrincipal(req.Context(), auth.Principal{CredentialType: auth.CredentialTypeAPIKey}))
+	principal := auth.Principal{CredentialType: auth.CredentialTypeAPIKey}
+	invalidIdentities := []string{
+		`{}`,
+		`{"type":""}`,
+		`{"type":null}`,
+		`{"type":"aws_role","role_arn":"arn:aws:iam::123456789012:role/test"}`,
+		`{"type":"service_account","extra":1}`,
+		`"service_account"`,
+		`[]`,
+		`123`,
+	}
+	for _, rawIdentity := range invalidIdentities {
+		t.Run("create_reject_"+rawIdentity, func(t *testing.T) {
+			body := `{"name":"default-agent","model":{"id":"default/claude-sonnet-4-6"},"execution_identity":` + rawIdentity + `}`
+			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))
+			req = req.WithContext(auth.WithPrincipal(req.Context(), principal))
 			rec := httptest.NewRecorder()
 			handler.ServeHTTP(rec, req)
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_request_error"`) || !strings.Contains(rec.Body.String(), "execution_identity") {
-				t.Fatalf("status = %d body = %s, want 400 invalid_request_error mentioning execution_identity", rec.Code, rec.Body.String())
+				t.Fatalf("create %s: status = %d body = %s, want 400 invalid_request_error", rawIdentity, rec.Code, rec.Body.String())
+			}
+		})
+		t.Run("update_reject_"+rawIdentity, func(t *testing.T) {
+			var body agentMutationRequest
+			if err := json.Unmarshal([]byte(`{"execution_identity":`+rawIdentity+`}`), &body); err != nil {
+				t.Fatalf("unmarshal update payload: %v", err)
+			}
+			if _, err := handler.stateFromUpdate(httptest.NewRequest(http.MethodPost, "/agent_contract_1", nil), principal, agent, &body); err == nil {
+				t.Fatalf("stateFromUpdate(%s) err = nil, want error", rawIdentity)
 			}
 		})
 	}
 
-	current := db.Agent{
-		ExternalID:     "agent_contract_1",
-		CurrentVersion: 1,
-		Name:           "default-agent",
-		Model:          json.RawMessage(`{"id":"default/claude-sonnet-4-6","speed":"standard"}`),
-		MCPServers:     json.RawMessage(`[]`),
-		Metadata:       json.RawMessage(`{}`),
-		Skills:         json.RawMessage(`[]`),
-		Tools:          json.RawMessage(`[]`),
-	}
-	for _, tc := range []struct {
-		name    string
-		payload string
-		wantErr bool
-	}{
-		{name: "update omitted preserves default", payload: `{"name":"renamed"}`, wantErr: false},
-		{name: "update null resets to default", payload: `{"execution_identity":null}`, wantErr: false},
-		{name: "update service_account succeeds", payload: `{"execution_identity":{"type":"service_account"}}`, wantErr: false},
-		{name: "update unsupported identity fails", payload: `{"execution_identity":{"type":"aws_role","role_arn":"arn:aws:iam::123456789012:role/test"}}`, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, payload := range []string{`{"name":"renamed"}`, `{"execution_identity":null}`, `{"execution_identity":{"type":"service_account"}}`} {
+		t.Run("update_accept_"+payload, func(t *testing.T) {
 			var body agentMutationRequest
-			if err := json.Unmarshal([]byte(tc.payload), &body); err != nil {
+			if err := json.Unmarshal([]byte(payload), &body); err != nil {
 				t.Fatalf("unmarshal update payload: %v", err)
 			}
-			req := httptest.NewRequest(http.MethodPost, "/agent_contract_1", nil)
-			_, err := handler.stateFromUpdate(req, auth.Principal{CredentialType: auth.CredentialTypeAPIKey}, current, &body)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("stateFromUpdate() err = %v, wantErr = %v", err, tc.wantErr)
+			if _, err := handler.stateFromUpdate(httptest.NewRequest(http.MethodPost, "/agent_contract_1", nil), principal, agent, &body); err != nil {
+				t.Fatalf("stateFromUpdate(%s) err = %v, want nil", payload, err)
 			}
 		})
 	}
 }
 
 func TestAgentMetadataUnicodeCodePointContract(t *testing.T) {
-	cjk22 := "一二三四五六七八九十一二三四五六七八九十一二"
-	for _, tc := range []struct {
-		name  string
-		key   string
-		value string
-		valid bool
-	}{
-		{name: "22 cjk key (66 utf8 bytes)", key: cjk22, value: "x", valid: true},
-		{name: "64 cjk key", key: strings.Repeat("中", 64), value: "x", valid: true},
-		{name: "65 cjk key", key: strings.Repeat("中", 65), value: "x", valid: false},
-		{name: "64 emoji key", key: strings.Repeat("😀", 64), value: "x", valid: true},
-		{name: "65 emoji key", key: strings.Repeat("😀", 65), value: "x", valid: false},
-		{name: "512 cjk value", key: "k", value: strings.Repeat("中", 512), valid: true},
-		{name: "513 cjk value", key: "k", value: strings.Repeat("中", 513), valid: false},
-		{name: "512 emoji value", key: "k", value: strings.Repeat("😀", 512), valid: true},
-		{name: "513 emoji value", key: "k", value: strings.Repeat("😀", 513), valid: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateMetadata(map[string]string{tc.key: tc.value})
-			if (err == nil) != tc.valid {
-				t.Fatalf("validateMetadata(%s) err = %v, want valid=%v", tc.name, err, tc.valid)
-			}
-		})
+	if err := validateMetadata(map[string]string{strings.Repeat("中", 64): strings.Repeat("😀", 512)}); err != nil {
+		t.Fatalf("validateMetadata(64 cjk key, 512 emoji val) err = %v", err)
+	}
+	if err := validateMetadata(map[string]string{strings.Repeat("中", 65): "x"}); err == nil {
+		t.Fatal("validateMetadata(65 cjk key) accepted >64 runes")
+	}
+	if err := validateMetadata(map[string]string{"k": strings.Repeat("😀", 513)}); err == nil {
+		t.Fatal("validateMetadata(513 emoji val) accepted >512 runes")
 	}
 }

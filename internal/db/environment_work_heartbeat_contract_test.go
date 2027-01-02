@@ -6,7 +6,6 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"testing"
 	"time"
@@ -39,68 +38,49 @@ func (c *heartbeatStubConn) QueryContext(_ context.Context, query string, _ []dr
 	const (
 		orgID, wsID, envID, workID, sesID = "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003", "00000000-0000-0000-0000-000000000004", "00000000-0000-0000-0000-000000000005"
 	)
+	var latest driver.Value
 	switch {
 	case strings.Contains(query, "UPDATE environment_work"):
-		return &heartbeatStubRows{columns: heartbeatWorkCols, rows: [][]driver.Value{{
-			workID, "work_hb", orgID, wsID, envID, "env_hb", sesID, "sesn_hb",
-			[]byte(`{}`), nil, c.state, nil, nil, c.now, c.now, c.now, int64(60),
-			c.now, nil, c.now, c.now, nil, c.now, nil,
-		}}}, nil
+		latest = c.now
 	case strings.Contains(query, "FROM environment_work"):
-		var latest driver.Value
 		if c.latestHeartbeatAt != nil {
 			latest = *c.latestHeartbeatAt
 		}
-		return &heartbeatStubRows{columns: heartbeatWorkCols, rows: [][]driver.Value{{
-			workID, "work_hb", orgID, wsID, envID, "env_hb", sesID, "sesn_hb",
-			[]byte(`{}`), nil, c.state, nil, nil, c.now, c.now, latest, int64(60),
-			c.now, nil, c.now, c.now, nil, c.now, nil,
-		}}}, nil
 	default:
 		return nil, fmt.Errorf("unexpected query: %s", query)
 	}
+	return &mapperTestRows{columns: heartbeatWorkCols, rows: [][]driver.Value{{
+		workID, "work_hb", orgID, wsID, envID, "env_hb", sesID, "sesn_hb",
+		[]byte(`{}`), nil, c.state, nil, nil, c.now, c.now, latest, int64(60),
+		c.now, nil, c.now, c.now, nil, c.now, nil,
+	}}}, nil
 }
 
-type heartbeatStubRows struct {
-	columns []string
-	rows    [][]driver.Value
-	index   int
-}
-
-func (r *heartbeatStubRows) Columns() []string { return r.columns }
-func (r *heartbeatStubRows) Close() error      { return nil }
-func (r *heartbeatStubRows) Next(dest []driver.Value) error {
-	if r.index >= len(r.rows) {
-		return io.EOF
-	}
-	copy(dest, r.rows[r.index])
-	r.index++
-	return nil
-}
-
-func TestHeartbeatEnvironmentWorkSkipsPreconditionWhenStoppingOrStopped(t *testing.T) {
+func TestHeartbeatEnvironmentWorkStopStatePreconditionContract(t *testing.T) {
 	now := time.Date(2026, time.December, 31, 0, 0, 0, 0, time.UTC)
 	prev := now.Add(-5 * time.Second)
 	format := func(ts time.Time) string { return ts.UTC().Format(time.RFC3339) }
 
-	for _, state := range []string{"stopping", "stopped"} {
-		t.Run(state, func(t *testing.T) {
-			store := NewWithSQLDB(sql.OpenDB(&heartbeatStubConn{now: now, state: state, latestHeartbeatAt: &prev}), nil)
+	for _, tc := range []struct {
+		state   string
+		wantErr error
+	}{
+		{state: "stopping"},
+		{state: "stopped"},
+		{state: "active", wantErr: ErrPreconditionFailed},
+		{state: "queued", wantErr: ErrPreconditionFailed},
+		{state: "starting", wantErr: ErrPreconditionFailed},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			store := NewWithSQLDB(sql.OpenDB(&heartbeatStubConn{now: now, state: tc.state, latestHeartbeatAt: &prev}), nil)
+			t.Cleanup(store.Close)
 			res, err := store.HeartbeatEnvironmentWork(t.Context(), "ws", "env_hb", "work_hb", "NO_HEARTBEAT", 60, format)
-			if err != nil {
-				t.Fatalf("HeartbeatEnvironmentWork(state=%s) err = %v, want nil", state, err)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("state=%s err = %v, want %v", tc.state, err, tc.wantErr)
 			}
-			if res.Work.State != state || res.LeaseExtended {
-				t.Fatalf("HeartbeatEnvironmentWork(state=%s) = (%s, leaseExtended=%v), want (%s, false)", state, res.Work.State, res.LeaseExtended, state)
+			if tc.wantErr == nil && (res.Work.State != tc.state || res.LeaseExtended) {
+				t.Fatalf("state=%s got (%s, leaseExtended=%v), want (%s, false)", tc.state, res.Work.State, res.LeaseExtended, tc.state)
 			}
 		})
 	}
-
-	t.Run("active mismatch still fails precondition", func(t *testing.T) {
-		store := NewWithSQLDB(sql.OpenDB(&heartbeatStubConn{now: now, state: "active", latestHeartbeatAt: &prev}), nil)
-		_, err := store.HeartbeatEnvironmentWork(t.Context(), "ws", "env_hb", "work_hb", "NO_HEARTBEAT", 60, format)
-		if !errors.Is(err, ErrPreconditionFailed) {
-			t.Fatalf("HeartbeatEnvironmentWork(state=active) err = %v, want ErrPreconditionFailed", err)
-		}
-	})
 }

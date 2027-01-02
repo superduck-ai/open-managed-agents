@@ -120,6 +120,39 @@ func TestParseLimit(t *testing.T) {
 	}
 }
 
+func TestValidateMetadataRuneLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		key   string
+		value string
+		valid bool
+	}{
+		{name: "empty key", key: "", value: "x"},
+		{name: "22 cjk key (66 bytes)", key: "一二三四五六七八九十一二三四五六七八九十一二", value: "x", valid: true},
+		{name: "64 cjk key", key: strings.Repeat("中", 64), value: "x", valid: true},
+		{name: "65 cjk key", key: strings.Repeat("中", 65), value: "x"},
+		{name: "64 emoji key", key: strings.Repeat("😀", 64), value: "x", valid: true},
+		{name: "65 emoji key", key: strings.Repeat("😀", 65), value: "x"},
+		{name: "512 cjk value", key: "k", value: strings.Repeat("中", 512), valid: true},
+		{name: "513 cjk value", key: "k", value: strings.Repeat("中", 513)},
+		{name: "512 emoji value", key: "k", value: strings.Repeat("😀", 512), valid: true},
+		{name: "513 emoji value", key: "k", value: strings.Repeat("😀", 513)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateMetadataRuneLimits(map[string]string{tc.key: tc.value}, 16, "too many"); (err == nil) != tc.valid {
+				t.Fatalf("ValidateMetadataRuneLimits(%s) err = %v, want valid=%v", tc.name, err, tc.valid)
+			}
+		})
+	}
+	tooMany := make(map[string]string, 17)
+	for i := range 17 {
+		tooMany[string(rune('a'+i))] = "v"
+	}
+	if err := ValidateMetadataRuneLimits(tooMany, 16, "max 16"); err == nil || err.Error() != "max 16" {
+		t.Fatalf("17 entries err = %v, want max 16", err)
+	}
+}
+
 func TestFormatTimeUTC(t *testing.T) {
 	loc := time.FixedZone("plus-two", 2*60*60)
 	got := FormatTime(time.Date(2026, 7, 6, 12, 30, 0, 0, loc))

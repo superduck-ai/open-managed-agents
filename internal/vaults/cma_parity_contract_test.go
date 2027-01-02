@@ -31,28 +31,21 @@ func (vaultDeleteStubConn) Begin() (driver.Tx, error) { return vaultDeleteStubTx
 func (vaultDeleteStubConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
 	return vaultDeleteStubTx{}, nil
 }
+func (vaultDeleteStubConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return driver.RowsAffected(1), nil
+}
 
 type vaultDeleteStubTx struct{}
 
 func (vaultDeleteStubTx) Commit() error   { return nil }
 func (vaultDeleteStubTx) Rollback() error { return nil }
 
-func (vaultDeleteStubConn) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
-	return driver.RowsAffected(1), nil
-}
-
 func (vaultDeleteStubConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	switch {
 	case strings.Contains(query, "FROM vaults"):
-		return &vaultDeleteStubRows{
-			columns: []string{"uuid"},
-			rows:    [][]driver.Value{{"00000000-0000-0000-0000-000000000010"}},
-		}, nil
+		return &vaultDeleteStubRows{columns: []string{"uuid"}, rows: [][]driver.Value{{"00000000-0000-0000-0000-000000000010"}}}, nil
 	case strings.Contains(query, "DELETE FROM vault_credentials"):
-		return &vaultDeleteStubRows{
-			columns: []string{"external_id"},
-			rows:    nil,
-		}, nil
+		return &vaultDeleteStubRows{columns: []string{"external_id"}}, nil
 	default:
 		return nil, fmt.Errorf("unexpected query: %s", query)
 	}
@@ -75,79 +68,44 @@ func (r *vaultDeleteStubRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-func TestVaultDeleteReceiptIncludesNamedIDOnlyOnVaultDelete(t *testing.T) {
+func TestVaultDeleteReceiptAndUnicodeCodePointContract(t *testing.T) {
 	database := db.NewWithSQLDB(sql.OpenDB(vaultDeleteStubConn{}), nil)
+	t.Cleanup(database.Close)
 	handler := NewHandler(config.Config{}, database, nil, nil, nil)
 	principal := auth.Principal{
 		OrganizationUUID: "00000000-0000-0000-0000-000000000001",
 		WorkspaceUUID:    "00000000-0000-0000-0000-000000000002",
 		CredentialType:   auth.CredentialTypeAPIKey,
 	}
-
-	vaultReq := httptest.NewRequest(http.MethodDelete, "/vlt_1?beta=true", nil)
-	vaultReq = vaultReq.WithContext(auth.WithPrincipal(vaultReq.Context(), principal))
-	vaultRec := httptest.NewRecorder()
-	handler.ServeHTTP(vaultRec, vaultReq)
-	if vaultRec.Code != http.StatusOK {
-		t.Fatalf("DELETE vault status = %d body = %s", vaultRec.Code, vaultRec.Body.String())
-	}
-	var vaultResp map[string]any
-	if err := json.Unmarshal(vaultRec.Body.Bytes(), &vaultResp); err != nil {
-		t.Fatalf("unmarshal vault delete: %v", err)
-	}
-	if vaultResp["type"] != "vault_deleted" || vaultResp["id"] != "vlt_1" || vaultResp["vault_id"] != "vlt_1" {
-		t.Fatalf("vault delete receipt = %s, want id and vault_id equal to vlt_1", vaultRec.Body.String())
+	doDelete := func(path string) (int, map[string]any, string) {
+		req := httptest.NewRequest(http.MethodDelete, path, nil)
+		req = req.WithContext(auth.WithPrincipal(req.Context(), principal))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var decoded map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &decoded)
+		return rec.Code, decoded, rec.Body.String()
 	}
 
-	credReq := httptest.NewRequest(http.MethodDelete, "/vlt_1/credentials/vcrd_1?beta=true", nil)
-	credReq = credReq.WithContext(auth.WithPrincipal(credReq.Context(), principal))
-	credRec := httptest.NewRecorder()
-	handler.ServeHTTP(credRec, credReq)
-	if credRec.Code != http.StatusOK {
-		t.Fatalf("DELETE credential status = %d body = %s", credRec.Code, credRec.Body.String())
+	if code, body, raw := doDelete("/vlt_1?beta=true"); code != http.StatusOK || body["type"] != "vault_deleted" || body["id"] != "vlt_1" || body["vault_id"] != "vlt_1" {
+		t.Fatalf("DELETE vault = (%d, %s), want id and vault_id = vlt_1", code, raw)
 	}
-	var credResp map[string]any
-	if err := json.Unmarshal(credRec.Body.Bytes(), &credResp); err != nil {
-		t.Fatalf("unmarshal credential delete: %v", err)
-	}
-	if credResp["type"] != "vault_credential_deleted" || credResp["id"] != "vcrd_1" {
-		t.Fatalf("credential delete receipt = %s", credRec.Body.String())
-	}
-	if _, exists := credResp["vault_id"]; exists {
-		t.Fatalf("vault_credential_deleted unexpectedly contains vault_id: %s", credRec.Body.String())
-	}
-}
-
-func TestVaultMetadataAndDisplayNameUnicodeCodePointContract(t *testing.T) {
-	cjk22 := "一二三四五六七八九十一二三四五六七八九十一二"
-	for _, tc := range []struct {
-		name  string
-		key   string
-		value string
-		valid bool
-	}{
-		{name: "22 cjk key (66 utf8 bytes)", key: cjk22, value: "x", valid: true},
-		{name: "64 cjk key", key: strings.Repeat("中", 64), value: "x", valid: true},
-		{name: "65 cjk key", key: strings.Repeat("中", 65), value: "x", valid: false},
-		{name: "64 emoji key", key: strings.Repeat("😀", 64), value: "x", valid: true},
-		{name: "65 emoji key", key: strings.Repeat("😀", 65), value: "x", valid: false},
-		{name: "512 cjk value", key: "k", value: strings.Repeat("中", 512), valid: true},
-		{name: "513 cjk value", key: "k", value: strings.Repeat("中", 513), valid: false},
-		{name: "512 emoji value", key: "k", value: strings.Repeat("😀", 512), valid: true},
-		{name: "513 emoji value", key: "k", value: strings.Repeat("😀", 513), valid: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateMetadata(map[string]string{tc.key: tc.value})
-			if (err == nil) != tc.valid {
-				t.Fatalf("validateMetadata(%s) err = %v, want valid=%v", tc.name, err, tc.valid)
-			}
-		})
+	if code, body, raw := doDelete("/vlt_1/credentials/vcrd_1?beta=true"); code != http.StatusOK || body["type"] != "vault_credential_deleted" || body["id"] != "vcrd_1" || body["vault_id"] != nil {
+		t.Fatalf("DELETE credential = (%d, %s), want vault_credential_deleted without vault_id", code, raw)
 	}
 
-	if err := validateDisplayName(strings.Repeat("中", 255)); err != nil {
-		t.Fatalf("validateDisplayName(255 cjk) err = %v, want nil", err)
+	if err := validateMetadata(map[string]string{strings.Repeat("中", 64): strings.Repeat("😀", 512)}); err != nil {
+		t.Fatalf("validateMetadata(64 cjk, 512 emoji) err = %v", err)
 	}
-	if err := validateDisplayName(strings.Repeat("中", 256)); err == nil {
-		t.Fatal("validateDisplayName(256 cjk) accepted >255 runes")
+	if err := validateMetadata(map[string]string{strings.Repeat("中", 65): "x"}); err == nil {
+		t.Fatal("validateMetadata(65 cjk) accepted >64 runes")
+	}
+	for _, ch := range []string{"中", "😀"} {
+		if err := validateDisplayName(strings.Repeat(ch, 255)); err != nil {
+			t.Fatalf("validateDisplayName(255x%q) err = %v", ch, err)
+		}
+		if err := validateDisplayName(strings.Repeat(ch, 256)); err == nil {
+			t.Fatalf("validateDisplayName(256x%q) accepted >255 runes", ch)
+		}
 	}
 }

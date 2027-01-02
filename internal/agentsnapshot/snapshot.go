@@ -1,6 +1,7 @@
 package agentsnapshot
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 
@@ -20,21 +21,21 @@ func EnsureExecutionIdentity(snapshot json.RawMessage) json.RawMessage {
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(snapshot, &fields); err != nil || len(fields) == 0 {
-		return httpapi.RawOr(snapshot, `{}`)
+		return bytes.Clone(httpapi.RawOr(snapshot, `{}`))
 	}
 	if rawIdentity, ok := fields["execution_identity"]; ok && !httpapi.IsJSONNull(rawIdentity) {
-		return snapshot
+		return bytes.Clone(snapshot)
 	}
 	if rawType, ok := fields["type"]; ok {
 		var snapshotType string
 		if err := json.Unmarshal(rawType, &snapshotType); err == nil && snapshotType == "inline" {
-			return snapshot
+			return bytes.Clone(snapshot)
 		}
 	}
 	fields["execution_identity"] = DefaultExecutionIdentity()
 	encoded, err := httpapi.MarshalRaw(fields)
 	if err != nil {
-		return snapshot
+		return bytes.Clone(snapshot)
 	}
 	return encoded
 }

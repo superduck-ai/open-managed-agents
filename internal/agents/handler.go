@@ -495,10 +495,8 @@ func (h *Handler) stateFromCreate(r *http.Request, principal auth.Principal, age
 }
 
 func (h *Handler) stateFromUpdate(r *http.Request, principal auth.Principal, current db.Agent, body *agentMutationRequest) (agentState, error) {
-	if len(body.ExecutionIdentity) > 0 {
-		if err := validateExecutionIdentity(body.ExecutionIdentity); err != nil {
-			return agentState{}, err
-		}
+	if err := validateExecutionIdentity(body.ExecutionIdentity); err != nil {
+		return agentState{}, err
 	}
 	modelRaw := append(json.RawMessage(nil), current.Model...)
 	if len(body.Model) > 0 {

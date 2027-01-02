@@ -124,35 +124,72 @@ func (b *memoryPathBackend) moveFile(
 	if apiErr != nil {
 		return fileResponse{}, apiErr
 	}
-	current, apiErr := b.loadMemoryFile(ctx, principal.WorkspaceUUID, mount, source.Rel)
-	if apiErr != nil {
-		return fileResponse{}, apiErr
-	}
-	deleteVersionID, err := ids.New("memver_")
-	if err != nil {
-		return fileResponse{}, internalError("allocate memory version id", err)
-	}
-	sourceVersionID, err := ids.New("memver_")
-	if err != nil {
-		return fileResponse{}, internalError("allocate memory version id", err)
-	}
 	destPath := dest.Rel
-	result, err := b.memories.MoveMemory(ctx, db.MoveMemoryInput{
-		WorkspaceUUID:                      principal.WorkspaceUUID,
-		MemoryStoreExternalID:              mount.MemoryStoreExternalID,
-		SourceMemoryExternalID:             current.ExternalID,
-		DestinationPath:                    destPath,
-		SourceVersionUUID:                  uuid.NewV4().String(),
-		SourceVersionExternalID:            sourceVersionID,
-		DestinationDeleteVersionUUID:       uuid.NewV4().String(),
-		DestinationDeleteVersionExternalID: deleteVersionID,
-		Actor:                              sessionMemoryActor(mount.SessionExternalID),
-		Now:                                b.now().UTC(),
-	})
-	if err != nil {
-		return fileResponse{}, mapMemoryMutationError("move memory", err)
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		current, loadErr := b.loadMemoryFile(ctx, principal.WorkspaceUUID, mount, source.Rel)
+		if loadErr != nil {
+			return fileResponse{}, loadErr
+		}
+		content, readErr := b.readMemoryObject(ctx, current)
+		if readErr != nil {
+			return fileResponse{}, readErr
+		}
+		deleteVersionID, err := ids.New("memver_")
+		if err != nil {
+			return fileResponse{}, internalError("allocate memory version id", err)
+		}
+		sourceVersionID, err := ids.New("memver_")
+		if err != nil {
+			return fileResponse{}, internalError("allocate memory version id", err)
+		}
+		sourceVersionUUID := uuid.NewV4().String()
+		objectKey := db.MemoryContentObjectKey(principal.WorkspaceUUID, mount.MemoryStoreUUID, current.UUID, sourceVersionUUID)
+		contentSHA := sha256HexBytes(content)
+		if _, err := b.store.Upload(ctx, objectKey, bytes.NewReader(content), storage.UploadOptions{
+			Size:        int64(len(content)),
+			ContentType: "text/plain; charset=utf-8",
+		}); err != nil {
+			return fileResponse{}, mapBlobstoreError("upload memory", err)
+		}
+		result, err := b.memories.MoveMemory(ctx, db.MoveMemoryInput{
+			WorkspaceUUID:                      principal.WorkspaceUUID,
+			MemoryStoreExternalID:              mount.MemoryStoreExternalID,
+			SourceMemoryExternalID:             current.ExternalID,
+			DestinationPath:                    destPath,
+			SourceVersionUUID:                  sourceVersionUUID,
+			SourceVersionExternalID:            sourceVersionID,
+			ContentProvided:                    true,
+			ContentSizeBytes:                   int64(len(content)),
+			ContentSHA256:                      contentSHA,
+			S3Bucket:                           b.store.Name(),
+			S3Key:                              objectKey,
+			BaseVersionExternalID:              current.CurrentVersionExternalID,
+			DestinationDeleteVersionUUID:       uuid.NewV4().String(),
+			DestinationDeleteVersionExternalID: deleteVersionID,
+			Actor:                              sessionMemoryActor(mount.SessionExternalID),
+			Now:                                b.now().UTC(),
+		})
+		if errors.Is(err, db.ErrVersionConflict) {
+			cleanupErr := b.discardMemoryObject(ctx, principal.WorkspaceUUID, objectKey, sourceVersionID)
+			if cleanupErr != nil {
+				return fileResponse{}, internalError("schedule discarded memory cleanup", cleanupErr)
+			}
+			lastErr = err
+			continue
+		}
+		if err != nil {
+			cleanupErr := b.discardMemoryObject(ctx, principal.WorkspaceUUID, objectKey, sourceVersionID)
+			return fileResponse{}, mapMemoryMutationError("move memory", errors.Join(err, cleanupErr))
+		}
+		if !result.VersionCreated {
+			if cleanupErr := b.discardMemoryObject(ctx, principal.WorkspaceUUID, objectKey, sourceVersionID); cleanupErr != nil {
+				return fileResponse{}, internalError("schedule discarded memory cleanup", cleanupErr)
+			}
+		}
+		return fileResponse{File: memoryFilePayload(result.Memory, filesystem.ExternalID, dest.filestorePath(), "text/plain")}, nil
 	}
-	return fileResponse{File: memoryFilePayload(result.Memory, filesystem.ExternalID, dest.filestorePath(), "text/plain")}, nil
+	return fileResponse{}, mapMemoryMutationError("move memory", lastErr)
 }
 
 func (b *memoryPathBackend) makeDirectory(

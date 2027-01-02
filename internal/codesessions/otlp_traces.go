@@ -21,7 +21,14 @@ func (h *Handler) traceExportSettings(ctx context.Context, organizationUUID, wor
 	if h.traceExporter == nil {
 		return nil
 	}
-	coverage, err := h.traceExporter.Coverage(ctx, organizationUUID, workspaceUUID)
+	releaseDB, dbAdmitted := h.acquireOTLPDB()
+	if !dbAdmitted {
+		return nil
+	}
+	dbCtx, dbCancel := h.otlpDBContext(ctx)
+	coverage, err := h.traceExporter.Coverage(dbCtx, organizationUUID, workspaceUUID)
+	dbCancel()
+	releaseDB()
 	if err != nil {
 		h.logger.WarnContext(ctx, "load telemetry destinations for worker", "workspace_uuid", workspaceUUID, "error", err)
 		return nil
@@ -59,12 +66,22 @@ func (h *Handler) handleCodeSessionWorkerTraces(w http.ResponseWriter, r *http.R
 		writeOTLPStatus(w, protocol, http.StatusBadRequest, "invalid OTLP trace payload", "")
 		return
 	}
-	primary, _, err := h.db.GetPrimarySessionThreadExternalID(r.Context(), credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
+	releaseDB, dbAdmitted := h.acquireOTLPDB()
+	if !dbAdmitted {
+		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
+		return
+	}
+	dbCtx, dbCancel := h.otlpDBContext(r.Context())
+	primary, _, err := h.db.GetPrimarySessionThreadExternalID(dbCtx, credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
 	if err != nil {
+		dbCancel()
+		releaseDB()
 		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
 		return
 	}
-	threads, err := h.db.ListSessionThreads(r.Context(), credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
+	threads, err := h.db.ListSessionThreads(dbCtx, credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
+	dbCancel()
+	releaseDB()
 	if err != nil {
 		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
 		return

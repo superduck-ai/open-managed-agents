@@ -20,20 +20,25 @@ func NewClusterRouter(local *Registry, owners OwnerStore, client *ForwardClient,
 }
 
 func (c *ClusterRouter) Lookup(ctx context.Context, codeSessionUUID string) (Tunnel, error) {
-	if tunnel, err := c.local.Lookup(ctx, codeSessionUUID); err == nil {
-		return tunnel, nil
-	}
+	localConn, localOwner, hasLocal := c.local.lookupLocal(codeSessionUUID)
 	owner, err := c.owner(ctx, codeSessionUUID)
-	if err != nil {
+	if hasLocal {
+		if err != nil || owner == "" || owner == localOwner {
+			return localConn, nil
+		}
+		c.local.evict(codeSessionUUID, localConn)
+	} else if err != nil {
 		return nil, err
 	}
-	address, _, _ := strings.Cut(owner, "#")
-	if owner == "" || owner == c.local.Owner() || address == "" {
+	instance := ownerInstance(owner)
+	address, _, _ := strings.Cut(instance, "#")
+	if owner == "" || ownerBelongsTo(owner, c.local.Owner()) || address == "" {
 		return nil, ErrNoTunnel
 	}
 	return &remoteTunnel{
 		client:          c.client,
 		owner:           owner,
+		signerOwner:     instance,
 		address:         address,
 		codeSessionUUID: codeSessionUUID,
 		release:         func(owner string) { c.release(codeSessionUUID, owner) },
@@ -44,7 +49,7 @@ func (c *ClusterRouter) Lookup(ctx context.Context, codeSessionUUID string) (Tun
 func (c *ClusterRouter) WaitOnline(ctx context.Context, codeSessionUUID string) error {
 	return c.local.waitOnline(ctx, codeSessionUUID, func(ctx context.Context) bool {
 		owner, err := c.owner(ctx, codeSessionUUID)
-		return err == nil && owner != "" && owner != c.local.Owner()
+		return err == nil && owner != "" && !ownerBelongsTo(owner, c.local.Owner())
 	})
 }
 

@@ -104,6 +104,7 @@ type MemoryMapper interface {
 	FindPathConflict(ctx context.Context, workspaceUUID, storeUUID, path, excludeMemoryUUID string) (string, bool, error)
 	FindByPath(ctx context.Context, workspaceUUID, memoryStoreExternalID, path string) (memoryRow, bool, error)
 	CountActiveHead(ctx context.Context, workspaceUUID, memoryStoreExternalID, versionUUID string) (int, error)
+	CountActiveByObjectKey(ctx context.Context, workspaceUUID, s3Bucket, s3Key string) (int, error)
 	CountActiveByStore(ctx context.Context, workspaceUUID, memoryStoreExternalID string) (int, error)
 	DeleteByStoreUUID(ctx context.Context, workspaceUUID, storeUUID string) error
 }

@@ -38,9 +38,4 @@
         DELETE FROM workbench_generated_test_cases
         WHERE uuid = #{testCaseUUID}
     </delete>
-
-    <delete id="DeleteByOrganization" result="exec">
-        DELETE FROM workbench_generated_test_cases
-        WHERE organization_uuid = #{organizationUUID}
-    </delete>
 </mapper>

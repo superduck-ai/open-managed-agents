@@ -9,8 +9,8 @@ import (
 const onlineSubjectPrefix = "oma.session_port.online."
 
 type OnlineNotifier interface {
-	Publish(codeSessionUUID string) error
-	Subscribe(codeSessionUUID string) (<-chan struct{}, func(), error)
+	Publish(codeSessionUUID, owner string) error
+	Subscribe(codeSessionUUID string) (<-chan string, func(), error)
 }
 
 type NATSOnlineNotifier struct {
@@ -25,16 +25,25 @@ func onlineSubject(codeSessionUUID string) string {
 	return onlineSubjectPrefix + codeSessionUUID
 }
 
-func (n *NATSOnlineNotifier) Publish(codeSessionUUID string) error {
-	return n.connection.Publish(onlineSubject(codeSessionUUID), nil)
+func (n *NATSOnlineNotifier) Publish(codeSessionUUID, owner string) error {
+	return n.connection.Publish(onlineSubject(codeSessionUUID), []byte(owner))
 }
 
-func (n *NATSOnlineNotifier) Subscribe(codeSessionUUID string) (<-chan struct{}, func(), error) {
-	signal := make(chan struct{}, 1)
-	subscription, err := n.connection.Subscribe(onlineSubject(codeSessionUUID), func(*nats.Msg) {
+func (n *NATSOnlineNotifier) Subscribe(codeSessionUUID string) (<-chan string, func(), error) {
+	signal := make(chan string, 4)
+	subscription, err := n.connection.Subscribe(onlineSubject(codeSessionUUID), func(msg *nats.Msg) {
+		owner := string(msg.Data)
 		select {
-		case signal <- struct{}{}:
+		case signal <- owner:
 		default:
+			select {
+			case <-signal:
+			default:
+			}
+			select {
+			case signal <- owner:
+			default:
+			}
 		}
 	})
 	if err != nil {

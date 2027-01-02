@@ -140,8 +140,7 @@ func (d *DB) DeleteWorkbenchPromptState(
 	if err != nil {
 		return nil
 	}
-	typedWorkspaceUUID, err := parseDBUUID("workspace_uuid", workspaceUUID)
-	if err != nil {
+	if _, err := parseDBUUID("workspace_uuid", workspaceUUID); err != nil {
 		return nil
 	}
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
@@ -149,18 +148,12 @@ func (d *DB) DeleteWorkbenchPromptState(
 		revisionMapper := NewWorkbenchPromptRevisionMapper(executor)
 		kvMapper := NewWorkbenchPromptKVMapper(executor)
 		evaluationMapper := NewWorkbenchEvaluationMapper(executor)
-		generatedTestCaseMapper := NewWorkbenchGeneratedTestCaseMapper(executor)
 
-		promptRefUUID, txErr := promptMapper.ResetAndReturnUUID(ctx, resetWorkbenchPromptParams{
-			OrganizationUUID: organizationUUID.String(),
-			PromptUUID:       promptUUID,
-			WorkspaceUUID:    typedWorkspaceUUID.String(),
-			WorkspaceDisplayID: firstNonEmpty(
-				strings.TrimSpace(workspaceDisplayID),
-				strings.TrimSpace(workspaceUUID),
-			),
-		})
-		if txErr != nil {
+		promptRefUUID, found, txErr := promptMapper.FindUUIDForUpdate(ctx, organizationUUID.String(), promptUUID)
+		if txErr != nil || !found {
+			return txErr
+		}
+		if txErr = evaluationMapper.DeleteByPromptRefUUID(ctx, organizationUUID.String(), promptRefUUID); txErr != nil {
 			return txErr
 		}
 		if txErr = revisionMapper.DeleteByPromptRefUUID(ctx, promptRefUUID); txErr != nil {
@@ -169,10 +162,7 @@ func (d *DB) DeleteWorkbenchPromptState(
 		if txErr = kvMapper.DeleteByPromptRefUUID(ctx, promptRefUUID); txErr != nil {
 			return txErr
 		}
-		if txErr = evaluationMapper.DeleteByOrganization(ctx, organizationUUID.String()); txErr != nil {
-			return txErr
-		}
-		return generatedTestCaseMapper.DeleteByOrganization(ctx, organizationUUID.String())
+		return promptMapper.ResetByUUID(ctx, organizationUUID.String(), promptRefUUID)
 	})
 }
 

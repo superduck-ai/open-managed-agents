@@ -58,8 +58,8 @@ func TestRedisOwnerStoreReleaseKeepsNewerOwner(t *testing.T) {
 	if got, _ := instance.Get(ownerKey("cs-1")); got != "instance-b" {
 		t.Fatalf("owner after stale release = %q", got)
 	}
-	if err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil {
-		t.Fatal(err)
+	if owned, err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil || owned {
+		t.Fatalf("stale refresh = (%t, %v), want (false, nil)", owned, err)
 	}
 	if got, _ := instance.Get(ownerKey("cs-1")); got != "instance-b" {
 		t.Fatalf("stale refresh replaced owner: %q", got)
@@ -83,15 +83,15 @@ func TestRedisOwnerStoreClaimsAndRefreshesWithTTL(t *testing.T) {
 		t.Fatalf("claim ttl = %s", ttl)
 	}
 	instance.FastForward(50 * time.Second)
-	if err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil {
-		t.Fatal(err)
+	if owned, err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil || !owned {
+		t.Fatalf("refresh = (%t, %v), want (true, nil)", owned, err)
 	}
 	if ttl := instance.TTL(ownerKey("cs-1")); ttl != ownerTTL {
 		t.Fatalf("refreshed ttl = %s", ttl)
 	}
 	instance.FastForward(2 * ownerTTL)
-	if err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil {
-		t.Fatal(err)
+	if owned, err := store.Refresh(ctx, "cs-1", "instance-a"); err != nil || !owned {
+		t.Fatalf("restore refresh = (%t, %v), want (true, nil)", owned, err)
 	}
 	if got, _ := instance.Get(ownerKey("cs-1")); got != "instance-a" {
 		t.Fatalf("expired owner was not restored: %q", got)
@@ -131,7 +131,7 @@ func TestRegistryPublishesOnlineNotificationAcrossInstances(t *testing.T) {
 		t.Fatalf("WaitOnline = %v", err)
 	}
 	owner, err := redisClient.Get(context.Background(), ownerKey(TestCodeSessionUUID)).Result()
-	if err != nil || owner != "instance-b" {
+	if err != nil || !ownerBelongsTo(owner, "instance-b") {
 		t.Fatalf("owner = %q, %v", owner, err)
 	}
 	if _, err := waiting.Lookup(context.Background(), TestCodeSessionUUID); !errors.Is(err, ErrNoTunnel) {
@@ -149,7 +149,7 @@ func TestRegistryCloseAllAsksClientsToReconnectAndReleasesOwners(t *testing.T) {
 	client := server.Connect(t)
 	WaitFor(t, func() bool {
 		owner, _ := redisClient.Get(context.Background(), ownerKey(TestCodeSessionUUID)).Result()
-		return owner == "10.0.0.1:38090#instance-a"
+		return ownerBelongsTo(owner, "10.0.0.1:38090#instance-a")
 	})
 	server.Registry.CloseAll()
 	select {
@@ -165,5 +165,35 @@ func TestRegistryCloseAllAsksClientsToReconnectAndReleasesOwners(t *testing.T) {
 	}
 	if _, err := server.Registry.Lookup(context.Background(), TestCodeSessionUUID); !errors.Is(err, ErrNoTunnel) {
 		t.Fatalf("lookup after shutdown = %v", err)
+	}
+}
+
+func TestRegistryRefreshEvictsSupersededOwner(t *testing.T) {
+	_, redisClient := startRedis(t)
+	owners := NewRedisOwnerStore(redisClient)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	regA := NewRegistry("10.0.0.1:38090#instance-a", owners, nil, logger)
+	regB := NewRegistry("10.0.0.2:38090#instance-b", owners, nil, logger)
+
+	connA := &Conn{identity: Identity{CodeSessionUUID: TestCodeSessionUUID, CodeSessionExternalID: TestCodeSessionID}, closed: make(chan struct{})}
+	connB := &Conn{identity: Identity{CodeSessionUUID: TestCodeSessionUUID, CodeSessionExternalID: TestCodeSessionID}, closed: make(chan struct{})}
+	regA.register(connA)
+	regB.register(connB)
+
+	regA.refreshOwners(context.Background())
+
+	select {
+	case <-connA.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("refreshOwners did not evict superseded local connection")
+	}
+	if !errors.Is(connA.Err(), errReplaced) {
+		t.Fatalf("connA.Err() = %v, want errReplaced", connA.Err())
+	}
+	if _, err := regA.Lookup(context.Background(), TestCodeSessionUUID); !errors.Is(err, ErrNoTunnel) {
+		t.Fatalf("regA.Lookup after eviction = %v, want ErrNoTunnel", err)
+	}
+	if owner, err := owners.Get(context.Background(), TestCodeSessionUUID); err != nil || !ownerBelongsTo(owner, regB.Owner()) {
+		t.Fatalf("owner after regA eviction = %q, %v", owner, err)
 	}
 }

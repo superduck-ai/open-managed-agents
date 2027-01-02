@@ -86,8 +86,14 @@
         <include refid="returningColumns"/>
     </delete>
 
-    <delete id="DeleteByOrganization" result="exec">
+    <delete id="DeleteByPromptRefUUID" result="exec">
         DELETE FROM workbench_evaluations
         WHERE organization_uuid = #{organizationUUID}
+        AND revision_ref_uuid IN (
+            SELECT uuid
+            FROM workbench_prompt_revisions
+            WHERE organization_uuid = #{organizationUUID}
+            AND prompt_ref_uuid = #{promptRefUUID}
+        )
     </delete>
 </mapper>

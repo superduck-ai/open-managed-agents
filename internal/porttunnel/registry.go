@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 )
 
@@ -22,13 +23,19 @@ type Router interface {
 	WaitOnline(ctx context.Context, codeSessionUUID string) error
 }
 
+type registryEntry struct {
+	conn      *Conn
+	owner     string
+	stopWatch func()
+}
+
 type Registry struct {
 	owner    string
 	owners   OwnerStore
 	notifier OnlineNotifier
 	logger   *slog.Logger
 	mu       sync.Mutex
-	conns    map[string]*Conn
+	conns    map[string]registryEntry
 	waiters  map[string][]chan struct{}
 }
 
@@ -38,21 +45,25 @@ func NewRegistry(owner string, owners OwnerStore, notifier OnlineNotifier, logge
 		owners:   owners,
 		notifier: notifier,
 		logger:   logging.LoggerOrDefault(logger),
-		conns:    make(map[string]*Conn),
+		conns:    make(map[string]registryEntry),
 		waiters:  make(map[string][]chan struct{}),
 	}
 }
 
 func (r *Registry) register(conn *Conn) {
 	key := conn.identity.CodeSessionUUID
+	connOwner := formatConnOwner(r.owner, uuid.NewString())
 	r.mu.Lock()
 	previous := r.conns[key]
-	r.conns[key] = conn
+	r.conns[key] = registryEntry{conn: conn, owner: connOwner}
 	waiters := r.waiters[key]
 	delete(r.waiters, key)
 	r.mu.Unlock()
-	if previous != nil {
-		previous.Close(errReplaced)
+	if previous.stopWatch != nil {
+		previous.stopWatch()
+	}
+	if previous.conn != nil {
+		previous.conn.Close(errReplaced)
 	}
 	for _, waiter := range waiters {
 		close(waiter)
@@ -60,31 +71,123 @@ func (r *Registry) register(conn *Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
 	defer cancel()
 	if r.owners != nil {
-		if err := r.owners.Claim(ctx, key, r.owner); err != nil {
+		if r.notifier != nil {
+			r.startTakeoverWatch(key, conn, connOwner)
+		}
+		if !r.isCurrent(key, conn) {
+			return
+		}
+		if err := r.owners.Claim(ctx, key, connOwner); err != nil {
 			r.logger.WarnContext(ctx, "claim session port tunnel owner", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
+		} else if !r.isCurrent(key, conn) {
+			if err := r.owners.Release(ctx, key, connOwner); err != nil {
+				r.logger.WarnContext(ctx, "release superseded session port tunnel owner", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
+			}
+			return
 		}
 	}
-	if r.notifier != nil {
-		if err := r.notifier.Publish(key); err != nil {
+	if r.notifier != nil && r.isCurrent(key, conn) {
+		if err := r.notifier.Publish(key, connOwner); err != nil {
 			r.logger.WarnContext(ctx, "publish session port tunnel online", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
 		}
 	}
 }
 
+func (r *Registry) startTakeoverWatch(key string, conn *Conn, connOwner string) {
+	updates, unsubscribe, err := r.notifier.Subscribe(key)
+	if err != nil {
+		r.logger.Warn("subscribe session port tunnel takeover", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
+		return
+	}
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			unsubscribe()
+		})
+	}
+	r.mu.Lock()
+	entry, ok := r.conns[key]
+	if !ok || entry.conn != conn {
+		r.mu.Unlock()
+		stop()
+		return
+	}
+	entry.stopWatch = stop
+	r.conns[key] = entry
+	r.mu.Unlock()
+
+	go func() {
+		defer stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-conn.Done():
+				return
+			case announcedOwner, open := <-updates:
+				if !open {
+					return
+				}
+				if announcedOwner != "" && announcedOwner == connOwner {
+					continue
+				}
+				checkCtx, cancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
+				currentOwner, getErr := r.owners.Get(checkCtx, key)
+				cancel()
+				if getErr != nil {
+					r.logger.Warn("verify session port tunnel owner on takeover", "code_session_id", conn.identity.CodeSessionExternalID, "error", getErr)
+					continue
+				}
+				if currentOwner != "" && currentOwner != connOwner {
+					r.evict(key, conn)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (r *Registry) evict(key string, conn *Conn) {
+	r.mu.Lock()
+	entry, ok := r.conns[key]
+	var stopWatch func()
+	if ok && entry.conn == conn {
+		stopWatch = entry.stopWatch
+		delete(r.conns, key)
+	}
+	r.mu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
+	conn.Close(errReplaced)
+}
+
+func (r *Registry) isCurrent(key string, conn *Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conns[key].conn == conn && conn.Err() == nil
+}
+
 func (r *Registry) unregister(conn *Conn) {
 	key := conn.identity.CodeSessionUUID
 	r.mu.Lock()
-	current := r.conns[key] == conn
+	entry, ok := r.conns[key]
+	current := ok && entry.conn == conn
 	if current {
 		delete(r.conns, key)
 	}
 	r.mu.Unlock()
+	if current && entry.stopWatch != nil {
+		entry.stopWatch()
+	}
 	if !current || r.owners == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
 	defer cancel()
-	if err := r.owners.Release(ctx, key, r.owner); err != nil {
+	if err := r.owners.Release(ctx, key, entry.owner); err != nil {
 		r.logger.WarnContext(ctx, "release session port tunnel owner", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
 	}
 }
@@ -106,26 +209,50 @@ func (r *Registry) Run(ctx context.Context) {
 }
 
 func (r *Registry) refreshOwners(ctx context.Context) {
+	type ownedConn struct {
+		key   string
+		conn  *Conn
+		owner string
+	}
 	r.mu.Lock()
-	keys := make([]string, 0, len(r.conns))
-	for key := range r.conns {
-		keys = append(keys, key)
+	snapshot := make([]ownedConn, 0, len(r.conns))
+	for key, entry := range r.conns {
+		snapshot = append(snapshot, ownedConn{key: key, conn: entry.conn, owner: entry.owner})
 	}
 	r.mu.Unlock()
-	for _, key := range keys {
+	for _, item := range snapshot {
 		refreshCtx, cancel := context.WithTimeout(ctx, ownerOperationTimeout)
-		if err := r.owners.Refresh(refreshCtx, key, r.owner); err != nil {
-			r.logger.WarnContext(refreshCtx, "refresh session port tunnel owner", "code_session_uuid", key, "error", err)
-		}
+		owned, err := r.owners.Refresh(refreshCtx, item.key, item.owner)
 		cancel()
+		if err != nil {
+			r.logger.WarnContext(ctx, "refresh session port tunnel owner", "code_session_uuid", item.key, "error", err)
+			continue
+		}
+		if !owned {
+			r.evict(item.key, item.conn)
+			continue
+		}
+		if !r.isCurrent(item.key, item.conn) {
+			releaseCtx, releaseCancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
+			_ = r.owners.Release(releaseCtx, item.key, item.owner)
+			releaseCancel()
+		}
 	}
 }
 
-func (r *Registry) Lookup(_ context.Context, codeSessionUUID string) (Tunnel, error) {
+func (r *Registry) lookupLocal(codeSessionUUID string) (*Conn, string, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	conn := r.conns[codeSessionUUID]
-	if conn == nil || conn.Err() != nil {
+	entry, ok := r.conns[codeSessionUUID]
+	if !ok || entry.conn == nil || entry.conn.Err() != nil {
+		return nil, "", false
+	}
+	return entry.conn, entry.owner, true
+}
+
+func (r *Registry) Lookup(_ context.Context, codeSessionUUID string) (Tunnel, error) {
+	conn, _, ok := r.lookupLocal(codeSessionUUID)
+	if !ok {
 		return nil, ErrNoTunnel
 	}
 	return conn, nil
@@ -138,8 +265,8 @@ func (r *Registry) Owner() string {
 func (r *Registry) CloseAll() {
 	r.mu.Lock()
 	conns := make([]*Conn, 0, len(r.conns))
-	for _, conn := range r.conns {
-		conns = append(conns, conn)
+	for _, entry := range r.conns {
+		conns = append(conns, entry.conn)
 	}
 	r.mu.Unlock()
 	for _, conn := range conns {
@@ -155,7 +282,7 @@ func (r *Registry) WaitOnline(ctx context.Context, codeSessionUUID string) error
 func (r *Registry) waitOnline(ctx context.Context, codeSessionUUID string, onlineElsewhere func(context.Context) bool) error {
 	local := make(chan struct{})
 	r.mu.Lock()
-	if conn := r.conns[codeSessionUUID]; conn != nil && conn.Err() == nil {
+	if entry, ok := r.conns[codeSessionUUID]; ok && entry.conn != nil && entry.conn.Err() == nil {
 		r.mu.Unlock()
 		return nil
 	}
@@ -164,11 +291,23 @@ func (r *Registry) waitOnline(ctx context.Context, codeSessionUUID string, onlin
 	defer r.dropWaiter(codeSessionUUID, local)
 	signals := []<-chan struct{}{local}
 	if r.notifier != nil {
-		remote, unsubscribe, err := r.notifier.Subscribe(codeSessionUUID)
+		remoteUpdates, unsubscribe, err := r.notifier.Subscribe(codeSessionUUID)
 		if err != nil {
 			r.logger.WarnContext(ctx, "subscribe session port tunnel online", "code_session_uuid", codeSessionUUID, "error", err)
 		} else {
 			defer unsubscribe()
+			remote := make(chan struct{}, 1)
+			stopBridge := make(chan struct{})
+			defer close(stopBridge)
+			go func() {
+				select {
+				case _, ok := <-remoteUpdates:
+					if ok {
+						close(remote)
+					}
+				case <-stopBridge:
+				}
+			}()
 			signals = append(signals, remote)
 		}
 	}

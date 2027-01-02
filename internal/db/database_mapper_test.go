@@ -51,7 +51,7 @@ func TestDatabaseSeedMapperBuilders(t *testing.T) {
 				"params.CreatedByUserUUID", "params.Name", "params.PartialKeyHint",
 			},
 			wantSensitiveArgumentNames: []string{"params.KeyHash"},
-			wantSQLFragments:           []string{"INSERT INTO api_keys", "ON CONFLICT (external_id)"},
+			wantSQLFragments:           []string{"INSERT INTO api_keys", "ON CONFLICT (external_id) DO NOTHING"},
 		},
 	}
 

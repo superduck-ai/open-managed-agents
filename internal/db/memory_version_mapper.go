@@ -101,6 +101,7 @@ type MemoryVersionMapper interface {
 	FindForUpdate(ctx context.Context, workspaceUUID, memoryStoreExternalID, versionExternalID string) (memoryVersionRow, error)
 	ListPage(ctx context.Context, params listMemoryVersionsParams) ([]memoryVersionRow, error)
 	ListObjectRefsByStoreUUID(ctx context.Context, workspaceUUID, storeUUID string) ([]memoryObjectRefRow, error)
+	CountUnredactedByObjectKey(ctx context.Context, workspaceUUID, s3Bucket, s3Key, excludeVersionUUID string) (int, error)
 	RedactByExternalID(ctx context.Context, params redactMemoryVersionParams) (memoryVersionRow, error)
 	DeleteByStoreUUID(ctx context.Context, workspaceUUID, storeUUID string) error
 }

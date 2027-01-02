@@ -202,7 +202,10 @@ func (c *cluster) request(t *testing.T, ctx context.Context, instance *clusterIn
 func (c *cluster) connectOwner(t *testing.T, options porttunnel.FakeClientOptions) {
 	t.Helper()
 	c.b.public.ConnectWithOptions(t, options)
-	porttunnel.WaitFor(t, func() bool { return c.owner(t) == c.b.owner })
+	porttunnel.WaitFor(t, func() bool {
+		owner := c.owner(t)
+		return owner == c.b.owner || strings.HasPrefix(owner, c.b.owner+"@")
+	})
 }
 
 func (c *cluster) dialer(instance *clusterInstance) *websocket.Dialer {
@@ -289,7 +292,7 @@ func TestClusterOwnerWithoutTunnelWaitsForReconnect(t *testing.T) {
 	if response.StatusCode != http.StatusCreated || string(body) != "GET:" {
 		t.Fatalf("status=%d body=%s", response.StatusCode, body)
 	}
-	if owner := c.owner(t); owner != c.a.owner {
+	if owner := c.owner(t); owner != c.a.owner && !strings.HasPrefix(owner, c.a.owner+"@") {
 		t.Fatalf("owner after reconnect = %q", owner)
 	}
 }

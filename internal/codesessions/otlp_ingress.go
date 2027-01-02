@@ -3,11 +3,13 @@ package codesessions
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -19,6 +21,8 @@ import (
 const (
 	defaultOTLPGlobalConcurrency  = 32
 	defaultOTLPSessionConcurrency = 2
+	defaultOTLPDBConcurrency      = 2
+	defaultOTLPDBTimeout          = 300 * time.Millisecond
 )
 
 // otlpAdmission bounds OTLP work before decoding or forwarding. The per-session
@@ -82,6 +86,56 @@ type otlpWorkerRequest struct {
 	release           func()
 }
 
+func (h *Handler) acquireOTLPDB() (func(), bool) {
+	if h.otlpDBAdmission == nil {
+		return func() {}, true
+	}
+	select {
+	case h.otlpDBAdmission <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-h.otlpDBAdmission
+			})
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func (h *Handler) otlpDBContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := h.otlpDBTimeout
+	if timeout <= 0 {
+		timeout = defaultOTLPDBTimeout
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (h *Handler) authorizeOTLPWorker(ctx context.Context, claims SessionCredentialClaims) error {
+	if h.authorizeOTLPClaims != nil {
+		return h.authorizeOTLPClaims(ctx, claims)
+	}
+	return h.service.authorizeWorkerClaims(ctx, claims)
+}
+
+func (h *Handler) loadOTLPCredentialContextFromDB(ctx context.Context, claims SessionCredentialClaims, codeSessionID string) (db.CodeSessionCredentialContext, error) {
+	credentialContext, err := h.db.GetCodeSessionCredentialContextForIssue(ctx, claims.OrganizationUUID, claims.WorkspaceUUID, codeSessionID)
+	if err != nil {
+		return db.CodeSessionCredentialContext{}, err
+	}
+	if err := h.db.ValidateCodeSessionWorkerActiveLease(ctx, codeSessionID); err != nil {
+		return db.CodeSessionCredentialContext{}, err
+	}
+	return credentialContext, nil
+}
+
+func (h *Handler) loadOTLPCredential(ctx context.Context, claims SessionCredentialClaims, codeSessionID string) (db.CodeSessionCredentialContext, error) {
+	if h.loadOTLPCredentialContext != nil {
+		return h.loadOTLPCredentialContext(ctx, claims, codeSessionID)
+	}
+	return h.loadOTLPCredentialContextFromDB(ctx, claims, codeSessionID)
+}
+
 func (h *Handler) admitWorkerOTLP(w http.ResponseWriter, r *http.Request, admission *otlpAdmission, available bool, unavailable string) (otlpWorkerRequest, bool) {
 	codeSessionID := chi.URLParam(r, "code_session_id")
 	protocol, protocolError := parseOTLPProtocol(r.Header.Get("Content-Type"))
@@ -98,29 +152,41 @@ func (h *Handler) admitWorkerOTLP(w http.ResponseWriter, r *http.Request, admiss
 		writeOTLPStatus(w, otlpProtocolJSON, http.StatusUnsupportedMediaType, protocolError.Error(), "")
 		return otlpWorkerRequest{}, false
 	}
-	if err := h.service.authorizeWorkerClaims(r.Context(), claims); err != nil {
-		h.writeOTLPDatabaseError(w, r, protocol, codeSessionID, err)
-		return otlpWorkerRequest{}, false
-	}
-	if !available {
-		writeOTLPStatus(w, protocol, http.StatusServiceUnavailable, unavailable, "")
-		return otlpWorkerRequest{}, false
-	}
 	release, admitted := admission.acquire(codeSessionID)
 	if !admitted {
 		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
 		return otlpWorkerRequest{}, false
 	}
-	credentialContext, err := h.db.GetCodeSessionCredentialContextForIssue(r.Context(), claims.OrganizationUUID, claims.WorkspaceUUID, codeSessionID)
-	if err == nil {
-		err = h.db.ValidateCodeSessionWorkerActiveLease(r.Context(), codeSessionID)
+	releaseDB, dbAdmitted := h.acquireOTLPDB()
+	if !dbAdmitted {
+		release()
+		writeOTLPStatus(w, protocol, http.StatusTooManyRequests, "OTLP ingress is busy", "1")
+		return otlpWorkerRequest{}, false
 	}
+	dbCtx, dbCancel := h.otlpDBContext(r.Context())
+	authErr := h.authorizeOTLPWorker(dbCtx, claims)
+	if authErr != nil {
+		dbCancel()
+		releaseDB()
+		release()
+		h.writeOTLPDatabaseError(w, r, protocol, codeSessionID, authErr)
+		return otlpWorkerRequest{}, false
+	}
+	if !available {
+		dbCancel()
+		releaseDB()
+		release()
+		writeOTLPStatus(w, protocol, http.StatusServiceUnavailable, unavailable, "")
+		return otlpWorkerRequest{}, false
+	}
+	credentialContext, err := h.loadOTLPCredential(dbCtx, claims, codeSessionID)
+	dbCancel()
+	releaseDB()
 	if err != nil {
 		release()
 		h.writeOTLPDatabaseError(w, r, protocol, codeSessionID, err)
 		return otlpWorkerRequest{}, false
 	}
-	// session 重建或换绑后，旧 token 即使未过期也必须被拒。
 	if !credentialContextMatchesClaims(credentialContext, claims) {
 		release()
 		writeOTLPStatus(w, protocol, http.StatusUnauthorized, "session ingress identity no longer matches the active code session", "")

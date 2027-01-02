@@ -127,14 +127,7 @@
             #{params.ExternalID}, #{params.WorkspaceUUID}, #{params.KeyHash,sensitive=true},
             'active', #{params.CreatedByUserUUID}, #{params.Name}, #{params.PartialKeyHint}
         )
-        ON CONFLICT (external_id) DO UPDATE SET
-            workspace_uuid = excluded.workspace_uuid,
-            key_hash = excluded.key_hash,
-            status = 'active',
-            created_by_user_uuid = excluded.created_by_user_uuid,
-            name = excluded.name,
-            partial_key_hint = excluded.partial_key_hint,
-            updated_at = NOW()
+        ON CONFLICT (external_id) DO NOTHING
     </insert>
 
     <select id="FindActiveByKeyHash" resultType="apiKeyAuthRow">

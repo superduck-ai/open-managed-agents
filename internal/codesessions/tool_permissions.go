@@ -143,25 +143,22 @@ func toolPermissionRequestFromWorkerEvent(payload *workerControlRequestPayload, 
 	}
 }
 
-type toolPermissionDB interface {
-	GetCodeSession(ctx context.Context, externalID string) (db.CodeSession, bool, error)
-	GetSessionThread(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (db.SessionThread, error)
-	GetSessionCore(ctx context.Context, workspaceUUID, externalID string) (db.Session, bool, error)
-}
-
-func (s *Service) permissions() toolPermissionDB {
-	if s.permissionDB != nil {
-		return s.permissionDB
+func resolveChildThreadToolPermission(agentSnapshot json.RawMessage, claudeToolName string) (resolvedToolPermission, toolIdentity) {
+	if len(agentSnapshot) == 0 || string(agentSnapshot) == "null" {
+		return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName)
 	}
-	return s.db
+	permission, identity := resolveToolPermissionFromAgentSnapshot(agentSnapshot, claudeToolName)
+	if identity.Kind == "custom" {
+		return resolvedToolPermissionDeny, identity
+	}
+	return permission, identity
 }
 
 func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID string, claudeToolName string, threadID string) (resolvedToolPermission, toolIdentity, error) {
 	if !s.builtinTools().available(claudeToolName) {
 		return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
 	}
-	store := s.permissions()
-	codeSession, found, err := store.GetCodeSession(ctx, codeSessionID)
+	codeSession, found, err := s.db.GetCodeSession(ctx, codeSessionID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}
@@ -169,7 +166,7 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), db.ErrNotFound
 	}
 	if threadID != "" {
-		thread, err := store.GetSessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
+		thread, err := s.db.GetSessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
 		if err != nil {
 			return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), err
 		}
@@ -180,17 +177,11 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 			return resolvedToolPermissionDeny, toolIdentity{Kind: "delegation", ToolName: claudeToolName}, nil
 		}
 		if thread.ParentThreadExternalID != nil {
-			if len(thread.AgentSnapshot) == 0 || string(thread.AgentSnapshot) == "null" {
-				return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
-			}
-			permission, identity := resolveToolPermissionFromAgentSnapshot(thread.AgentSnapshot, claudeToolName)
-			if identity.Kind == "custom" {
-				return resolvedToolPermissionDeny, identity, nil
-			}
+			permission, identity := resolveChildThreadToolPermission(thread.AgentSnapshot, claudeToolName)
 			return permission, identity, nil
 		}
 	}
-	session, found, err := store.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	session, found, err := s.db.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}
@@ -668,9 +659,6 @@ func (s *Service) sendToolDecision(ctx context.Context, codeSessionID string, wo
 		expectedRequest = &request
 	}
 	wake := inputEventID != "" || request.ToolName == "RequestOAuth"
-	if s.controlResponseWriter != nil {
-		return s.controlResponseWriter(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
-	}
 	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
 }
 

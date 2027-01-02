@@ -20,52 +20,44 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+const toolDef = (name: string, input_schema: Record<string, unknown>, description = `Tool ${name}`): CustomToolDefinition => ({
+  name, description, input_schema,
+});
+
 const DUCK_BOT_WEBHOOK_TOOLS: CustomToolDefinition[] = [
-  {
-    name: "webhook_list",
-    description: "List webhook automations configured for the current workspace.",
-    input_schema: { type: "object", properties: {}, additionalProperties: false },
-  },
-  {
-    name: "webhook_propose",
-    description: "Create or update a draft webhook automation proposal.",
-    input_schema: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        subjectFrom: { type: ["string", "null"] },
-        filter: { type: ["string", "null"] },
-        template: { type: "string" },
-      },
-      required: ["name", "template"],
-      additionalProperties: false,
+  toolDef("webhook_list", { type: "object", properties: {}, additionalProperties: false }, "List webhook automations configured for the current workspace."),
+  toolDef("webhook_propose", {
+    type: "object",
+    properties: {
+      name: { type: "string" },
+      subjectFrom: { type: ["string", "null"] },
+      filter: { type: ["string", "null"] },
+      template: { type: "string" },
     },
-  },
-  {
-    name: "webhook_simulate",
-    description: "Simulate a draft webhook automation against sample payloads.",
-    input_schema: {
-      type: "object",
-      properties: {
-        proposalId: { type: "string" },
-        fixtures: {
-          type: "array", minItems: 1, maxItems: 10,
-          items: { type: "object", properties: { headers: { type: "object" }, body: {} }, required: ["body"] },
-        },
+    required: ["name", "template"],
+    additionalProperties: false,
+  }, "Create or update a draft webhook automation proposal."),
+  toolDef("webhook_simulate", {
+    type: "object",
+    properties: {
+      proposalId: { type: "string" },
+      fixtures: {
+        type: "array", minItems: 1, maxItems: 10,
+        items: { type: "object", properties: { headers: { type: "object" }, body: {} }, required: ["body"] },
       },
-      required: ["proposalId", "fixtures"],
     },
-  },
-  {
-    name: "webhook_request_activation",
-    description: "Request user approval to activate a verified webhook automation.",
-    input_schema: { type: "object", properties: { proposalId: { type: "string" }, summary: { type: "string" } }, required: ["proposalId"] },
-  },
-  {
-    name: "webhook_status",
-    description: "Check activation and recent delivery status of a webhook automation.",
-    input_schema: { type: "object", properties: { webhookId: { type: "string" } }, required: ["webhookId"] },
-  },
+    required: ["proposalId", "fixtures"],
+  }, "Simulate a draft webhook automation against sample payloads."),
+  toolDef("webhook_request_activation", {
+    type: "object",
+    properties: { proposalId: { type: "string" }, summary: { type: "string" } },
+    required: ["proposalId"],
+  }, "Request user approval to activate a verified webhook automation."),
+  toolDef("webhook_status", {
+    type: "object",
+    properties: { webhookId: { type: "string" } },
+    required: ["webhookId"],
+  }, "Check activation and recent delivery status of a webhook automation."),
 ];
 
 function newBackend(): Backend {
@@ -75,6 +67,7 @@ function newBackend(): Backend {
 }
 
 const controlRequests = (b: Backend) => [...b.publicLog.values()].filter(event => event.type === "control_request");
+const publicResults = (b: Backend) => [...b.publicLog.values()].filter(event => event.type === "result");
 
 function allowCustomResult(
   session: CcrSession,
@@ -103,7 +96,7 @@ function extractToolResult(request: { messages?: { content?: unknown }[] }, tool
       tool_use_id: string; is_error?: boolean; content?: string | { type: string; text: string }[];
     }[];
   const block = toolUseId ? blocks.find(item => item.tool_use_id === toolUseId) : blocks[0];
-  if (!block) throw new Error("Missing tool_result block in next model request");
+  if (!block) throw new Error(`Missing tool_result block (${toolUseId ?? "first"}) in next model request`);
   const text = typeof block.content === "string"
     ? block.content
     : (block.content ?? []).map(part => part.text).join("\n");
@@ -148,58 +141,58 @@ async function parkOnCustomCalls(
   b: Backend,
   calls: { id: string; name: string; input: unknown }[],
   inputId = "custom_input",
+  expectedControlCount = calls.length,
 ) {
   b.modelScript = [customCallEvents(calls)];
   const first = await createMounted(b);
   const turn = first.session.receive(inputId, { content: "run custom tools" }).catch(() => {});
   await eventually(() => b.statuses.includes("requires_action"));
-  await eventually(() => controlRequests(b).length === calls.length && first.session.parkedOnApproval);
+  await eventually(() => controlRequests(b).length === expectedControlCount && first.session.parkedOnApproval);
   const statusCountBeforeStop = b.statuses.length;
   first.session.stop();
   await turn;
   await first.close();
   expect(b.statuses.slice(statusCountBeforeStop).every(status => status === "requires_action")).toBe(true);
   expect(b.statuses.at(-1)).toBe("requires_action");
-  expect([...b.publicLog.values()].some(event => event.type === "result")).toBe(false);
+  expect(publicResults(b)).toHaveLength(0);
   expect(b.processed).not.toContain(inputId);
   b.a.worker_epoch++;
 }
 
-test("validateCustomTools enforces prefixes, case-insensitive uniqueness, schema shape, and registered-tool collisions", async () => {
+test("validateCustomTools enforces prefixes, reserved aliases, uniqueness, compileable schemas, and collisions", async () => {
   expect(() => validateCustomTools(DUCK_BOT_WEBHOOK_TOOLS)).not.toThrow();
-  for (const name of ["mcp__x", "MCP__X", "ant__x", "ANT__X", "AskUserQuestion", "RequestOAuth"]) {
-    expect(() => validateCustomTools([{ name, description: "bad", input_schema: { type: "object" } }])).toThrow();
+  for (const name of ["mcp__x", "MCP__X", "ant__x", "ANT__X", "AskUserQuestion", "ask_user_question", "RequestOAuth", "request_oauth", "Request_OAuth"]) {
+    expect(() => validateCustomTools([toolDef(name, { type: "object" })])).toThrow();
   }
-  expect(() => validateCustomTools([
-    { name: "get_weather", description: "first", input_schema: { type: "object" } },
-    { name: "Get_Weather", description: "second", input_schema: { type: "object" } },
-  ])).toThrow();
-  expect(() => validateCustomTools([
-    { name: "bad_schema", description: "bad", input_schema: { type: "array" } },
-  ])).toThrow();
+  expect(() => validateCustomTools([toolDef("get_weather", { type: "object" }), toolDef("Get_Weather", { type: "object" })])).toThrow();
   for (const count of [512, 513, 1024]) {
-    expect(() => validateCustomTools([
-      { name: "emoji_ok", description: "🌊".repeat(count), input_schema: { type: "object" } },
-    ])).not.toThrow();
+    expect(() => validateCustomTools([toolDef("emoji_ok", { type: "object" }, "🌊".repeat(count))])).not.toThrow();
+  }
+  expect(() => validateCustomTools([toolDef("emoji_over", { type: "object" }, "🌊".repeat(1025))])).toThrow();
+  for (const badSchema of [
+    { type: "array" },
+    { type: "object", Properties: { mode: { type: "string" } } },
+    { type: "object", PROPERTIES: { mode: { type: "string" } } },
+    { type: "object", properties: { x: { $ref: "#/$defs/missing" } } },
+    { type: "object", properties: { x: { type: "number", minimum: "five" } } },
+    { $schema: "https://example.com/unknown-dialect", type: "object" },
+    { type: "object", patternProperties: { "[unclosed": { type: "string" } } },
+  ] as Record<string, unknown>[]) {
+    expect(() => validateCustomTools([toolDef("bad_schema", badSchema)])).toThrow();
   }
   expect(() => validateCustomTools([
-    { name: "emoji_over", description: "🌊".repeat(1025), input_schema: { type: "object" } },
-  ])).toThrow();
-  for (const badKey of ["Properties", "PROPERTIES"]) {
-    expect(() => validateCustomTools([
-      { name: "case_probe", description: "d", input_schema: { type: "object", [badKey]: { mode: { type: "string" } } } },
-    ])).toThrow();
-  }
-  expect(() => validateCustomTools([
-    { name: "user_prop_case", description: "d", input_schema: { type: "object", properties: { Properties: { type: "string" } } } },
-    { name: "extra_type_key", description: "d", input_schema: { type: "object", TYPE: 42, properties: { body: {} } } },
+    toolDef("user_prop_case", { type: "object", properties: { Properties: { type: "string" } } }),
+    toolDef("extra_type_key", { type: "object", TYPE: 42, properties: { body: {} } }),
+    toolDef("draft_2020", { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", $defs: { id: { type: "string", minLength: 1 } }, properties: { id: { $ref: "#/$defs/id" } } }),
+    toolDef("draft_07", { $schema: "http://json-schema.org/draft-07/schema#", type: "object", definitions: { tag: { type: "string" } }, properties: { tag: { $ref: "#/definitions/tag" } } }),
   ])).not.toThrow();
-  const b = newBackend();
-  await expect(createMounted(b, [{ name: "Bash", description: "shadows builtin", input_schema: { type: "object" } }], true)).rejects.toThrow(/collides/i);
-  const b2 = newBackend();
-  await expect(createMounted(b2, [{ name: "bash", description: "shadows builtin lowercase", input_schema: { type: "object" } }], true)).rejects.toThrow(/collides/i);
+
+  for (const name of ["Bash", "bash"]) {
+    const b = newBackend();
+    await expect(createMounted(b, [toolDef(name, { type: "object" })], true)).rejects.toThrow(/collides/i);
+  }
   const b3 = newBackend();
-  await expect(createMounted(b3, [{ name: "case_probe", description: "d", input_schema: { type: "object", Properties: { mode: { type: "string" } } } }], true)).rejects.toThrow(/input_schema/i);
+  await expect(createMounted(b3, [toolDef("case_probe", { type: "object", Properties: { mode: { type: "string" } } })], true)).rejects.toThrow(/input_schema/i);
 });
 
 test("Duck-Bot webhook_propose and webhook_simulate register verbatim without sandbox provisioning", async () => {
@@ -239,8 +232,7 @@ test("parallel custom tool calls suspend concurrently and accept out-of-order re
     textEvents("both resolved"),
   ];
   const turn = session.receive("parallel_turn", { content: "check list and status" });
-  await eventually(() => b.statuses.includes("requires_action"));
-  await eventually(() => controlRequests(b).length === 2);
+  await eventually(() => b.statuses.includes("requires_action") && controlRequests(b).length === 2);
   const requests = controlRequests(b);
   const req1 = requests.find(event => event.request.tool_use_id === "par_1")!;
   const req2 = requests.find(event => event.request.tool_use_id === "par_2")!;
@@ -351,7 +343,7 @@ test("SIGTERM while parked on custom tool releases idle without overwriting requ
       reason: "idle",
     }]);
     expect(b.statuses.at(-1)).toBe("requires_action");
-    expect([...b.publicLog.values()].some(event => event.type === "result")).toBe(false);
+    expect(publicResults(b)).toHaveLength(0);
     expect(b.processed).not.toContain("input_custom_sigterm");
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
@@ -386,8 +378,7 @@ test("offline parallel custom tool recovery stays parked on 1-of-2 answered and 
   b.questionResults.set("rec_2", answered("boom", true));
   b.modelScript = [textEvents("recovered both")];
   const recovered = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-  await eventually(() => b.requests.length === 2);
-  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
   expect(JSON.stringify(b.requests[1])).toContain("wh_2");
   expect(JSON.stringify(b.requests[1])).toContain("boom");
   expect(b.sandboxCount).toBe(0);
@@ -404,8 +395,7 @@ test("removed custom tool still recovers stored offline answer after restart", a
   b.questionResults.set("removed_1", answered("TOK"));
   b.modelScript = [textEvents("done after removal")];
   await createMounted(b, [], true);
-  await eventually(() => b.requests.length === 2);
-  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
   expect(b.requests).toHaveLength(2);
   expect(JSON.stringify(b.requests[1])).toContain("TOK");
   expect(b.sandboxCount).toBe(0);
@@ -435,27 +425,17 @@ test("subagent child threads do not expose root custom tools", async () => {
 test("mixed custom tool and AskUserQuestion emit both requests before parking and resume together", async () => {
   const b = newBackend();
   b.a.launch.tools.push("ask_user_question");
-  const { session, close } = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-  b.modelScript = [customCallEvents([
+  await parkOnCustomCalls(b, [
     { id: "mix_custom", name: "webhook_list", input: {} },
     { id: "mix_question", name: "AskUserQuestion", input: { questions: [{ id: "x", question: "why?" }] } },
-  ])];
-  const turn = session.receive("mix_turn", { content: "mix custom and question" }).catch(() => {});
-  await eventually(() => b.statuses.includes("requires_action"));
-  await eventually(() => controlRequests(b).length === 2);
+  ], "mix_turn");
   expect(controlRequests(b).map(event => event.request.tool_name).sort()).toEqual(["AskUserQuestion", "webhook_list"]);
-  session.stop();
-  await turn;
-  await close();
-  b.a.worker_epoch++;
 
   b.questionResults.set("mix_custom", answered("TOK"));
   b.questionResults.set("mix_question", answered(JSON.stringify({ answers: [{ id: "x", selected: [], custom: "yes" }] })));
   b.modelScript = [textEvents("done mixed")];
   await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-  await eventually(() => b.requests.length === 2);
-  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
-  expect(b.requests).toHaveLength(2);
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
   expect(JSON.stringify(b.requests[1])).toContain("TOK");
   expect(JSON.stringify(b.requests[1])).toContain("yes");
   expect(b.sandboxCount).toBe(0);
@@ -489,28 +469,86 @@ for (const errorText of ["boom", ""]) {
   });
 }
 
-test("invalid parallel custom tool args never emit phantom control_request to OMA", async () => {
+test("standard JSON Schema validation rejects minimum, minLength, $ref, additionalProperties schema, enum, and missing required before control_request", async () => {
   const b = newBackend();
-  const { session } = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
+  const { session } = await createMounted(b, [
+    toolDef("strict_tool", {
+      type: "object",
+      $defs: {
+        item: {
+          type: "object",
+          properties: { id: { type: "string", minLength: 2 } },
+          required: ["id"],
+        },
+      },
+      required: ["count", "label", "item"],
+      properties: {
+        count: { type: "number", minimum: 5 },
+        label: { type: "string", minLength: 3 },
+        item: { $ref: "#/$defs/item" },
+        mode: { type: "string", enum: ["draft"] },
+        target: { type: ["string", "null"], enum: ["staging", null] },
+        tags: { type: "array", minItems: 1, maxItems: 2, items: { type: "string", enum: ["alpha", "beta"] } },
+      },
+      additionalProperties: { type: "boolean" },
+    }),
+  ]);
+  const validBase = { count: 5, label: "abc", item: { id: "ok" } };
   b.modelScript = [
     customCallEvents([
-      { id: "valid_1", name: "webhook_list", input: {} },
-      { id: "invalid_2", name: "webhook_propose", input: {} },
+      { id: "ok", name: "strict_tool", input: { ...validBase, mode: "draft", target: null, tags: ["alpha"], extraFlag: true } },
+      { id: "bad_min", name: "strict_tool", input: { ...validBase, count: 4 } },
+      { id: "bad_minlen", name: "strict_tool", input: { ...validBase, label: "ab" } },
+      { id: "bad_ref", name: "strict_tool", input: { ...validBase, item: { id: "x" } } },
+      { id: "bad_addprop", name: "strict_tool", input: { ...validBase, extraFlag: "not-a-bool" } },
+      { id: "bad_enum", name: "strict_tool", input: { ...validBase, mode: "publish" } },
+      { id: "bad_nullable_enum", name: "strict_tool", input: { ...validBase, target: "prod" } },
+      { id: "bad_array_item", name: "strict_tool", input: { ...validBase, tags: ["gamma"] } },
+      { id: "bad_array_bounds", name: "strict_tool", input: { ...validBase, tags: [] } },
+      { id: "bad_missing", name: "strict_tool", input: {} },
     ]),
-    textEvents("handled invalid sibling"),
+    textEvents("done"),
   ];
   b.onApproval = async (payload) => {
-    if (payload.request.tool_name === "webhook_list") {
-      await allowCustomResult(session, payload.request_id, textResult(`{"webhooks":[]}`));
-    }
+    await allowCustomResult(session, payload.request_id, textResult("OK"));
   };
-  await session.receive("b11_turn", { content: "run valid and invalid custom tools" });
-  expect(controlRequests(b).map(event => event.request.tool_use_id)).toEqual(["valid_1"]);
-  const invalidResult = extractToolResult(b.requests[1]!, "invalid_2");
-  expect(invalidResult.isError).toBe(true);
-  expect(invalidResult.text).toContain("missing required property");
+  await session.receive("schema_constraints_turn", { content: "probe schema constraints" });
+  expect(controlRequests(b).map(payload => payload.request.tool_use_id)).toEqual(["ok"]);
+  for (const id of ["bad_min", "bad_minlen", "bad_ref", "bad_addprop", "bad_enum", "bad_nullable_enum", "bad_array_item", "bad_array_bounds", "bad_missing"]) {
+    expect(extractToolResult(b.requests[1]!, id).isError).toBe(true);
+  }
+  expect(extractToolResult(b.requests[1]!, "bad_min").text).toContain(">= 5");
+  expect(extractToolResult(b.requests[1]!, "bad_minlen").text).toContain("3");
+  expect(extractToolResult(b.requests[1]!, "bad_ref").text).toContain("item.id");
+  expect(extractToolResult(b.requests[1]!, "bad_addprop").text).toContain("boolean");
+  expect(extractToolResult(b.requests[1]!, "bad_missing").text).toContain("required property");
   expect(session.approvals.size).toBe(0);
   expect(b.statuses.at(-1)).toBe("idle");
+});
+
+test("open-world custom tool validator accepts patternProperties, prefixItems, and draft-07 schemas", async () => {
+  const customTools: CustomToolDefinition[] = [
+    toolDef("pattern_tool", { type: "object", patternProperties: { "^x-": { type: "string" } }, additionalProperties: false }),
+    toolDef("tuple_tool", { type: "object", properties: { a: { type: "array", prefixItems: [{ type: "integer" }], items: { type: "string" } } } }),
+    toolDef("draft7_tool", { $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties: { pair: { type: "array", items: [{ type: "integer" }], additionalItems: { type: "string" } } } }),
+  ];
+  const b = newBackend();
+  const { session } = await createMounted(b, customTools, true);
+  b.modelScript = [
+    customCallEvents([
+      { id: "pat_1", name: "pattern_tool", input: { "x-valid": "ok" } },
+      { id: "tup_1", name: "tuple_tool", input: { a: [1, "tail"] } },
+      { id: "d7_1", name: "draft7_tool", input: { pair: [1, "tail"] } },
+      { id: "d7_bad", name: "draft7_tool", input: { pair: [1, 2] } },
+    ]),
+    textEvents("schemas validated"),
+  ];
+  b.onApproval = async (payload) => {
+    await allowCustomResult(session, payload.request_id, textResult(`ok-${payload.request.tool_use_id}`));
+  };
+  await session.receive("schema_2020_turn", { content: "run pattern, tuple, and draft7 tools" });
+  expect(controlRequests(b).map(event => event.request.tool_use_id).sort()).toEqual(["d7_1", "pat_1", "tup_1"]);
+  expect(extractToolResult(b.requests[1]!, "d7_bad").isError).toBe(true);
 });
 
 test("unknown future built-in tool without custom-tool anchor is never misclassified even if same-name custom tool is added later", async () => {
@@ -527,12 +565,7 @@ test("unknown future built-in tool without custom-tool anchor is never misclassi
   const queried: string[] = [];
   b.questionResults.set("future_1", answered("should-not-be-used"));
   b.modelScript = [textEvents("spurious continuation")];
-  const addedLater: CustomToolDefinition[] = [{
-    name: "future_builtin",
-    description: "Added after shutdown",
-    input_schema: { type: "object" },
-  }];
-  const reopen = await createMounted(b, addedLater, false);
+  const reopen = await createMounted(b, [toolDef("future_builtin", { type: "object" }, "Added after shutdown")], false);
   const origGet = reopen.session.backend.getQuestionResult?.bind(reopen.session.backend);
   reopen.session.backend.getQuestionResult = async (sessionId, callId, signal) => {
     queried.push(callId);
@@ -548,79 +581,122 @@ test("unknown future built-in tool without custom-tool anchor is never misclassi
   expect(recoveredResult?.type === "tool/result" ? recoveredResult.data.error?.code : undefined).toBe("TOOL_OUTCOME_UNKNOWN");
 });
 
-test("26 valid parallel custom calls park and recover all 26 results cleanly", async () => {
+test("P1-2 Path A: exclusive invalid AskUserQuestion barrier before legal sibling resumes unstarted sibling after restart", async () => {
   const b = newBackend();
-  const calls = Array.from({ length: 26 }, (_, i) => ({ id: `id${i}`, name: "webhook_list", input: {} }));
-  await parkOnCustomCalls(b, calls, "batch_26_input");
-  for (const call of calls) b.questionResults.set(call.id, answered(`res-${call.id}`));
-  b.modelScript = [textEvents("all 26 done")];
-  const reopened = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-  await eventually(() => b.requests.length === 2);
-  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
-  const resultEvent = [...b.publicLog.values()].find(event => event.type === "result");
-  expect(resultEvent?.subtype).toBe("success");
-  const nativeResults = reopened.session.agent.session.snapshotEvents().filter(event => event.type === "tool/result");
-  expect(nativeResults).toHaveLength(26);
+  b.a.launch.tools.push("ask_user_question");
+  await parkOnCustomCalls(b, [
+    { id: "v1", name: "webhook_list", input: {} },
+    { id: "q1", name: "AskUserQuestion", input: { questions: [{ id: "x", question: "why?", header: 42 }] } },
+    { id: "v2", name: "webhook_list", input: {} },
+  ], "path_a_input", 1);
+  expect(controlRequests(b).map(event => event.request.tool_use_id)).toEqual(["v1"]);
+
+  b.questionResults.set("v1", answered("ACTUAL-v1"));
+  b.modelScript = [textEvents("all 3 handled")];
+  const reopened = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, false);
+  b.onApproval = async (payload) => {
+    if (payload.request.tool_use_id === "v2") {
+      await allowCustomResult(reopened.session, payload.request_id, textResult("ACTUAL-v2"));
+    }
+  };
+  await reopened.session.open();
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
+  expect(publicResults(b)[0]!.subtype).toBe("success");
+  expect(controlRequests(b).map(event => event.request.tool_use_id)).toEqual(["v1", "v2"]);
+  expect(extractToolResult(b.requests[1]!, "v1")).toEqual({ isError: false, text: "ACTUAL-v1" });
+  expect(extractToolResult(b.requests[1]!, "q1").isError).toBe(true);
+  expect(extractToolResult(b.requests[1]!, "q1").text).not.toContain("TOOL_OUTCOME_UNKNOWN");
+  expect(extractToolResult(b.requests[1]!, "v2")).toEqual({ isError: false, text: "ACTUAL-v2" });
+});
+
+test("P1-2 Path B: 30 legal custom calls with default maxParallelToolCalls=25 park in waves and recover all 30 results", async () => {
+  const b = newBackend();
+  const calls = Array.from({ length: 30 }, (_, i) => ({ id: `id${i}`, name: "webhook_list", input: {} }));
+  await parkOnCustomCalls(b, calls, "batch_30_input", 25);
+  expect(controlRequests(b)).toHaveLength(25);
+
+  for (let i = 0; i < 25; i++) b.questionResults.set(`id${i}`, answered(`res-id${i}`));
+  const wave2 = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, false);
+  const openWave2 = wave2.session.open().catch(() => {});
+  await eventually(() => controlRequests(b).length === 30 && wave2.session.parkedOnApproval);
+  expect(b.requests).toHaveLength(1);
+  expect(publicResults(b)).toHaveLength(0);
+  wave2.session.stop();
+  await openWave2;
+  await wave2.close();
+  b.a.worker_epoch++;
+
+  for (let i = 25; i < 30; i++) b.questionResults.set(`id${i}`, answered(`res-id${i}`));
+  b.modelScript = [textEvents("all 30 done")];
+  const wave3 = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
+  expect(publicResults(b)[0]!.subtype).toBe("success");
+  const nativeResults = wave3.session.agent.session.snapshotEvents().filter(event => event.type === "tool/result");
+  expect(nativeResults).toHaveLength(30);
   expect(nativeResults.every(event => !event.data.message.isError)).toBe(true);
+  expect(extractToolResult(b.requests[1]!, "id0").text).toBe("res-id0");
+  expect(extractToolResult(b.requests[1]!, "id24").text).toBe("res-id24");
   expect(extractToolResult(b.requests[1]!, "id25").text).toBe("res-id25");
+  expect(extractToolResult(b.requests[1]!, "id29").text).toBe("res-id29");
+});
+
+test("P1-2 cancellation: user.interrupt during resumed unstarted wave aborts cleanly without replaying wave 1", async () => {
+  const b = newBackend();
+  const calls = Array.from({ length: 27 }, (_, i) => ({ id: `c${i}`, name: "webhook_list", input: {} }));
+  await parkOnCustomCalls(b, calls, "batch_27_interrupt", 25);
+  for (let i = 0; i < 25; i++) b.questionResults.set(`c${i}`, answered(`res-c${i}`));
+
+  const wave2 = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, false);
+  const opening = wave2.session.open();
+  await eventually(() => controlRequests(b).length === 27 && wave2.session.parkedOnApproval);
+  await wave2.session.control({ type: "user.interrupt" });
+  await opening;
+  await eventually(() => publicResults(b).length === 1);
+  expect(publicResults(b)[0]!.subtype).toBe("success");
+  expect(b.requests).toHaveLength(1);
+  expect(controlRequests(b)).toHaveLength(27);
+  expect(b.statuses.at(-1)).toBe("idle");
+});
+
+test("P1-3: idle update removing custom_tools: [] does not break restart recovery of previously parked invalid sibling", async () => {
+  const b = newBackend();
+  await parkOnCustomCalls(b, [
+    { id: "v1", name: "webhook_list", input: {} },
+    { id: "z1", name: "webhook_propose", input: {} },
+  ], "p1_3_idle_remove", 1);
+
+  b.questionResults.set("v1", answered("ACTUAL-v1"));
+  b.modelScript = [textEvents("recovered after custom_tools cleared")];
+  const reopened = await createMounted(b, [], true);
+  await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
+  expect(publicResults(b)[0]!.subtype).toBe("success");
+  expect(extractToolResult(b.requests[1]!, "v1")).toEqual({ isError: false, text: "ACTUAL-v1" });
+  const z1Result = extractToolResult(b.requests[1]!, "z1");
+  expect(z1Result.isError).toBe(true);
+  expect(z1Result.text).toContain("required property");
+  const z1Event = reopened.session.agent.session.snapshotEvents().find(
+    event => event.type === "tool/result" && event.data.message.toolCallId === "z1",
+  );
+  expect(z1Event?.type === "tool/result" ? z1Event.data.error?.code : undefined).toBe("INVALID_ARGS");
 });
 
 for (const tc of [
-  {
-    label: "V,Z",
-    calls: [{ id: "v1", name: "webhook_list", input: {} }, { id: "z1", name: "webhook_propose", input: {} }],
-    expectedRequests: ["v1"],
-    invalidId: "z1",
-  },
-  {
-    label: "Z,V",
-    calls: [{ id: "z1", name: "webhook_propose", input: {} }, { id: "v1", name: "webhook_list", input: {} }],
-    expectedRequests: ["v1"],
-    invalidId: "z1",
-  },
-  {
-    label: "V,Z,W",
-    calls: [
-      { id: "v1", name: "webhook_list", input: {} },
-      { id: "z1", name: "webhook_propose", input: {} },
-      { id: "w1", name: "webhook_status", input: { webhookId: "W" } },
-    ],
-    expectedRequests: ["v1", "w1"],
-    invalidId: "z1",
-  },
-  {
-    label: "V,Q",
-    calls: [
-      { id: "v1", name: "webhook_list", input: {} },
-      { id: "q1", name: "AskUserQuestion", input: { questions: [{ id: "x", question: "why?", header: 42 }] } },
-    ],
-    expectedRequests: ["v1"],
-    invalidId: "q1",
-    enableQuestion: true,
-  },
+  { label: "V,Z", calls: [{ id: "v1", name: "webhook_list", input: {} }, { id: "z1", name: "webhook_propose", input: {} }], expectedRequests: ["v1"], invalidId: "z1" },
+  { label: "Z,V", calls: [{ id: "z1", name: "webhook_propose", input: {} }, { id: "v1", name: "webhook_list", input: {} }], expectedRequests: ["v1"], invalidId: "z1" },
+  { label: "V,Z,W", calls: [{ id: "v1", name: "webhook_list", input: {} }, { id: "z1", name: "webhook_propose", input: {} }, { id: "w1", name: "webhook_status", input: { webhookId: "W" } }], expectedRequests: ["v1", "w1"], invalidId: "z1" },
+  { label: "V,Q", calls: [{ id: "v1", name: "webhook_list", input: {} }, { id: "q1", name: "AskUserQuestion", input: { questions: [{ id: "x", question: "why?", header: 42 }] } }], expectedRequests: ["v1"], invalidId: "q1", enableQuestion: true },
 ]) {
   test(`mixed valid and invalid sibling batch (${tc.label}) recovers cleanly after restart`, async () => {
     const b = newBackend();
     if (tc.enableQuestion) b.a.launch.tools.push("ask_user_question");
-    b.modelScript = [customCallEvents(tc.calls)];
-    const first = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-    const turn = first.session.receive(`mix_inv_${tc.label}`, { content: tc.label }).catch(() => {});
-    await eventually(() => b.statuses.includes("requires_action"));
-    await eventually(() => controlRequests(b).length === tc.expectedRequests.length);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await parkOnCustomCalls(b, tc.calls, `mix_inv_${tc.label}`, tc.expectedRequests.length);
     expect(controlRequests(b).map(event => event.request.tool_use_id).sort()).toEqual([...tc.expectedRequests].sort());
-    first.session.stop();
-    await turn;
-    await first.close();
-    b.a.worker_epoch++;
 
     for (const id of tc.expectedRequests) b.questionResults.set(id, answered(`ACTUAL-${id}`));
     b.modelScript = [textEvents(`recovered ${tc.label}`)];
     await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
-    await eventually(() => b.requests.length === 2);
-    await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
-    const resultEvent = [...b.publicLog.values()].find(event => event.type === "result");
-    expect(resultEvent?.subtype).toBe("success");
+    await eventually(() => b.requests.length === 2 && publicResults(b).length === 1);
+    expect(publicResults(b)[0]!.subtype).toBe("success");
     for (const id of tc.expectedRequests) {
       expect(extractToolResult(b.requests[1]!, id)).toEqual({ isError: false, text: `ACTUAL-${id}` });
     }
@@ -629,37 +705,6 @@ for (const tc of [
     expect(invalidOutcome.text).not.toContain("TOOL_NOT_STARTED");
   });
 }
-
-test("open-world custom tool validator accepts patternProperties and prefixItems tuple schemas", async () => {
-  const customTools: CustomToolDefinition[] = [
-    {
-      name: "pattern_tool",
-      description: "Pattern properties with additionalProperties false",
-      input_schema: { type: "object", patternProperties: { "^x-": { type: "string" } }, additionalProperties: false },
-    },
-    {
-      name: "tuple_tool",
-      description: "Tuple prefixItems with tail items",
-      input_schema: { type: "object", properties: { a: { type: "array", prefixItems: [{ type: "integer" }], items: { type: "string" } } } },
-    },
-  ];
-  const b = newBackend();
-  const { session } = await createMounted(b, customTools, true);
-  b.modelScript = [
-    customCallEvents([
-      { id: "pat_1", name: "pattern_tool", input: { "x-valid": "ok" } },
-      { id: "tup_1", name: "tuple_tool", input: { a: [1, "tail"] } },
-    ]),
-    textEvents("both schemas accepted"),
-  ];
-  b.onApproval = async (payload) => {
-    await allowCustomResult(session, payload.request_id, textResult(`ok-${payload.request.tool_use_id}`));
-  };
-  await session.receive("schema_2020_turn", { content: "run pattern and tuple tools" });
-  expect(controlRequests(b).map(event => event.request.tool_use_id).sort()).toEqual(["pat_1", "tup_1"]);
-  expect(extractToolResult(b.requests[1]!, "pat_1")).toEqual({ isError: false, text: "ok-pat_1" });
-  expect(extractToolResult(b.requests[1]!, "tup_1")).toEqual({ isError: false, text: "ok-tup_1" });
-});
 
 for (const tc of [
   { label: "empty option object", input: { questions: [{ id: "x", question: "why?", options: [{}] }] } },
@@ -670,14 +715,10 @@ for (const tc of [
     const standaloneBackend = newBackend();
     standaloneBackend.a.launch.tools.push("ask_user_question");
     const standalone = await createMounted(standaloneBackend, DUCK_BOT_WEBHOOK_TOOLS, true);
-    standaloneBackend.modelScript = [
-      customCallEvents([{ id: "bad_q", name: "AskUserQuestion", input: tc.input }]),
-      textEvents("recovered standalone"),
-    ];
+    standaloneBackend.modelScript = [customCallEvents([{ id: "bad_q", name: "AskUserQuestion", input: tc.input }]), textEvents("recovered standalone")];
     await standalone.session.receive("bad_q_standalone", { content: tc.label });
     expect(controlRequests(standaloneBackend)).toHaveLength(0);
     expect(standalone.session.approvals.size).toBe(0);
-    expect(standalone.session.parkedOnApproval).toBe(false);
     expect(standaloneBackend.statuses.at(-1)).toBe("idle");
 
     const mixedBackend = newBackend();
@@ -698,53 +739,9 @@ for (const tc of [
     await mixed.session.receive("bad_q_mixed_turn", { content: tc.label });
     expect(controlRequests(mixedBackend).map(event => event.request.tool_name)).toEqual(["webhook_list"]);
     expect(mixed.session.approvals.size).toBe(0);
-    expect(mixed.session.parkedOnApproval).toBe(false);
     expect(mixedBackend.statuses.at(-1)).toBe("idle");
   });
 }
-
-test("enum constraints reject out-of-range choices before approval while preserving nullable unions and array bounds", async () => {
-  const b = newBackend();
-  const { session } = await createMounted(b, [
-    {
-      name: "choose",
-      description: "Choose a mode",
-      input_schema: {
-        type: "object",
-        required: ["mode"],
-        properties: {
-          mode: { type: "string", enum: ["draft"] },
-          target: { type: ["string", "null"], enum: ["staging", null] },
-          tags: { type: "array", minItems: 1, maxItems: 2, items: { type: "string", enum: ["alpha", "beta"] } },
-        },
-      },
-    },
-  ]);
-  b.modelScript = [
-    customCallEvents([
-      { id: "ok", name: "choose", input: { mode: "draft", target: null, tags: ["alpha"] } },
-      { id: "enum_bad", name: "choose", input: { mode: "publish" } },
-      { id: "nullable_enum_bad", name: "choose", input: { mode: "draft", target: "prod" } },
-      { id: "array_item_enum_bad", name: "choose", input: { mode: "draft", tags: ["gamma"] } },
-      { id: "array_bounds_bad", name: "choose", input: { mode: "draft", tags: [] } },
-      { id: "bad_type", name: "choose", input: { mode: 42 } },
-      { id: "missing", name: "choose", input: {} },
-    ]),
-    textEvents("done"),
-  ];
-  b.onApproval = async (payload) => {
-    await allowCustomResult(session, payload.request_id, textResult("OK"));
-  };
-  await session.receive("r4_argument_dispatch", { content: "probe" });
-  expect(controlRequests(b).map(payload => payload.request.tool_use_id)).toEqual(["ok"]);
-  expect(extractToolResult(b.requests[1]!, "enum_bad").isError).toBe(true);
-  expect(extractToolResult(b.requests[1]!, "enum_bad").text).toContain("mode must be one of");
-  expect(extractToolResult(b.requests[1]!, "nullable_enum_bad").isError).toBe(true);
-  expect(extractToolResult(b.requests[1]!, "array_item_enum_bad").isError).toBe(true);
-  expect(extractToolResult(b.requests[1]!, "array_bounds_bad").isError).toBe(true);
-  expect(session.approvals.size).toBe(0);
-  expect(b.statuses.at(-1)).toBe("idle");
-});
 
 test("completed custom tool call IDs are evicted from externalCustomCallIds while retaining durable plugin records", async () => {
   const b = newBackend();

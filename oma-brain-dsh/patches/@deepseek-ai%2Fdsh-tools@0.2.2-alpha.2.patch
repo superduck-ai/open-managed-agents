@@ -4,3 +4,6 @@ diff --git a/lib/pipeline.js b/lib/pipeline.js
 @@ -197 +197 @@
 -		if (this.input.log !== void 0) {
 +		if (this.input.log !== void 0 && !(this.input.signal?.reason?.deferToolResults && result.isError)) {
+@@ -234 +234 @@
+-		}, this.start(block));
++		}, this.input.signal?.reason?.deferToolResults ? void 0 : this.start(block));

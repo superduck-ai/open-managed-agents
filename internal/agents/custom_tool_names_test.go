@@ -96,6 +96,10 @@ func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t 
 		`[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]`,
 		`[{"type":"custom","name":"case_probe","description":"d","input_schema":{"type":"object","Properties":{"mode":{"type":"string"}}}}]`,
 		`[{"type":"custom","name":"case_probe","description":"d","input_schema":{"type":"object","PROPERTIES":{"mode":{"type":"string"}}}}]`,
+		`[{"type":"custom","name":"broken_ref","description":"d","input_schema":{"type":"object","properties":{"x":{"$ref":"#/$defs/missing"}}}}]`,
+		`[{"type":"custom","name":"bad_minimum","description":"d","input_schema":{"type":"object","properties":{"x":{"type":"number","minimum":"five"}}}}]`,
+		`[{"type":"custom","name":"bad_dialect","description":"d","input_schema":{"$schema":"https://example.com/unknown-dialect","type":"object"}}]`,
+		`[{"type":"custom","name":"bad_regex","description":"d","input_schema":{"type":"object","patternProperties":{"[unclosed":{"type":"string"}}}}]`,
 	} {
 		if _, err := normalizeTools(json.RawMessage(badDecl), json.RawMessage(`[]`)); err == nil {
 			t.Fatalf("invalid custom tool declaration %s was unexpectedly accepted", badDecl)
@@ -104,6 +108,8 @@ func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t 
 	for _, validDecl := range []string{
 		`[{"type":"custom","name":"user_prop_case","description":"d","input_schema":{"type":"object","properties":{"Properties":{"type":"string"}}}}]`,
 		`[{"type":"custom","name":"extra_type_key","description":"d","input_schema":{"type":"object","TYPE":42,"properties":{"body":{}}}}]`,
+		`[{"type":"custom","name":"rich_2020","description":"d","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"item":{"type":"object","properties":{"id":{"type":"string","minLength":2}},"required":["id"]}},"properties":{"count":{"type":"number","minimum":5},"item":{"$ref":"#/$defs/item"}},"additionalProperties":{"type":"boolean"}}}]`,
+		`[{"type":"custom","name":"draft7_tool","description":"d","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","definitions":{"tag":{"type":"string","minLength":1}},"properties":{"tag":{"$ref":"#/definitions/tag"}}}}]`,
 	} {
 		if _, err := normalizeTools(json.RawMessage(validDecl), json.RawMessage(`[]`)); err != nil {
 			t.Fatalf("valid custom tool declaration %s rejected: %v", validDecl, err)

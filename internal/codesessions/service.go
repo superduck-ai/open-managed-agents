@@ -50,8 +50,6 @@ type Service struct {
 	brainClaimSem          chan struct{}
 	envOAuthProviderPolicy EnvOAuthProviderPolicy
 	toolOAuthAvailable     func(context.Context, db.CodeSession) bool
-	permissionDB           toolPermissionDB
-	controlResponseWriter  func(ctx context.Context, codeSessionID string, workerEpoch int64, payload []byte, source, seed, completedToolID string, wake bool, expectedRequest *toolPermissionRequest, inputEventID string) error
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -100,7 +98,6 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 	return &Service{
 		eventPayloads:   eventpayload.New(database, nil),
 		attachmentFiles: database,
-		permissionDB:    database,
 		attachmentHTTP:  newMessageImageHTTPClient(),
 		db:              database, credentials: credentials, logger: logger,
 		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),

@@ -3,7 +3,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import type { Payload } from "../json.ts";
-import type { LlmCallConfig, LlmFailure, ReasoningEffortId } from "@deepseek-ai/dsh-llm";
+import type { LlmCallConfig, LlmFailure, ReasoningEffortId, ToolCallBlock } from "@deepseek-ai/dsh-llm";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 
 export const MAX_LIVE_SUBAGENT_THREADS = 25;
@@ -110,11 +110,18 @@ export interface ThreadMcpContext {
   fetcher: typeof fetch;
 }
 
+export interface UnstartedStepCalls {
+  turn: number;
+  step: number;
+  calls: ToolCallBlock[];
+}
+
 export interface SandboxRecovery {
   interrupt: AbortSignal;
   blocking(): void;
   questionResult?(callId: string, signal: AbortSignal): Promise<RecoveredQuestionResult>;
   onQuestionRecovered?(callId: string, outcome: { verified: boolean; interrupted: boolean }): void;
+  onUnstartedStepCalls?(pending: UnstartedStepCalls): void;
 }
 
 /** Host-provided sandbox readiness and execution. Resource creation belongs to the provider service. */
@@ -146,7 +153,7 @@ export interface SessionRuntimeConfig {
   workDir: string;
   systemPrompt: string;
   /** Mount root-session services before tool registration. Children share these services. */
-  recoverSandboxCalls?(sessionId: string, signal: AbortSignal, mcp: ThreadMcpContext | undefined, threadId?: string, recovery?: SandboxRecovery): Promise<void>;
+  recoverSandboxCalls?(sessionId: string, signal: AbortSignal, mcp: ThreadMcpContext | undefined, threadId?: string, recovery?: SandboxRecovery): Promise<boolean | void>;
   setup?(scope: Context): Promise<void>;
   setupTools?(scope: Context, bridge: ToolExecutionBridge, tools?: string[], threadId?: string, permissions?: ToolPermissions): Promise<Fiber | void>;
   subagentSystemPrompt?(thread: SubagentThread): string;

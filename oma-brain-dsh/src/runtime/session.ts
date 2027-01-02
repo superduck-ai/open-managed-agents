@@ -3,7 +3,7 @@ import { RetryableInputError } from "./contracts.ts";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
 import { freezeMessage, MessageId, createUserMessage, type ContentBlock, type ToolCallBlock } from "@deepseek-ai/dsh-llm";
-import { SessionId } from "@deepseek-ai/dsh-session";
+import { appendPluginRecord, SessionId } from "@deepseek-ai/dsh-session";
 import { ModelRetry } from "./model-retry.ts";
 import { ExternalMcp } from "../external-mcp/index.ts";
 import * as SandboxTools from "../sandbox-tools/index.ts";
@@ -113,7 +113,18 @@ export class SessionRuntime {
         await this.ctx.get("ccrReplication")?.flush(exec.agent.session.id);
       }
       exec.signal.throwIfAborted();
-      const dispatch = () => traceHooks.runTool(this.config.id, exec.callId, next);
+      const dispatch = async () => {
+        const result = await traceHooks.runTool(this.config.id, exec.callId, next);
+        if (!this.parent && exec.agent && result.isError && result.error?.info?.code === "INVALID_ARGS") {
+          appendPluginRecord(exec.agent.session, CustomTools.TOOL_ARGS_ERROR_RECORD, {
+            callId: exec.callId,
+            reason: result.error.message,
+          });
+          await this.ctx.sessions.flush(exec.agent.session);
+          await this.ctx.get("ccrReplication")?.flush(exec.agent.session.id);
+        }
+        return result;
+      };
       if (exec.name === "skill" || exec.name === "AskUserQuestion" || this.hasCustomTool(exec.name)) return dispatch();
       if (!exec.name.startsWith("mcp__") && toolPermissions[exec.name.toLowerCase()] === "allow") return dispatch();
       prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
@@ -181,13 +192,17 @@ export class SessionRuntime {
       signal: this.abort.signal,
     };
     await this.ctx.get("ccrReplication")?.ensure(this.config.id);
-    await this.config.recoverSandboxCalls?.(
+    const deferOpenTurnClosers = Boolean(await this.config.recoverSandboxCalls?.(
       this.config.id, this.abort.signal,
       this.config.externalMcpFetch ? { config: this.config.externalMcpConfig, fetcher: this.config.externalMcpFetch } : undefined,
       this.parent ? this.config.id : undefined,
-    );
+    ));
     this.handle = (await this.ctx.sessionPersistence.stat(SessionId(this.config.id)))
-      ? await this.ctx.agents.resume({ resumeSessionId: SessionId(this.config.id), ...options })
+      ? await this.ctx.agents.resume({
+          resumeSessionId: SessionId(this.config.id),
+          ...options,
+          ...(deferOpenTurnClosers ? { deferOpenTurnClosers: true } : {}),
+        } as Parameters<typeof this.ctx.agents.resume>[0])
       : await this.ctx.agents.create({
           sessionId: SessionId(this.config.id),
           meta: { cwd: this.config.workDir, ...(this.parent ? {

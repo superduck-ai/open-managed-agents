@@ -109,9 +109,16 @@ func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
 }
 
 func hasConfiguredCustomTool(tools []toolPermissionToolset, toolName string) bool {
-	return slices.ContainsFunc(runtimeCustomTools(tools), func(tool runtimeCustomTool) bool {
+	for _, tool := range tools {
+		if tool.Type != "custom" || !strings.EqualFold(tool.Name, toolName) {
+			continue
+		}
+		if !isValidRuntimeCustomTool(tool) {
+			continue
+		}
 		return tool.Name == toolName
-	})
+	}
+	return false
 }
 
 func (c builtinToolCatalog) toolEnabled(snapshot json.RawMessage, name string) (bool, error) {

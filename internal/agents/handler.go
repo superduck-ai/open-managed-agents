@@ -31,6 +31,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/jsonschema-go/jsonschema"
 )
 
 const (
@@ -1275,6 +1276,17 @@ func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
 	return nil
 }
 
+var supportedCustomToolSchemaDialects = map[string]struct{}{
+	"https://json-schema.org/draft/2020-12/schema":  {},
+	"https://json-schema.org/draft/2020-12/schema#": {},
+	"http://json-schema.org/draft/2020-12/schema":   {},
+	"http://json-schema.org/draft/2020-12/schema#":  {},
+	"http://json-schema.org/draft-07/schema":        {},
+	"http://json-schema.org/draft-07/schema#":       {},
+	"https://json-schema.org/draft-07/schema":       {},
+	"https://json-schema.org/draft-07/schema#":      {},
+}
+
 func ValidateCustomToolInputSchema(schema map[string]any) error {
 	if schema == nil {
 		return errors.New("custom tool input_schema must be an object")
@@ -1287,6 +1299,26 @@ func ValidateCustomToolInputSchema(schema map[string]any) error {
 		if key != "properties" && strings.EqualFold(key, "properties") {
 			return errors.New("custom tool input_schema.properties must be lowercase")
 		}
+	}
+	if rawDialect, hasDialect := schema["$schema"]; hasDialect {
+		dialect, ok := rawDialect.(string)
+		if !ok {
+			return errors.New("custom tool input_schema.$schema must be a string")
+		}
+		if _, supported := supportedCustomToolSchemaDialects[dialect]; !supported {
+			return fmt.Errorf("unsupported custom tool input_schema.$schema dialect %q", dialect)
+		}
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		return errors.New("custom tool input_schema must be valid JSON Schema")
+	}
+	var parsed jsonschema.Schema
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return fmt.Errorf("custom tool input_schema is invalid: %w", err)
+	}
+	if _, err := parsed.Resolve(nil); err != nil {
+		return fmt.Errorf("custom tool input_schema is invalid: %w", err)
 	}
 	return nil
 }

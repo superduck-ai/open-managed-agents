@@ -41,5 +41,5 @@ export async function mountKernel(ctx: Context, api?: OmaApi, cacheRoot?: string
   await ctx.plugin(NativeToolExecutor);
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(TimeContext, { timeZone: "Asia/Shanghai" });
-  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 128 });
+  await ctx.plugin(AgentLoop, { agents: [], maxParallelToolCalls: 25 });
 }

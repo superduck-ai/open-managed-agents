@@ -4,6 +4,17 @@
         "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <mapper namespace="SessionUsageMapper">
+    <sql id="exactDecimalModelCostCondition">
+        COALESCE(
+            jsonb_typeof(e.payload-&gt;'billing') = 'object'
+            AND jsonb_typeof(e.payload-&gt;'billing'-&gt;'currency') = 'string'
+            AND e.payload-&gt;'billing'-&gt;&gt;'currency' = 'USD'
+            AND jsonb_typeof(e.payload-&gt;'billing'-&gt;'list_cost') = 'string'
+            AND e.payload-&gt;'billing'-&gt;&gt;'list_cost' ~ '^[0-9]+\.[0-9]+$',
+            false
+        )
+    </sql>
+
     <select id="SumUsageTotals" result="optional" resultType="sessionUsageTotalsRow">
         WITH web_search AS (
             SELECT COUNT(*) AS requests
@@ -42,11 +53,9 @@
             COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' ~ '^[0-9]+$'
                 THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' AS bigint) END), 0) AS cache_write_1h_tokens,
             (SELECT requests FROM web_search) AS web_search_requests,
-            CAST(COALESCE(SUM(CASE WHEN e.payload->'billing'->>'currency' = 'USD'
-                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$'
-                THEN CAST(e.payload->'billing'->>'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
-            COUNT(*) FILTER (WHERE NOT (e.payload->'billing'->>'currency' = 'USD'
-                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')) AS fallback_model_request_count
+            CAST(COALESCE(SUM(CASE WHEN <include refid="exactDecimalModelCostCondition"/>
+                THEN CAST(e.payload-&gt;'billing'-&gt;&gt;'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
+            COUNT(*) FILTER (WHERE NOT <include refid="exactDecimalModelCostCondition"/>) AS fallback_model_request_count
         FROM session_events e
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
         <choose>
@@ -160,11 +169,9 @@
             ) AS has_tool_result
         )
         SELECT
-            CAST(COALESCE(SUM(CASE WHEN e.payload->'billing'->>'currency' = 'USD'
-                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$'
-                THEN CAST(e.payload->'billing'->>'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
-            COUNT(*) FILTER (WHERE NOT (e.payload->'billing'->>'currency' = 'USD'
-                AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')) AS fallback_model_request_count,
+            CAST(COALESCE(SUM(CASE WHEN <include refid="exactDecimalModelCostCondition"/>
+                THEN CAST(e.payload-&gt;'billing'-&gt;&gt;'list_cost' AS numeric) END), 0) AS text) AS exact_decimal_model_cost_usd,
+            COUNT(*) FILTER (WHERE NOT <include refid="exactDecimalModelCostCondition"/>) AS fallback_model_request_count,
             (SELECT has_tool_result FROM tool_check) AS has_tool_result
         FROM session_events e
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
@@ -186,8 +193,7 @@
         </choose>
         AND e.event_type = 'span.model_request_end'
         AND e.deleted_at IS NULL
-        AND NOT (e.payload->'billing'->>'currency' = 'USD'
-            AND e.payload->'billing'->>'list_cost' ~ '^[0-9]+\.[0-9]+$')
+        AND NOT <include refid="exactDecimalModelCostCondition"/>
         <if test="params.ThreadExternalID != ''">
             AND e.thread_external_id = #{params.ThreadExternalID}
         </if>

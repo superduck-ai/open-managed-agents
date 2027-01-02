@@ -37,33 +37,44 @@ func (s *Service) applyWorkerDeliveryUpdates(
 	ackCtx, cancel := context.WithTimeout(ctx, workerDeliveryTimeout)
 	defer cancel()
 	result := workerDeliveryResult{}
-	eventIDs := make([]string, len(updates))
-	for i, update := range updates {
-		eventIDs[i] = update.EventID
-	}
-	references, err := s.workerEventAcks.GetMany(ackCtx, codeSessionID, epoch, eventIDs)
+	var references map[string]workerevents.AckRef
 	var cleanupJobIDs []string
-	if err == nil {
-		needsProcessing := false
+	needsProcessing := false
+	apply := func() (bool, error) {
+		var err error
+		result, cleanupJobIDs, err = s.applyLockedWorkerDeliveryUpdates(ackCtx, codeSessionID, epoch, updates, references)
+		return result.Applied > 0, err
+	}
+	err := s.db.WithLockedCodeSessionWorkerEpoch(ackCtx, codeSessionID, epoch, func() (bool, error) {
+		eventIDs := make([]string, len(updates))
+		for i, update := range updates {
+			eventIDs[i] = update.EventID
+		}
+		var err error
+		references, err = s.workerEventAcks.GetMany(ackCtx, codeSessionID, epoch, eventIDs)
+		if err != nil {
+			return false, err
+		}
 		for _, update := range updates {
 			if references[update.EventID].PublicEventID != "" && (update.Status == "processing" || update.Status == "processed") {
 				needsProcessing = true
-				break
 			}
 		}
 		if needsProcessing {
-			err = s.publishProcessingInputs(ackCtx, codeSessionID, epoch, updates, references)
+			return false, nil
 		}
+		return apply()
+	})
+	if err == nil && needsProcessing {
+		err = s.publishProcessingInputs(ackCtx, codeSessionID, epoch, updates, references)
 		if err == nil {
-			err = s.db.WithLockedCodeSessionWorkerEpoch(ackCtx, codeSessionID, epoch, func() (bool, error) {
-				var applyErr error
-				result, cleanupJobIDs, applyErr = s.applyLockedWorkerDeliveryUpdates(ackCtx, codeSessionID, epoch, updates, references)
-				return result.Applied > 0, applyErr
-			})
+			err = s.db.WithLockedCodeSessionWorkerEpoch(ackCtx, codeSessionID, epoch, apply)
 		}
 	}
 	recordWorkerDeliveryOutcome(ctx, codeSessionID, updates, result, err)
 	cancel()
+	// 对象清理会访问 jobs 表，必须在释放 Code Session 事务后执行，避免回调
+	// 另取 DB 连接。即使后续 update 失败，已 DoubleAck 的对象仍可以清理。
 	for _, cleanupJobID := range cleanupJobIDs {
 		s.triggerPayloadCleanupNow(ctx, cleanupJobID)
 	}

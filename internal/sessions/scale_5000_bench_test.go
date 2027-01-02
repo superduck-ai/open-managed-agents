@@ -237,3 +237,94 @@ func TestScale5000InFlightFootprintAndLatency(t *testing.T) {
 	t.Logf("SCALE_5000_INPROCESS: heap_delta_bytes=%d heap_bytes_per_session=%d goroutines_before=%d broadcast_ops=%d throughput_ops_s=%.1f p50=%s p95=%s p99=%s",
 		heapDelta, heapDelta/5000, goroutinesBefore, len(latencies), opsPerSec, p50, p95, p99)
 }
+
+func TestShardedHubAndPreviewCleanupAcross50000ShortLivedSessions(t *testing.T) {
+	hub := newStreamHub()
+	conv := newWorkerPreviewConverter()
+	startPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-start","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
+	blockPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-block","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
+	deltaPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-delta","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}`)
+	for i := range 50000 {
+		sid := fmt.Sprintf("sesn_churn_%05d", i)
+		id, _ := hub.subscribe("ws-1", sid)
+		base := codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: fmt.Sprintf("cses_%05d", i), WorkerEpoch: 1}
+		base.Payload = startPayload
+		conv.convert(base)
+		base.Payload = blockPayload
+		if ev, ok := conv.convert(base); ok {
+			hub.broadcastEvent(ev)
+		}
+		base.Payload = deltaPayload
+		if ev, ok := conv.convert(base); ok {
+			hub.broadcastEvent(ev)
+		}
+		conv.resetSession(sid)
+		hub.unsubscribe(id)
+	}
+	for i := range hub.shards {
+		if len(hub.shards[i].byID) != 0 || len(hub.shards[i].bySessionID) != 0 {
+			t.Fatalf("streamHub shard %d leaked entries: byID=%d bySessionID=%d", i, len(hub.shards[i].byID), len(hub.shards[i].bySessionID))
+		}
+	}
+	for i := range conv.shards {
+		s := &conv.shards[i]
+		if len(s.sessionScopes) != 0 || len(s.sessionSeen) != 0 || s.states.Len() != 0 || s.seen.Len() != 0 {
+			t.Fatalf("preview shard %d leaked entries: scopes=%d seenIdx=%d states=%d seen=%d", i, len(s.sessionScopes), len(s.sessionSeen), s.states.Len(), s.seen.Len())
+		}
+	}
+}
+
+func TestStreamHubAndPreviewConcurrentRace(t *testing.T) {
+	hub := newStreamHub()
+	conv := newWorkerPreviewConverter()
+	startPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
+	blockPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
+	deltaPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}}`)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 200 {
+				sid := fmt.Sprintf("sesn_race_%02d", (worker+i)%16)
+				id, _ := hub.subscribe("ws-1", sid)
+				base := codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: "cses_race", WorkerEpoch: int64(worker + 1)}
+				base.Payload = startPayload
+				conv.convert(base)
+				base.Payload = blockPayload
+				if ev, ok := conv.convert(base); ok {
+					hub.broadcastEvent(ev)
+				}
+				base.Payload = deltaPayload
+				if ev, ok := conv.convert(base); ok {
+					hub.broadcastEvent(ev)
+				}
+				if i%5 == 0 {
+					hub.resetSession(sid)
+					conv.resetSession(sid)
+				}
+				hub.unsubscribe(id)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestEventPayloadForResponseFallsBackOnNonStringHeader(t *testing.T) {
+	now := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	raw := json.RawMessage(`{"id":"sevt_1","type":"agent.message","created_at":"2027-01-02T00:00:00Z","processed_at":123}`)
+	got := eventPayloadForResponse(raw, now, "sthr_1")
+	var parsed map[string]any
+	if err := json.Unmarshal(got, &parsed); err != nil {
+		t.Fatalf("unmarshal response payload: %v", err)
+	}
+	if _, hasCreatedAt := parsed["created_at"]; hasCreatedAt {
+		t.Fatalf("created_at was not stripped: %s", string(got))
+	}
+	if parsed["processed_at"] != formatEventTime(now) {
+		t.Fatalf("processed_at = %#v, want %q", parsed["processed_at"], formatEventTime(now))
+	}
+	if parsed["session_thread_id"] != "sthr_1" {
+		t.Fatalf("session_thread_id = %#v, want sthr_1", parsed["session_thread_id"])
+	}
+}

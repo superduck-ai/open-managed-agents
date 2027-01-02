@@ -191,36 +191,24 @@ func (o *responseObservation) Write(data []byte) (int, error) {
 	remaining := data
 	for len(remaining) > 0 {
 		nl := bytes.IndexByte(remaining, '\n')
-		if nl < 0 {
-			if len(o.buffer)+len(o.line)+len(remaining) > maxFrameBytes {
-				o.malformed = true
-				o.result.ErrorType = "observation_limit"
-				o.buffer = nil
-				o.line = nil
-				break
-			}
-			o.line = append(o.line, remaining...)
+		chunk := remaining
+		if nl >= 0 {
+			chunk = remaining[:nl]
+		}
+		if len(o.buffer)+len(o.line)+len(chunk) > maxFrameBytes {
+			o.malformed = true
+			o.result.ErrorType = "observation_limit"
+			o.buffer = nil
+			o.line = nil
 			break
 		}
-		chunk := remaining[:nl]
+		if nl < 0 {
+			o.line = append(o.line, chunk...)
+			break
+		}
 		remaining = remaining[nl+1:]
-		var line []byte
-		if len(o.line) == 0 {
-			if len(o.buffer)+len(chunk) > maxFrameBytes {
-				o.malformed = true
-				o.result.ErrorType = "observation_limit"
-				o.buffer = nil
-				break
-			}
-			line = chunk
-		} else {
-			if len(o.buffer)+len(o.line)+len(chunk) > maxFrameBytes {
-				o.malformed = true
-				o.result.ErrorType = "observation_limit"
-				o.buffer = nil
-				o.line = nil
-				break
-			}
+		line := chunk
+		if len(o.line) > 0 {
 			o.line = append(o.line, chunk...)
 			line = o.line
 		}

@@ -219,10 +219,7 @@ func eventPayloadNeedsRewrite(header eventPayloadHeader, processedAt time.Time, 
 
 func eventPayloadForResponse(payloadRaw json.RawMessage, processedAt time.Time, threadID string) json.RawMessage {
 	var header eventPayloadHeader
-	if err := json.Unmarshal(payloadRaw, &header); err != nil {
-		return payloadRaw
-	}
-	if !eventPayloadNeedsRewrite(header, processedAt, threadID) {
+	if err := json.Unmarshal(payloadRaw, &header); err == nil && !eventPayloadNeedsRewrite(header, processedAt, threadID) {
 		return payloadRaw
 	}
 	var payload map[string]any

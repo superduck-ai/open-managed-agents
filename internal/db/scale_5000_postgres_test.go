@@ -410,3 +410,97 @@ func TestPerfMigrations197To199ConcurrentIndexesPostgres(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionCostAggregationMalformedAndFallbackPayloadsPostgres(t *testing.T) {
+	d, _ := openScale5000Postgres(t)
+	ctx := t.Context()
+	sqlDB := d.SQLDB()
+	const (
+		orgUUID   = "a1350000-0000-0000-0000-000000000101"
+		wsUUID    = "a1350000-0000-0000-0000-000000000102"
+		envUUID   = "a1350000-0000-0000-0000-000000000103"
+		agentUUID = "a1350000-0000-0000-0000-000000000104"
+		keyUUID   = "a1350000-0000-0000-0000-000000000105"
+		sesUUID   = "a1350000-0000-0000-0000-000000000106"
+		thrUUID   = "a1350000-0000-0000-0000-000000000107"
+		sesExt    = "sesn_malformed_cost_01"
+		thrExt    = "sthr_malformed_cost_01"
+	)
+	now := time.Date(2026, 12, 30, 13, 0, 0, 0, time.UTC)
+	for _, q := range []string{
+		`DELETE FROM session_events WHERE workspace_uuid = $1`,
+		`DELETE FROM session_threads WHERE workspace_uuid = $1`,
+		`DELETE FROM sessions WHERE workspace_uuid = $1`,
+		`DELETE FROM agents WHERE workspace_uuid = $1`,
+		`DELETE FROM environments WHERE workspace_uuid = $1`,
+		`DELETE FROM workspaces WHERE uuid = $1`,
+	} {
+		if _, err := sqlDB.ExecContext(ctx, q, wsUUID); err != nil {
+			t.Fatalf("cleanup %q: %v", q, err)
+		}
+	}
+	for _, stmt := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO organizations (uuid, name) VALUES ($1, 'Malformed Cost Org') ON CONFLICT (uuid) DO NOTHING`, []any{orgUUID}},
+		{`INSERT INTO workspaces (uuid, external_id, organization_uuid, name, is_default) VALUES ($1, 'wrkspc_mcost', $2, 'default', true)`, []any{wsUUID, orgUUID}},
+		{`INSERT INTO agents (uuid, external_id, workspace_uuid, name, model, current_version) VALUES ($1, 'agent_mcost', $2, 'Agent', '{"id":"claude-sonnet-4-6"}'::jsonb, 1)`, []any{agentUUID, wsUUID}},
+		{`INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config) VALUES ($1, 'env_mcost', $2, $3, 'Env', '{}'::jsonb)`, []any{envUUID, orgUUID, wsUUID}},
+		{`INSERT INTO sessions (uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid, environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version, agent_snapshot, status, usage, stats, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'env_mcost', $7, 'agent_mcost', 1, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, $8, $8)`, []any{sesUUID, sesExt, orgUUID, wsUUID, keyUUID, envUUID, agentUUID, now}},
+		{`INSERT INTO session_threads (uuid, external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, agent_snapshot, status, usage, stats, stats_initialized, usage_initialized, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, 'idle', '{}'::jsonb, '{}'::jsonb, true, true, $7, $7)`, []any{thrUUID, thrExt, orgUUID, wsUUID, sesUUID, sesExt, now}},
+	} {
+		if _, err := sqlDB.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
+			t.Fatalf("seed %q: %v", stmt.sql, err)
+		}
+	}
+	payloads := []string{
+		`{"id":"m1","type":"span.model_request_end","billing":{"currency":"USD","list_cost":"0.125"}}`,
+		`{"id":"m2","type":"span.model_request_end","billing":{"currency":"USD","list_cost":""}}`,
+		`{"id":"m3","type":"span.model_request_end","billing":{"currency":"USD","list_cost":"NaN"}}`,
+		`{"id":"m4","type":"span.model_request_end","billing":{"currency":"USD","list_cost":"abc"}}`,
+		`{"id":"m5","type":"span.model_request_end","billing":{"currency":"USD","list_cost":null}}`,
+		`{"id":"m6","type":"span.model_request_end","billing":{"currency":"USD","list_cost":true}}`,
+		`{"id":"m7","type":"span.model_request_end","billing":{"currency":"USD","list_cost":{}}}`,
+		`{"id":"m8","type":"span.model_request_end","billing":{"currency":"USD","list_cost":"1e-5"}}`,
+		`{"id":"m9","type":"span.model_request_end","billing":{"currency":"USD","list_cost":1.25}}`,
+		`{"id":"m10","type":"span.model_request_end","billing":{"currency":"USD","list_cost":"25"}}`,
+		`{"id":"m11","type":"span.model_request_end","billing":null,"model_usage":{"input_tokens":1000000},"_model_price":{"input_tokens_per_million_usd":"3"}}`,
+		`{"id":"m12","type":"span.model_request_end","model_usage":{"input_tokens":1000000},"_model_price":{"input_tokens_per_million_usd":"2"}}`,
+		`{"id":"m13","type":"span.model_request_end","billing":"corrupt","model_usage":{"output_tokens":1000000},"_model_price":{"output_tokens_per_million_usd":"4"}}`,
+		`{"id":"m14","type":"span.model_request_end","billing":{"currency":"EUR","list_cost":"9.99"}}`,
+	}
+	want := new(big.Rat)
+	for i, raw := range payloads {
+		want.Add(want, modelRequestDollars([]byte(raw)))
+		if _, err := sqlDB.ExecContext(ctx, `
+			INSERT INTO session_events (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, thread_uuid, thread_external_id, event_type, payload, processed_at, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 'span.model_request_end', $8::jsonb, $9, $9)`,
+			fmt.Sprintf("sevt_mcost_%d", i+1), orgUUID, wsUUID, sesUUID, sesExt, thrUUID, thrExt, raw, now.Add(time.Duration(i)*time.Second),
+		); err != nil {
+			t.Fatalf("insert payload %d: %v", i+1, err)
+		}
+	}
+	totals, err := d.SumSessionCostTotals(ctx, wsUUID, sesExt)
+	if err != nil {
+		t.Fatalf("SumSessionCostTotals: %v", err)
+	}
+	got, ok := new(big.Rat).SetString(totals.ModelCostUSD)
+	if !ok || got.Cmp(want) != 0 {
+		t.Fatalf("SumSessionCostTotals ModelCostUSD = %q, want exact %s", totals.ModelCostUSD, want.FloatString(6))
+	}
+	updatedUsage, err := usageListCostWithRuntime(ctx, d.mapperDB, wsUUID, sesUUID, sesExt, json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("usageListCostWithRuntime: %v", err)
+	}
+	var parsed struct {
+		ModelCostUSD string `json:"model_cost_usd"`
+	}
+	if err := json.Unmarshal(updatedUsage, &parsed); err != nil {
+		t.Fatalf("unmarshal updatedUsage: %v", err)
+	}
+	gotSummary, ok := new(big.Rat).SetString(parsed.ModelCostUSD)
+	if !ok || gotSummary.Cmp(want) != 0 {
+		t.Fatalf("usageListCostWithRuntime model_cost_usd = %q, want exact %s", parsed.ModelCostUSD, want.FloatString(6))
+	}
+}

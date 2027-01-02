@@ -5,7 +5,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"math/big"
 	"slices"
-	"time"
 
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/yourbatis"
@@ -18,6 +17,7 @@ type sessionEventBatchResult struct {
 }
 
 type sessionEventWriteResult struct {
+	Row               sessionEventRow
 	Event             SessionEvent
 	Inserted          bool
 	SessionTerminated bool
@@ -214,27 +214,7 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 				return sessionEventBatchResult{}, err
 			}
 			if write.Inserted {
-				var processedAt *time.Time
-				if !write.Event.ProcessedAt.IsZero() {
-					t := write.Event.ProcessedAt
-					processedAt = &t
-				}
-				existingByExternalID[write.Event.ExternalID] = sessionEventRow{
-					UUID:              write.Event.UUID,
-					ExternalID:        write.Event.ExternalID,
-					OrganizationUUID:  write.Event.OrganizationUUID,
-					WorkspaceUUID:     write.Event.WorkspaceUUID,
-					SessionUUID:       write.Event.SessionUUID,
-					SessionExternalID: write.Event.SessionExternalID,
-					ThreadUUID:        write.Event.ThreadUUID,
-					ThreadExternalID:  write.Event.ThreadExternalID,
-					EventType:         write.Event.EventType,
-					Payload:           write.Event.Payload,
-					PayloadBlobUUID:   write.Event.PayloadBlobUUID,
-					ToolUseID:         write.Event.ToolUseID,
-					ProcessedAt:       processedAt,
-					CreatedAt:         write.Event.CreatedAt,
-				}
+				existingByExternalID[write.Event.ExternalID] = write.Row
 				result.Events = append(result.Events, write.Event)
 				result.SessionTerminated = result.SessionTerminated || write.SessionTerminated
 				trackPrimaryThreadStatus(&primary, next)
@@ -379,7 +359,7 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
+	return sessionEventWriteResult{Row: row, Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
 }
 
 func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, threadUUIDs map[string]string, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
@@ -395,7 +375,7 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
+	return sessionEventWriteResult{Row: row, Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
 }
 
 func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, threadUUIDs map[string]string, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {

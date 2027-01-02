@@ -30,7 +30,6 @@ type EventSubscription struct {
 	deliveries    <-chan streamDelivery
 	connection    *streamConnection
 	replay        []sessionStreamEvent
-	replayHistory []sessionStreamEvent
 	replayCursor  string
 	replayMore    bool
 	cursorID      string
@@ -104,17 +103,19 @@ func (s *EventSubscription) nextReplayEvent(ctx context.Context) (StreamEvent, b
 			return StreamEvent{}, false, nil
 		}
 		event := s.replay[0]
+		s.replay[0] = sessionStreamEvent{}
 		s.replay = s.replay[1:]
-		if len(s.replay) == 0 && s.replayMore {
-			if err := s.fetchNextReplayPage(ctx); err != nil {
-				return StreamEvent{}, false, err
+		if len(s.replay) == 0 {
+			s.replay = nil
+			if s.replayMore {
+				if err := s.fetchNextReplayPage(ctx); err != nil {
+					return StreamEvent{}, false, err
+				}
 			}
 		}
 		event.Replaying = len(s.replay) > 0
 		if s.connection.accepts(event) {
-			if s.replayHistory == nil {
-				s.connection.rememberReplayedEvent(s.cursorID, event)
-			}
+			s.connection.rememberReplayedEvent(s.cursorID, event)
 			return event, true, nil
 		}
 	}
@@ -141,8 +142,7 @@ func (s *EventSubscription) receive(ctx context.Context, heartbeat <-chan time.T
 			return event, nil
 		}
 		if !s.replayed {
-			s.connection.rememberReplay(s.cursorID, s.replayHistory)
-			s.replayHistory = nil
+			s.connection.rememberReplay(s.cursorID, nil)
 			s.replayed = true
 		}
 		select {
@@ -251,7 +251,6 @@ func (s *EventSubscription) replayInput(ctx context.Context, anchor sessionStrea
 	s.inputBoundary = anchor.ProcessedAt
 	s.replayed = false
 	s.connection.replayedEventIDs = nil
-	s.replayHistory = nil
 	s.replay = []sessionStreamEvent{anchor}
 	s.replayCursor = s.cursorID
 	s.replayMore = true

@@ -62,7 +62,7 @@ func TestScale5000MapperContracts(t *testing.T) {
 			wantID:            "SessionUsageMapper.ListFallbackSessionModelPayloads",
 			wantKind:          yourbatis.StatementSelect,
 			wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionUUID"},
-			wantSQLFragments:  []string{"e.workspace_uuid = $1", "e.session_uuid = $2", "e.event_type = 'span.model_request_end'", "NOT (e.payload->'billing'->>'currency' = 'USD'"},
+			wantSQLFragments:  []string{"e.workspace_uuid = $1", "e.session_uuid = $2", "e.event_type = 'span.model_request_end'", "NOT COALESCE(", "jsonb_typeof(e.payload->'billing'->'list_cost') = 'string'"},
 		},
 	} {
 		assertMapperBuilderContract(t, contract)

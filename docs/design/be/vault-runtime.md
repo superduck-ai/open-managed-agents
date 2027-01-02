@@ -474,7 +474,7 @@ sequenceDiagram
 
 `mcp_oauth` 匹配、open、refresh、reseal 统一走 `auth_schema` / `secret_schema`（`decodeCredentialAuth`、`decodeMCPOAuthCredentialSecret`），不另维护平行 `json.RawMessage` 结构；`expires_at` 为可选 `*string`（缺失 → 视为未过期直接注入）。写回信封时用命名 struct marshal，token endpoint 响应才是外部 wire DTO。
 
-匹配规则：凭证与请求 URL 的 scheme、hostname、effective port 必须一致；凭证 `mcp_server_url` 的 path 必须是请求 path 的**按 `/` 分段前缀**。例如 `…/mcp` 命中 `…/mcp`、`…/mcp/sse`，不命中 `…/mcp-admin`。`https://host` 不得匹配 `http://host:443`（避免把 Bearer 注到明文 HTTP）。
+匹配规则：凭证与请求 URL 的 scheme、hostname、effective port 必须一致；凭证 `mcp_server_url` 的 path 必须是请求 path 的**按 `/` 分段前缀**（基于 `EscapedPath` 比对）。例如 `…/mcp` 命中 `…/mcp`、`…/mcp/sse`，不命中 `…/mcp-admin`、`…/mcp%2fadmin`。`https://host` 不得匹配 `http://host:443`（避免把 Bearer 注到明文 HTTP）。路径匹配同时校验解码后 `Path`、规范 `EscapedPath()` 与原始 `RawPath`：只要包含点段（`.`、`..`，含单/双重百分号编码 `%2e`/`%252e` 及分号路径参数 `..;`/`.;`）、编码斜杠（`%2f`）、反斜杠（`\`/`%5c`）、控制字符（`< 0x20`/`0x7f`/`%00`）、连续斜杠（`//`）或 `Opaque` URI，一律直接判定不匹配（不依赖 `path.Clean` 归一化后放行），在已覆盖 Host 下 fail-closed 返回 `502` 且不向上游转发。创建 `static_bearer`/`mcp_oauth` 凭据时同样拒绝含上述非规范路径的 `mcp_server_url`；MITM 代理入口拒绝携带 `userinfo`、`Opaque` 或残缺 scheme/host 的请求（返回 `421`）。
 
 后续（非本切片）：
 

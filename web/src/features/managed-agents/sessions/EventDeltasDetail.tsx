@@ -32,28 +32,35 @@ export function EventDeltasDetail({
         defaultValue={eventType === 'agent.thinking' ? [0, 1] : []}
         className="overflow-hidden rounded-xl border border-border"
       >
-        {frames.map((event, index) => {
-          const json = sessionEventDebugJson(event);
-          return (
-            <AccordionItem key={index} value={index}>
-              <AccordionTrigger className="min-w-0 px-3 py-3 font-mono text-xs hover:no-underline">
-                <span className="flex min-w-0 items-baseline gap-2">
-                  <span className="shrink-0 text-muted-foreground">{sessionEventType(event)}</span>
-                  <span className="min-w-0 truncate">{frameSummary(event, eventId)}</span>
-                </span>
-              </AccordionTrigger>
-              <AccordionContent className="px-3 pb-3">
-                <div className="relative">
-                  <div className="absolute right-2 top-2 z-10">
-                    <CopyButton value={json} label={msg('managedAgents.quickstart.copyCode', 'Copy code')} />
-                  </div>
-                  <SyntaxCodeBlock value={json} language="json" />
-                </div>
-              </AccordionContent>
-            </AccordionItem>
-          );
-        })}
+        {frames.map((event, index) => (
+          <AccordionItem key={index} value={index}>
+            <AccordionTrigger className="min-w-0 px-3 py-3 font-mono text-xs hover:no-underline">
+              <span className="flex min-w-0 items-baseline gap-2">
+                <span className="shrink-0 text-muted-foreground">{sessionEventType(event)}</span>
+                <span className="min-w-0 truncate">{frameSummary(event, eventId)}</span>
+              </span>
+            </AccordionTrigger>
+            <AccordionContent className="px-3 pb-3">
+              <DeltaFrameAccordionBody
+                event={event}
+                copyLabel={msg('managedAgents.quickstart.copyCode', 'Copy code')}
+              />
+            </AccordionContent>
+          </AccordionItem>
+        ))}
       </Accordion>
+    </div>
+  );
+}
+
+function DeltaFrameAccordionBody({ event, copyLabel }: { event: QuickstartSessionEvent; copyLabel: string }) {
+  const json = sessionEventDebugJson(event);
+  return (
+    <div className="relative">
+      <div className="absolute right-2 top-2 z-10">
+        <CopyButton value={json} label={copyLabel} />
+      </div>
+      <SyntaxCodeBlock value={json} language="json" />
     </div>
   );
 }

@@ -1,8 +1,41 @@
 import clsx from 'clsx';
+import { memo, useEffect, useMemo, useState } from 'react';
+import { useFormatters, useI18n } from '../../../shared/i18n';
 import { ResourceIdButton } from '../components/ResourceIdButton';
-import type { SessionApiResponse } from '../types';
-import type { buildSessionDetailSummary } from './sessionDetailModel';
+import type { QuickstartSessionEvent, SessionApiResponse } from '../types';
+import { buildSessionDetailSummary, sessionStatusIsLive } from './sessionDetailModel';
 import { SessionStatusPill, SessionSummaryChip } from './sessionTimeline';
+
+function sessionSummaryRefreshInterval(session: SessionApiResponse) {
+  return sessionStatusIsLive(session.status) && !session.archived_at ? 1_000 : 60_000;
+}
+
+export const LiveSessionHeaderSummary = memo(function LiveSessionHeaderSummary({
+  session,
+  events,
+  archivedLabel,
+}: {
+  session: SessionApiResponse;
+  events: QuickstartSessionEvent[];
+  archivedLabel: string;
+}) {
+  const { msg } = useI18n();
+  const formatters = useFormatters();
+  const [summaryClock, setSummaryClock] = useState(Date.now);
+
+  useEffect(() => {
+    setSummaryClock(Date.now());
+    const interval = window.setInterval(() => setSummaryClock(Date.now()), sessionSummaryRefreshInterval(session));
+    return () => window.clearInterval(interval);
+  }, [session.archived_at, session.id, session.status]);
+
+  const summary = useMemo(
+    () => buildSessionDetailSummary(session, events, formatters, msg, summaryClock),
+    [events, formatters, msg, session, summaryClock],
+  );
+
+  return <SessionHeaderSummary session={session} summary={summary} archivedLabel={archivedLabel} />;
+});
 
 export function SessionHeaderSummary({
   session,

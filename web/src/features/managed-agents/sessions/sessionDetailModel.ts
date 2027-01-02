@@ -514,14 +514,43 @@ export function nearestSessionEventEntry<T extends SessionEventListEntry>(
   }, entries[0]);
 }
 
+const sessionVirtualScrollHandlers = new WeakMap<HTMLDivElement, (entryId: string) => boolean>();
+
+export function registerSessionScrollToEntry(
+  scroller: HTMLDivElement | null,
+  handler: ((entryId: string) => boolean) | null,
+) {
+  if (!scroller) return;
+  if (handler) {
+    sessionVirtualScrollHandlers.set(scroller, handler);
+  } else {
+    sessionVirtualScrollHandlers.delete(scroller);
+  }
+}
+
+export function triggerSessionVirtualScrollToEntry(scroller: HTMLDivElement | null, entryId: string) {
+  if (!scroller) return false;
+  return sessionVirtualScrollHandlers.get(scroller)?.(entryId) ?? false;
+}
+
 export function scrollSessionEntryIntoView(scroller: HTMLDivElement | null, entryId: string) {
   if (!scroller) {
     return;
   }
-  const target = Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
-    (node) => node.getAttribute('data-event-id') === entryId,
-  );
-  target?.scrollIntoView({ block: 'center' });
+  const findTarget = () =>
+    Array.from(scroller.querySelectorAll<HTMLElement>('[data-event-id]')).find(
+      (node) => node.getAttribute('data-event-id') === entryId,
+    );
+  const direct = findTarget();
+  if (direct) {
+    direct.scrollIntoView({ block: 'center' });
+    return;
+  }
+  if (triggerSessionVirtualScrollToEntry(scroller, entryId) && typeof window !== 'undefined') {
+    window.requestAnimationFrame(() => {
+      findTarget()?.scrollIntoView({ block: 'center' });
+    });
+  }
 }
 
 export function truncateLaneLabel(label: string) {

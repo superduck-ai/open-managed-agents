@@ -72,7 +72,7 @@ func TestWorkspaceStorageUsageMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
-			name: "apply storage delta",
+			name: "apply storage delta with limit",
 			contract: mapperBuilderContract{
 				statement: workspaceStorageUsageMapperApplyWorkspaceStorageDeltaStatement,
 				bound:     buildWorkspaceStorageUsageMapperApplyWorkspaceStorageDelta(yourbatis.DialectPostgres, deltaParams),
@@ -82,9 +82,28 @@ func TestWorkspaceStorageUsageMapperBuilderContracts(t *testing.T) {
 					"params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceUUID",
 					"params.FilesDelta", "params.FilestoreDelta",
 					"params.FilesDelta", "params.FilestoreDelta",
-					"params.WorkspaceStorageLimitBytes", "params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceStorageLimitBytes",
+					"params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceStorageLimitBytes",
 				},
-				wantSQLFragments: []string{"UPDATE workspace_storage_usage", "files_bytes = files_bytes + $1", "filestore_bytes = filestore_bytes + $2", "workspace_uuid = $3"},
+				wantSQLFragments: []string{"UPDATE workspace_storage_usage", "files_bytes = files_bytes + $1", "filestore_bytes = filestore_bytes + $2", "workspace_uuid = $3", "CAST($10 AS bigint)"},
+			},
+		},
+		{
+			name: "apply storage delta without limit",
+			contract: mapperBuilderContract{
+				statement: workspaceStorageUsageMapperApplyWorkspaceStorageDeltaStatement,
+				bound: buildWorkspaceStorageUsageMapperApplyWorkspaceStorageDelta(yourbatis.DialectPostgres, workspaceStorageDeltaParams{
+					WorkspaceUUID:  workspaceUUID,
+					FilesDelta:     5,
+					FilestoreDelta: 7,
+				}),
+				wantID:   "WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta",
+				wantKind: yourbatis.StatementUpdate,
+				wantArgumentNames: []string{
+					"params.FilesDelta", "params.FilestoreDelta", "params.WorkspaceUUID",
+					"params.FilesDelta", "params.FilestoreDelta",
+					"params.FilesDelta", "params.FilestoreDelta",
+				},
+				wantSQLFragments: []string{"UPDATE workspace_storage_usage", "files_bytes = files_bytes + $1", "workspace_uuid = $3"},
 			},
 		},
 		{

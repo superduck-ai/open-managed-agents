@@ -64,16 +64,15 @@
         filestore_bytes = filestore_bytes + #{params.FilestoreDelta},
         updated_at = now()
         WHERE workspace_uuid = #{params.WorkspaceUUID}
-        AND CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric) &gt;= 0
-        AND CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric) &gt;= 0
-        AND CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric)
-            + CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric) &lt;= 9223372036854775807
-        AND (
-            #{params.WorkspaceStorageLimitBytes} &lt;= 0
-            OR CAST(files_bytes AS numeric) + CAST(#{params.FilesDelta} AS numeric)
-               + CAST(filestore_bytes AS numeric) + CAST(#{params.FilestoreDelta} AS numeric)
-               &lt;= CAST(#{params.WorkspaceStorageLimitBytes} AS numeric)
-        )
+        AND CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric) &gt;= 0
+        AND CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric) &gt;= 0
+        AND CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric)
+            + CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric) &lt;= 9223372036854775807
+        <if test="params.WorkspaceStorageLimitBytes &gt; 0">
+            AND CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric)
+                + CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric)
+                &lt;= CAST(CAST(#{params.WorkspaceStorageLimitBytes} AS bigint) AS numeric)
+        </if>
     </update>
 
     <insert id="EnsureWorkspaceStorageUsage" result="exec">

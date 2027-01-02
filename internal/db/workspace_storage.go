@@ -47,6 +47,12 @@ func reconcileWorkspaceStorageUsageTx(
 	workspaceUUID string,
 ) (workspaceStorageUsage, error) {
 	mapper := NewWorkspaceStorageUsageMapper(tx)
+	if err := mapper.EnsureWorkspaceStorageUsage(ctx, workspaceUUID); err != nil {
+		return workspaceStorageUsage{}, err
+	}
+	if _, err := mapper.GetWorkspaceStorageUsageForUpdate(ctx, workspaceUUID); err != nil {
+		return workspaceStorageUsage{}, err
+	}
 	usage, err := mapper.ReconcileWorkspaceStorageUsage(ctx, workspaceUUID)
 	if err != nil {
 		return workspaceStorageUsage{}, err

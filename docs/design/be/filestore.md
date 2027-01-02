@@ -393,7 +393,7 @@ Files metadata/download 只解析真实 File ID。Input 实例沿用 Source File
 
 上传保持流式：请求 body 不落本地临时文件，AWS v2 multipart uploader 使用有限 part size 和并发度；读取过程中同时计算实际字节数、MD5 和 SHA-256。`storage.max_file_bytes` 在流式边界执行，`storage.workspace_limit_bytes` 配额同时统计普通 Files API 对象和 `file_ownership='owned'` 的 Session File；`referenced` Input 不重复计费，Skill Archive 继续不进入 Files 或 Filestore 用量。
 
-正常配额检查通过事务尾部的单行原子条件更新（`WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta`）维护当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长，且不需要跨 Session 持有整事务粒度的 `LockWorkspace` advisory lock；仅在账本行尚未初始化或触发配额/下溢拒绝时回退到 `EnsureWorkspaceStorageUsage` + `SELECT ... FOR UPDATE` 以保持精确错误语义。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage` 可在迁移校验或低频运维任务中持有工作区锁后重新聚合事实表并修正账本，但不进入普通请求路径。
+正常配额检查通过事务尾部的单行原子条件更新（`WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta`）维护当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长，且不需要跨 Session 持有整事务粒度的 `LockWorkspace` advisory lock；仅在账本行尚未初始化或触发配额/下溢拒绝时回退到 `EnsureWorkspaceStorageUsage` + `SELECT ... FOR UPDATE` 以保持精确错误语义。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage`（及清理异常触发的账本重算）在聚合事实表前先锁定同一 `workspace_storage_usage` 行（`FOR UPDATE`），避免与并发 Filestore 写入产生增量覆盖，但不进入普通请求路径。
 
 ```mermaid
 sequenceDiagram

@@ -232,6 +232,7 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		{http.MethodPost, "/v1/filestore/fs/removeDirectory", unobservedRequest},
 		{http.MethodPost, "/v1/filestore/fs/copyFile", unobservedRequest},
 		{http.MethodPost, "/v1/filestore/fs/moveDirectory", unobservedRequest},
+		{http.MethodPut, "/v1/filestore/fs/fs_a/file", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/heartbeat", measuredRequest},
 		{http.MethodPost, "/v1/code/brain/claims", longPollRequest},
 	} {

@@ -183,6 +183,9 @@ func matchRequestTelemetry(routes chi.Routes, r *http.Request) (string, requestT
 	if policy, ok := routeTelemetry[matched]; ok {
 		return matched, policy
 	}
+	if matched == "" && strings.HasPrefix(r.URL.Path, "/v1/filestore/fs/") {
+		return matched, unobservedRequest
+	}
 	return matched, tracedRequest
 }
 

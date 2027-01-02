@@ -239,6 +239,22 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 100 {
 		t.Fatalf("usage after delete = (%d, %v), want (100, nil)", got, err)
 	}
+
+	const largeLimit = int64(500) << 30
+	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
+		WorkspaceUUID:              fx.wsUUID,
+		FilesystemUUID:             winnerFS.UUID,
+		Path:                       "/outputs/large-limit.md",
+		Blob:                       testFilestoreBlob("blob-large-limit", 25, "large-limit-content"),
+		OverwriteExisting:          true,
+		WorkspaceStorageLimitBytes: largeLimit,
+		Now:                        time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("PutFilestoreFile with >int32 limit: %v", err)
+	}
+	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 125 {
+		t.Fatalf("usage after >int32 limit write = (%d, %v), want (125, nil)", got, err)
+	}
 }
 
 func TestPutFilestoreFileParentValidationPostgres(t *testing.T) {

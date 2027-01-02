@@ -29,9 +29,7 @@ import {
   listAllSessionThreads,
   postSessionToolConfirmation,
   retrieveSessionDetailSession,
-  SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
   updateSessionBudget,
-  sessionThreadListSignature,
 } from '../api';
 import { ManagedDetailBreadcrumb } from '../components/breadcrumbs';
 import { ResourceIdButton } from '../components/ResourceIdButton';
@@ -63,7 +61,8 @@ import {
   useRef,
   useState,
 } from 'react';
-import { SessionDetailDeltaFramesContext, useSessionDetailEventData } from './sessionDetailData';
+import { SessionDetailDeltaFramesContext, useDocumentVisible, useSessionDetailEventData } from './sessionDetailData';
+import { useHistoryThreadReconcile, useSessionThreadSync, useTimedSessionThreadRefresh } from './useSessionThreadSync';
 import { useSessionTitleSync } from './useSessionTitleSync';
 import {
   buildSessionDetailLaneState,
@@ -277,32 +276,24 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const [metadataLoaded, setMetadataLoaded] = useState(false);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const suppressScrollSeekUntilRef = useRef(0);
-  const threadRefreshTimerRef = useRef<number | null>(null);
+  const pageVisible = useDocumentVisible();
+  const activeSessionId = session?.id ?? null;
+  const {
+    clearTimer: clearThreadRefreshTimer,
+    handledKeysRef: handledThreadKeysRef,
+    pendingKeysRef: pendingThreadKeysRef,
+    scheduleRefresh: refreshSessionThreads,
+  } = useTimedSessionThreadRefresh({
+    sessionId: activeSessionId,
+    workspaceId: activeWorkspaceId,
+    pageVisible,
+    setThreads,
+    onError: setMetadataError,
+  });
   const setShowArchivedLanes = (value: boolean) => {
     setShowArchivedLanesState(value);
     writeSessionArchivedLanePreference(value);
   };
-  const refreshSessionThreads = useCallback(() => {
-    if (!session?.id) {
-      return;
-    }
-    const activeSessionId = session.id;
-    if (threadRefreshTimerRef.current !== null) {
-      return;
-    }
-    threadRefreshTimerRef.current = window.setTimeout(() => {
-      threadRefreshTimerRef.current = null;
-      void (async () => {
-        const threadsPage = await listAllSessionThreads(activeSessionId, activeWorkspaceId);
-        const nextThreads = threadsPage.data ?? [];
-        setThreads((currentThreads) =>
-          sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
-            ? currentThreads
-            : nextThreads,
-        );
-      })().catch(() => undefined);
-    }, 600);
-  }, [activeWorkspaceId, session?.id]);
   const { refresh: refreshSessionResources, error: resourceRefreshError } = useSessionResourceRefresh(
     session,
     activeWorkspaceId,
@@ -314,7 +305,6 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
       addSessionFileResource(session!.id, resource, activeWorkspaceId).then(refreshSessionResources),
     [activeWorkspaceId, refreshSessionResources, session],
   );
-  const activeSessionId = session?.id ?? null;
   const handlePrimaryStreamEvent = useCallback(
     (event: QuickstartSessionEvent) => {
       const type = sessionEventType(event);
@@ -392,39 +382,17 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     })();
     return () => {
       active = false;
-      if (threadRefreshTimerRef.current !== null) {
-        window.clearTimeout(threadRefreshTimerRef.current);
-        threadRefreshTimerRef.current = null;
-      }
+      clearThreadRefreshTimer();
     };
-  }, [activeWorkspaceId, refreshKey, sessionId]);
+  }, [activeWorkspaceId, clearThreadRefreshTimer, refreshKey, sessionId]);
 
-  useEffect(() => {
-    if (!session?.id || !sessionShouldStreamEvents(session)) {
-      return;
-    }
-    let active = true;
-    const syncThreads = () => {
-      void listAllSessionThreads(session.id, activeWorkspaceId)
-        .then((threadsPage) => {
-          if (!active) {
-            return;
-          }
-          const nextThreads = threadsPage.data ?? [];
-          setThreads((currentThreads) =>
-            sessionThreadListSignature(currentThreads) === sessionThreadListSignature(nextThreads)
-              ? currentThreads
-              : nextThreads,
-          );
-        })
-        .catch(() => undefined);
-    };
-    const interval = window.setInterval(syncThreads, SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
-  }, [activeWorkspaceId, session?.archived_at, session?.id, session?.status]);
+  useSessionThreadSync({
+    session,
+    workspaceId: activeWorkspaceId,
+    pageVisible,
+    setThreads,
+    onError: setMetadataError,
+  });
 
   useEffect(() => {
     setSummaryClock(Date.now());
@@ -449,6 +417,18 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     refreshKey: refreshKey + eventRefreshKey,
   });
   const events = eventData.events;
+  useHistoryThreadReconcile({
+    metadataLoaded,
+    sessionId: activeSessionId,
+    pageVisible,
+    workspaceId: activeWorkspaceId,
+    refreshKey,
+    events: eventData.primaryEvents,
+    threads,
+    handledKeysRef: handledThreadKeysRef,
+    pendingKeysRef: pendingThreadKeysRef,
+    scheduleRefresh: refreshSessionThreads,
+  });
   useSessionTitleSync(session, events, activeWorkspaceId, setSession, sessionId);
   const { budget, budgetReached } = useSessionBudgetSync(session, events, activeWorkspaceId, mutationError, setSession);
   const eventsLoading = eventData.loading || eventData.childLoading;

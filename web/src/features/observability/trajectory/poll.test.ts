@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
+import { resetTestVisibility, setTestVisibility } from '../../../test/setup';
 import { pollTrajectory } from './poll';
 import type { TrajectoryPage } from '../api';
 
@@ -10,6 +11,7 @@ const cleanups: (() => void)[] = [];
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
+  resetTestVisibility();
   timerSpy?.mockRestore();
   clearSpy?.mockRestore();
   globalThis.fetch = originalFetch;
@@ -174,4 +176,86 @@ test('manual restart gets a new failure budget after automatic polling stopped',
   await Bun.sleep(0);
   expect(received.map((value) => value.next_seq)).toEqual([0]);
   expect([...timer.pending.values()].map((value) => value.delay)).toEqual([1000]);
+});
+
+test('pauses trajectory polling while hidden and resumes immediately when visible again', async () => {
+  const timer = clock();
+  let seq = 0;
+  const fetcher = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(page(seq++)));
+  const received: number[] = [];
+  const dispose = start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(received).toEqual([0]);
+  expect(timer.pending.size).toBe(1);
+
+  setTestVisibility('hidden');
+  expect(timer.pending.size).toBe(0);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+
+  setTestVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(received).toEqual([0, 1]);
+  expect(timer.pending.size).toBe(1);
+
+  dispose();
+  setTestVisibility('hidden');
+  setTestVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  fetcher.mockRestore();
+});
+
+test('starting trajectory polling while hidden waits until the tab becomes visible', async () => {
+  const timer = clock();
+  setTestVisibility('hidden');
+  const fetcher = spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(page(0)));
+  const received: number[] = [];
+  start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(0);
+  expect(timer.pending.size).toBe(0);
+
+  setTestVisibility('visible');
+  await Bun.sleep(0);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(received).toEqual([0]);
+  expect(timer.pending.size).toBe(1);
+  fetcher.mockRestore();
+});
+
+test('hiding mid-page-1 with has_more pauses page 2 until visible and resumes at the accepted cursor with one timer', async () => {
+  const timer = clock();
+  const cursors: string[] = [];
+  let resolvePageOne!: (response: Response) => void;
+  globalThis.fetch = ((input) => {
+    const afterSeq = new URL(String(input), 'http://localhost').searchParams.get('after_seq')!;
+    cursors.push(afterSeq);
+    if (cursors.length === 1) {
+      return new Promise<Response>((resolve) => {
+        resolvePageOne = resolve;
+      });
+    }
+    return Promise.resolve(Response.json(page(1, false)));
+  }) as typeof fetch;
+
+  const received: number[] = [];
+  start((value) => received.push(value.next_seq));
+  await Bun.sleep(0);
+  expect(cursors).toEqual(['-1']);
+
+  setTestVisibility('hidden');
+  resolvePageOne(Response.json(page(0, true)));
+  await Bun.sleep(0);
+
+  expect(received).toEqual([0]);
+  expect(cursors).toEqual(['-1']);
+  expect(timer.pending.size).toBe(0);
+
+  setTestVisibility('visible');
+  await Bun.sleep(0);
+
+  expect(cursors).toEqual(['-1', '0']);
+  expect(received).toEqual([0, 1]);
+  expect(timer.pending.size).toBe(1);
 });

@@ -730,6 +730,21 @@ export async function listAllSessionThreads(sessionId: string, workspaceId: stri
   });
 }
 
+export async function refreshAllSessionThreads(
+  sessionId: string,
+  workspaceId: string,
+  isActive: () => boolean = () => true,
+) {
+  const inFlight = sessionDetailRequestInFlight.get(`threads:${workspaceId}:${sessionId}`);
+  if (inFlight) {
+    await inFlight.catch(() => undefined);
+    if (!isActive()) {
+      return null;
+    }
+  }
+  return listAllSessionThreads(sessionId, workspaceId);
+}
+
 export function listSessionEvents(
   sessionId: string,
   workspaceId: string,
@@ -783,7 +798,7 @@ export async function fetchSessionEventsPage({
   signal.throwIfAborted();
   if (!response.ok) {
     reportApiAuthFailure(response.status, context);
-    throw new Error(`Could not list session events (${response.status})`);
+    throw new SessionStreamError(response.status, `Could not list session events (${response.status})`);
   }
   const payload = (await response.json()) as Partial<PageResponse<QuickstartSessionEvent>>;
   signal.throwIfAborted();
@@ -950,8 +965,8 @@ export async function streamSessionEvents({
 export class SessionStreamError extends Error {
   status: number;
 
-  constructor(status: number) {
-    super(`Session event stream failed (${status})`);
+  constructor(status: number, message = `Session event stream failed (${status})`) {
+    super(message);
     this.status = status;
   }
 }

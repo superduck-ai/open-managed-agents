@@ -56,6 +56,21 @@ export function resetTestDom(url: string) {
   testWindow.document.body.removeAttribute('style');
 }
 
+const originalVisibilityDescriptor = Object.getOwnPropertyDescriptor(testWindow.document, 'visibilityState');
+
+export function setTestVisibility(state: 'visible' | 'hidden') {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: state });
+  document.dispatchEvent(new window.Event('visibilitychange'));
+}
+
+export function resetTestVisibility() {
+  if (originalVisibilityDescriptor) {
+    Object.defineProperty(document, 'visibilityState', originalVisibilityDescriptor);
+  } else {
+    Reflect.deleteProperty(document, 'visibilityState');
+  }
+}
+
 export function setTestViewport(width: number, height: number) {
   testWindow.happyDOM.setViewport({ width, height });
 }

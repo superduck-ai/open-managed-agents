@@ -388,3 +388,51 @@ func TestEnvironmentConfigProvidesDefaultMITMKey(t *testing.T) {
 		t.Fatal("verification CA key must be private")
 	}
 }
+
+func TestEnvironmentConfigLLMProvidersBaselineCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		backendRef string
+		yamlSource string
+		wantSet    bool
+	}{
+		{"working tree", "", "", true},
+		{"legacy backend-ref omits llm_providers", "origin/main", "package config\ntype yamlConfig struct{ Env string `yaml:\"env\"` }\n", false},
+		{"modern backend-ref includes llm_providers", "origin/main", "package config\ntype yamlConfig struct{ LLMProviders any `yaml:\"llm_providers\"` }\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDocker(t)
+			directory := t.TempDir()
+			if tc.yamlSource != "" {
+				cfgDir := filepath.Join(directory, "backend-source", "internal", "config")
+				if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(cfgDir, "yaml_types.go"), []byte(tc.yamlSource), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := newEnvironment(directory, directory, "test-llm-providers-config")
+			env.backendRef = tc.backendRef
+			defer env.close()
+			if err := env.writeConfig(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(directory, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var raw map[string]any
+			if err := json.Unmarshal(data, &raw); err != nil {
+				t.Fatal(err)
+			}
+			section, ok := raw["llm_providers"].(map[string]any)
+			if ok != tc.wantSet {
+				t.Fatalf("llm_providers present=%t, want %t", ok, tc.wantSet)
+			}
+			if tc.wantSet && section["allow_insecure"] != true {
+				t.Fatalf("llm_providers.allow_insecure=%v, want true", section["allow_insecure"])
+			}
+		})
+	}
+}

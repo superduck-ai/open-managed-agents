@@ -100,6 +100,7 @@ func TestUniformCSRFEnforcementOnCookieAuthenticatedWriteRoutes(t *testing.T) {
 		t.Fatalf("unauthenticated write status=%d, want 401", rec.Code)
 	}
 	for _, tc := range []struct{ header, value, path string }{
+		{"X-Api-Key", "sk-ant-test-key", "/v1/agents"},
 		{"X-Api-Key", "sk-ant-test-key", "/v1/vaults"},
 		{"Authorization", "Bearer sk-ant-test-key", "/v1/messages"},
 	} {

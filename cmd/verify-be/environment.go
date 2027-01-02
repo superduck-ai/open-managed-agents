@@ -90,14 +90,16 @@ func (e *environment) writeConfig(ctx context.Context) error {
 	config := map[string]any{
 		"environment_runner": map[string]bool{"enabled": false},
 		"env":                "dev", "server": map[string]string{"addr": e.apiAddress()},
-		"llm_providers": map[string]any{"allow_insecure": true},
-		"database":      map[string]string{"url": "postgresql://verify:verify@127.0.0.1:" + ports["postgres"] + "/verify?sslmode=disable"},
-		"redis":         map[string]string{"url": "redis://127.0.0.1:" + ports["redis"]},
-		"nats":          map[string]string{"url": fmt.Sprintf("nats://127.0.0.1:%s,nats://127.0.0.1:%s,nats://127.0.0.1:%s", ports["nats1"], ports["nats2"], ports["nats3"])},
-		"tunnel":        map[string]string{"public_base_url": "http://" + e.apiAddress()},
-		"storage":       map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://127.0.0.1:" + ports["minio"], "bucket": "verify-be", "region": "us-east-1", "access_key_id": "verifychat", "secret_access_key": "verifychat-local-only", "force_path_style": true}},
-		"vault":         map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(kek)}},
-		"code_session":  map[string]string{"jwt_signing_private_key_file": filepath.Join(e.directory, "jwt.pem"), "upstream_proxy_ca_key_file": filepath.Join(e.directory, "proxy-ca.pem")},
+		"database":     map[string]string{"url": "postgresql://verify:verify@127.0.0.1:" + ports["postgres"] + "/verify?sslmode=disable"},
+		"redis":        map[string]string{"url": "redis://127.0.0.1:" + ports["redis"]},
+		"nats":         map[string]string{"url": fmt.Sprintf("nats://127.0.0.1:%s,nats://127.0.0.1:%s,nats://127.0.0.1:%s", ports["nats1"], ports["nats2"], ports["nats3"])},
+		"tunnel":       map[string]string{"public_base_url": "http://" + e.apiAddress()},
+		"storage":      map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://127.0.0.1:" + ports["minio"], "bucket": "verify-be", "region": "us-east-1", "access_key_id": "verifychat", "secret_access_key": "verifychat-local-only", "force_path_style": true}},
+		"vault":        map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(kek)}},
+		"code_session": map[string]string{"jwt_signing_private_key_file": filepath.Join(e.directory, "jwt.pem"), "upstream_proxy_ca_key_file": filepath.Join(e.directory, "proxy-ca.pem")},
+	}
+	if e.supportsLLMProvidersConfig() {
+		config["llm_providers"] = map[string]any{"allow_insecure": true}
 	}
 	if e.observability {
 		port, err := e.port(ctx, "openobserve", 5080)
@@ -187,6 +189,23 @@ func (e *environment) writeBrainClaimToken() error {
 	return os.WriteFile(filepath.Join(e.directory, "brain-claim-token"), []byte(base64.RawURLEncoding.EncodeToString(token)), 0o600)
 }
 
+func (e *environment) supportsLLMProvidersConfig() bool {
+	if e.backendRef == "" {
+		return true
+	}
+	matches, err := filepath.Glob(filepath.Join(e.directory, "backend-source", "internal", "config", "*.go"))
+	if err != nil {
+		return false
+	}
+	for _, path := range matches {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), `yaml:"llm_providers"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *environment) start(ctx context.Context, images map[string]string) error {
 	if err := writeJSON(filepath.Join(e.directory, "compose.json"), dependencySpec(images)); err != nil {
 		return err
@@ -197,14 +216,14 @@ func (e *environment) start(ctx context.Context, images map[string]string) error
 	if err := e.logged(ctx, "dependencies.log", 180*time.Second, e.composeArgs("up", "-d", "--wait", "--wait-timeout", "120", "--pull", "never")...); err != nil {
 		return err
 	}
-	if err := e.writeConfig(ctx); err != nil {
-		return err
-	}
 	if e.suite || e.dependenciesOnly {
-		return nil
+		return e.writeConfig(ctx)
 	}
 	buildRoot, err := e.backendSource(ctx)
 	if err != nil {
+		return err
+	}
+	if err := e.writeConfig(ctx); err != nil {
 		return err
 	}
 	if err := loggedCommand(ctx, buildRoot, e.env(), filepath.Join(e.directory, "build.log"), 5*time.Minute, "./scripts/generate-go.sh"); err != nil {

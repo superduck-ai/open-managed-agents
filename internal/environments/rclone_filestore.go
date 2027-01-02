@@ -125,9 +125,11 @@ func buildRcloneMultimountConfig(filesystemID, serviceURL, readWriteToken, reado
 			VFSCacheMode:         "full",
 		}
 	}
+	uploadsMount := mount("/uploads", rcloneUploadsDestination, 1, true, readonlyToken)
+	uploadsMount.VFSCacheMode = "writes"
 	mounts := []rcloneMountConfig{
 		mount("/outputs", rcloneOutputsDestination, 3600, false, readWriteToken),
-		mount("/uploads", rcloneUploadsDestination, 1, true, readonlyToken),
+		uploadsMount,
 		mount("/transcripts", "/mnt/transcripts", 10, true, readonlyToken),
 		mount("/tool_results", "/mnt/user-data/tool_results", 3, true, readonlyToken),
 		mount("/skills", rcloneSkillsDestination, 60, true, readonlyToken),

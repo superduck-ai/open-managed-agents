@@ -19,8 +19,10 @@ import (
 )
 
 const (
-	MaxSkillPackageBytes    int64 = 30 * 1024 * 1024
-	legacySkillPackageBytes int64 = 8 * 1024 * 1024
+	MaxSkillPackageBytes    int64  = 30 * 1024 * 1024
+	legacySkillPackageBytes int64  = 8 * 1024 * 1024
+	zipFlagEncrypted        uint16 = 0x1
+	zipFlagStrongEncrypted  uint16 = 0x40
 )
 
 type packageError struct {
@@ -154,7 +156,7 @@ func skillPackageFromArchive(data []byte, maxBytes int64, allowRoot bool) (skill
 		if err != nil {
 			return skillPackage{}, packageError{Status: http.StatusBadRequest, Message: err.Error()}
 		}
-		data, err := readZipFile(file, maxBytes-total)
+		data, err := readArchiveEntry(file, maxBytes-total)
 		if err != nil {
 			return skillPackage{}, err
 		}
@@ -165,6 +167,24 @@ func skillPackageFromArchive(data []byte, maxBytes int64, allowRoot bool) (skill
 		files = append(files, normalizedSkillFile{Name: normalized, Data: data})
 	}
 	return skillPackageFromFiles(files, maxBytes, allowRoot)
+}
+
+func readArchiveEntry(file *zip.File, remaining int64) ([]byte, error) {
+	if file.Flags&(zipFlagEncrypted|zipFlagStrongEncrypted) != 0 {
+		return nil, packageError{Status: http.StatusBadRequest, Message: "Encrypted skill package archives are not supported"}
+	}
+	if file.Method != zip.Store && file.Method != zip.Deflate {
+		return nil, packageError{Status: http.StatusBadRequest, Message: "Skill package archive uses an unsupported compression method"}
+	}
+	data, err := readZipFile(file, remaining)
+	if err == nil {
+		return data, nil
+	}
+	var pkgErr packageError
+	if errors.As(err, &pkgErr) {
+		return nil, err
+	}
+	return nil, packageError{Status: http.StatusBadRequest, Message: "Skill package archive contains unreadable or corrupted entries"}
 }
 
 func skillPackageFromFiles(files []normalizedSkillFile, maxBytes int64, allowRoot bool) (skillPackage, error) {

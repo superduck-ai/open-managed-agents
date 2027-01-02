@@ -54,7 +54,7 @@ CMA 式 `agent_toolset_20260401.configs` 保留现有 enabled、permission_polic
 - 最新 CMA SDK 的 url_sources 暂不支持，传入会被拒绝。也不接受 max_uses、citations、cache_control。
 
 创建 Agent 和 Session 工具更新复用同一校验；创建/更新 Session 时检查工具允许域名不超出 limited 环境。
-Environment allowed_hosts 继续使用既有精确 host/显式 wildcard/端口规则，不能用工具子域匹配替换它。
+Environment allowed_hosts 只支持 bare hostname、wildcard 或裸 IPv4，不支持端口和 IPv6 字面量；不能用工具子域匹配替换它。
 
 ## 执行与安全
 

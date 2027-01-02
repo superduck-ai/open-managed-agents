@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 )
 
 func ValidateSessionMCPHosts(configRaw, agentSnapshotRaw json.RawMessage) error {
@@ -29,14 +28,7 @@ func ValidateSessionMCPHosts(configRaw, agentSnapshotRaw json.RawMessage) error 
 		if err != nil {
 			return ErrMalformedAgentSnapshot
 		}
-		port := target.Port()
-		if port == "" {
-			port = "443"
-			if strings.EqualFold(target.Scheme, "http") {
-				port = "80"
-			}
-		}
-		if !matcher.match(host, port) {
+		if !matcher.match(host) {
 			return fmt.Errorf("agent MCP server host %q is not allowed by environment networking", host)
 		}
 	}

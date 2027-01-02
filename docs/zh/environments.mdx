@@ -578,7 +578,7 @@ Cloud 环境的 `config` 还支持以下字段：
 
 使用 `limited` 网络时：
 
-* `allowed_hosts` 指定沙盒可以访问的主机，支持主机名、IP 地址和通配符模式（例如 `*.example.com`），也可以指定端口（例如 `api.example.com:443`）。不要包含 URL 协议或路径。通配符不匹配根域名本身。
+* `allowed_hosts` 指定沙盒可以访问的主机。每项必须是裸主机名（例如 `api.example.com`）、通配符模式（例如 `*.example.com`）或裸 IPv4 地址（例如 `192.0.2.1`）。不要包含 URL 协议、端口、路径或 IPv6 地址。通配符不匹配根域名本身。
 * `allow_mcp_servers` 允许出站访问智能体上配置的 MCP 服务器端点，超出 `allowed_hosts` 数组中列出的范围。默认为 `false`；此时如果 MCP 服务器不在允许列表内，会话创建会失败。
 * `allow_package_managers` 允许出站访问公共软件包注册表（例如 PyPI 和 npm），超出 `allowed_hosts` 数组中列出的范围。默认为 `false`。
 

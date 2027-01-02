@@ -188,7 +188,7 @@ func (p Policy) authorizeEndpoint(normalized string, scheme string, port string)
 	if p.policyType == TypeUnrestricted {
 		return Decision{Allow: true, Reason: ReasonUnrestricted, Host: normalized}
 	}
-	if p.explicitHosts.match(normalized, port) {
+	if p.explicitHosts.match(normalized) {
 		return Decision{Allow: true, Reason: ReasonExplicitHost, Host: normalized}
 	}
 	if _, ok := p.mcpHosts[normalized]; ok {

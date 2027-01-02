@@ -9,9 +9,19 @@ import (
 // ---- 失败场景 ----
 
 func TestParseConfigClassifiesInvalidAllowedHostAsMalformed(t *testing.T) {
-	_, err := ParseConfig(limitedConfig(t, `{"type":"limited","allowed_hosts":["bad/path"]}`))
-	if !errors.Is(err, ErrMalformedConfig) {
-		t.Fatalf("expected ErrMalformedConfig, got %v", err)
+	for _, entry := range []string{
+		"bad/path",
+		"https://example.com",
+		"example.com:443",
+		"2606:4700:4700::1111",
+		"[2606:4700:4700::1111]:443",
+		"::ffff:192.0.2.1",
+	} {
+		raw := `{"type":"limited","allowed_hosts":["` + entry + `"]}`
+		_, err := ParseConfig(limitedConfig(t, raw))
+		if !errors.Is(err, ErrMalformedConfig) {
+			t.Fatalf("entry %q: expected ErrMalformedConfig, got %v", entry, err)
+		}
 	}
 }
 

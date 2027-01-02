@@ -111,6 +111,9 @@ func TestSplitPerfIndexMigrations00193To00196AreSingleIndexNoTx(t *testing.T) {
 		{file: "migrations/00194_perf_session_events_failures_window_index.sql", index: "session_events_workspace_failures_window_v1_idx"},
 		{file: "migrations/00195_perf_sessions_active_updated_index.sql", index: "sessions_workspace_active_updated_v1_idx"},
 		{file: "migrations/00196_perf_sessions_active_created_index.sql", index: "sessions_workspace_active_created_v1_idx"},
+		{file: "migrations/00197_event_payload_blobs_active_cleanup_idx.sql", index: "event_payload_blobs_active_cleanup_idx"},
+		{file: "migrations/00198_sandbox_tool_calls_result_object_key_idx.sql", index: "sandbox_tool_calls_result_object_key_idx"},
+		{file: "migrations/00199_sandbox_tool_calls_late_result_object_key_idx.sql", index: "sandbox_tool_calls_late_result_object_key_idx"},
 	}
 
 	for _, tc := range cases {

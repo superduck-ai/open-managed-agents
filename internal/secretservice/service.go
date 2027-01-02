@@ -46,7 +46,14 @@ func New(mk config.MasterKeyConfig, opts ...Option) (*secrets.Service, error) {
 			writer = provider
 		}
 	}
-	return secrets.NewService(writer, providers...), nil
+	var serviceOpts []secrets.ServiceOption
+	if mk.AliyunKMS != nil || mk.HashicorpVault != nil {
+		serviceOpts = append(serviceOpts, secrets.WithDEKCache(secrets.DEKCacheConfig{
+			MaxEntries: secrets.DefaultDEKCacheMaxEntries,
+			TTL:        secrets.DefaultDEKCacheTTL,
+		}))
+	}
+	return secrets.NewServiceWithOptions(writer, serviceOpts, providers...), nil
 }
 
 func newProvider(name string, mk config.MasterKeyConfig, settings options) (secrets.KeyProvider, error) {

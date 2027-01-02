@@ -8,6 +8,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 func TestProviderResolveErrorDistinguishesMissingProviderFromLoadFailure(t *testing.T) {
@@ -45,6 +46,13 @@ func TestProviderResolveErrorDistinguishesMissingProviderFromLoadFailure(t *test
 			wantStatus: http.StatusInternalServerError,
 			wantType:   "api_error",
 			wantMsg:    "Workspace model configuration is unavailable",
+		},
+		{
+			name:       "kms unavailable",
+			err:        fmt.Errorf("open LLM provider API key: %w", secrets.ErrKeyManagementUnavailable),
+			wantStatus: http.StatusServiceUnavailable,
+			wantType:   "api_error",
+			wantMsg:    "Key management service is temporarily unavailable; retry shortly",
 		},
 		{
 			name:       "load failure",

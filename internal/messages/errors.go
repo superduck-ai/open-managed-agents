@@ -8,6 +8,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 func authenticationRequiredError() *httpapi.Error {
@@ -42,6 +43,15 @@ func providerConfigurationUnavailableError() *httpapi.Error {
 	return httpapi.NewError(http.StatusInternalServerError, "api_error", "Workspace model configuration is unavailable")
 }
 
+func keyManagementUnavailableError() *httpapi.Error {
+	return &httpapi.Error{
+		Status:  http.StatusServiceUnavailable,
+		Type:    "api_error",
+		Code:    "kms_unavailable",
+		Message: "Key management service is temporarily unavailable; retry shortly",
+	}
+}
+
 func providerResolveError(err error) *httpapi.Error {
 	switch {
 	case errors.Is(err, llmproviders.ErrModelNotConfigured):
@@ -50,6 +60,8 @@ func providerResolveError(err error) *httpapi.Error {
 		return invalidRequestError(err)
 	case errors.Is(err, llmproviders.ErrNotConfigured):
 		return providerNotConfiguredError()
+	case errors.Is(err, secrets.ErrKeyManagementUnavailable):
+		return keyManagementUnavailableError()
 	default:
 		return providerConfigurationUnavailableError()
 	}

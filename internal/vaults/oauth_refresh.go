@@ -170,6 +170,9 @@ func (i *Injector) persistExchangedMCPOAuth(
 		}
 		row, err := store.UpdateVaultCredential(ctx, updated.WorkspaceUUID, updated.VaultExternalID, updated.ExternalID, updated)
 		if err == nil {
+			if current.SecretEnvelope != nil {
+				i.secretSvc.Invalidate(*current.SecretEnvelope)
+			}
 			return accessToken, &row, nil
 		}
 		if !errors.Is(err, db.ErrVersionConflict) {

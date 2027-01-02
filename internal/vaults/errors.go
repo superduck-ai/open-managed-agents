@@ -7,6 +7,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 // ErrMissingSecretEnvelope is returned when an active credential has no
@@ -261,6 +262,11 @@ func mapUpdateCredentialError(err error, credentialID string) error {
 func credentialSecretError(err error, internalMessage string) error {
 	if errors.Is(err, ErrMissingSecretEnvelope) {
 		return apperr.New(apperr.InvalidArgument, ErrMissingSecretEnvelope.Error(), err)
+	}
+	if errors.Is(err, secrets.ErrKeyManagementUnavailable) {
+		appErr := apperr.New(apperr.Unavailable, "Key management service is temporarily unavailable; retry shortly", err)
+		appErr.Code = "kms_unavailable"
+		return appErr
 	}
 	return internalError(internalMessage, err)
 }

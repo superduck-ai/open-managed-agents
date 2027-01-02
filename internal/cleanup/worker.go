@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -14,16 +15,21 @@ import (
 )
 
 const (
-	defaultBatchSize   = 10
-	defaultMaxAttempts = 10
+	defaultBatchSize              = 10
+	defaultMaxAttempts            = 10
+	defaultDBStepTimeout          = 15 * time.Second
+	eventPayloadScanBatchSize     = 256
+	maxEventPayloadBatchesPerTick = 16
 )
 
 // Worker owns the object cleanup loop and its stable dependencies.
 type Worker struct {
-	database *db.DB
-	client   storage.Client
-	interval time.Duration
-	logger   *slog.Logger
+	database           *db.DB
+	client             storage.Client
+	interval           time.Duration
+	logger             *slog.Logger
+	cursorMu           sync.Mutex
+	eventPayloadCursor *db.EventPayloadCleanupCursor
 }
 
 // NewWorker constructs an object cleanup worker.
@@ -65,17 +71,25 @@ func (w *Worker) Start(ctx context.Context) {
 
 // RunOnce leases and processes one batch of object cleanup jobs.
 func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
-	if err := w.database.ScheduleEventPayloadCleanup(ctx, defaultBatchSize); err != nil {
+	if err := w.scheduleEventPayloadCleanup(ctx); err != nil {
 		return err
 	}
-	if err := w.database.ScheduleTranscriptArchiveCleanup(ctx, defaultBatchSize); err != nil {
+	if err := runWithDBStepTimeout(ctx, func(stepCtx context.Context) error {
+		return w.database.ScheduleTranscriptArchiveCleanup(stepCtx, defaultBatchSize)
+	}); err != nil {
 		return err
 	}
-	if err := w.database.ScheduleBrainImageAttachmentCleanup(ctx, defaultBatchSize); err != nil {
+	if err := runWithDBStepTimeout(ctx, func(stepCtx context.Context) error {
+		return w.database.ScheduleBrainImageAttachmentCleanup(stepCtx, defaultBatchSize)
+	}); err != nil {
 		return err
 	}
-	jobs, err := w.database.LeaseObjectCleanupJobs(ctx, workerID, defaultBatchSize)
-	if err != nil {
+	var jobs []db.ObjectCleanupJob
+	if err := runWithDBStepTimeout(ctx, func(stepCtx context.Context) error {
+		var leaseErr error
+		jobs, leaseErr = w.database.LeaseObjectCleanupJobs(stepCtx, workerID, defaultBatchSize)
+		return leaseErr
+	}); err != nil {
 		return err
 	}
 	var errs []error
@@ -100,6 +114,41 @@ func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (w *Worker) scheduleEventPayloadCleanup(ctx context.Context) error {
+	w.cursorMu.Lock()
+	cursor := w.eventPayloadCursor
+	w.cursorMu.Unlock()
+	remaining := defaultBatchSize
+	for range maxEventPayloadBatchesPerTick {
+		if remaining <= 0 || ctx.Err() != nil {
+			break
+		}
+		result, err := w.database.ScheduleEventPayloadCleanupBatch(ctx, cursor, eventPayloadScanBatchSize, remaining)
+		if err != nil {
+			return err
+		}
+		if !result.LockAcquired {
+			return nil
+		}
+		remaining -= result.Claimed
+		if result.Done {
+			cursor = nil
+			break
+		}
+		cursor = result.NextCursor
+	}
+	w.cursorMu.Lock()
+	w.eventPayloadCursor = cursor
+	w.cursorMu.Unlock()
+	return nil
+}
+
+func runWithDBStepTimeout(ctx context.Context, fn func(context.Context) error) error {
+	stepCtx, cancel := context.WithTimeout(ctx, defaultDBStepTimeout)
+	defer cancel()
+	return fn(stepCtx)
 }
 
 func retryDelay(attempts int) time.Duration {

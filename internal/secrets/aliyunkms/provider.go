@@ -29,7 +29,7 @@ const requestTimeout = 10 * time.Second
 const attemptPhaseTimeout = 3 * time.Second
 const minimumAttemptBudget = time.Second
 const idleConnectionTimeout = 30 * time.Second
-const maxIdleConnectionsPerHost = 4
+const maxIdleConnectionsPerHost = 32
 
 var defaultRetryDelays = []time.Duration{100 * time.Millisecond, 400 * time.Millisecond}
 
@@ -56,6 +56,7 @@ type client interface {
 // Provider implements secrets.KeyProvider without retaining plaintext DEKs.
 type Provider struct {
 	client         client
+	endpoint       string
 	keyID          string
 	canonicalKeyID string
 	retryDelays    []time.Duration
@@ -91,7 +92,7 @@ func New(cfg Config) (*Provider, error) {
 	if err != nil {
 		return nil, errors.New("aliyun_kms: initialize SDK client failed")
 	}
-	return &Provider{client: sdk, keyID: keyID, canonicalKeyID: canonical, retryDelays: defaultRetryDelays}, nil
+	return &Provider{client: sdk, endpoint: endpoint, keyID: keyID, canonicalKeyID: canonical, retryDelays: defaultRetryDelays}, nil
 }
 
 // SDK loggers capture DEBUG during package initialization. Retain that state
@@ -160,6 +161,8 @@ func newCredential(cfg Config) (credentials.Credential, error) {
 
 // Name is persisted in the envelope's existing key_provider column.
 func (p *Provider) Name() string { return providerName }
+
+func (p *Provider) KeyFingerprint() string { return p.endpoint + "|" + p.canonicalKeyID }
 
 func (p *Provider) encryptionContext() map[string]any {
 	return map[string]any{"purpose": "oma-dek-v1", "key_id": p.canonicalKeyID}

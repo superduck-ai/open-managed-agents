@@ -3,13 +3,19 @@ package environments
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/riverqueue/river"
 )
 
-const prebuildPollInterval = 5 * time.Second
+const (
+	prebuildPollInterval           = 5 * time.Second
+	maxTemplateDistributionRetries = 3
+	templateRetryBaseBackoff       = 15 * time.Second
+)
 
 type prebuildWorker struct {
 	river.WorkerDefaults[prebuildJobArgs]
@@ -54,12 +60,30 @@ func (worker *prebuildWorker) Work(ctx context.Context, job *river.Job[prebuildJ
 		return river.JobSnooze(prebuildPollInterval)
 	}
 	applyRemoteStatus(&task, status)
+	if status.State == "failed" {
+		if delay, ok := svc.prepareTemplateDistributionRetry(&task, status.Message); ok {
+			if err := svc.saveCheckpoint(ctx, &task); err != nil {
+				return err
+			}
+			if task.output.CancelRequested {
+				return river.JobCancel(errors.New("Build stopped after the current stage failed."))
+			}
+			svc.logger.WarnContext(ctx, "environment prebuild template distribution failed transiently; retrying",
+				"stage", task.stage(), "job_id", task.job.ID,
+				"environment_id", task.job.Args.EnvironmentUUID, "workspace_id", task.job.Args.WorkspaceUUID,
+				"retry_attempt", task.output.TemplateRetries, "max_retries", maxTemplateDistributionRetries,
+				"backoff_ms", delay.Milliseconds())
+			return river.JobSnooze(delay)
+		}
+		if err := svc.saveCheckpoint(ctx, &task); err != nil {
+			return err
+		}
+		return errors.New("Remote build failed; inspect build logs.")
+	}
 	if err := svc.saveCheckpoint(ctx, &task); err != nil {
 		return err
 	}
 	switch status.State {
-	case "failed":
-		return errors.New("Remote build failed; inspect build logs.")
 	case "cancelled":
 		return river.JobCancel(errors.New("Remote build cancelled."))
 	case "succeeded":
@@ -123,7 +147,7 @@ func (svc *Prebuilds) submit(ctx context.Context, task *prebuildTask) error {
 	// Keep the returned remote reference in this worker until it is durable.
 	// Snoozing after a failed write would reload only the older Submitting flag.
 	superseded, err := persistSubmittedCheckpoint(ctx, func(writeCtx context.Context) (bool, error) {
-		return svc.persistCheckpoint(writeCtx, task)
+		return svc.writeCheckpoint(writeCtx, task)
 	})
 	if err != nil {
 		return river.JobSnooze(0)
@@ -198,6 +222,99 @@ const (
 	checkpointShutdownGrace      = 5 * time.Second
 	checkpointGraceRetryInterval = 250 * time.Millisecond
 )
+
+func (svc *Prebuilds) templateRetryDelay(attempt int) time.Duration {
+	if svc.templateRetryBackoff != nil {
+		return svc.templateRetryBackoff(attempt)
+	}
+	if attempt <= 1 {
+		return templateRetryBaseBackoff
+	}
+	shift := min(attempt-1, 4)
+	return templateRetryBaseBackoff << shift
+}
+
+func (svc *Prebuilds) prepareTemplateDistributionRetry(task *prebuildTask, message string) (time.Duration, bool) {
+	if task.stage() != "template" || task.output.ImageRef == "" || task.output.TemplateJobRef == "" {
+		return 0, false
+	}
+	if task.output.CancelRequested || task.output.TemplateRetries >= maxTemplateDistributionRetries {
+		return 0, false
+	}
+	if !isRetryableTemplateDistributionFailure(message) {
+		return 0, false
+	}
+	nextAttempt := task.output.TemplateRetries + 1
+	delay := svc.templateRetryDelay(nextAttempt)
+	if svc.cfg.Timeout > 0 && time.Since(task.job.CreatedAt)+delay > svc.cfg.Timeout {
+		return 0, false
+	}
+	task.retiredTemplateRef = task.output.TemplateJobRef
+	task.output.TemplateJobRef = ""
+	task.output.TemplateRetries = nextAttempt
+	task.failed = false
+	task.output.Message = fmt.Sprintf(
+		"Template distribution failed transiently (attempt %d/%d); retrying with built image.",
+		nextAttempt,
+		maxTemplateDistributionRetries,
+	)
+	return delay, true
+}
+
+func isRetryableTemplateDistributionFailure(message string) bool {
+	lower := strings.ToLower(message)
+	if lower == "" {
+		return false
+	}
+	for _, permanent := range []string{
+		"unauthorized",
+		"forbidden",
+		"manifest unknown",
+		"not found",
+		"bad request",
+		"invalid ",
+		"denied",
+		"quota",
+		"limit exceeded",
+		"400 ",
+		"401 ",
+		"403 ",
+		"404 ",
+		"409 ",
+		"422 ",
+	} {
+		if strings.Contains(lower, permanent) {
+			return false
+		}
+	}
+	for _, transient := range []string{
+		"connection reset by peer",
+		"broken pipe",
+		"unexpected eof",
+		": eof",
+		"i/o timeout",
+		"tls handshake timeout",
+		"context deadline exceeded",
+		"connection refused",
+		"connection timed out",
+		"client connection lost",
+		"temporary failure in name resolution",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+		"status 502",
+		"status 503",
+		"status 504",
+		"http 502",
+		"http 503",
+		"http 504",
+	} {
+		if strings.Contains(lower, transient) {
+			return true
+		}
+	}
+	return false
+}
 
 func applyRemoteStatus(task *prebuildTask, status buildJobStatus) {
 	task.output.Message = status.Message

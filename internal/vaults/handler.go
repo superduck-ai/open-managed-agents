@@ -567,7 +567,7 @@ func (h *Handler) updateCredentialRoute(w http.ResponseWriter, r *http.Request) 
 		next.SecretPayload = authState.SecretPayload
 		next.CredentialKey = authState.Key
 		if err := SealCredentialSecret(r.Context(), h.secretSvc, &next); err != nil {
-			return internalError("Could not update credential", fmt.Errorf("seal vault credential: %w", err))
+			return credentialSecretError(fmt.Errorf("seal vault credential: %w", err), "Could not update credential")
 		}
 	} else if current.SecretEnvelope == nil {
 		return credentialSecretError(ErrMissingSecretEnvelope, "Could not update credential")
@@ -576,6 +576,9 @@ func (h *Handler) updateCredentialRoute(w http.ResponseWriter, r *http.Request) 
 	updated, err := h.db.UpdateVaultCredential(r.Context(), principal.WorkspaceUUID, vaultID, credentialID, next)
 	if err != nil {
 		return mapUpdateCredentialError(err, credentialID)
+	}
+	if current.SecretEnvelope != nil && len(request.Auth) > 0 {
+		h.secretSvc.Invalidate(*current.SecretEnvelope)
 	}
 	return h.writeCredentialResponse(w, updated)
 }
@@ -593,6 +596,9 @@ func (h *Handler) archiveCredentialRoute(w http.ResponseWriter, r *http.Request)
 			return credentialNotFound(credentialID, err)
 		}
 		return internalError("Could not archive credential", fmt.Errorf("archive credential %q: %w", credentialID, err))
+	}
+	if record.SecretEnvelope != nil {
+		h.secretSvc.Invalidate(*record.SecretEnvelope)
 	}
 	parentVaultID := record.VaultExternalID
 	if changed {

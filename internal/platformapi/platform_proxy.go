@@ -182,6 +182,11 @@ func writeProxyProviderError(w http.ResponseWriter, err error) {
 			"error":   "proxy_error",
 			"message": "This workspace has no LLM provider configured",
 		})
+	case errors.Is(err, secrets.ErrKeyManagementUnavailable):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error":   "kms_unavailable",
+			"message": "Key management service is temporarily unavailable; retry shortly",
+		})
 	default:
 		writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error":   "proxy_error",

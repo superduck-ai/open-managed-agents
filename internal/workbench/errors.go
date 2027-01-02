@@ -7,6 +7,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/workspaceaccess"
 )
 
@@ -29,6 +30,8 @@ func writeWorkbenchInferenceError(w http.ResponseWriter, err error) {
 		writeProxyMessagesAnthropicError(w, http.StatusBadRequest, "invalid_request_error", message)
 	case errors.Is(err, llmproviders.ErrNotConfigured):
 		writeProxyMessagesAnthropicError(w, http.StatusServiceUnavailable, "api_error", "This workspace has no LLM provider configured")
+	case errors.Is(err, secrets.ErrKeyManagementUnavailable):
+		writeProxyMessagesAnthropicError(w, http.StatusServiceUnavailable, "kms_unavailable", "Key management service is temporarily unavailable; retry shortly")
 	case errors.Is(err, llmproviders.ErrInvalidBaseURL),
 		errors.Is(err, llmproviders.ErrUnsafeBaseURL),
 		message == "LLM provider request failed",

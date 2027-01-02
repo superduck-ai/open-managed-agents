@@ -20,3 +20,7 @@ type KeyProvider interface {
 	// Unknown versions fail closed.
 	UnwrapDEK(ctx context.Context, wrapped WrappedKey) ([]byte, error)
 }
+
+type KeyFingerprinter interface {
+	KeyFingerprint() string
+}

@@ -61,7 +61,7 @@ func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretServi
 	r.Route("/llm_provider", func(r chi.Router) {
 		r.Get("/", getConsoleOrganizationLLMProvider(database))
 		r.Put("/", putConsoleOrganizationLLMProvider(database, secretService, capabilities))
-		r.Delete("/", deleteConsoleOrganizationLLMProvider(database))
+		r.Delete("/", deleteConsoleOrganizationLLMProvider(database, secretService))
 		r.Post("/preview_models", discovery.preview(database))
 		r.Post("/models/sync", discovery.syncOrganization(database, secretService, true))
 		r.Post("/models/preview", discovery.syncOrganization(database, secretService, false))
@@ -71,7 +71,7 @@ func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretServi
 		r.Post("/", createConsoleLLMProvider(database, secretService, capabilities))
 		r.Post("/preview_models", discovery.preview(database))
 		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService, capabilities))
-		r.Delete("/{providerId}", deleteConsoleLLMProvider(database))
+		r.Delete("/{providerId}", deleteConsoleLLMProvider(database, secretService))
 		r.Post("/{providerId}/models/sync", discovery.sync(database, secretService, true))
 		r.Post("/{providerId}/models/preview", discovery.sync(database, secretService, false))
 	})
@@ -80,7 +80,7 @@ func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretServi
 		r.Post("/", createConsoleLLMProvider(database, secretService, capabilities))
 		r.Post("/preview_models", discovery.preview(database))
 		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService, capabilities))
-		r.Delete("/{providerId}", deleteConsoleLLMProvider(database))
+		r.Delete("/{providerId}", deleteConsoleLLMProvider(database, secretService))
 		r.Post("/{providerId}/models/sync", discovery.sync(database, secretService, true))
 		r.Post("/{providerId}/models/preview", discovery.sync(database, secretService, false))
 	})
@@ -210,7 +210,9 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, c
 		}
 		current.Models = llmproviders.ApplyNewModelDefaults(models, current.Models, capabilities)
 		current.UpdatedAt = time.Now().UTC()
+		var previousEnvelope *secrets.Envelope
 		if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
+			previousEnvelope = current.SecretEnvelope
 			apiKey := strings.TrimSpace(*body.APIKey)
 			current.APIKeyLast4 = lastFour(apiKey)
 			if !sealLLMProviderAPIKey(w, r, secretService, &current, apiKey) {
@@ -226,11 +228,14 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, c
 			internalError(w, "failed to update LLM provider")
 			return
 		}
+		if previousEnvelope != nil {
+			secretService.Invalidate(*previousEnvelope)
+		}
 		writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
 	}
 }
 
-func deleteConsoleLLMProvider(database *db.DB) http.HandlerFunc {
+func deleteConsoleLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -256,6 +261,9 @@ func deleteConsoleLLMProvider(database *db.DB) http.HandlerFunc {
 		if err != nil {
 			internalError(w, "failed to delete LLM provider")
 			return
+		}
+		if provider.SecretEnvelope != nil {
+			secretService.Invalidate(*provider.SecretEnvelope)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}

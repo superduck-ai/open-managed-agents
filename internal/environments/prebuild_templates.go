@@ -34,6 +34,14 @@ func checkpointLedgerTransition(env db.Environment, found bool, task prebuildTas
 }
 
 func (svc *Prebuilds) recordCheckpointTemplate(ctx context.Context, tx *yourbatis.Tx, env db.Environment, found bool, task prebuildTask) error {
+	now := time.Now().UTC()
+	if task.retiredTemplateRef != "" && found {
+		if templateID, remoteJobID := svc.templates.TemplateID(task.retiredTemplateRef); templateID != "" {
+			if err := svc.db.UpsertPendingDeletePrebuildTemplateTx(ctx, tx, svc.templateLedgerRecord(env, task.job.ID, templateID, remoteJobID), "distribution_retry", now); err != nil {
+				return err
+			}
+		}
+	}
 	templateID, remoteJobID := svc.templates.TemplateID(task.output.TemplateJobRef)
 	if templateID == "" {
 		return nil
@@ -44,12 +52,7 @@ func (svc *Prebuilds) recordCheckpointTemplate(ctx context.Context, tx *yourbati
 			"environment_id", task.job.Args.EnvironmentUUID, "workspace_id", task.job.Args.WorkspaceUUID)
 		return nil
 	}
-	now := time.Now().UTC()
-	jobID := task.job.ID
-	record := db.PrebuildTemplateRecord{
-		OrganizationUUID: env.OrganizationUUID, WorkspaceUUID: env.WorkspaceUUID, EnvironmentUUID: env.UUID,
-		BuildJobID: &jobID, APIURL: svc.apiURL, TemplateID: templateID, RemoteJobID: remoteJobID,
-	}
+	record := svc.templateLedgerRecord(env, task.job.ID, templateID, remoteJobID)
 	state, reason := checkpointLedgerTransition(env, found, task)
 	switch state {
 	case db.PrebuildTemplateActive:
@@ -61,6 +64,13 @@ func (svc *Prebuilds) recordCheckpointTemplate(ctx context.Context, tx *yourbati
 		return svc.db.UpsertPendingDeletePrebuildTemplateTx(ctx, tx, record, reason, now)
 	default:
 		return svc.db.UpsertBuildingPrebuildTemplateTx(ctx, tx, record, now)
+	}
+}
+
+func (svc *Prebuilds) templateLedgerRecord(env db.Environment, jobID int64, templateID, remoteJobID string) db.PrebuildTemplateRecord {
+	return db.PrebuildTemplateRecord{
+		OrganizationUUID: env.OrganizationUUID, WorkspaceUUID: env.WorkspaceUUID, EnvironmentUUID: env.UUID,
+		BuildJobID: &jobID, APIURL: svc.apiURL, TemplateID: templateID, RemoteJobID: remoteJobID,
 	}
 }
 

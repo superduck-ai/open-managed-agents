@@ -20,6 +20,7 @@ import (
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	"github.com/alibabacloud-go/tea/dara"
 	"github.com/alibabacloud-go/tea/tea"
+	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
 func TestOperationErrorDiscardsUnsafeDetails(t *testing.T) {
@@ -72,8 +73,8 @@ func TestClassifyFailure(t *testing.T) {
 		{"wrapped EOF", &url.Error{Op: "Post", URL: "https://kms.example", Err: io.EOF}, "NetworkError.ConnectionReset", true},
 		{"TLS record", &url.Error{Op: "Post", URL: "https://kms.example", Err: tls.RecordHeaderError{Msg: "bad record"}}, "NetworkError.TLS", true},
 		{"TLS alert", &url.Error{Op: "Post", URL: "https://kms.example", Err: tls.AlertError(40)}, "NetworkError.TLS", true},
-		{"DNS timeout", &url.Error{Op: "Post", URL: "https://kms.example", Err: &net.DNSError{IsTimeout: true}}, "NetworkError.Timeout", false},
-		{"header timeout", &url.Error{Op: "Post", URL: "https://kms.example", Err: timeoutError{}}, "NetworkError.Timeout", false},
+		{"DNS timeout", &url.Error{Op: "Post", URL: "https://kms.example", Err: &net.DNSError{IsTimeout: true}}, "NetworkError.Timeout", true},
+		{"header timeout", &url.Error{Op: "Post", URL: "https://kms.example", Err: timeoutError{}}, "NetworkError.Timeout", true},
 		{"other network", &url.Error{Op: "Post", URL: "https://kms.example", Err: errors.New("closed")}, "NetworkError", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,6 +101,12 @@ func TestOperationErrorPreservesCancellation(t *testing.T) {
 		}
 		if !errors.Is(err, want) || strings.Contains(err.Error(), "secret") || errors.Unwrap(err) != want {
 			t.Fatalf("unsafe or lost cancellation: %v", err)
+		}
+		if errors.Is(want, context.DeadlineExceeded) {
+			var failure *KMSError
+			if !errors.As(err, &failure) || failure.Code != "NetworkError.Timeout" || !errors.Is(err, secrets.ErrKeyManagementUnavailable) {
+				t.Fatalf("timeout did not surface structured unavailable KMSError: %v", err)
+			}
 		}
 	}
 }

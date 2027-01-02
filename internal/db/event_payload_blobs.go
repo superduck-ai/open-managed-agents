@@ -2,8 +2,28 @@ package db
 
 import (
 	"context"
+	"time"
+
 	"github.com/superduck-ai/yourbatis"
 )
+
+const (
+	defaultEventPayloadCleanupScanLimit = 256
+	eventPayloadCleanupBatchTimeout     = 5 * time.Second
+)
+
+type EventPayloadCleanupCursor struct {
+	UpdatedAt time.Time
+	UUID      string
+}
+
+type EventPayloadCleanupBatchResult struct {
+	Scanned      int
+	Claimed      int
+	NextCursor   *EventPayloadCleanupCursor
+	Done         bool
+	LockAcquired bool
+}
 
 // EventPayloadBlob describes immutable event bytes stored outside PostgreSQL.
 // Each upload gets its own UUID; attachment and cleanup serialize on that row.
@@ -41,25 +61,115 @@ func attachEventPayloadBlob(ctx context.Context, executor yourbatis.Executor, wo
 	return nil
 }
 
-// ScheduleEventPayloadCleanup atomically claims unreferenced objects and enqueues
-// one deletion job per object. Failures use the job’s existing retry policy.
-// Deleting tombstones cannot be attached or claimed again.
 func (d *DB) ScheduleEventPayloadCleanup(ctx context.Context, limit int) error {
-	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		blobs, err := NewEventPayloadBlobMapper(executor).ClaimCleanup(ctx, limit)
+	if limit <= 0 {
+		return nil
+	}
+	var cursor *EventPayloadCleanupCursor
+	remaining := limit
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		result, err := d.ScheduleEventPayloadCleanupBatch(ctx, cursor, defaultEventPayloadCleanupScanLimit, remaining)
 		if err != nil {
 			return err
 		}
+		if !result.LockAcquired || result.Done {
+			return nil
+		}
+		remaining -= result.Claimed
+		cursor = result.NextCursor
+		if cursor == nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (d *DB) ScheduleEventPayloadCleanupBatch(
+	ctx context.Context,
+	cursor *EventPayloadCleanupCursor,
+	scanLimit, claimLimit int,
+) (EventPayloadCleanupBatchResult, error) {
+	if claimLimit <= 0 {
+		return EventPayloadCleanupBatchResult{Done: true}, nil
+	}
+	if scanLimit <= 0 {
+		scanLimit = defaultEventPayloadCleanupScanLimit
+	}
+	batchCtx, cancel := context.WithTimeout(ctx, eventPayloadCleanupBatchTimeout)
+	defer cancel()
+	var result EventPayloadCleanupBatchResult
+	err := d.mapperDB.Transaction(batchCtx, func(executor yourbatis.Executor) error {
+		mapper := NewEventPayloadBlobMapper(executor)
+		locked, err := mapper.TryLockCleanup(batchCtx)
+		if err != nil || !locked {
+			result.Done = !locked
+			return err
+		}
+		result.LockAcquired = true
+		var afterUpdatedAt *time.Time
+		var afterUUID *string
+		if cursor != nil {
+			afterUpdatedAt, afterUUID = &cursor.UpdatedAt, &cursor.UUID
+		}
+		window, err := mapper.ListCleanupWindow(batchCtx, afterUpdatedAt, afterUUID, scanLimit)
+		if err != nil {
+			return err
+		}
+		result.Scanned = len(window)
+		if len(window) == 0 {
+			result.Done = true
+			return nil
+		}
+		candidateUUIDs := make([]string, len(window))
+		for i, row := range window {
+			candidateUUIDs[i] = row.UUID
+		}
+		blobs, err := mapper.ClaimCleanup(batchCtx, candidateUUIDs, claimLimit)
+		if err != nil {
+			return err
+		}
+		jobs := NewObjectCleanupJobMapper(executor)
 		for _, blob := range blobs {
 			payload, err := objectCleanupJobPayload(blob.Bucket, blob.Key, "event_payload", blob.ExternalID)
 			if err != nil {
 				return err
 			}
-			jobs := NewObjectCleanupJobMapper(executor)
-			if err := jobs.EnqueueObjectCleanupJob(ctx, blob.WorkspaceUUID, payload); err != nil {
+			if err := jobs.EnqueueObjectCleanupJob(batchCtx, blob.WorkspaceUUID, payload); err != nil {
 				return err
 			}
 		}
+		result.Claimed = len(blobs)
+		result.NextCursor, result.Done = nextEventPayloadCleanupCursor(window, blobs, scanLimit, claimLimit)
 		return nil
 	})
+	return result, err
+}
+
+func nextEventPayloadCleanupCursor(
+	window []eventPayloadBlobCleanupWindowRow,
+	claimed []eventPayloadBlobRow,
+	scanLimit, claimLimit int,
+) (*EventPayloadCleanupCursor, bool) {
+	if len(claimed) >= claimLimit && len(claimed) > 0 {
+		claimedSet := make(map[string]struct{}, len(claimed))
+		for _, blob := range claimed {
+			claimedSet[blob.UUID] = struct{}{}
+		}
+		for i := len(window) - 1; i >= 0; i-- {
+			if _, ok := claimedSet[window[i].UUID]; ok {
+				if i == len(window)-1 && len(window) < scanLimit {
+					return nil, true
+				}
+				return &EventPayloadCleanupCursor{UpdatedAt: window[i].UpdatedAt, UUID: window[i].UUID}, false
+			}
+		}
+	}
+	if len(window) < scanLimit {
+		return nil, true
+	}
+	last := window[len(window)-1]
+	return &EventPayloadCleanupCursor{UpdatedAt: last.UpdatedAt, UUID: last.UUID}, false
 }

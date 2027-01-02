@@ -81,15 +81,15 @@ export function required(name: string): string {
   return value;
 }
 
-const VALID_TOOL_SEARCH_MODES = new Set(["off", "shadow", "compact_skills", "messages_references", "responses_client"]);
+const VALID_TOOL_SEARCH_MODES = new Set(["off", "compact_skills", "messages_references"]);
 
 export function readToolSearchMode(
   env: Record<string, string | undefined> = process.env,
-): "off" | "shadow" | "compact_skills" | "messages_references" | "responses_client" {
+): "off" | "compact_skills" | "messages_references" {
   const raw = env.OMA_BRAIN_TOOL_SEARCH_MODE?.trim();
   if (!raw) return "off";
   if (!VALID_TOOL_SEARCH_MODES.has(raw)) {
     throw new ConfigurationError(`OMA_BRAIN_TOOL_SEARCH_MODE must be one of: ${[...VALID_TOOL_SEARCH_MODES].join(", ")}`);
   }
-  return raw as "off" | "shadow" | "compact_skills" | "messages_references" | "responses_client";
+  return raw as "off" | "compact_skills" | "messages_references";
 }

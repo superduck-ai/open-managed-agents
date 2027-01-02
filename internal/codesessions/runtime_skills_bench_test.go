@@ -14,9 +14,9 @@ type atomicSkillReaderFixture struct {
 	reads atomic.Int64
 }
 
-func (f *atomicSkillReaderFixture) ReadSessionSkill(_ context.Context, _, _, directory string) ([]byte, error) {
+func (f *atomicSkillReaderFixture) ReadSessionSkill(_ context.Context, workspaceUUID, sessionID, directory string) ([]byte, error) {
 	f.reads.Add(1)
-	return []byte(fmt.Sprintf("---\nname: %s\ndescription: Skill %s\n---\nPRIVATE BODY FOR %s\n", directory, directory, directory)), nil
+	return []byte(fmt.Sprintf("---\nname: %s\ndescription: Skill %s (%s/%s)\n---\nPRIVATE BODY FOR %s\n", directory, directory, workspaceUUID, sessionID, directory)), nil
 }
 
 func build20SkillsFixture(withFrontmatter bool) (db.CodeSession, json.RawMessage) {
@@ -82,6 +82,35 @@ func TestToolSearchSkillCatalogCacheAndParallelRead(t *testing.T) {
 	}
 	if len(docsSecond) != 20 || reader.reads.Load() != 20 {
 		t.Fatalf("cached second list triggered extra reads: total=%d, want 20", reader.reads.Load())
+	}
+
+	otherTenant := coldRecord
+	otherTenant.WorkspaceUUID = "ws_2"
+	otherDocs, err := service.sessionSkillDocuments(t.Context(), otherTenant, snapshot, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reader.reads.Load() != 40 || otherDocs[0].Document == docsFirst[0].Document {
+		t.Fatalf("cross-tenant skill cache leaked: reads=%d doc=%q", reader.reads.Load(), otherDocs[0].Document)
+	}
+}
+
+func TestSkillFrontmatterCacheBoundedEviction(t *testing.T) {
+	cache := skillFrontmatterCache{maxSize: 4}
+	for i := range 10 {
+		key := skillFrontmatterCacheKey{workspaceUUID: "ws", sessionExternalID: fmt.Sprintf("sess_%d", i), directory: "d", version: "v1"}
+		cache.store(key, fmt.Sprintf("doc_%d", i))
+	}
+	if len(cache.entries) != 4 {
+		t.Fatalf("cache size = %d, want 4", len(cache.entries))
+	}
+	evicted := skillFrontmatterCacheKey{workspaceUUID: "ws", sessionExternalID: "sess_0", directory: "d", version: "v1"}
+	if _, ok := cache.load(evicted); ok {
+		t.Fatal("oldest entry was not evicted")
+	}
+	retained := skillFrontmatterCacheKey{workspaceUUID: "ws", sessionExternalID: "sess_9", directory: "d", version: "v1"}
+	if got, ok := cache.load(retained); !ok || got != "doc_9" {
+		t.Fatalf("newest entry missing: got=%q ok=%v", got, ok)
 	}
 }
 

@@ -39,14 +39,10 @@ export type ConstraintOutcome =
       readonly guarded: boolean;
     };
 
-const WRITE_ACTION_MASK = (() => {
-  let mask = 0;
-  for (let i = 0; i < ACTION_LIST.length; i++) {
-    if (!READ_ONLY_ACTIONS.has(ACTION_LIST[i]!)) mask |= 1 << i;
-  }
-  return mask;
-})();
-
+const WRITE_ACTION_MASK = ACTION_LIST.reduce(
+  (mask, action, i) => (READ_ONLY_ACTIONS.has(action) ? mask : mask | (1 << i)),
+  0,
+);
 const DELETE_ACTION_ID = ACTION_INDEX.get("delete")!;
 const RESTORE_ACTION_ID = ACTION_INDEX.get("restore")!;
 const ARCHIVE_ACTION_ID = ACTION_INDEX.get("archive")!;
@@ -65,7 +61,7 @@ export const PAST_DELETED_RESTORE_PATTERN =
 const RESTORE_INTENT_PATTERN =
   /找回|恢复|捞回|拉回来|救回|还原|重开|复原|\b(?:recover|restore|undelete|unarchive|reopen|reinstate|retrieve|bring back|get back)\b/;
 
-function maskFromWeights(weights: Float32Array): number {
+export function maskFromWeights(weights: Float32Array): number {
   let mask = 0;
   for (let i = 0; i < weights.length; i++) {
     if (weights[i]! > 0) mask |= 1 << i;
@@ -73,7 +69,7 @@ function maskFromWeights(weights: Float32Array): number {
   return mask;
 }
 
-function splitMaskFromWeights(weights: Float32Array): { lo: number; hi: number } {
+export function splitMaskFromWeights(weights: Float32Array): { lo: number; hi: number } {
   let lo = 0;
   let hi = 0;
   for (let i = 0; i < weights.length; i++) {
@@ -85,27 +81,37 @@ function splitMaskFromWeights(weights: Float32Array): { lo: number; hi: number }
   return { lo, hi };
 }
 
-function hasAnyOverlap(maskA: number, maskB: number): boolean {
-  return (maskA & maskB) !== 0;
-}
-
 function hasObjectOverlap(loA: number, hiA: number, loB: number, hiB: number): boolean {
   return ((loA & loB) | (hiA & hiB)) !== 0;
+}
+
+function matchesAnyDeniedRule(
+  actionMask: number,
+  objectMaskLo: number,
+  objectMaskHi: number,
+  serverId: number,
+  risk: CapabilityRisk,
+  denied: readonly DeniedRule[],
+): boolean {
+  for (let i = 0; i < denied.length; i++) {
+    const rule = denied[i]!;
+    if (rule.denyWrites && risk !== "read") return true;
+    if ((actionMask & rule.actionMask) === 0) continue;
+    const objectConstrained = rule.objectMaskLo !== 0 || rule.objectMaskHi !== 0;
+    if (objectConstrained && !hasObjectOverlap(objectMaskLo, objectMaskHi, rule.objectMaskLo, rule.objectMaskHi)) continue;
+    if (rule.serverMask !== 0 && (serverId < 0 || (rule.serverMask & (1 << serverId)) === 0)) continue;
+    return true;
+  }
+  return false;
 }
 
 export function extractConstraintScope(
   rawQuery: string,
   dynamicServerMap?: ReadonlyMap<string, number>,
 ): ConstraintOutcome {
-  let q = normalizeQueryFast(rawQuery);
-  q = q.replace(/只读|read[ -]only/g, ",no writes,");
-
-  if (META_PATTERN.test(q)) {
-    return { kind: "none", reason: "meta_query" };
-  }
-  if (DOUBLE_NEGATION_PATTERN.test(q)) {
-    return { kind: "ask", reason: "double_negation" };
-  }
+  const q = normalizeQueryFast(rawQuery).replace(/只读|read[ -]only/g, ",no writes,");
+  if (META_PATTERN.test(q)) return { kind: "none", reason: "meta_query" };
+  if (DOUBLE_NEGATION_PATTERN.test(q)) return { kind: "ask", reason: "double_negation" };
 
   const goodClauses: string[] = [];
   const denied: DeniedRule[] = [];
@@ -119,8 +125,7 @@ export function extractConstraintScope(
   const badObjectBuf = new Float32Array(OBJECT_LIST.length);
   const badServerBuf = new Float32Array(SERVER_LIST.length);
 
-  const clauses = q.split(CLAUSE_SPLIT_PATTERN);
-  for (const clause of clauses) {
+  for (const clause of q.split(CLAUSE_SPLIT_PATTERN)) {
     const vetoMatch = VETO_PATTERN.exec(clause);
     if (!vetoMatch) {
       if (clause.trim()) goodClauses.push(clause);
@@ -136,15 +141,12 @@ export function extractConstraintScope(
     detectConceptScores(bad, SERVER_MATCHER, badServerBuf, dynamicServerMap);
 
     let badActionMask = maskFromWeights(badActionBuf);
-    let ruleDeniesWrites = false;
-    if (WRITE_WORD_PATTERN.test(bad)) {
+    const ruleDeniesWrites = WRITE_WORD_PATTERN.test(bad);
+    if (ruleDeniesWrites) {
       badActionMask |= WRITE_ACTION_MASK;
-      ruleDeniesWrites = true;
       denyAllWrites = true;
     }
-    if (badActionMask === 0) {
-      return { kind: "ask", reason: "unscoped_negation" };
-    }
+    if (badActionMask === 0) return { kind: "ask", reason: "unscoped_negation" };
     const objMasks = splitMaskFromWeights(badObjectBuf);
     const srvMask = maskFromWeights(badServerBuf);
     denied.push({
@@ -174,14 +176,12 @@ export function extractConstraintScope(
     actionWeights[RESTORE_ACTION_ID] = Math.max(actionWeights[RESTORE_ACTION_ID]!, 1.0);
   }
 
-  let positiveActionMask = maskFromWeights(actionWeights);
+  const positiveActionMask = maskFromWeights(actionWeights);
   let posObj = splitMaskFromWeights(objectWeights);
   let positiveServerMask = maskFromWeights(serverWeights);
 
   if (guarded) {
-    if (positiveActionMask === 0) {
-      return { kind: "none", reason: "pure_prohibition" };
-    }
+    if (positiveActionMask === 0) return { kind: "none", reason: "pure_prohibition" };
     if (posObj.lo === 0 && posObj.hi === 0 && (inheritedObjectLo !== 0 || inheritedObjectHi !== 0)) {
       posObj = { lo: inheritedObjectLo, hi: inheritedObjectHi };
       for (let i = 0; i < OBJECT_LIST.length; i++) {
@@ -217,44 +217,20 @@ export function isCardPermittedByScope(
   card: CapabilityCard,
   scope: Extract<ConstraintOutcome, { kind: "allow" }>,
 ): boolean {
-  if (!card.enabled) return false;
-  if (card.kind === "skill" && !card.modelInvocable) return false;
-
-  if (scope.positiveServerMask !== 0) {
-    if (card.serverId < 0 || (scope.positiveServerMask & (1 << card.serverId)) === 0) {
-      return false;
-    }
-  }
-
-  if (scope.denyAllWrites && card.risk !== "read") {
+  if (!card.enabled || (card.kind === "skill" && !card.modelInvocable)) return false;
+  if (scope.positiveServerMask !== 0 && (card.serverId < 0 || (scope.positiveServerMask & (1 << card.serverId)) === 0)) {
     return false;
   }
-
-  if (scope.denied.length > 0) {
-    if (scope.positiveActionMask !== 0 && !hasAnyOverlap(card.actionMask, scope.positiveActionMask)) {
-      return false;
-    }
-    if (
-      (scope.positiveObjectMaskLo !== 0 || scope.positiveObjectMaskHi !== 0) &&
-      !hasObjectOverlap(card.objectMaskLo, card.objectMaskHi, scope.positiveObjectMaskLo, scope.positiveObjectMaskHi)
-    ) {
-      return false;
-    }
-    for (let i = 0; i < scope.denied.length; i++) {
-      const rule = scope.denied[i]!;
-      if (rule.denyWrites && card.risk !== "read") return false;
-      const actionMatch = hasAnyOverlap(card.actionMask, rule.actionMask);
-      if (!actionMatch) continue;
-      const objectConstrained = rule.objectMaskLo !== 0 || rule.objectMaskHi !== 0;
-      const objectMatch = !objectConstrained || hasObjectOverlap(card.objectMaskLo, card.objectMaskHi, rule.objectMaskLo, rule.objectMaskHi);
-      if (!objectMatch) continue;
-      const serverConstrained = rule.serverMask !== 0;
-      const serverMatch = !serverConstrained || (card.serverId >= 0 && (rule.serverMask & (1 << card.serverId)) !== 0);
-      if (serverMatch) return false;
-    }
+  if (scope.denyAllWrites && card.risk !== "read") return false;
+  if (scope.denied.length === 0) return true;
+  if (scope.positiveActionMask !== 0 && (card.actionMask & scope.positiveActionMask) === 0) return false;
+  if (
+    (scope.positiveObjectMaskLo !== 0 || scope.positiveObjectMaskHi !== 0) &&
+    !hasObjectOverlap(card.objectMaskLo, card.objectMaskHi, scope.positiveObjectMaskLo, scope.positiveObjectMaskHi)
+  ) {
+    return false;
   }
-
-  return true;
+  return !matchesAnyDeniedRule(card.actionMask, card.objectMaskLo, card.objectMaskHi, card.serverId, card.risk, scope.denied);
 }
 
 export function isActionRiskAllowed(
@@ -267,16 +243,5 @@ export function isActionRiskAllowed(
 ): boolean {
   if (scope.kind !== "allow") return false;
   if (scope.denyAllWrites && risk !== "read") return false;
-  for (let i = 0; i < scope.denied.length; i++) {
-    const rule = scope.denied[i]!;
-    if (rule.denyWrites && risk !== "read") return false;
-    if (actionMask !== 0 && !hasAnyOverlap(actionMask, rule.actionMask)) continue;
-    if (actionMask === 0 && risk !== "read" && rule.denyWrites) return false;
-    if (actionMask === 0) continue;
-    const objectConstrained = rule.objectMaskLo !== 0 || rule.objectMaskHi !== 0;
-    if (objectConstrained && !hasObjectOverlap(objectMaskLo, objectMaskHi, rule.objectMaskLo, rule.objectMaskHi)) continue;
-    if (rule.serverMask !== 0 && (serverId < 0 || (rule.serverMask & (1 << serverId)) === 0)) continue;
-    return false;
-  }
-  return true;
+  return !matchesAnyDeniedRule(actionMask, objectMaskLo, objectMaskHi, serverId, risk, scope.denied);
 }

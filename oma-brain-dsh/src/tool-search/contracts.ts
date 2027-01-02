@@ -15,7 +15,7 @@ export const MAX_SEARCHES_PER_INPUT = 2;
 
 export type ToolSearchKind = "skill" | "mcp";
 export type ToolSearchStatus = "hit" | "partial" | "none" | "ask" | "unavailable";
-export type ToolSearchMode = "off" | "shadow" | "compact_skills" | "messages_references" | "responses_client";
+export type ToolSearchMode = "off" | "compact_skills" | "messages_references";
 export type CapabilityRisk = "read" | "write" | "unknown";
 
 export interface ToolSearchInput {
@@ -54,37 +54,6 @@ export const TOOL_SEARCH_INPUT_SCHEMA = {
   },
 } as const;
 
-export const TOOL_SEARCH_OUTPUT_SCHEMA = {
-  $schema: "http://json-schema.org/draft-07/schema#",
-  title: "ToolSearchOutput",
-  type: "object",
-  additionalProperties: false,
-  required: ["status", "items"],
-  properties: {
-    status: { enum: ["hit", "partial", "none", "ask", "unavailable"] },
-    items: {
-      type: "array",
-      maxItems: MAX_TOOL_SEARCH_LIMIT,
-      uniqueItems: true,
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["kind", "name", "summary"],
-        properties: {
-          kind: { enum: ["skill", "mcp"] },
-          name: { type: "string", minLength: 1, maxLength: 256 },
-          summary: { type: "string", minLength: 1, maxLength: MAX_TOOL_SEARCH_SUMMARY_CHARS },
-        },
-      },
-    },
-  },
-  oneOf: [
-    { properties: { status: { const: "hit" }, items: { minItems: 1 } } },
-    { properties: { status: { const: "partial" } } },
-    { properties: { status: { enum: ["none", "ask", "unavailable"] }, items: { maxItems: 0 } } },
-  ],
-} as const;
-
 const ALLOWED_INPUT_KEYS = new Set(["query", "kind", "server", "limit"]);
 const CONTROL_CHAR_PATTERN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
 
@@ -95,25 +64,23 @@ export class ToolSearchValidationError extends Error {
   }
 }
 
-export function codePointLength(value: string): number {
-  let count = 0;
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
-      const next = value.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) i++;
-    }
-    count++;
+function cleanBoundedString(value: unknown, field: string, maxCodePoints: number): string {
+  if (typeof value !== "string" || CONTROL_CHAR_PATTERN.test(value)) {
+    throw new ToolSearchValidationError(`Tool search ${field} must be a clean string`);
   }
-  return count;
+  const trimmed = value.trim();
+  const len = [...trimmed].length;
+  if (len < 1 || len > maxCodePoints) {
+    throw new ToolSearchValidationError(`Tool search ${field} length must be between 1 and ${maxCodePoints} code points`);
+  }
+  return trimmed;
 }
 
 export function validateToolSearchInput(raw: unknown): ToolSearchInput {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ToolSearchValidationError("Tool search input must be a JSON object");
   }
-  const serialized = JSON.stringify(raw);
-  if (Buffer.byteLength(serialized, "utf8") > MAX_TOOL_SEARCH_INPUT_BYTES) {
+  if (Buffer.byteLength(JSON.stringify(raw), "utf8") > MAX_TOOL_SEARCH_INPUT_BYTES) {
     throw new ToolSearchValidationError("Tool search input exceeds 4 KiB limit");
   }
   const record = raw as Record<string, unknown>;
@@ -122,17 +89,7 @@ export function validateToolSearchInput(raw: unknown): ToolSearchInput {
       throw new ToolSearchValidationError(`Unsupported tool search parameter: ${key}`);
     }
   }
-  if (typeof record.query !== "string") {
-    throw new ToolSearchValidationError("Tool search query must be a string");
-  }
-  if (CONTROL_CHAR_PATTERN.test(record.query)) {
-    throw new ToolSearchValidationError("Tool search query must not contain control characters");
-  }
-  const query = record.query.trim();
-  const queryLen = codePointLength(query);
-  if (queryLen < 1 || queryLen > MAX_TOOL_SEARCH_QUERY_CODEPOINTS) {
-    throw new ToolSearchValidationError("Tool search query length must be between 1 and 500 code points");
-  }
+  const query = cleanBoundedString(record.query, "query", MAX_TOOL_SEARCH_QUERY_CODEPOINTS);
   let kind: ToolSearchKind | undefined;
   if (record.kind !== undefined) {
     if (record.kind !== "skill" && record.kind !== "mcp") {
@@ -140,18 +97,9 @@ export function validateToolSearchInput(raw: unknown): ToolSearchInput {
     }
     kind = record.kind;
   }
-  let server: string | undefined;
-  if (record.server !== undefined) {
-    if (typeof record.server !== "string" || CONTROL_CHAR_PATTERN.test(record.server)) {
-      throw new ToolSearchValidationError("Tool search server must be a clean string");
-    }
-    const trimmedServer = record.server.trim();
-    const serverLen = codePointLength(trimmedServer);
-    if (serverLen < 1 || serverLen > MAX_TOOL_SEARCH_SERVER_CODEPOINTS) {
-      throw new ToolSearchValidationError("Tool search server length must be between 1 and 128 code points");
-    }
-    server = trimmedServer;
-  }
+  const server = record.server !== undefined
+    ? cleanBoundedString(record.server, "server", MAX_TOOL_SEARCH_SERVER_CODEPOINTS)
+    : undefined;
   if (kind === "skill" && server !== undefined) {
     throw new ToolSearchValidationError("Tool search server cannot be combined with kind=skill");
   }
@@ -162,12 +110,7 @@ export function validateToolSearchInput(raw: unknown): ToolSearchInput {
     }
     limit = record.limit;
   }
-  return {
-    query,
-    ...(kind !== undefined ? { kind } : {}),
-    ...(server !== undefined ? { server } : {}),
-    limit,
-  };
+  return { query, ...(kind !== undefined ? { kind } : {}), ...(server !== undefined ? { server } : {}), limit };
 }
 
 export function sanitizeSummary(text: string): string {
@@ -202,27 +145,18 @@ export function formatToolSearchOutput(
   let effectiveStatus: ToolSearchStatus = status;
   for (const item of candidates) {
     if (accepted.length >= boundedLimit) break;
-    if (!item.name || item.name.length > 256) continue;
-    if (validNames && !validNames.has(item.name)) continue;
+    if (!item.name || item.name.length > 256 || (validNames && !validNames.has(item.name))) continue;
     const dedupeKey = `${item.kind}\0${item.name}`;
     if (seen.has(dedupeKey)) continue;
-    const cleanItem: ToolSearchItem = {
-      kind: item.kind,
-      name: item.name,
-      summary: sanitizeSummary(item.summary),
-    };
-    const nextItems = [...accepted, cleanItem];
-    const nextJson = JSON.stringify({ status: effectiveStatus, items: nextItems });
-    if (Buffer.byteLength(nextJson, "utf8") > MAX_TOOL_SEARCH_OUTPUT_BYTES) {
+    const cleanItem: ToolSearchItem = { kind: item.kind, name: item.name, summary: sanitizeSummary(item.summary) };
+    if (Buffer.byteLength(JSON.stringify({ status: effectiveStatus, items: [...accepted, cleanItem] }), "utf8") > MAX_TOOL_SEARCH_OUTPUT_BYTES) {
       effectiveStatus = "partial";
       break;
     }
     seen.add(dedupeKey);
     accepted.push(cleanItem);
   }
-  if (effectiveStatus === "hit" && accepted.length === 0) {
-    effectiveStatus = "none";
-  }
+  if (effectiveStatus === "hit" && accepted.length === 0) effectiveStatus = "none";
   const output: ToolSearchOutput = { status: effectiveStatus, items: accepted };
   return { output, serialized: JSON.stringify(output) };
 }

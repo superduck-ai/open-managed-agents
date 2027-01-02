@@ -111,7 +111,56 @@ func (s *Service) loadSingleSkillDocument(ctx context.Context, record db.CodeSes
 	return nil, db.ErrNotFound
 }
 
-const maxConcurrentSkillCatalogReads = 16
+const (
+	maxConcurrentSkillCatalogReads = 16
+	maxCachedSkillFrontmatters     = 4096
+)
+
+type skillFrontmatterCacheKey struct {
+	workspaceUUID     string
+	sessionExternalID string
+	directory         string
+	version           string
+}
+
+type skillFrontmatterCache struct {
+	mu      sync.RWMutex
+	entries map[skillFrontmatterCacheKey]string
+	order   []skillFrontmatterCacheKey
+	next    int
+	maxSize int
+}
+
+func (c *skillFrontmatterCache) load(key skillFrontmatterCacheKey) (string, bool) {
+	c.mu.RLock()
+	val, ok := c.entries[key]
+	c.mu.RUnlock()
+	return val, ok
+}
+
+func (c *skillFrontmatterCache) store(key skillFrontmatterCacheKey, value string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	limit := c.maxSize
+	if limit <= 0 {
+		limit = maxCachedSkillFrontmatters
+	}
+	if c.entries == nil {
+		c.entries = make(map[skillFrontmatterCacheKey]string)
+	}
+	if _, exists := c.entries[key]; exists {
+		c.entries[key] = value
+		return
+	}
+	if len(c.order) < limit {
+		c.order = append(c.order, key)
+	} else {
+		delete(c.entries, c.order[c.next])
+		c.order[c.next] = key
+		c.next = (c.next + 1) % limit
+	}
+	c.entries[key] = value
+}
 
 func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeSession, selected []runtimeSkillConfig) ([]runtimeSkillDocument, error) {
 	documents := make([]runtimeSkillDocument, len(selected))
@@ -119,7 +168,7 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 		index     int
 		skill     runtimeSkillConfig
 		directory string
-		cacheKey  string
+		cacheKey  skillFrontmatterCacheKey
 	}
 	var uncached []uncachedSkill
 	for i, skill := range selected {
@@ -128,9 +177,14 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 			continue
 		}
 		skillDirectory := path.Base(path.Dir(skill.Path))
-		cacheKey := record.WorkspaceUUID + "\x00" + record.SessionExternalID + "\x00" + skillDirectory + "\x00" + skill.Version
-		if cached, ok := s.skillFrontmatterCache.Load(cacheKey); ok {
-			documents[i] = runtimeSkillDocument{skill, cached.(string)}
+		cacheKey := skillFrontmatterCacheKey{
+			workspaceUUID:     record.WorkspaceUUID,
+			sessionExternalID: record.SessionExternalID,
+			directory:         skillDirectory,
+			version:           skill.Version,
+		}
+		if cached, ok := s.skillFrontmatterCache.load(cacheKey); ok {
+			documents[i] = runtimeSkillDocument{skill, cached}
 			continue
 		}
 		uncached = append(uncached, uncachedSkill{index: i, skill: skill, directory: skillDirectory, cacheKey: cacheKey})
@@ -188,7 +242,7 @@ func (s *Service) loadSkillCatalogDocuments(ctx context.Context, record db.CodeS
 	return documents, nil
 }
 
-func (s *Service) readCachedSkillFrontmatter(ctx context.Context, record db.CodeSession, directory, cacheKey string) (string, error) {
+func (s *Service) readCachedSkillFrontmatter(ctx context.Context, record db.CodeSession, directory string, cacheKey skillFrontmatterCacheKey) (string, error) {
 	data, err := s.skillReader.ReadSessionSkill(ctx, record.WorkspaceUUID, record.SessionExternalID, directory)
 	if err != nil {
 		return "", err
@@ -197,7 +251,7 @@ func (s *Service) readCachedSkillFrontmatter(ctx context.Context, record db.Code
 	if err != nil {
 		return "", err
 	}
-	s.skillFrontmatterCache.Store(cacheKey, document)
+	s.skillFrontmatterCache.store(cacheKey, document)
 	return document, nil
 }
 

@@ -1,45 +1,38 @@
 import type { JSONSchema7, SharedV4ProviderOptions } from "@ai-sdk/provider";
 import type { GenerateOptions } from "@deepseek-ai/dsh-llm";
-
-type WireInputTool = NonNullable<GenerateOptions["tools"]>[number];
 import { createHash } from "node:crypto";
 import { canonicalJson } from "../ccrv2/json-equality.ts";
 import { compareUtf8Bytes } from "./catalog.ts";
 import { TOOL_SEARCH_NAME, type ToolSearchMode } from "./contracts.ts";
+
+type WireInputTool = NonNullable<GenerateOptions["tools"]>[number];
 
 export interface FrozenWireTool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JSONSchema7;
   readonly deferLoading: boolean;
-  readonly definitionDigest: string;
   readonly providerOptions?: SharedV4ProviderOptions;
 }
 
 export interface FrozenPlanConfig {
   readonly planId: string;
   readonly mode: ToolSearchMode;
-  readonly wireVersion: number;
-  readonly owner: string;
   readonly replayFormat: string;
   readonly routeFingerprint: string;
   readonly systemDigest: string;
   readonly searchToolName?: string;
   readonly pinnedTools?: ReadonlySet<string>;
-  readonly enableSystemCacheBreakpoint?: boolean;
 }
 
 export interface FrozenPlan {
   readonly planId: string;
   readonly mode: ToolSearchMode;
-  readonly wireVersion: number;
-  readonly owner: string;
   readonly replayFormat: string;
   readonly routeFingerprint: string;
   readonly stableSystemDigest: string;
   readonly tools: readonly FrozenWireTool[];
   readonly orderedNames: readonly string[];
-  readonly toolDigests: ReadonlyMap<string, string>;
   readonly deferredNames: ReadonlySet<string>;
   readonly systemCacheControl?: { readonly type: "ephemeral" };
   readonly toolsDigest: string;
@@ -68,6 +61,8 @@ export interface PrefixDriftEvent {
 }
 
 const HASH_PREFIX_SEP = new Uint8Array([0]);
+const OPTION_KEYS = ["model", "tool_choice", "thinking", "reasoning", "output_config", "store"] as const;
+const TEXT_DECODER = new TextDecoder();
 
 function sha256Bytes(data: Uint8Array | string): string {
   return createHash("sha256").update(data).digest("hex");
@@ -88,14 +83,7 @@ function lengthPrefixedFrame(parts: readonly Uint8Array[]): Uint8Array {
   return out;
 }
 
-export function canonicalizeSchema(schema: unknown): JSONSchema7 {
-  return canonicalJson(schema ?? { type: "object", properties: {} }) as JSONSchema7;
-}
-
-export function buildFrozenPlan(
-  config: FrozenPlanConfig,
-  rawTools: readonly WireInputTool[],
-): FrozenPlan {
+export function buildFrozenPlan(config: FrozenPlanConfig, rawTools: readonly WireInputTool[]): FrozenPlan {
   const seen = new Set<string>();
   const sorted = [...rawTools].sort((a, b) => compareUtf8Bytes(a.name, b.name));
   const searchName = config.searchToolName ?? TOOL_SEARCH_NAME;
@@ -103,74 +91,42 @@ export function buildFrozenPlan(
   const allowAnthropicDefer = config.mode === "messages_references" && config.replayFormat === "oma-messages-v1";
 
   const tools: FrozenWireTool[] = [];
-  const toolDigests = new Map<string, string>();
   const deferredNames = new Set<string>();
+  const digestLines: string[] = [];
 
   for (const tool of sorted) {
-    if (seen.has(tool.name)) {
-      throw new Error(`Duplicate wire tool declaration rejected: ${tool.name}`);
-    }
+    if (seen.has(tool.name)) throw new Error(`Duplicate wire tool declaration rejected: ${tool.name}`);
     seen.add(tool.name);
-    const inputSchema = canonicalizeSchema(tool.parameters);
+    const inputSchema = canonicalJson(tool.parameters ?? { type: "object", properties: {} }) as JSONSchema7;
     const isColdMcp =
       allowAnthropicDefer &&
       tool.name.startsWith("mcp__") &&
       !tool.name.endsWith("__connect") &&
       tool.name !== searchName &&
       !pinned.has(tool.name);
-    const providerOptions: SharedV4ProviderOptions | undefined = isColdMcp
-      ? { anthropic: { deferLoading: true } }
-      : undefined;
-    const definitionDigest = sha256Bytes(
-      JSON.stringify([tool.name, tool.description, inputSchema, isColdMcp]),
-    );
     if (isColdMcp) deferredNames.add(tool.name);
-    toolDigests.set(tool.name, definitionDigest);
+    digestLines.push(`${tool.name}:${sha256Bytes(JSON.stringify([tool.name, tool.description, inputSchema, isColdMcp]))}`);
     tools.push({
       name: tool.name,
       description: tool.description,
       inputSchema,
       deferLoading: isColdMcp,
-      definitionDigest,
-      ...(providerOptions ? { providerOptions } : {}),
+      ...(isColdMcp ? { providerOptions: { anthropic: { deferLoading: true } } } : {}),
     });
   }
-
-  const systemCacheControl =
-    config.replayFormat === "oma-messages-v1" && (config.enableSystemCacheBreakpoint ?? true)
-      ? ({ type: "ephemeral" } as const)
-      : undefined;
-
-  const toolsDigest = sha256Bytes(tools.map(t => `${t.name}:${t.definitionDigest}`).join("\n"));
 
   return {
     planId: config.planId,
     mode: config.mode,
-    wireVersion: config.wireVersion,
-    owner: config.owner,
     replayFormat: config.replayFormat,
     routeFingerprint: config.routeFingerprint,
     stableSystemDigest: config.systemDigest,
     tools,
     orderedNames: tools.map(t => t.name),
-    toolDigests,
     deferredNames,
-    systemCacheControl,
-    toolsDigest,
+    systemCacheControl: config.replayFormat === "oma-messages-v1" ? ({ type: "ephemeral" } as const) : undefined,
+    toolsDigest: sha256Bytes(digestLines.join("\n")),
   };
-}
-
-export function verifyPlanCompatibility(plan: FrozenPlan, incomingRouteFingerprint: string, incomingSystemDigest: string): {
-  compatible: boolean;
-  reason?: string;
-} {
-  if (plan.routeFingerprint !== incomingRouteFingerprint) {
-    return { compatible: false, reason: "route_fingerprint_changed" };
-  }
-  if (plan.stableSystemDigest !== incomingSystemDigest) {
-    return { compatible: false, reason: "system_prompt_changed" };
-  }
-  return { compatible: true };
 }
 
 function skipWhitespace(bytes: Uint8Array, pos: number): number {
@@ -222,9 +178,7 @@ function scanJsonValueEnd(bytes: Uint8Array, start: number): number {
   let i = start;
   while (i < bytes.length) {
     const c = bytes[i]!;
-    if (c === 0x2c || c === 0x7d || c === 0x5d || c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
-      return i;
-    }
+    if (c === 0x2c || c === 0x7d || c === 0x5d || c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) return i;
     i++;
   }
   return i;
@@ -236,108 +190,103 @@ export function extractTopLevelJsonSlices(rawUtf8: Uint8Array): {
 } {
   const fields = new Map<string, WireFieldSlice>();
   const duplicateKeys: string[] = [];
-  const decoder = new TextDecoder();
   let pos = skipWhitespace(rawUtf8, 0);
-  if (rawUtf8[pos] !== 0x7b) {
-    throw new Error("Wire JSON payload must be a top-level object");
-  }
+  if (rawUtf8[pos] !== 0x7b) throw new Error("Wire JSON payload must be a top-level object");
   pos = skipWhitespace(rawUtf8, pos + 1);
+  let expectEntry = false;
   while (pos < rawUtf8.length && rawUtf8[pos] !== 0x7d) {
-    if (rawUtf8[pos] !== 0x22) {
-      throw new Error("Expected JSON object key");
-    }
+    if (rawUtf8[pos] !== 0x22) throw new Error("Expected JSON object key");
     const keyEnd = scanJsonStringEnd(rawUtf8, pos);
-    const key = JSON.parse(decoder.decode(rawUtf8.subarray(pos, keyEnd))) as string;
+    const key = JSON.parse(TEXT_DECODER.decode(rawUtf8.subarray(pos, keyEnd))) as string;
     pos = skipWhitespace(rawUtf8, keyEnd);
-    if (rawUtf8[pos] !== 0x3a) {
-      throw new Error("Expected colon after JSON key");
-    }
+    if (rawUtf8[pos] !== 0x3a) throw new Error("Expected colon after JSON key");
     const valStart = skipWhitespace(rawUtf8, pos + 1);
     const valEnd = scanJsonValueEnd(rawUtf8, valStart);
     if (fields.has(key)) duplicateKeys.push(key);
     fields.set(key, { start: valStart, end: valEnd, raw: rawUtf8.subarray(valStart, valEnd) });
     pos = skipWhitespace(rawUtf8, valEnd);
     if (rawUtf8[pos] === 0x2c) {
+      expectEntry = true;
       pos = skipWhitespace(rawUtf8, pos + 1);
-    } else if (rawUtf8[pos] !== 0x7d) {
-      throw new Error("Expected comma or closing brace in JSON object");
+    } else {
+      expectEntry = false;
+      if (rawUtf8[pos] !== 0x7d) throw new Error("Expected comma or closing brace in JSON object");
     }
   }
+  if (expectEntry || rawUtf8[pos] !== 0x7d) throw new Error("Unterminated JSON object in wire payload");
+  if (skipWhitespace(rawUtf8, pos + 1) !== rawUtf8.length) throw new Error("Unexpected trailing JSON data");
   return { fields, duplicateKeys };
 }
 
-function extractLeadingSystemSliceFromArray(arrayBytes: Uint8Array): Uint8Array {
-  const decoder = new TextDecoder();
+function iterateJsonArraySlices(arrayBytes: Uint8Array | undefined): Uint8Array[] {
+  if (!arrayBytes) return [];
   let pos = skipWhitespace(arrayBytes, 0);
-  if (arrayBytes[pos] !== 0x5b) return new Uint8Array(0);
+  if (arrayBytes[pos] !== 0x5b) return [];
   pos = skipWhitespace(arrayBytes, pos + 1);
-  const slices: Uint8Array[] = [];
+  const items: Uint8Array[] = [];
   while (pos < arrayBytes.length && arrayBytes[pos] !== 0x5d) {
-    const itemEnd = scanJsonValueEnd(arrayBytes, pos);
-    const itemRaw = arrayBytes.subarray(pos, itemEnd);
-    const { fields } = extractTopLevelJsonSlices(itemRaw);
-    const roleSlice = fields.get("role");
-    if (!roleSlice) break;
-    const role = JSON.parse(decoder.decode(roleSlice.raw)) as string;
-    if (role !== "system" && role !== "developer") break;
-    slices.push(itemRaw);
-    pos = skipWhitespace(arrayBytes, itemEnd);
-    if (arrayBytes[pos] === 0x2c) {
-      pos = skipWhitespace(arrayBytes, pos + 1);
-    } else {
-      break;
-    }
+    const end = scanJsonValueEnd(arrayBytes, pos);
+    items.push(arrayBytes.subarray(pos, end));
+    pos = skipWhitespace(arrayBytes, end);
+    if (arrayBytes[pos] === 0x2c) pos = skipWhitespace(arrayBytes, pos + 1);
+    else break;
   }
-  return lengthPrefixedFrame(slices);
+  return items;
 }
 
-export function inspectWirePayload(
-  rawUtf8: Uint8Array | string,
+function inspectFields(
+  fields: Map<string, WireFieldSlice>,
+  duplicateTopKeys: readonly string[],
   routeTag: string,
-  cachePolicyTag = "default",
-): WireInspection {
-  const bytes = typeof rawUtf8 === "string" ? Buffer.from(rawUtf8, "utf8") : rawUtf8;
-  const { fields, duplicateKeys } = extractTopLevelJsonSlices(bytes);
+  cachePolicyTag: string,
+): { inspection: WireInspection; historyItems: Uint8Array[] } {
   const toolsSlice = fields.get("tools")?.raw ?? new Uint8Array(0);
-  let systemSlice = fields.get("system")?.raw;
+  const historyItems = iterateJsonArraySlices(fields.get("messages")?.raw ?? fields.get("input")?.raw);
+  let systemSlice = fields.get("system")?.raw ?? fields.get("instructions")?.raw;
   if (!systemSlice) {
-    const instructions = fields.get("instructions")?.raw;
-    if (instructions) {
-      systemSlice = instructions;
-    } else {
-      const messagesOrInput = fields.get("messages")?.raw ?? fields.get("input")?.raw;
-      systemSlice = messagesOrInput ? extractLeadingSystemSliceFromArray(messagesOrInput) : new Uint8Array(0);
+    const leading: Uint8Array[] = [];
+    for (const itemRaw of historyItems) {
+      if (itemRaw[0] !== 0x7b) break;
+      const roleSlice = extractTopLevelJsonSlices(itemRaw).fields.get("role");
+      if (!roleSlice) break;
+      const role = JSON.parse(TEXT_DECODER.decode(roleSlice.raw)) as string;
+      if (role !== "system" && role !== "developer") break;
+      leading.push(itemRaw);
     }
+    systemSlice = lengthPrefixedFrame(leading);
   }
 
-  const optionKeys = ["model", "tool_choice", "thinking", "reasoning", "output_config", "store"] as const;
   const optionParts: Uint8Array[] = [];
-  for (const key of optionKeys) {
+  for (const key of OPTION_KEYS) {
     const slice = fields.get(key);
-    optionParts.push(Buffer.from(key, "utf8"));
-    optionParts.push(slice ? slice.raw : HASH_PREFIX_SEP);
+    optionParts.push(Buffer.from(key, "utf8"), slice ? slice.raw : HASH_PREFIX_SEP);
   }
-
-  const hTools = sha256Bytes(toolsSlice);
-  const hSystem = sha256Bytes(systemSlice);
-  const hPrefix = sha256Bytes(
-    lengthPrefixedFrame([
-      Buffer.from(routeTag, "utf8"),
-      Buffer.from(cachePolicyTag, "utf8"),
-      toolsSlice,
-      systemSlice,
-      ...optionParts,
-    ]),
-  );
 
   return {
-    hTools,
-    hSystem,
-    hPrefix,
-    rawToolsBytes: toolsSlice.byteLength,
-    rawSystemBytes: systemSlice.byteLength,
-    duplicateTopKeys: duplicateKeys,
+    inspection: {
+      hTools: sha256Bytes(toolsSlice),
+      hSystem: sha256Bytes(systemSlice),
+      hPrefix: sha256Bytes(
+        lengthPrefixedFrame([
+          Buffer.from(routeTag, "utf8"),
+          Buffer.from(cachePolicyTag, "utf8"),
+          toolsSlice,
+          systemSlice,
+          ...optionParts,
+        ]),
+      ),
+      rawToolsBytes: toolsSlice.byteLength,
+      rawSystemBytes: systemSlice.byteLength,
+      duplicateTopKeys,
+    },
+    historyItems,
   };
+}
+
+export function inspectWirePayload(rawUtf8: Uint8Array | string, routeTag: string, cachePolicyTag = "default"): WireInspection {
+  const bytes = typeof rawUtf8 === "string" ? Buffer.from(rawUtf8, "utf8") : rawUtf8;
+  const { fields, duplicateKeys } = extractTopLevelJsonSlices(bytes);
+  return inspectFields(fields, duplicateKeys, routeTag, cachePolicyTag).inspection;
 }
 
 export class PrefixInvarianceTracker {
@@ -352,8 +301,8 @@ export class PrefixInvarianceTracker {
 
   record(rawUtf8: Uint8Array | string, routeTag: string, cachePolicyTag = "default"): WireInspection {
     const bytes = typeof rawUtf8 === "string" ? Buffer.from(rawUtf8, "utf8") : rawUtf8;
-    const inspection = inspectWirePayload(bytes, routeTag, cachePolicyTag);
-    const historyItems = extractHistoryItemSlices(bytes);
+    const { fields, duplicateKeys } = extractTopLevelJsonSlices(bytes);
+    const { inspection, historyItems } = inspectFields(fields, duplicateKeys, routeTag, cachePolicyTag);
     const turn = this.turns++;
 
     if (!this.baseline) {
@@ -364,68 +313,39 @@ export class PrefixInvarianceTracker {
 
     if (inspection.hTools !== this.baseline.hTools) {
       this.toolsChanges++;
-      this.drifts.push({
-        turn,
-        firstDriftLayer: "tools",
-        expectedHash: this.baseline.hTools,
-        actualHash: inspection.hTools,
-      });
+      this.drifts.push({ turn, firstDriftLayer: "tools", expectedHash: this.baseline.hTools, actualHash: inspection.hTools });
     }
     if (inspection.hSystem !== this.baseline.hSystem) {
       this.systemChanges++;
-      this.drifts.push({
-        turn,
-        firstDriftLayer: "system",
-        expectedHash: this.baseline.hSystem,
-        actualHash: inspection.hSystem,
-      });
+      this.drifts.push({ turn, firstDriftLayer: "system", expectedHash: this.baseline.hSystem, actualHash: inspection.hSystem });
     }
     if (inspection.hPrefix !== this.baseline.hPrefix) {
       this.prefixChanges++;
       if (inspection.hTools === this.baseline.hTools && inspection.hSystem === this.baseline.hSystem) {
-        this.drifts.push({
-          turn,
-          firstDriftLayer: "prefix",
-          expectedHash: this.baseline.hPrefix,
-          actualHash: inspection.hPrefix,
-        });
+        this.drifts.push({ turn, firstDriftLayer: "prefix", expectedHash: this.baseline.hPrefix, actualHash: inspection.hPrefix });
       }
     }
-
-    if (historyItems.length < this.previousHistoryItems.length) {
-      this.historyRewrites++;
-      this.drifts.push({
-        turn,
-        firstDriftLayer: "history",
-        expectedHash: String(this.previousHistoryItems.length),
-        actualHash: String(historyItems.length),
-      });
-    } else {
-      for (let i = 0; i < this.previousHistoryItems.length; i++) {
-        if (Buffer.compare(this.previousHistoryItems[i]!, historyItems[i]!) !== 0) {
-          this.historyRewrites++;
-          this.drifts.push({
-            turn,
-            firstDriftLayer: "history",
-            expectedHash: sha256Bytes(this.previousHistoryItems[i]!),
-            actualHash: sha256Bytes(historyItems[i]!),
-          });
-          break;
-        }
-      }
-    }
+    this.checkHistory(turn, historyItems);
     this.previousHistoryItems = historyItems;
     return inspection;
   }
 
-  get summary(): {
-    turns: number;
-    hotTransitions: number;
-    toolsChanges: number;
-    systemChanges: number;
-    prefixChanges: number;
-    historyRewrites: number;
-  } {
+  private checkHistory(turn: number, historyItems: Uint8Array[]): void {
+    if (historyItems.length < this.previousHistoryItems.length) {
+      this.historyRewrites++;
+      this.drifts.push({ turn, firstDriftLayer: "history", expectedHash: String(this.previousHistoryItems.length), actualHash: String(historyItems.length) });
+      return;
+    }
+    for (let i = 0; i < this.previousHistoryItems.length; i++) {
+      if (Buffer.compare(this.previousHistoryItems[i]!, historyItems[i]!) !== 0) {
+        this.historyRewrites++;
+        this.drifts.push({ turn, firstDriftLayer: "history", expectedHash: sha256Bytes(this.previousHistoryItems[i]!), actualHash: sha256Bytes(historyItems[i]!) });
+        return;
+      }
+    }
+  }
+
+  get summary() {
     return {
       turns: this.turns,
       hotTransitions: Math.max(0, this.turns - 1),
@@ -435,22 +355,4 @@ export class PrefixInvarianceTracker {
       historyRewrites: this.historyRewrites,
     };
   }
-}
-
-function extractHistoryItemSlices(bytes: Uint8Array): Uint8Array[] {
-  const { fields } = extractTopLevelJsonSlices(bytes);
-  const arraySlice = fields.get("messages")?.raw ?? fields.get("input")?.raw;
-  if (!arraySlice) return [];
-  let pos = skipWhitespace(arraySlice, 0);
-  if (arraySlice[pos] !== 0x5b) return [];
-  pos = skipWhitespace(arraySlice, pos + 1);
-  const items: Uint8Array[] = [];
-  while (pos < arraySlice.length && arraySlice[pos] !== 0x5d) {
-    const end = scanJsonValueEnd(arraySlice, pos);
-    items.push(arraySlice.subarray(pos, end));
-    pos = skipWhitespace(arraySlice, end);
-    if (arraySlice[pos] === 0x2c) pos = skipWhitespace(arraySlice, pos + 1);
-    else break;
-  }
-  return items;
 }

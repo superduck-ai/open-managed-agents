@@ -19,8 +19,8 @@ export interface ToolReferenceOverride {
 export interface PromptProjection {
   readonly tools?: readonly ProjectedWireTool[];
   readonly systemCacheControl?: { readonly type: "ephemeral" };
+  readonly searchToolName?: string;
   readonly toolResultOverrides?: ReadonlyMap<string, readonly ToolReferenceOverride[]>;
-  readonly onWireBody?: (rawBody: string) => void;
 }
 
 export interface AiSdkRoute {

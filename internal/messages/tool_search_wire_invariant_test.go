@@ -70,6 +70,42 @@ func TestToolSearchWireInvariantPreservesToolsAndSystemBytesOnFileExpansion(t *t
 	if dupErr == nil || dupErr.Status != http.StatusBadRequest {
 		t.Fatalf("duplicate top-level messages key not rejected: %v", dupErr)
 	}
+
+	dupContentBody := []byte(`{"model":"m","messages":[{"role":"user","content":"safe","content":[{"type":"document","source":{"type":"file","file_id":"file_owned"}}]}]}`)
+	if _, err := resolveMessageFileReferences(dupContentBody, func(string) (messageFileContent, *httpapi.Error) {
+		t.Fatal("duplicate message content key must fail before file lookup")
+		return messageFileContent{}, nil
+	}); err == nil || err.Status != http.StatusBadRequest {
+		t.Fatalf("duplicate content key not rejected: %v", err)
+	}
+
+	dupToolResultContent := []byte(`{"model":"m","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":"a","content":[{"type":"document","source":{"type":"file","file_id":"file_owned"}}]}]}]}`)
+	if _, err := resolveMessageFileReferences(dupToolResultContent, func(string) (messageFileContent, *httpapi.Error) {
+		t.Fatal("duplicate tool_result content key must fail before file lookup")
+		return messageFileContent{}, nil
+	}); err == nil || err.Status != http.StatusBadRequest {
+		t.Fatalf("duplicate tool_result content key not rejected: %v", err)
+	}
+
+	emptyMessages := []byte(`{"model":"m","tools":` + toolsRaw + `,"messages":[]}`)
+	if out, err := resolveMessageFileReferences(emptyMessages, func(string) (messageFileContent, *httpapi.Error) {
+		t.Fatal("empty messages must not trigger file lookup")
+		return messageFileContent{}, nil
+	}); err != nil || !bytes.Equal(out, emptyMessages) {
+		t.Fatalf("empty messages mutated or errored: err=%v", err)
+	}
+
+	nestedAndEscaped := []byte(`{"model":"m","tools":` + toolsRaw + `,"messages":[{"role":"user","content":"quote \"escaped\" \\ and {braces} 中文"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","meta":{"nested":{"a":"\"b\""}},"content":[{"type":"document","title":"t","source":{"type":"file","file_id":"file_owned"}}]}]}]}`)
+	nestedOut, nestedErr := resolveMessageFileReferences(nestedAndEscaped, func(string) (messageFileContent, *httpapi.Error) {
+		return messageFileContent{mediaType: "text/plain", data: []byte("ok <nested> & 中文")}, nil
+	})
+	if nestedErr != nil {
+		t.Fatalf("nested escaped expansion failed: %v", nestedErr)
+	}
+	nestedToolsStart, nestedToolsEnd, ok, err := locateTopLevelFieldSpan(nestedOut, "tools")
+	if err != nil || !ok || !bytes.Equal(body[origToolsStart:origToolsEnd], nestedOut[nestedToolsStart:nestedToolsEnd]) {
+		t.Fatalf("tools bytes drifted on nested/escaped expansion: err=%v", err)
+	}
 }
 
 func TestToolSearchResponsesUsageHandlesClientSearchCallObjectArguments(t *testing.T) {

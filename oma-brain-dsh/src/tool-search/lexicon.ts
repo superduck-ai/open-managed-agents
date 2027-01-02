@@ -298,6 +298,17 @@ export function normalizeQueryFast(input: string): string {
   return out;
 }
 
+function applyHits(hits: readonly LexiconHit[] | undefined, outWeights: Float32Array): number {
+  if (!hits) return 0;
+  let added = 0;
+  for (let h = 0; h < hits.length; h++) {
+    const hit = hits[h]!;
+    if (outWeights[hit.id] === 0) added++;
+    if (hit.weight > outWeights[hit.id]!) outWeights[hit.id] = hit.weight;
+  }
+  return added;
+}
+
 export function detectConceptScores(
   normalizedText: string,
   matcher: FastConceptMatcher,
@@ -313,55 +324,29 @@ export function detectConceptScores(
   while (i < len) {
     const code = normalizedText.charCodeAt(i);
     if (isAsciiAlnum(code)) {
-      const start = i;
-      i++;
+      const start = i++;
       while (i < len && isAsciiAlnum(normalizedText.charCodeAt(i))) i++;
       const word = normalizedText.slice(start, i);
       asciiWords.push(word);
       const direct = matcher.asciiWordMap.get(word);
       if (direct) {
-        for (let h = 0; h < direct.length; h++) {
-          const hit = direct[h]!;
-          if (outWeights[hit.id] === 0) hitCount++;
-          if (hit.weight > outWeights[hit.id]!) outWeights[hit.id] = hit.weight;
-        }
+        hitCount += applyHits(direct, outWeights);
       } else {
         const stem = stemAsciiWord(word);
-        if (stem !== word) {
-          const stemHits = matcher.asciiWordMap.get(stem);
-          if (stemHits) {
-            for (let h = 0; h < stemHits.length; h++) {
-              const hit = stemHits[h]!;
-              if (outWeights[hit.id] === 0) hitCount++;
-              if (hit.weight > outWeights[hit.id]!) outWeights[hit.id] = hit.weight;
-            }
-          }
-        }
+        if (stem !== word) hitCount += applyHits(matcher.asciiWordMap.get(stem), outWeights);
       }
-      if (dynamicMap) {
-        const dynId = dynamicMap.get(word);
-        if (dynId !== undefined) {
-          if (outWeights[dynId] === 0) hitCount++;
-          if (1.0 > outWeights[dynId]!) outWeights[dynId] = 1.0;
-        }
+      const dynId = dynamicMap?.get(word);
+      if (dynId !== undefined) {
+        if (outWeights[dynId] === 0) hitCount++;
+        if (1.0 > outWeights[dynId]!) outWeights[dynId] = 1.0;
       }
     } else if (isCjkCharCode(code)) {
-      const start = i;
-      i++;
+      const start = i++;
       while (i < len && isCjkCharCode(normalizedText.charCodeAt(i))) i++;
       const maxSpan = matcher.maxCjkLen;
       for (let pos = start; pos < i; pos++) {
-        const upper = Math.min(i, pos + maxSpan);
-        for (let end = upper; end > pos; end--) {
-          const sub = normalizedText.slice(pos, end);
-          const hits = matcher.cjkMap.get(sub);
-          if (hits) {
-            for (let h = 0; h < hits.length; h++) {
-              const hit = hits[h]!;
-              if (outWeights[hit.id] === 0) hitCount++;
-              if (hit.weight > outWeights[hit.id]!) outWeights[hit.id] = hit.weight;
-            }
-          }
+        for (let end = Math.min(i, pos + maxSpan); end > pos; end--) {
+          hitCount += applyHits(matcher.cjkMap.get(normalizedText.slice(pos, end)), outWeights);
         }
       }
     } else {
@@ -375,14 +360,7 @@ export function detectConceptScores(
       let phrase = asciiWords[pos]!;
       for (let end = pos + 1; end < upper; end++) {
         phrase = `${phrase} ${asciiWords[end]!}`;
-        const hits = matcher.asciiPhraseMap.get(phrase);
-        if (hits) {
-          for (let h = 0; h < hits.length; h++) {
-            const hit = hits[h]!;
-            if (outWeights[hit.id] === 0) hitCount++;
-            if (hit.weight > outWeights[hit.id]!) outWeights[hit.id] = hit.weight;
-          }
-        }
+        hitCount += applyHits(matcher.asciiPhraseMap.get(phrase), outWeights);
       }
     }
   }

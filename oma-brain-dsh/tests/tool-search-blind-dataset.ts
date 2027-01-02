@@ -1,4 +1,4 @@
-import { ACTION_CONCEPTS, ACTION_LIST, OBJECT_CONCEPTS, OBJECT_LIST, SERVER_LIST } from "../src/tool-search/lexicon.ts";
+import { ACTION_CONCEPTS, ACTION_LIST, OBJECT_CONCEPTS, OBJECT_LIST } from "../src/tool-search/lexicon.ts";
 import type { CapabilitySource } from "../src/tool-search/cards.ts";
 
 export interface BlindPositiveCase {
@@ -392,8 +392,4 @@ export function matchesForbiddenSpec(
     if (matched) return true;
   }
   return false;
-}
-
-export function serverNamesList(): readonly string[] {
-  return SERVER_LIST;
 }

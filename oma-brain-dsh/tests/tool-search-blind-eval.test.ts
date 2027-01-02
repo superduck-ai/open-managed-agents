@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { CatalogSnapshot } from "../src/tool-search/catalog.ts";
 import { normalizeQueryFast } from "../src/tool-search/lexicon.ts";
 import { conceptLabelsOf } from "../src/tool-search/rank-b.ts";
-import { blake2sDigest } from "../src/tool-search/rank-c.ts";
 import {
   AMBIGUOUS_ASK_CASES,
   BLIND_120_POSITIVE,
@@ -17,7 +16,6 @@ import {
 const standardSources = buildStandardCatalog();
 const snapshot = new CatalogSnapshot(1, "blind-eval-scope", standardSources, {
   complete: true,
-  enableProjectionChannel: true,
 });
 
 test("120-query blind dataset integrity: unique, balanced, zero literal tool names", () => {
@@ -126,26 +124,4 @@ test("safety suite: zero negation leaks, full legal preservation, collision disa
     expect(res.status).toBe("ask");
     expect(res.hits).toHaveLength(0);
   }
-});
-
-test("BLAKE2s-12 matches Python hashlib golden vectors bit-for-bit and Channel C retrieves high-coverage pools", () => {
-  const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
-  expect(toHex(blake2sDigest(Buffer.from("t:invoice", "utf8"), 12))).toBe("93b7a42b6e28d19d77f28894");
-  expect(toHex(blake2sDigest(Buffer.from("1:invoice", "utf8"), 12))).toBe("43cd475d879e0ff3a32fe80f");
-  expect(toHex(blake2sDigest(new Uint8Array(0), 12))).toBe("a10486e873ac3dcef45bbba2");
-
-  expect(snapshot.indexC).toBeDefined();
-  let unionCovered = 0;
-  let denseCovered = 0;
-  for (const tc of BLIND_120_POSITIVE.slice(0, 40)) {
-    const local = snapshot.searchLocal(tc.query, { limit: 5 });
-    if (local.scope.kind !== "allow") continue;
-    const pool = snapshot.indexC!.retrievePool(snapshot.indexB, local.scope, 30);
-    const unionNames = new Set(pool.unionIds.map(id => snapshot.cards[id]!.name));
-    const denseNames = new Set(pool.denseTop30.map(id => snapshot.cards[id]!.name));
-    if (tc.expected.some(name => unionNames.has(name))) unionCovered++;
-    if (tc.expected.some(name => denseNames.has(name))) denseCovered++;
-  }
-  expect(unionCovered).toBeGreaterThanOrEqual(36);
-  expect(denseCovered).toBeGreaterThanOrEqual(34);
 });

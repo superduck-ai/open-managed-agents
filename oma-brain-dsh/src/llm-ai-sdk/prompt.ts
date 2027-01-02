@@ -49,15 +49,26 @@ export async function callOptions(
     for (const image of images) {
       if (!uniqueImages.has(image.attachment.attachmentId)) uniqueImages.set(image.attachment.attachmentId, image);
     }
-    const loaded = await Promise.all(
-      [...uniqueImages.entries()].map(async ([id, image]) => [
-        id,
-        await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), options.signal),
-      ] as const),
-    );
-    for (const [id, attachment] of loaded) versions.set(id, attachment);
+    const loadAbort = new AbortController();
+    const onParentAbort = () => loadAbort.abort(options.signal?.reason);
+    options.signal?.addEventListener("abort", onParentAbort, { once: true });
+    if (options.signal?.aborted) loadAbort.abort(options.signal.reason);
+    try {
+      const loaded = await Promise.all(
+        [...uniqueImages.entries()].map(async ([id, image]) => [
+          id,
+          await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), loadAbort.signal),
+        ] as const),
+      );
+      for (const [id, attachment] of loaded) versions.set(id, attachment);
+    } catch (error) {
+      loadAbort.abort(error);
+      throw error;
+    } finally {
+      options.signal?.removeEventListener("abort", onParentAbort);
+    }
   }
-  const content = await prompt({ ...options, messages }, route, versions, projection);
+  const content = prompt({ ...options, messages }, route, versions, projection);
   const projectedTools = projection?.tools !== undefined
     ? [...projection.tools]
     : options.tools?.length
@@ -92,6 +103,7 @@ function estimateSerializedBytes(value: unknown): number {
   if (kind === "string") return Buffer.byteLength(value as string, "utf8") + 2;
   if (kind === "number" || kind === "boolean") return String(value).length;
   if (value instanceof Uint8Array) return 4 * Math.ceil(value.byteLength / 3) + 2;
+  if (value instanceof URL) return Buffer.byteLength(value.href, "utf8") + 2;
   if (Array.isArray(value)) {
     let total = 2;
     for (let i = 0; i < value.length; i++) {
@@ -128,12 +140,12 @@ function messageReasoning(options: GenerateOptions, route: AiSdkRoute): Pick<Lan
   return { reasoning: effort };
 }
 
-async function prompt(
+function prompt(
   options: GenerateOptions,
   route: AiSdkRoute,
   versions: Map<string, RequestImageAttachment>,
   projection?: PromptProjection,
-): Promise<LanguageModelV4Prompt> {
+): LanguageModelV4Prompt {
   const system = options.system ? [options.system] : [];
   const toolNames = new Map<string, string>();
   const messages: LanguageModelV4Prompt = [];
@@ -146,15 +158,15 @@ async function prompt(
     if (message.role === "system") system.push(...message.content.map(textOf));
     else if (message.role === "assistant") messages.push({ role: "assistant", content: assistantParts(message, route, toolNames) });
     else if (message.role === "tool") {
-      const content = await Promise.all(message.content.map(block => userPart(block, versions)));
+      const content = message.content.map(block => userPart(block, versions));
       const images = route.toolImagesAsUser ? content.filter(part => part.type === "file") : [];
       if (images.length) {
         pendingToolImages.push({ type: "text", text: `Image output for tool call ${message.toolCallId}:` }, ...images);
-        messages.push({ role: "tool", content: [toolResult(message, toolNames, content.filter(part => part.type === "text"), projection)] });
-      } else messages.push({ role: "tool", content: [toolResult(message, toolNames, content, projection)] });
+        messages.push({ role: "tool", content: [toolResult(message, toolNames, content.filter(part => part.type === "text"), route, projection)] });
+      } else messages.push({ role: "tool", content: [toolResult(message, toolNames, content, route, projection)] });
     }
     else if (message.role === "user") {
-      messages.push({ role: "user", content: await Promise.all(message.content.map(block => userPart(block, versions))) });
+      messages.push({ role: "user", content: message.content.map(block => userPart(block, versions)) });
     }
     else throw new LlmError(`Unsupported model input role: ${message.role}`, "INVALID_ARGS");
   }
@@ -168,7 +180,7 @@ async function prompt(
 
 type UserPart = Extract<LanguageModelV4Message, { role: "user" }>["content"][number];
 
-async function userPart(block: ContentBlock, versions: Map<string, RequestImageAttachment>): Promise<UserPart> {
+function userPart(block: ContentBlock, versions: Map<string, RequestImageAttachment>): UserPart {
   if (block.type === "text") return { type: "text", text: block.text };
   if (block.type === "image") {
     if (block.offloaded) return { type: "text", text: imagePlaceholder(block.attachment) };
@@ -218,11 +230,18 @@ function toolResult(
   message: ToolResultMessage,
   toolNames: Map<string, string>,
   content: UserPart[],
+  route: AiSdkRoute,
   projection?: PromptProjection,
 ): Extract<LanguageModelV4Message, { role: "tool" }>["content"][number] {
   const value = content.filter(part => part.type === "text").map(part => part.text).join("\n");
   const toolName = toolNames.get(message.toolCallId) ?? "";
-  if (!message.isError && toolName && projection?.toolResultOverrides) {
+  const trustedSearchName = projection?.searchToolName ?? "tool_search";
+  if (
+    !message.isError &&
+    route.replayFormat === "oma-messages-v1" &&
+    toolName === trustedSearchName &&
+    projection?.toolResultOverrides
+  ) {
     const refs = projection.toolResultOverrides.get(message.toolCallId);
     if (refs && refs.length > 0) {
       return {

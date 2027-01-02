@@ -114,8 +114,6 @@ test("50 sessions x 7 hot transitions = 350 transitions per protocol keep 0 pref
       {
         planId: `plan-${protocol}`,
         mode: protocol === "messages" ? "messages_references" : "compact_skills",
-        wireVersion: 1,
-        owner: "root",
         replayFormat,
         routeFingerprint: `${replayFormat}:model`,
         systemDigest: "sys-v1",
@@ -179,7 +177,7 @@ test("50 sessions x 7 hot transitions = 350 transitions per protocol keep 0 pref
 
 test("randomized discovery order and schema key order yield byte-identical frozen wire tools", () => {
   const planA = buildFrozenPlan(
-    { planId: "p", mode: "messages_references", wireVersion: 1, owner: "root", replayFormat: "oma-messages-v1", routeFingerprint: "f", systemDigest: "s" },
+    { planId: "p", mode: "messages_references", replayFormat: "oma-messages-v1", routeFingerprint: "f", systemDigest: "s" },
     [
       { name: "mcp__z__tool", description: "Z", parameters: { required: ["b", "a"], properties: { b: { type: "string" }, a: { type: "number" } }, type: "object" } },
       { name: "mcp__a__tool", description: "A", parameters: { type: "object", properties: { x: { type: "string" } } } },
@@ -187,7 +185,7 @@ test("randomized discovery order and schema key order yield byte-identical froze
     ],
   );
   const planB = buildFrozenPlan(
-    { planId: "p", mode: "messages_references", wireVersion: 1, owner: "root", replayFormat: "oma-messages-v1", routeFingerprint: "f", systemDigest: "s" },
+    { planId: "p", mode: "messages_references", replayFormat: "oma-messages-v1", routeFingerprint: "f", systemDigest: "s" },
     [
       { name: "tool_search", description: "Search", parameters: { properties: { query: { type: "string" } }, type: "object" } },
       { name: "mcp__a__tool", description: "A", parameters: { properties: { x: { type: "string" } }, type: "object" } },
@@ -203,7 +201,6 @@ test("randomized discovery order and schema key order yield byte-identical froze
 test("Messages projection applies deferLoading, static system cacheControl, and trusted-only tool-references", async () => {
   const controller = new ToolSearchController({
     mode: "messages_references",
-    forceEnable: true,
     scope: { scopeId: "ws1", sessionId: "s1", ownerThreadId: "t1", agentId: "a1", grantRevision: "g1" },
   });
   controller.updateCatalog([
@@ -295,13 +292,78 @@ test("Messages projection applies deferLoading, static system cacheControl, and 
 
   const chatRoute: AiSdkRoute = { model: {} as never, replayFormat: "oma-chat-completions-v1" };
   const chatPlan = buildFrozenPlan(
-    { planId: "chat", mode: "messages_references", wireVersion: 1, owner: "root", replayFormat: "oma-chat-completions-v1", routeFingerprint: "chat", systemDigest: "s" },
+    { planId: "chat", mode: "messages_references", replayFormat: "oma-chat-completions-v1", routeFingerprint: "chat", systemDigest: "s" },
     rawTools,
   );
   expect(chatPlan.deferredNames.size).toBe(0);
   expect(chatPlan.systemCacheControl).toBeUndefined();
-  const chatCall = await callOptions(initialOpts, chatRoute);
+  const chatCall = await callOptions(turn1Opts, chatRoute, undefined, proj1);
   expect(chatCall.prompt[0]?.providerOptions).toBeUndefined();
+  const chatToolMsg = chatCall.prompt.find(
+    m => m.role === "tool" && m.content[0]?.type === "tool-result" && m.content[0].toolCallId === "call_trusted_1",
+  )!;
+  expect((chatToolMsg.content[0] as { output: { type: string } }).output.type).toBe("text");
+
+  controller.updateCatalog([
+    { kind: "mcp", name: "mcp__jira__get_ticket", bareName: "get_ticket", server: "jira", description: "Get Jira ticket details", enabled: false },
+    { kind: "mcp", name: "mcp__jira__connect", bareName: "connect", server: "jira", description: "Connect Jira" },
+  ]);
+  const revokedProj = controller.prepareProjection(turn1Opts, messagesRoute)!;
+  expect(revokedProj.toolResultOverrides).toBeUndefined();
+});
+
+test("projection JSON scanner handles escaped quotes, nested objects, Unicode, empty messages, and malformed inputs", () => {
+  const valid = JSON.stringify({
+    model: "claude-sonnet-4-6",
+    tools: [{ name: "mcp__a__b", description: 'quote "x" \\ {nested} 中文', input_schema: { type: "object" } }],
+    system: "系统指令 \"keep\"",
+    messages: [],
+  });
+  const inspected = inspectWirePayload(valid, "messages:claude");
+  expect(inspected.rawToolsBytes).toBeGreaterThan(20);
+  expect(inspected.duplicateTopKeys).toEqual([]);
+
+  const dup = inspectWirePayload('{"tools":[],"tools":[1],"messages":[]}', "messages:claude");
+  expect(dup.duplicateTopKeys).toEqual(["tools"]);
+
+  expect(() => inspectWirePayload('{"tools":[],}', "messages:claude")).toThrow();
+  expect(() => inspectWirePayload('{"tools":[]', "messages:claude")).toThrow();
+  expect(() => inspectWirePayload('{"tools":[]} trailing', "messages:claude")).toThrow();
+});
+
+test("Crutch #17: multi-image concurrent loading aborts sibling fetches on error", async () => {
+  const aborted: string[] = [];
+  const attachments = {
+    readImageRequest: (att: { attachmentId: string }, _target: unknown, signal?: AbortSignal) =>
+      new Promise<never>((_resolve, reject) => {
+        if (att.attachmentId === "img_fail") {
+          queueMicrotask(() => reject(new Error("boom")));
+          return;
+        }
+        signal?.addEventListener("abort", () => {
+          aborted.push(att.attachmentId);
+          reject(new Error("aborted"));
+        });
+      }),
+  };
+  const opts = {
+    sessionId: "s_img",
+    model: "claude-sonnet-4-6",
+    messages: [
+      {
+        id: "u1" as never,
+        role: "user" as const,
+        source: { kind: "user" } as never,
+        content: [
+          { type: "image" as const, offloaded: false, attachment: { attachmentId: "img_fail", mediaType: "image/png", bytes: 100 } },
+          { type: "image" as const, offloaded: false, attachment: { attachmentId: "img_slow", mediaType: "image/png", bytes: 100 } },
+        ],
+      },
+    ],
+  } as unknown as GenerateOptions;
+  const route: AiSdkRoute = { model: {} as never, replayFormat: "oma-messages-v1" };
+  await expect(callOptions(opts, route, attachments as never)).rejects.toThrow("boom");
+  expect(aborted).toEqual(["img_slow"]);
 });
 
 test("Crutch #17: 0-image callOptions skips full JSON.stringify even on 200K-char prompt", async () => {

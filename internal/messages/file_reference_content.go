@@ -41,6 +41,11 @@ type messageInlineFileSource struct {
 	Data      string `json:"data"`
 }
 
+var (
+	errDuplicateJSONKey   = errors.New("duplicate JSON key")
+	errExpectedJSONObject = errors.New("expected JSON object")
+)
+
 type byteSpanReplacement struct {
 	start int
 	end   int
@@ -89,6 +94,12 @@ func spliceMessagesFileReferences(raw []byte, load messageFileLoader) ([]byte, b
 		itemEnd := int(decoder.InputOffset())
 		contentStart, contentEnd, hasContent, spanErr := locateTopLevelFieldSpan(raw[itemStart:itemEnd], "content")
 		if spanErr != nil {
+			if errors.Is(spanErr, errDuplicateJSONKey) {
+				return nil, false, fileReferenceInvalidRequestError()
+			}
+			if errors.Is(spanErr, errExpectedJSONObject) {
+				return raw, false, nil
+			}
 			return nil, false, fileReferenceInvalidRequestError()
 		}
 		if !hasContent {
@@ -121,7 +132,7 @@ func locateTopLevelFieldSpan(body []byte, targetKey string) (int, int, bool, err
 	}
 	delim, ok := token.(json.Delim)
 	if !ok || delim != '{' {
-		return 0, 0, false, errors.New("expected JSON object")
+		return 0, 0, false, errExpectedJSONObject
 	}
 	found := false
 	start := 0
@@ -143,7 +154,7 @@ func locateTopLevelFieldSpan(body []byte, targetKey string) (int, int, bool, err
 		valEnd := int(decoder.InputOffset())
 		if key == targetKey {
 			if found {
-				return 0, 0, false, errors.New("duplicate JSON key")
+				return 0, 0, false, errDuplicateJSONKey
 			}
 			found = true
 			start = valStart
@@ -230,17 +241,19 @@ func resolveMessageFileContent(raw json.RawMessage, load messageFileLoader) (jso
 			replacement, err = resolvedMessageFileBlock(raw, block, file)
 			replaced = true
 		case block.Type == "tool_result":
-			content, updated, childErr := resolveMessageFileContent(block.Content, load)
+			contentStart, contentEnd, hasContent, spanErr := locateTopLevelFieldSpan(raw, "content")
+			if spanErr != nil {
+				return nil, false, fileReferenceInvalidRequestError()
+			}
+			if !hasContent {
+				continue
+			}
+			content, updated, childErr := resolveMessageFileContent(raw[contentStart:contentEnd], load)
 			if childErr != nil {
 				return nil, false, childErr
 			}
 			if updated {
-				var envelope map[string]json.RawMessage
-				if json.Unmarshal(raw, &envelope) != nil {
-					return nil, false, fileReferenceInvalidRequestError()
-				}
-				envelope["content"] = content
-				replacement, _ = marshalNoEscapeHTML(envelope)
+				replacement = applyByteSpanReplacements(raw, []byteSpanReplacement{{start: contentStart, end: contentEnd, data: content}})
 				replaced = true
 			}
 		}

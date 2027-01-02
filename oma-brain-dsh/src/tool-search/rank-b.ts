@@ -1,9 +1,11 @@
-import { extractTerms, extractUniqueTermsInto, type CapabilityCard } from "./cards.ts";
+import { scanTermsInto, type CapabilityCard } from "./cards.ts";
 import type { ToolSearchKind, ToolSearchStatus } from "./contracts.ts";
 import {
   extractConstraintScope,
   isCardPermittedByScope,
+  maskFromWeights,
   PAST_DELETED_RESTORE_PATTERN,
+  splitMaskFromWeights,
   type ConstraintOutcome,
 } from "./constraints.ts";
 import {
@@ -23,7 +25,6 @@ export interface LocalSearchOptions {
   kind?: ToolSearchKind;
   server?: string;
   limit?: number;
-  budgetMs?: number;
   signal?: AbortSignal;
   userConstraintScope?: ConstraintOutcome;
   allowedIds?: ReadonlySet<number>;
@@ -41,7 +42,6 @@ export interface LocalSearchStats {
   readonly bytesScanned: number;
   readonly candidatesEvaluated: number;
   readonly elapsedMs: number;
-  readonly timedOut: boolean;
 }
 
 export interface LocalSearchResult {
@@ -74,17 +74,8 @@ function editDistanceAtMostOne(a: string, b: string): boolean {
     let diff = 0;
     for (let i = 0; i < la; i++) {
       if (a.charCodeAt(i) !== b.charCodeAt(i)) {
-        if (
-          i + 1 < la &&
-          a.charCodeAt(i) === b.charCodeAt(i + 1) &&
-          a.charCodeAt(i + 1) === b.charCodeAt(i)
-        ) {
-          diff++;
-          i++;
-        } else {
-          diff++;
-        }
-        if (diff > 1) return false;
+        if (i + 1 < la && a.charCodeAt(i) === b.charCodeAt(i + 1) && a.charCodeAt(i + 1) === b.charCodeAt(i)) i++;
+        if (++diff > 1) return false;
       }
     }
     return diff === 1;
@@ -113,10 +104,7 @@ function buildFuzzyTable(matcher: FastConceptMatcher): Map<number, string[]> {
   for (const word of matcher.asciiWordMap.keys()) {
     if (word.length < 4) continue;
     let bucket = byLen.get(word.length);
-    if (!bucket) {
-      bucket = [];
-      byLen.set(word.length, bucket);
-    }
+    if (!bucket) byLen.set(word.length, (bucket = []));
     bucket.push(word);
   }
   return byLen;
@@ -136,38 +124,31 @@ function applyFuzzyConceptBoost(
   const len = normalizedText.length;
   let i = 0;
   while (i < len) {
-    const code = normalizedText.charCodeAt(i);
-    if (isAsciiAlnum(code)) {
-      const start = i;
+    if (!isAsciiAlnum(normalizedText.charCodeAt(i))) {
       i++;
-      while (i < len && isAsciiAlnum(normalizedText.charCodeAt(i))) i++;
-      const wordLen = i - start;
-      if (wordLen < 5 || wordLen > 20) continue;
-      const word = normalizedText.slice(start, i);
-      if (matcher.asciiWordMap.has(word)) continue;
-      for (let candidateLen = wordLen - 1; candidateLen <= wordLen + 1; candidateLen++) {
-        const bucket = fuzzyBuckets.get(candidateLen);
-        if (!bucket) continue;
-        for (let b = 0; b < bucket.length; b++) {
-          const target = bucket[b]!;
-          if (target.charCodeAt(0) !== word.charCodeAt(0) && target.charCodeAt(target.length - 1) !== word.charCodeAt(wordLen - 1)) {
-            continue;
-          }
-          if (editDistanceAtMostOne(word, target)) {
-            const hits = matcher.asciiWordMap.get(target)!;
-            for (let h = 0; h < hits.length; h++) {
-              const hit = hits[h]!;
-              const w = hit.weight * 0.9;
-              if (w > outWeights[hit.id]!) {
-                outWeights[hit.id] = w;
-                matched = true;
-              }
-            }
+      continue;
+    }
+    const start = i++;
+    while (i < len && isAsciiAlnum(normalizedText.charCodeAt(i))) i++;
+    const wordLen = i - start;
+    if (wordLen < 5 || wordLen > 20) continue;
+    const word = normalizedText.slice(start, i);
+    if (matcher.asciiWordMap.has(word)) continue;
+    for (let candidateLen = wordLen - 1; candidateLen <= wordLen + 1; candidateLen++) {
+      const bucket = fuzzyBuckets.get(candidateLen);
+      if (!bucket) continue;
+      for (let b = 0; b < bucket.length; b++) {
+        const target = bucket[b]!;
+        if (target.charCodeAt(0) !== word.charCodeAt(0) && target.charCodeAt(target.length - 1) !== word.charCodeAt(wordLen - 1)) continue;
+        if (!editDistanceAtMostOne(word, target)) continue;
+        for (const hit of matcher.asciiWordMap.get(target)!) {
+          const w = hit.weight * 0.9;
+          if (w > outWeights[hit.id]!) {
+            outWeights[hit.id] = w;
+            matched = true;
           }
         }
       }
-    } else {
-      i++;
     }
   }
   return matched;
@@ -184,8 +165,23 @@ function countBits(mask: number): number {
 }
 
 function firstBit(mask: number): number {
-  if (mask === 0) return -1;
-  return 31 - Math.clz32(mask & -mask);
+  return mask === 0 ? -1 : 31 - Math.clz32(mask & -mask);
+}
+
+function emptyResult(
+  status: ToolSearchStatus,
+  scope: ConstraintOutcome,
+  startNs: number,
+  postingsVisited = 0,
+  bytesScanned = 0,
+  candidatesEvaluated = 0,
+): LocalSearchResult {
+  return {
+    status,
+    hits: [],
+    scope,
+    stats: { postingsVisited, bytesScanned, candidatesEvaluated, elapsedMs: (Bun.nanoseconds() - startNs) / 1e6 },
+  };
 }
 
 interface EvalContext {
@@ -194,7 +190,6 @@ interface EvalContext {
   explicitServerFilter: string | undefined;
   hasServerConstraint: boolean;
   hasConceptSignal: boolean;
-  hasAnyDenial: boolean;
   effectiveDenied: boolean;
   queryDenied: boolean;
   denyAllWrites: boolean;
@@ -217,6 +212,8 @@ interface EvalContext {
 
 export class LocalCapabilityIndex {
   readonly cards: readonly CapabilityCard[];
+  readonly footprint: IndexFootprint;
+
   private readonly nameToId = new Map<string, number>();
   private readonly bareToIds = new Map<string, number[]>();
   private readonly serverNameToIds = new Map<string, Int32Array>();
@@ -254,8 +251,6 @@ export class LocalCapabilityIndex {
   private epoch = 0;
   private evalRunEpoch = 0;
 
-  readonly footprint: IndexFootprint;
-
   constructor(cards: readonly CapabilityCard[]) {
     this.cards = cards;
     const n = cards.length;
@@ -278,35 +273,28 @@ export class LocalCapabilityIndex {
     const objectBuckets: number[][] = Array.from({ length: OBJECT_LIST.length }, () => []);
     const actionBuckets: number[][] = Array.from({ length: ACTION_LIST.length }, () => []);
     const serverNameBuckets = new Map<string, number[]>();
-
     const docFieldTermCounts: Map<string, number>[][] = new Array(n);
     const fieldTotals = new Float64Array(5);
     const fieldNonEmpty = new Int32Array(5);
+    const termScratch: string[] = [];
 
     for (let i = 0; i < n; i++) {
       const card = cards[i]!;
       this.nameToId.set(card.name.toLowerCase(), i);
       if (card.kind === "mcp") {
         const bareKey = card.bareName.toLowerCase();
-        let bareList = this.bareToIds.get(bareKey);
-        if (!bareList) {
-          bareList = [];
-          this.bareToIds.set(bareKey, bareList);
-        }
+        const bareList = this.bareToIds.get(bareKey) ?? [];
+        if (bareList.length === 0) this.bareToIds.set(bareKey, bareList);
         bareList.push(i);
         const srvKey = card.server.toLowerCase();
-        let srvList = serverNameBuckets.get(srvKey);
-        if (!srvList) {
-          srvList = [];
-          serverNameBuckets.set(srvKey, srvList);
-        }
+        const srvList = serverNameBuckets.get(srvKey) ?? [];
+        if (srvList.length === 0) serverNameBuckets.set(srvKey, srvList);
         srvList.push(i);
         if (card.serverId >= 0) {
           this.dynamicServerMap.set(srvKey, card.serverId);
           serverBuckets[card.serverId]!.push(i);
         }
       }
-
       for (const oid of card.objectIds) objectBuckets[oid]!.push(i);
       for (const aid of card.actionIds) actionBuckets[aid]!.push(i);
 
@@ -322,50 +310,36 @@ export class LocalCapabilityIndex {
       this.cardModelInvocable[i] = card.modelInvocable ? 1 : 0;
 
       if (card.enabled && (card.kind === "mcp" || card.modelInvocable)) {
+        const srvKey = card.serverId >= 0 ? card.serverId + 1 : 0;
         for (const aid of card.actionIds) {
-          for (const oid of card.objectIds) {
-            const srvKey = card.serverId >= 0 ? card.serverId + 1 : 0;
-            this.validTriples.add((aid << 12) | (oid << 6) | srvKey);
-          }
+          for (const oid of card.objectIds) this.validTriples.add((aid << 12) | (oid << 6) | srvKey);
         }
       }
 
-      const fieldTexts = [
-        card.name,
-        card.description,
-        card.parametersText,
-        card.aliasesText,
-        card.examplesText,
-      ];
+      const fieldTexts = [card.name, card.description, card.parametersText, card.aliasesText, card.examplesText];
       const fieldMaps: Map<string, number>[] = new Array(5);
       for (let f = 0; f < 5; f++) {
-        const terms = extractTerms(fieldTexts[f]!, f <= 1);
+        scanTermsInto(fieldTexts[f]!, f <= 1, termScratch);
         const map = new Map<string, number>();
-        for (let t = 0; t < terms.length; t++) {
-          const term = terms[t]!;
+        for (let t = 0; t < termScratch.length; t++) {
+          const term = termScratch[t]!;
           map.set(term, (map.get(term) ?? 0) + 1);
         }
         fieldMaps[f] = map;
-        if (terms.length > 0) {
-          fieldTotals[f] = fieldTotals[f]! + terms.length;
+        if (termScratch.length > 0) {
+          fieldTotals[f] = fieldTotals[f]! + termScratch.length;
           fieldNonEmpty[f] = fieldNonEmpty[f]! + 1;
         }
       }
       docFieldTermCounts[i] = fieldMaps;
     }
 
-    for (const [key, list] of serverNameBuckets.entries()) {
-      this.serverNameToIds.set(key, Int32Array.from(list));
-    }
+    for (const [key, list] of serverNameBuckets) this.serverNameToIds.set(key, Int32Array.from(list));
     this.serverToDocs = serverBuckets.map(list => Int32Array.from(list));
     this.objectToDocs = objectBuckets.map(list => Int32Array.from(list));
     this.actionToDocs = actionBuckets.map(list => Int32Array.from(list));
 
-    const fieldMeans = new Float64Array(5);
-    for (let f = 0; f < 5; f++) {
-      fieldMeans[f] = fieldNonEmpty[f]! > 0 ? fieldTotals[f]! / fieldNonEmpty[f]! : 1;
-    }
-
+    const fieldMeans = Float64Array.from({ length: 5 }, (_, f) => (fieldNonEmpty[f]! > 0 ? fieldTotals[f]! / fieldNonEmpty[f]! : 1));
     const rawPostings = new Map<string, number[]>();
     const weightedTf = new Map<string, number>();
 
@@ -378,34 +352,24 @@ export class LocalCapabilityIndex {
         let fieldLen = 0;
         for (const count of map.values()) fieldLen += count;
         const factor = FIELD_WEIGHTS[f]! / (0.25 + 0.75 * (fieldLen / fieldMeans[f]!));
-        for (const [term, count] of map.entries()) {
-          weightedTf.set(term, (weightedTf.get(term) ?? 0) + count * factor);
-        }
+        for (const [term, count] of map) weightedTf.set(term, (weightedTf.get(term) ?? 0) + count * factor);
       }
-      for (const [term, tf] of weightedTf.entries()) {
-        const sat = (2.2 * tf) / (1.2 + tf);
+      for (const [term, tf] of weightedTf) {
         let list = rawPostings.get(term);
-        if (!list) {
-          list = [];
-          rawPostings.set(term, list);
-        }
-        list.push(i, sat);
+        if (!list) rawPostings.set(term, (list = []));
+        list.push(i, (2.2 * tf) / (1.2 + tf));
       }
     }
 
     let totalPostings = 0;
     for (const list of rawPostings.values()) totalPostings += list.length >> 1;
-
     this.postingDocIds = new Int32Array(totalPostings);
     this.postingWeights = new Float32Array(totalPostings);
 
     let offset = 0;
-    for (const [term, list] of rawPostings.entries()) {
+    for (const [term, list] of rawPostings) {
       const df = list.length >> 1;
-      let idf = Math.log((n + 1) / (df + 0.5));
-      if (term.length === 1 || term.charCodeAt(0) === 35) {
-        idf *= 0.25;
-      }
+      const idf = Math.log((n + 1) / (df + 0.5)) * (term.length === 1 || term.charCodeAt(0) === 35 ? 0.25 : 1);
       this.termToSpan.set(term, offset * SPAN_STRIDE + df);
       for (let p = 0; p < list.length; p += 2) {
         this.postingDocIds[offset] = list[p]!;
@@ -414,41 +378,20 @@ export class LocalCapabilityIndex {
       }
     }
 
-    let conceptListBytes = 0;
-    for (const arr of this.serverToDocs) conceptListBytes += arr.byteLength;
-    for (const arr of this.objectToDocs) conceptListBytes += arr.byteLength;
-    for (const arr of this.actionToDocs) conceptListBytes += arr.byteLength;
-
     const typedArrayBytes =
-      this.postingDocIds.byteLength +
-      this.postingWeights.byteLength +
-      conceptListBytes +
-      this.cardActionMask.byteLength +
-      this.cardObjectMaskLo.byteLength +
-      this.cardObjectMaskHi.byteLength +
-      this.cardServerId.byteLength +
-      this.cardPrimaryAction.byteLength +
-      this.cardPrimaryObject.byteLength +
-      this.cardIsSkill.byteLength +
-      this.cardRiskCode.byteLength +
-      this.cardEnabled.byteLength +
-      this.cardModelInvocable.byteLength +
-      this.lexScores.byteLength +
-      this.lexEpoch.byteLength +
-      this.evalEpoch.byteLength +
-      this.touchedDocs.byteLength;
+      [
+        this.postingDocIds, this.postingWeights, this.cardActionMask, this.cardObjectMaskLo,
+        this.cardObjectMaskHi, this.cardServerId, this.cardPrimaryAction, this.cardPrimaryObject,
+        this.cardIsSkill, this.cardRiskCode, this.cardEnabled, this.cardModelInvocable,
+        this.lexScores, this.lexEpoch, this.evalEpoch, this.touchedDocs,
+        ...this.serverToDocs, ...this.objectToDocs, ...this.actionToDocs,
+      ].reduce((sum, arr) => sum + arr.byteLength, 0);
 
-    this.footprint = {
-      numCards: n,
-      numTerms: this.termToSpan.size,
-      numPostings: totalPostings,
-      typedArrayBytes,
-    };
+    this.footprint = { numCards: n, numTerms: this.termToSpan.size, numPostings: totalPostings, typedArrayBytes };
   }
 
   scoreLexical(text: string): {
     readonly scores: Float32Array;
-    readonly epoch: Uint32Array;
     readonly activeEpoch: number;
     readonly touched: Int32Array;
     readonly touchedCount: number;
@@ -456,25 +399,18 @@ export class LocalCapabilityIndex {
     readonly bytesScanned: number;
   } {
     const activeEpoch = this.nextEpoch();
-    extractUniqueTermsInto(text, true, this.queryTermSet, this.queryTerms);
+    scanTermsInto(text, true, this.queryTerms, this.queryTermSet);
     let touchedCount = 0;
     let postingsVisited = 0;
 
-    const terms = this.queryTerms;
-    const postingDocIds = this.postingDocIds;
-    const postingWeights = this.postingWeights;
-    const lexScores = this.lexScores;
-    const lexEpoch = this.lexEpoch;
-    const touchedDocs = this.touchedDocs;
-
+    const { queryTerms: terms, postingDocIds, postingWeights, lexScores, lexEpoch, touchedDocs } = this;
     for (let t = 0; t < terms.length; t++) {
       const span = this.termToSpan.get(terms[t]!);
       if (span === undefined) continue;
       const len = span % SPAN_STRIDE;
       const start = (span - len) / SPAN_STRIDE;
-      const end = start + len;
       postingsVisited += len;
-      for (let p = start; p < end; p++) {
+      for (let p = start; p < start + len; p++) {
         const docId = postingDocIds[p]!;
         const weight = postingWeights[p]!;
         if (lexEpoch[docId] !== activeEpoch) {
@@ -489,7 +425,6 @@ export class LocalCapabilityIndex {
 
     return {
       scores: lexScores,
-      epoch: lexEpoch,
       activeEpoch,
       touched: touchedDocs,
       touchedCount,
@@ -501,218 +436,64 @@ export class LocalCapabilityIndex {
   search(query: string, options: LocalSearchOptions = {}): LocalSearchResult {
     const startNs = Bun.nanoseconds();
     const limit = Math.max(1, Math.min(10, options.limit ?? 5));
-    const budgetMs = options.budgetMs ?? 10;
-
-    if (options.signal?.aborted) {
-      return {
-        status: "unavailable",
-        hits: [],
-        scope: { kind: "none", reason: "aborted" },
-        stats: { postingsVisited: 0, bytesScanned: 0, candidatesEvaluated: 0, elapsedMs: 0, timedOut: false },
-      };
-    }
+    if (options.signal?.aborted) return emptyResult("unavailable", { kind: "none", reason: "aborted" }, startNs);
 
     const queryScope = extractConstraintScope(query, this.dynamicServerMap);
     const effectiveScope = options.userConstraintScope ?? queryScope;
-    if (effectiveScope.kind === "none" || effectiveScope.kind === "ask") {
-      return {
-        status: effectiveScope.kind,
-        hits: [],
-        scope: effectiveScope,
-        stats: {
-          postingsVisited: 0,
-          bytesScanned: 0,
-          candidatesEvaluated: 0,
-          elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-          timedOut: false,
-        },
-      };
-    }
-    if (queryScope.kind === "none" || queryScope.kind === "ask") {
-      return {
-        status: queryScope.kind,
-        hits: [],
-        scope: queryScope,
-        stats: {
-          postingsVisited: 0,
-          bytesScanned: 0,
-          candidatesEvaluated: 0,
-          elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-          timedOut: false,
-        },
-      };
-    }
+    if (effectiveScope.kind !== "allow") return emptyResult(effectiveScope.kind, effectiveScope, startNs);
+    if (queryScope.kind !== "allow") return emptyResult(queryScope.kind, queryScope, startNs);
 
-    let positiveActionMask = queryScope.positiveActionMask;
-    let positiveObjectMaskLo = queryScope.positiveObjectMaskLo;
-    let positiveObjectMaskHi = queryScope.positiveObjectMaskHi;
-    let positiveServerMask = queryScope.positiveServerMask;
-    const actionWeights = queryScope.actionWeights;
-    const objectWeights = queryScope.objectWeights;
-    const serverWeights = queryScope.serverWeights;
-
-    if (positiveActionMask === 0 || (positiveActionMask === (1 << DELETE_ACTION_ID) && PAST_DELETED_RESTORE_PATTERN.test(queryScope.positiveText))) {
-      if (applyFuzzyConceptBoost(queryScope.positiveText, ACTION_MATCHER, ACTION_FUZZY, actionWeights)) {
-        if (actionWeights[RESTORE_ACTION_ID]! > 0 && PAST_DELETED_RESTORE_PATTERN.test(queryScope.positiveText)) {
-          actionWeights[DELETE_ACTION_ID] = 0;
-          actionWeights[ARCHIVE_ACTION_ID] = 0;
-        }
-        positiveActionMask = 0;
-        for (let i = 0; i < actionWeights.length; i++) {
-          if (actionWeights[i]! > 0) positiveActionMask |= 1 << i;
-        }
-      }
-    }
-    if (positiveObjectMaskLo === 0 && positiveObjectMaskHi === 0) {
-      if (applyFuzzyConceptBoost(queryScope.positiveText, OBJECT_MATCHER, OBJECT_FUZZY, objectWeights)) {
-        for (let i = 0; i < objectWeights.length; i++) {
-          if (objectWeights[i]! > 0) {
-            if (i < 30) positiveObjectMaskLo |= 1 << i;
-            else positiveObjectMaskHi |= 1 << (i - 30);
-          }
-        }
-      }
-    }
-    if (positiveServerMask === 0) {
-      if (applyFuzzyConceptBoost(queryScope.positiveText, SERVER_MATCHER, SERVER_FUZZY, serverWeights)) {
-        for (let i = 0; i < serverWeights.length; i++) {
-          if (serverWeights[i]! > 0) positiveServerMask |= 1 << i;
-        }
-      }
-    }
-
+    const masks = this.resolveQueryConceptMasks(queryScope);
     const explicitServerFilter = options.server?.toLowerCase();
     const explicitServerIds = explicitServerFilter !== undefined ? this.serverNameToIds.get(explicitServerFilter) : undefined;
-    if (explicitServerFilter !== undefined && !explicitServerIds) {
-      return {
-        status: "none",
-        hits: [],
-        scope: effectiveScope,
-        stats: {
-          postingsVisited: 0,
-          bytesScanned: 0,
-          candidatesEvaluated: 0,
-          elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-          timedOut: false,
-        },
-      };
-    }
+    if (explicitServerFilter !== undefined && !explicitServerIds) return emptyResult("none", effectiveScope, startNs);
 
-    const exactMatchedIds: number[] = [];
     const normalizedQuery = normalizeQueryFast(queryScope.positiveText);
-    EXACT_NAME_PATTERN.lastIndex = 0;
-    for (let match = EXACT_NAME_PATTERN.exec(normalizedQuery); match !== null; match = EXACT_NAME_PATTERN.exec(normalizedQuery)) {
-      const exactId = this.nameToId.get(match[0]);
-      if (exactId !== undefined) exactMatchedIds.push(exactId);
-    }
-
-    if (exactMatchedIds.length === 0 && positiveServerMask === 0 && explicitServerFilter === undefined) {
-      BARE_SNAKE_PATTERN.lastIndex = 0;
-      for (let match = BARE_SNAKE_PATTERN.exec(normalizedQuery); match !== null; match = BARE_SNAKE_PATTERN.exec(normalizedQuery)) {
-        const bareMatches = this.bareToIds.get(match[0]);
-        if (bareMatches && bareMatches.length > 1) {
-          let enabledCount = 0;
-          for (let b = 0; b < bareMatches.length; b++) {
-            const id = bareMatches[b]!;
-            if (this.cardEnabled[id] === 1 && (!options.allowedIds || options.allowedIds.has(id))) {
-              enabledCount++;
-            }
-          }
-          if (enabledCount > 1) {
-            return {
-              status: "ask",
-              hits: [],
-              scope: { kind: "ask", reason: "ambiguous_bare_name" },
-              stats: {
-                postingsVisited: 0,
-                bytesScanned: 0,
-                candidatesEvaluated: enabledCount,
-                elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-                timedOut: false,
-              },
-            };
-          }
-        }
+    const exactMatchedIds = this.findExactMatches(normalizedQuery);
+    if (exactMatchedIds.length === 0 && masks.server === 0 && explicitServerFilter === undefined) {
+      const ambiguousCount = this.findAmbiguousBareCount(normalizedQuery, options.allowedIds);
+      if (ambiguousCount > 1) {
+        return emptyResult("ask", { kind: "ask", reason: "ambiguous_bare_name" }, startNs, 0, 0, ambiguousCount);
       }
     }
 
     if (
       exactMatchedIds.length === 0 &&
-      countBits(positiveActionMask) === 1 &&
-      countBits(positiveObjectMaskLo) + countBits(positiveObjectMaskHi) === 1 &&
-      countBits(positiveServerMask) <= 1 &&
       explicitServerFilter === undefined &&
       options.kind === undefined &&
-      this.validTriples.size > 0
+      this.isImpossibleTriple(masks.action, masks.objLo, masks.objHi, masks.server)
     ) {
-      const aid = firstBit(positiveActionMask);
-      const oid = positiveObjectMaskLo !== 0 ? firstBit(positiveObjectMaskLo) : 30 + firstBit(positiveObjectMaskHi);
-      const sid = positiveServerMask !== 0 ? firstBit(positiveServerMask) + 1 : 0;
-      const tripleKey = (aid << 12) | (oid << 6) | sid;
-      if (!this.validTriples.has(tripleKey)) {
-        return {
-          status: "none",
-          hits: [],
-          scope: effectiveScope,
-          stats: {
-            postingsVisited: 0,
-            bytesScanned: 0,
-            candidatesEvaluated: 0,
-            elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-            timedOut: false,
-          },
-        };
-      }
+      return emptyResult("none", effectiveScope, startNs);
     }
 
     const lex = this.scoreLexical(queryScope.positiveText);
-    const hasConceptSignal =
-      positiveActionMask !== 0 ||
-      positiveObjectMaskLo !== 0 ||
-      positiveObjectMaskHi !== 0 ||
-      positiveServerMask !== 0;
-
     if (
       exactMatchedIds.length === 0 &&
-      positiveObjectMaskLo === 0 &&
-      positiveObjectMaskHi === 0 &&
-      positiveServerMask === 0 &&
+      masks.objLo === 0 &&
+      masks.objHi === 0 &&
+      masks.server === 0 &&
       explicitServerFilter === undefined &&
       !this.hasStrongDirectLexicalHit(lex.scores, lex.touched, lex.touchedCount)
     ) {
-      return {
-        status: "none",
-        hits: [],
-        scope: effectiveScope,
-        stats: {
-          postingsVisited: lex.postingsVisited,
-          bytesScanned: lex.bytesScanned,
-          candidatesEvaluated: lex.touchedCount,
-          elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-          timedOut: false,
-        },
-      };
+      return emptyResult("none", effectiveScope, startNs, lex.postingsVisited, lex.bytesScanned, lex.touchedCount);
     }
 
-    const effectiveDenied = effectiveScope.denied.length > 0 || effectiveScope.denyAllWrites;
-    const queryDenied = queryScope !== effectiveScope && (queryScope.denied.length > 0 || queryScope.denyAllWrites);
     const evalCtx: EvalContext = {
       limit,
       kindFilter: options.kind === "skill" ? 1 : options.kind === "mcp" ? 0 : -1,
       explicitServerFilter,
-      hasServerConstraint: positiveServerMask !== 0,
-      hasConceptSignal,
-      hasAnyDenial: effectiveDenied || queryDenied,
-      effectiveDenied,
-      queryDenied,
+      hasServerConstraint: masks.server !== 0,
+      hasConceptSignal: masks.action !== 0 || masks.objLo !== 0 || masks.objHi !== 0 || masks.server !== 0,
+      effectiveDenied: effectiveScope.denied.length > 0 || effectiveScope.denyAllWrites,
+      queryDenied: queryScope !== effectiveScope && (queryScope.denied.length > 0 || queryScope.denyAllWrites),
       denyAllWrites: effectiveScope.denyAllWrites,
-      positiveActionMask,
-      positiveObjectMaskLo,
-      positiveObjectMaskHi,
-      positiveServerMask,
-      actionWeights,
-      objectWeights,
-      serverWeights,
+      positiveActionMask: masks.action,
+      positiveObjectMaskLo: masks.objLo,
+      positiveObjectMaskHi: masks.objHi,
+      positiveServerMask: masks.server,
+      actionWeights: queryScope.actionWeights,
+      objectWeights: queryScope.objectWeights,
+      serverWeights: queryScope.serverWeights,
       effectiveScope,
       queryScope,
       allowedIds: options.allowedIds,
@@ -723,94 +504,24 @@ export class LocalCapabilityIndex {
       candidatesEvaluated: 0,
     };
 
-    let timedOut = false;
-
     if (explicitServerIds) {
       this.evaluateList(explicitServerIds, evalCtx);
-    } else if (positiveServerMask !== 0) {
-      let mask = positiveServerMask;
-      while (mask !== 0) {
-        const bit = mask & -mask;
-        const sid = 31 - Math.clz32(bit);
-        mask ^= bit;
-        this.evaluateList(this.serverToDocs[sid]!, evalCtx);
-      }
-      for (let i = 0; i < exactMatchedIds.length; i++) {
-        this.evaluateDoc(exactMatchedIds[i]!, evalCtx);
-      }
-    } else if (positiveObjectMaskLo !== 0 || positiveObjectMaskHi !== 0) {
-      let lo = positiveObjectMaskLo;
-      while (lo !== 0) {
-        const bit = lo & -lo;
-        const oid = 31 - Math.clz32(bit);
-        lo ^= bit;
-        this.evaluateList(this.objectToDocs[oid]!, evalCtx);
-      }
-      let hi = positiveObjectMaskHi;
-      while (hi !== 0) {
-        const bit = hi & -hi;
-        const oid = 30 + (31 - Math.clz32(bit));
-        hi ^= bit;
-        this.evaluateList(this.objectToDocs[oid]!, evalCtx);
-      }
-      for (let i = 0; i < exactMatchedIds.length; i++) {
-        this.evaluateDoc(exactMatchedIds[i]!, evalCtx);
-      }
-    } else if (positiveActionMask !== 0) {
-      let mask = positiveActionMask;
-      while (mask !== 0) {
-        const bit = mask & -mask;
-        const aid = 31 - Math.clz32(bit);
-        mask ^= bit;
-        this.evaluateList(this.actionToDocs[aid]!, evalCtx);
-      }
-      for (let i = 0; i < lex.touchedCount; i++) {
-        this.evaluateDoc(lex.touched[i]!, evalCtx);
-      }
+    } else if (masks.server !== 0) {
+      this.evaluateMask(masks.server, this.serverToDocs, 0, evalCtx);
+      for (const id of exactMatchedIds) this.evaluateDoc(id, evalCtx);
+    } else if (masks.objLo !== 0 || masks.objHi !== 0) {
+      this.evaluateMask(masks.objLo, this.objectToDocs, 0, evalCtx);
+      this.evaluateMask(masks.objHi, this.objectToDocs, 30, evalCtx);
+      for (const id of exactMatchedIds) this.evaluateDoc(id, evalCtx);
+    } else if (masks.action !== 0) {
+      this.evaluateMask(masks.action, this.actionToDocs, 0, evalCtx);
+      for (let i = 0; i < lex.touchedCount; i++) this.evaluateDoc(lex.touched[i]!, evalCtx);
     } else {
       for (let i = 0; i < lex.touchedCount; i++) {
-        if ((i & 255) === 255) {
-          if (options.signal?.aborted) {
-            return {
-              status: "unavailable",
-              hits: [],
-              scope: effectiveScope,
-              stats: {
-                postingsVisited: lex.postingsVisited,
-                bytesScanned: lex.bytesScanned + evalCtx.candidatesEvaluated * 24,
-                candidatesEvaluated: evalCtx.candidatesEvaluated,
-                elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-                timedOut: false,
-              },
-            };
-          }
-          if ((Bun.nanoseconds() - startNs) / 1e6 > budgetMs) {
-            timedOut = true;
-            break;
-          }
+        if ((i & 255) === 255 && options.signal?.aborted) {
+          return emptyResult("unavailable", effectiveScope, startNs, lex.postingsVisited, lex.bytesScanned + evalCtx.candidatesEvaluated * 24, evalCtx.candidatesEvaluated);
         }
         this.evaluateDoc(lex.touched[i]!, evalCtx);
-      }
-    }
-
-    if (timedOut) {
-      if (exactMatchedIds.length > 0) {
-        evalCtx.topCount = 0;
-        evalCtx.activeEvalEpoch = this.nextEvalEpoch();
-        for (const exactId of exactMatchedIds) this.evaluateDoc(exactId, evalCtx);
-      } else {
-        return {
-          status: "unavailable",
-          hits: [],
-          scope: effectiveScope,
-          stats: {
-            postingsVisited: lex.postingsVisited,
-            bytesScanned: lex.bytesScanned + evalCtx.candidatesEvaluated * 24,
-            candidatesEvaluated: evalCtx.candidatesEvaluated,
-            elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-            timedOut: true,
-          },
-        };
       }
     }
 
@@ -833,15 +544,85 @@ export class LocalCapabilityIndex {
         bytesScanned: lex.bytesScanned + evalCtx.candidatesEvaluated * 24,
         candidatesEvaluated: evalCtx.candidatesEvaluated,
         elapsedMs: (Bun.nanoseconds() - startNs) / 1e6,
-        timedOut: false,
       },
     };
   }
 
-  private evaluateList(list: Int32Array, ctx: EvalContext): void {
-    for (let i = 0; i < list.length; i++) {
-      this.evaluateDoc(list[i]!, ctx);
+  private resolveQueryConceptMasks(scope: Extract<ConstraintOutcome, { kind: "allow" }>) {
+    let action = scope.positiveActionMask;
+    let objLo = scope.positiveObjectMaskLo;
+    let objHi = scope.positiveObjectMaskHi;
+    let server = scope.positiveServerMask;
+    if (action === 0 || (action === (1 << DELETE_ACTION_ID) && PAST_DELETED_RESTORE_PATTERN.test(scope.positiveText))) {
+      if (applyFuzzyConceptBoost(scope.positiveText, ACTION_MATCHER, ACTION_FUZZY, scope.actionWeights)) {
+        if (scope.actionWeights[RESTORE_ACTION_ID]! > 0 && PAST_DELETED_RESTORE_PATTERN.test(scope.positiveText)) {
+          scope.actionWeights[DELETE_ACTION_ID] = 0;
+          scope.actionWeights[ARCHIVE_ACTION_ID] = 0;
+        }
+        action = maskFromWeights(scope.actionWeights);
+      }
     }
+    if (objLo === 0 && objHi === 0 && applyFuzzyConceptBoost(scope.positiveText, OBJECT_MATCHER, OBJECT_FUZZY, scope.objectWeights)) {
+      const split = splitMaskFromWeights(scope.objectWeights);
+      objLo = split.lo;
+      objHi = split.hi;
+    }
+    if (server === 0 && applyFuzzyConceptBoost(scope.positiveText, SERVER_MATCHER, SERVER_FUZZY, scope.serverWeights)) {
+      server = maskFromWeights(scope.serverWeights);
+    }
+    return { action, objLo, objHi, server };
+  }
+
+  private findExactMatches(normalizedQuery: string): number[] {
+    const exactMatchedIds: number[] = [];
+    EXACT_NAME_PATTERN.lastIndex = 0;
+    for (let m = EXACT_NAME_PATTERN.exec(normalizedQuery); m !== null; m = EXACT_NAME_PATTERN.exec(normalizedQuery)) {
+      const exactId = this.nameToId.get(m[0]);
+      if (exactId !== undefined) exactMatchedIds.push(exactId);
+    }
+    return exactMatchedIds;
+  }
+
+  private findAmbiguousBareCount(normalizedQuery: string, allowedIds?: ReadonlySet<number>): number {
+    BARE_SNAKE_PATTERN.lastIndex = 0;
+    for (let m = BARE_SNAKE_PATTERN.exec(normalizedQuery); m !== null; m = BARE_SNAKE_PATTERN.exec(normalizedQuery)) {
+      const bareMatches = this.bareToIds.get(m[0]);
+      if (!bareMatches || bareMatches.length <= 1) continue;
+      let enabledCount = 0;
+      for (const id of bareMatches) {
+        if (this.cardEnabled[id] === 1 && (!allowedIds || allowedIds.has(id))) enabledCount++;
+      }
+      if (enabledCount > 1) return enabledCount;
+    }
+    return 0;
+  }
+
+  private isImpossibleTriple(actionMask: number, objLo: number, objHi: number, serverMask: number): boolean {
+    if (
+      this.validTriples.size === 0 ||
+      countBits(actionMask) !== 1 ||
+      countBits(objLo) + countBits(objHi) !== 1 ||
+      countBits(serverMask) > 1
+    ) {
+      return false;
+    }
+    const aid = firstBit(actionMask);
+    const oid = objLo !== 0 ? firstBit(objLo) : 30 + firstBit(objHi);
+    const sid = serverMask !== 0 ? firstBit(serverMask) + 1 : 0;
+    return !this.validTriples.has((aid << 12) | (oid << 6) | sid);
+  }
+
+  private evaluateMask(mask: number, lists: readonly Int32Array[], offset: number, ctx: EvalContext): void {
+    let m = mask;
+    while (m !== 0) {
+      const bit = m & -m;
+      m ^= bit;
+      this.evaluateList(lists[offset + (31 - Math.clz32(bit))]!, ctx);
+    }
+  }
+
+  private evaluateList(list: Int32Array, ctx: EvalContext): void {
+    for (let i = 0; i < list.length; i++) this.evaluateDoc(list[i]!, ctx);
   }
 
   private evaluateDoc(docId: number, ctx: EvalContext): void {
@@ -850,35 +631,26 @@ export class LocalCapabilityIndex {
 
     if (this.cardEnabled[docId] === 0) return;
     const isSkill = this.cardIsSkill[docId]!;
-    if (isSkill === 1 && this.cardModelInvocable[docId] === 0) return;
-    if (ctx.kindFilter !== -1 && isSkill !== ctx.kindFilter) return;
+    if ((isSkill === 1 && this.cardModelInvocable[docId] === 0) || (ctx.kindFilter !== -1 && isSkill !== ctx.kindFilter)) return;
     if (ctx.allowedIds && !ctx.allowedIds.has(docId)) return;
 
     const srvId = this.cardServerId[docId]!;
     if (ctx.explicitServerFilter !== undefined && this.cards[docId]!.server.toLowerCase() !== ctx.explicitServerFilter) return;
     if (ctx.hasServerConstraint && (srvId < 0 || (ctx.positiveServerMask & (1 << srvId)) === 0)) return;
-
-    if (ctx.hasAnyDenial) {
-      const card = this.cards[docId]!;
-      if (ctx.effectiveDenied && !isCardPermittedByScope(card, ctx.effectiveScope)) return;
-      if (ctx.queryDenied && !isCardPermittedByScope(card, ctx.queryScope)) return;
-    }
-
     if (ctx.denyAllWrites && this.cardRiskCode[docId] !== 0) return;
+    if (ctx.effectiveDenied && !isCardPermittedByScope(this.cards[docId]!, ctx.effectiveScope)) return;
+    if (ctx.queryDenied && !isCardPermittedByScope(this.cards[docId]!, ctx.queryScope)) return;
 
     ctx.candidatesEvaluated++;
     const v = this.lexEpoch[docId] === ctx.activeLexEpoch ? this.lexScores[docId]! : 0;
 
     let aConf = 0;
-    const aMask = this.cardActionMask[docId]!;
-    if ((aMask & ctx.positiveActionMask) !== 0) {
+    if ((this.cardActionMask[docId]! & ctx.positiveActionMask) !== 0) {
       const primaryA = this.cardPrimaryAction[docId]!;
       aConf = primaryA >= 0 ? ctx.actionWeights[primaryA]! : 0;
       if (aConf === 0) {
-        const aids = this.cards[docId]!.actionIds;
-        for (let k = 0; k < aids.length; k++) {
-          const w = ctx.actionWeights[aids[k]!]!;
-          if (w > aConf) aConf = w;
+        for (const aid of this.cards[docId]!.actionIds) {
+          if (ctx.actionWeights[aid]! > aConf) aConf = ctx.actionWeights[aid]!;
         }
       }
     }
@@ -888,10 +660,8 @@ export class LocalCapabilityIndex {
       const primaryO = this.cardPrimaryObject[docId]!;
       oConf = primaryO >= 0 ? ctx.objectWeights[primaryO]! : 0;
       if (oConf === 0) {
-        const oids = this.cards[docId]!.objectIds;
-        for (let k = 0; k < oids.length; k++) {
-          const w = ctx.objectWeights[oids[k]!]!;
-          if (w > oConf) oConf = w;
+        for (const oid of this.cards[docId]!.objectIds) {
+          if (ctx.objectWeights[oid]! > oConf) oConf = ctx.objectWeights[oid]!;
         }
       }
     }
@@ -899,18 +669,16 @@ export class LocalCapabilityIndex {
     const sConf = srvId >= 0 ? ctx.serverWeights[srvId]! : 0;
     const conceptScore = 5.0 * aConf + 7.0 * oConf + 6.0 * sConf;
     const exactBoost = ctx.exactSet?.has(docId) ? 100.0 : 0.0;
-
     if (exactBoost === 0 && conceptScore === 0 && v <= 0) return;
     if (exactBoost === 0 && !ctx.hasServerConstraint && oConf === 0 && aConf === 0 && ctx.hasConceptSignal && v < 4.0) return;
 
     const total = exactBoost + conceptScore + (3.0 * v) / (10.0 + v) + (isSkill === 1 ? 1.5 : 0.0);
+    this.insertTop(docId, total, v, conceptScore, ctx);
+  }
 
-    const topIds = this.topIds;
-    const topScores = this.topScores;
-    const topLex = this.topLex;
-    const topConcept = this.topConcept;
+  private insertTop(docId: number, total: number, v: number, conceptScore: number, ctx: EvalContext): void {
+    const { topIds, topScores, topLex, topConcept } = this;
     const limit = ctx.limit;
-
     if (ctx.topCount < limit || total > topScores[ctx.topCount - 1]! || (total === topScores[ctx.topCount - 1]! && docId < topIds[ctx.topCount - 1]!)) {
       let pos = ctx.topCount < limit ? ctx.topCount++ : limit - 1;
       while (pos > 0) {
@@ -960,8 +728,9 @@ export class LocalCapabilityIndex {
 }
 
 export function conceptLabelsOf(card: CapabilityCard): { action: string; object: string; service: string } {
-  const action = card.actionIds.length > 0 ? ACTION_LIST[card.actionIds[0]!]! : "unknown";
-  const object = card.objectIds.length > 0 ? OBJECT_LIST[card.objectIds[0]!]! : "unknown";
-  const service = card.server || (card.serverId >= 0 ? SERVER_LIST[card.serverId]! : "skill");
-  return { action, object, service };
+  return {
+    action: card.actionIds.length > 0 ? ACTION_LIST[card.actionIds[0]!]! : "unknown",
+    object: card.objectIds.length > 0 ? OBJECT_LIST[card.objectIds[0]!]! : "unknown",
+    service: card.server || (card.serverId >= 0 ? SERVER_LIST[card.serverId]! : "skill"),
+  };
 }

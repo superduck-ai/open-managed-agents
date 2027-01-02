@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { canonicalJson } from "../ccrv2/json-equality.ts";
 import type { CapabilityRisk, ToolSearchKind } from "./contracts.ts";
 import {
   ACTION_CONCEPTS,
@@ -20,9 +19,8 @@ import {
   isCjkCharCode,
   normalizeQueryFast,
   stemAsciiWord,
+  type FastConceptMatcher,
 } from "./lexicon.ts";
-
-export const CARD_SCHEMA_VERSION = "v2";
 
 export interface CapabilitySource {
   kind: ToolSearchKind;
@@ -31,15 +29,10 @@ export interface CapabilitySource {
   server?: string;
   description: string;
   inputSchema?: Record<string, unknown>;
-  readOnlyHint?: boolean;
   version?: string;
   directory?: string;
   enabled?: boolean;
   modelInvocable?: boolean;
-  pinned?: boolean;
-  explicitAction?: string;
-  explicitObject?: string;
-  explicitAliases?: readonly string[];
 }
 
 export interface CapabilityCard {
@@ -59,12 +52,8 @@ export interface CapabilityCard {
   readonly aliasesText: string;
   readonly examplesText: string;
   readonly risk: CapabilityRisk;
-  readonly identityDigest: string;
-  readonly schemaDigest: string;
-  readonly version: string;
   readonly enabled: boolean;
   readonly modelInvocable: boolean;
-  readonly pinned: boolean;
 }
 
 const MAX_PARAM_TEXT_LEN = 1024;
@@ -77,19 +66,15 @@ export function sha256Hex(text: string): string {
 }
 
 export function extractParameterText(inputSchema?: Record<string, unknown>): string {
-  if (!inputSchema || typeof inputSchema !== "object") return "";
-  const properties = inputSchema.properties;
+  const properties = inputSchema?.properties;
   if (!properties || typeof properties !== "object" || Array.isArray(properties)) return "";
   const parts: string[] = [];
   let length = 0;
   for (const [key, value] of Object.entries(properties as Record<string, unknown>)) {
-    let segment = key;
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      const desc = (value as Record<string, unknown>).description;
-      if (typeof desc === "string" && desc.trim()) {
-        segment = `${key} ${desc.trim()}`;
-      }
-    }
+    const desc = value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>).description
+      : undefined;
+    const segment = typeof desc === "string" && desc.trim() ? `${key} ${desc.trim()}` : key;
     if (length + segment.length > MAX_PARAM_TEXT_LEN) {
       const remaining = MAX_PARAM_TEXT_LEN - length;
       if (remaining > 0) parts.push(segment.slice(0, remaining));
@@ -101,45 +86,21 @@ export function extractParameterText(inputSchema?: Record<string, unknown>): str
   return parts.join(" ");
 }
 
-export function extractTerms(text: string, includeSubwords: boolean): string[] {
-  const normalized = normalizeQueryFast(text);
-  const terms: string[] = [];
-  const len = normalized.length;
-  let i = 0;
-  while (i < len) {
-    const code = normalized.charCodeAt(i);
-    if (isAsciiAlnum(code)) {
-      const start = i;
-      i++;
-      while (i < len && isAsciiAlnum(normalized.charCodeAt(i))) i++;
-      const word = normalized.slice(start, i);
-      terms.push(word);
-      const stemmed = stemAsciiWord(word);
-      if (stemmed !== word && stemmed.length >= 3) terms.push(stemmed);
-      if (includeSubwords && word.length >= 4) {
-        for (let off = 0; off <= word.length - 3; off++) {
-          terms.push(`#${word.slice(off, off + 3)}`);
-        }
-      }
-    } else if (isCjkCharCode(code)) {
-      const start = i;
-      i++;
-      while (i < len && isCjkCharCode(normalized.charCodeAt(i))) i++;
-      for (let pos = start; pos < i; pos++) {
-        terms.push(normalized[pos]!);
-      }
-      for (let pos = start; pos < i - 1; pos++) {
-        terms.push(normalized.slice(pos, pos + 2));
-      }
-    } else {
-      i++;
-    }
+function pushTerm(term: string, out: string[], seen?: Set<string>): void {
+  if (seen) {
+    if (seen.has(term)) return;
+    seen.add(term);
   }
-  return terms;
+  out.push(term);
 }
 
-export function extractUniqueTermsInto(text: string, includeSubwords: boolean, seen: Set<string>, out: string[]): void {
-  seen.clear();
+export function scanTermsInto(
+  text: string,
+  includeSubwords: boolean,
+  out: string[],
+  seen?: Set<string>,
+): void {
+  seen?.clear();
   out.length = 0;
   const normalized = normalizeQueryFast(text);
   const len = normalized.length;
@@ -147,73 +108,58 @@ export function extractUniqueTermsInto(text: string, includeSubwords: boolean, s
   while (i < len) {
     const code = normalized.charCodeAt(i);
     if (isAsciiAlnum(code)) {
-      const start = i;
-      i++;
+      const start = i++;
       while (i < len && isAsciiAlnum(normalized.charCodeAt(i))) i++;
       const word = normalized.slice(start, i);
-      if (!seen.has(word)) {
-        seen.add(word);
-        out.push(word);
-      }
+      pushTerm(word, out, seen);
       const stemmed = stemAsciiWord(word);
-      if (stemmed !== word && stemmed.length >= 3 && !seen.has(stemmed)) {
-        seen.add(stemmed);
-        out.push(stemmed);
-      }
+      if (stemmed !== word && stemmed.length >= 3) pushTerm(stemmed, out, seen);
       if (includeSubwords && word.length >= 4) {
-        for (let off = 0; off <= word.length - 3; off++) {
-          const tri = `#${word.slice(off, off + 3)}`;
-          if (!seen.has(tri)) {
-            seen.add(tri);
-            out.push(tri);
-          }
-        }
+        for (let off = 0; off <= word.length - 3; off++) pushTerm(`#${word.slice(off, off + 3)}`, out, seen);
       }
     } else if (isCjkCharCode(code)) {
-      const start = i;
-      i++;
+      const start = i++;
       while (i < len && isCjkCharCode(normalized.charCodeAt(i))) i++;
-      for (let pos = start; pos < i; pos++) {
-        const ch = normalized[pos]!;
-        if (!seen.has(ch)) {
-          seen.add(ch);
-          out.push(ch);
-        }
-      }
-      for (let pos = start; pos < i - 1; pos++) {
-        const bi = normalized.slice(pos, pos + 2);
-        if (!seen.has(bi)) {
-          seen.add(bi);
-          out.push(bi);
-        }
-      }
+      for (let pos = start; pos < i; pos++) pushTerm(normalized[pos]!, out, seen);
+      for (let pos = start; pos < i - 1; pos++) pushTerm(normalized.slice(pos, pos + 2), out, seen);
     } else {
       i++;
     }
   }
 }
 
-function collectMatchedIds(weights: Float32Array, limit: number): number[] {
+function collectTopConceptIdsOnce(
+  text: string,
+  matcher: FastConceptMatcher,
+  scratch: Float32Array,
+  limit: number,
+): number[] {
+  detectConceptScores(text, matcher, scratch);
   const entries: { id: number; w: number }[] = [];
-  for (let i = 0; i < weights.length; i++) {
-    if (weights[i]! > 0) entries.push({ id: i, w: weights[i]! });
+  for (let i = 0; i < scratch.length; i++) {
+    if (scratch[i]! > 0) entries.push({ id: i, w: scratch[i]! });
   }
   entries.sort((a, b) => b.w - a.w || a.id - b.id);
   return entries.slice(0, limit).map(entry => entry.id);
 }
 
+function collectTopConceptIds(
+  primaryText: string,
+  fallbackText: string,
+  matcher: FastConceptMatcher,
+  scratch: Float32Array,
+  limit: number,
+): number[] {
+  const matched = collectTopConceptIdsOnce(primaryText, matcher, scratch, limit);
+  return matched.length > 0 || !fallbackText ? matched : collectTopConceptIdsOnce(fallbackText, matcher, scratch, limit);
+}
+
 function inferRisk(actionIds: readonly number[]): CapabilityRisk {
   if (actionIds.length === 0) return "unknown";
-  let hasRead = false;
-  let hasWrite = false;
   for (const id of actionIds) {
-    const action = ACTION_LIST[id]!;
-    if (READ_ONLY_ACTIONS.has(action)) hasRead = true;
-    else hasWrite = true;
+    if (!READ_ONLY_ACTIONS.has(ACTION_LIST[id]!)) return "write";
   }
-  if (hasWrite) return "write";
-  if (hasRead) return "read";
-  return "unknown";
+  return "read";
 }
 
 export function buildCapabilityCard(source: CapabilitySource, id: number): CapabilityCard {
@@ -222,42 +168,21 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
   const parametersText = extractParameterText(source.inputSchema);
   const nameNorm = normalizeQueryFast(`${bareName} ${source.name}`);
   const descNorm = normalizeQueryFast(source.description);
-
-  let actionIds: number[] = [];
-  let objectIds: number[] = [];
-
   const structuredTokens = bareName.toLowerCase().split(/[-_]+/).filter(Boolean);
-  if (source.explicitAction && ACTION_INDEX.has(source.explicitAction)) {
-    actionIds = [ACTION_INDEX.get(source.explicitAction)!];
-  } else if (structuredTokens.length >= 2 && ACTION_INDEX.has(structuredTokens[0]!)) {
-    actionIds = [ACTION_INDEX.get(structuredTokens[0]!)!];
-  } else {
-    detectConceptScores(nameNorm, ACTION_MATCHER, ACTION_SCRATCH);
-    actionIds = collectMatchedIds(ACTION_SCRATCH, 2);
-    if (actionIds.length === 0) {
-      detectConceptScores(descNorm, ACTION_MATCHER, ACTION_SCRATCH);
-      actionIds = collectMatchedIds(ACTION_SCRATCH, 2);
-    }
-  }
+  const structuredAction = structuredTokens.length >= 2 ? ACTION_INDEX.get(structuredTokens[0]!) : undefined;
 
-  if (source.explicitObject && OBJECT_INDEX.has(source.explicitObject)) {
-    objectIds = [OBJECT_INDEX.get(source.explicitObject)!];
-  } else if (structuredTokens.length >= 2 && ACTION_INDEX.has(structuredTokens[0]!)) {
-    const restKey = structuredTokens.slice(1).join("-");
-    const directObj = OBJECT_INDEX.get(restKey);
-    if (directObj !== undefined) {
-      objectIds = [directObj];
-    } else {
-      detectConceptScores(normalizeQueryFast(structuredTokens.slice(1).join(" ")), OBJECT_MATCHER, OBJECT_SCRATCH);
-      objectIds = collectMatchedIds(OBJECT_SCRATCH, 2);
-    }
+  const actionIds = structuredAction !== undefined
+    ? [structuredAction]
+    : collectTopConceptIds(nameNorm, descNorm, ACTION_MATCHER, ACTION_SCRATCH, 2);
+
+  let objectIds: number[];
+  if (structuredAction !== undefined) {
+    const directObj = OBJECT_INDEX.get(structuredTokens.slice(1).join("-"));
+    objectIds = directObj !== undefined
+      ? [directObj]
+      : collectTopConceptIds(normalizeQueryFast(structuredTokens.slice(1).join(" ")), "", OBJECT_MATCHER, OBJECT_SCRATCH, 2);
   } else {
-    detectConceptScores(nameNorm, OBJECT_MATCHER, OBJECT_SCRATCH);
-    objectIds = collectMatchedIds(OBJECT_SCRATCH, 2);
-    if (objectIds.length === 0) {
-      detectConceptScores(descNorm, OBJECT_MATCHER, OBJECT_SCRATCH);
-      objectIds = collectMatchedIds(OBJECT_SCRATCH, 2);
-    }
+    objectIds = collectTopConceptIds(nameNorm, descNorm, OBJECT_MATCHER, OBJECT_SCRATCH, 2);
   }
 
   let serverId = -1;
@@ -266,8 +191,7 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
     if (known !== undefined) {
       serverId = known;
     } else {
-      detectConceptScores(normalizeQueryFast(server), SERVER_MATCHER, SERVER_SCRATCH);
-      const matched = collectMatchedIds(SERVER_SCRATCH, 1);
+      const matched = collectTopConceptIds(normalizeQueryFast(server), "", SERVER_MATCHER, SERVER_SCRATCH, 1);
       if (matched.length > 0) serverId = matched[0]!;
     }
   }
@@ -282,27 +206,12 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
   }
 
   const aliasParts: string[] = [];
-  const exampleParts: string[] = [];
-  for (const aid of actionIds) {
-    const key = ACTION_LIST[aid]!;
-    const terms = ACTION_CONCEPTS[key]!;
-    aliasParts.push(key, ...terms);
-  }
-  for (const oid of objectIds) {
-    const key = OBJECT_LIST[oid]!;
-    const terms = OBJECT_CONCEPTS[key]!;
-    aliasParts.push(key, ...terms);
-  }
-  if (serverId >= 0) {
-    const key = SERVER_LIST[serverId]!;
-    aliasParts.push(key, ...SERVER_CONCEPTS[key]!);
-  } else if (server) {
-    aliasParts.push(server);
-  }
-  if (source.explicitAliases?.length) {
-    aliasParts.push(...source.explicitAliases);
-  }
+  for (const aid of actionIds) aliasParts.push(ACTION_LIST[aid]!, ...ACTION_CONCEPTS[ACTION_LIST[aid]!]!);
+  for (const oid of objectIds) aliasParts.push(OBJECT_LIST[oid]!, ...OBJECT_CONCEPTS[OBJECT_LIST[oid]!]!);
+  if (serverId >= 0) aliasParts.push(SERVER_LIST[serverId]!, ...SERVER_CONCEPTS[SERVER_LIST[serverId]!]!);
+  else if (server) aliasParts.push(server);
 
+  const exampleParts: string[] = [];
   if (actionIds.length > 0 && objectIds.length > 0) {
     const aKey = ACTION_LIST[actionIds[0]!]!;
     const oKey = OBJECT_LIST[objectIds[0]!]!;
@@ -314,22 +223,6 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
       `${aKey} ${oKey}${server ? ` ${server}` : ""}`,
     );
   }
-
-  const schemaDigest = sha256Hex(JSON.stringify(canonicalJson(source.inputSchema ?? {})));
-  const version = source.version ?? "";
-  const identityDigest = sha256Hex(
-    JSON.stringify([
-      CARD_SCHEMA_VERSION,
-      source.kind,
-      source.name,
-      bareName,
-      server,
-      source.directory ?? "",
-      version,
-      schemaDigest,
-      source.description,
-    ]),
-  );
 
   return {
     id,
@@ -348,11 +241,7 @@ export function buildCapabilityCard(source: CapabilitySource, id: number): Capab
     aliasesText: aliasParts.join(" "),
     examplesText: exampleParts.join(" "),
     risk: inferRisk(actionIds),
-    identityDigest,
-    schemaDigest,
-    version,
     enabled: source.enabled ?? true,
     modelInvocable: source.modelInvocable ?? true,
-    pinned: source.pinned ?? false,
   };
 }

@@ -23,10 +23,7 @@ export function mcpInvocation(tool: RemoteTool, args: Payload, legacy = false): 
   return legacy ? digest : "v2:" + digest;
 }
 
-export function connectedTools(tools: RemoteTool[], compact = false): string {
-  if (compact) {
-    return JSON.stringify({ status: "connected", available_count: tools.length, refresh_pending: false });
-  }
+export function connectedTools(tools: RemoteTool[]): string {
   return JSON.stringify({tools:tools.map(({name,description}) => ({name,description}))});
 }
 
@@ -127,6 +124,9 @@ export class ExternalMcpClient {
     tools: Awaited<ReturnType<Client["listTools"]>>["tools"];
     partial: boolean;
   }> {
+    if (!this.client.getServerCapabilities()?.tools) {
+      return { tools: [], partial: false };
+    }
     const deadlineAt = Date.now() + LIST_TOOLS_DEADLINE_MS;
     const seenCursors = new Set<string>();
     const seenNames = new Set<string>();
@@ -145,14 +145,15 @@ export class ExternalMcpClient {
         { method: "tools/list", ...(cursor !== undefined ? { params: { cursor } } : {}) },
         { signal, timeout: remainingMs },
       ) as Awaited<ReturnType<Client["listTools"]>>;
-      for (const tool of response.tools) {
+      for (let i = 0; i < response.tools.length; i++) {
+        const tool = response.tools[i]!;
         if (seenNames.has(tool.name)) {
           throw new Error(`Duplicate MCP tool name across pages: ${tool.name}`);
         }
         seenNames.add(tool.name);
         collected.push(tool);
         if (collected.length >= MAX_LIST_TOOLS_ITEMS) {
-          partial = Boolean(response.nextCursor);
+          partial = Boolean(response.nextCursor) || i + 1 < response.tools.length;
           return { tools: collected, partial };
         }
       }

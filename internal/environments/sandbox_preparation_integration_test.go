@@ -4,7 +4,6 @@ package environments
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -861,4 +860,131 @@ func TestSandboxPreparationSharedAfterLookupTimeout(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestS2PostCreateCommitUncertainAndDeferredKillPostgres(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("commit_uncertain_stopping_nil_provider_kills_orphan", func(t *testing.T) {
+		database := preparationTestDatabase(t)
+		work := preparationTestWork(t, database)
+		record, err := database.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+			UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(),
+			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+			EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID,
+			WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID,
+			Provider: "e2b", Template: "fixture", State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.SQLDB().ExecContext(ctx, `UPDATE environment_sandboxes SET state='stopping', phase_state='stopping', stop_reason='session_archived' WHERE uuid=$1`, record.UUID); err != nil {
+			t.Fatal(err)
+		}
+		provider := &preparationTestProvider{}
+		runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 150 * time.Millisecond}
+		stopped := runner.failCreatedSandboxAttempt(ctx, record, &work, "orphan-commit-uncertain-stopping", errors.New("commit lost"), sandboxBindCommitUncertain)
+		provider.mu.Lock()
+		kills := append([]string(nil), provider.kills...)
+		provider.mu.Unlock()
+		if !stopped || !slices.Equal(kills, []string{"orphan-commit-uncertain-stopping"}) {
+			t.Fatalf("stopped=%t kills=%v, want true/[orphan-commit-uncertain-stopping]", stopped, kills)
+		}
+	})
+
+	t.Run("commit_uncertain_db_lock_timeout_kills_orphan", func(t *testing.T) {
+		database := preparationTestDatabase(t)
+		work := preparationTestWork(t, database)
+		record, err := database.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+			UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(),
+			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+			EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID,
+			WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID,
+			Provider: "e2b", Template: "fixture", State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := database.SQLDB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, `SELECT uuid FROM sessions WHERE uuid=$1 FOR UPDATE`, work.SessionUUID); err != nil {
+			t.Fatal(err)
+		}
+		provider := &preparationTestProvider{}
+		runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 80 * time.Millisecond}
+		runner.failCreatedSandboxAttempt(ctx, record, &work, "orphan-commit-uncertain-timeout", errors.New("commit EOF"), sandboxBindCommitUncertain)
+		if err := tx.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		provider.mu.Lock()
+		kills := append([]string(nil), provider.kills...)
+		provider.mu.Unlock()
+		if !slices.Equal(kills, []string{"orphan-commit-uncertain-timeout"}) {
+			t.Fatalf("kills = %v, want [orphan-commit-uncertain-timeout]", kills)
+		}
+	})
+
+	t.Run("failed_kill_defers_to_stopping_and_blocks_claim_until_reclaimed", func(t *testing.T) {
+		database := preparationTestDatabase(t)
+		work := preparationTestWork(t, database)
+		record := preparationTestSandbox(t, database, work)
+		if _, err := database.SQLDB().ExecContext(ctx, `INSERT INTO code_sessions(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,environment_uuid,environment_external_id,metadata,current_worker_epoch) SELECT 'cse_s2_defer',organization_uuid,workspace_uuid,uuid,external_id,environment_uuid,environment_external_id,'{"config":{"worker_transport":"claim"}}',1 FROM sessions WHERE uuid=$1`, work.SessionUUID); err != nil {
+			t.Fatal(err)
+		}
+		scope := "organization"
+		if _, err := database.CreateEnvironment(ctx, db.Environment{
+			UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID,
+			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+			CreatedByAPIKeyUUID: uuid.NewV4().String(), Name: "s2-defer",
+			Config: []byte(`{"type":"cloud","networking":{"type":"unrestricted"}}`), Metadata: []byte(`{}`),
+			Scope: &scope, Provider: "e2b", ResolvedTemplate: "fixture", CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		provider := &preparationTestProvider{killErr: errors.New("e2b 503 unavailable")}
+		runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil), failCleanupBudget: 250 * time.Millisecond}
+		runner.failCreatedSandbox(ctx, record, &work, *record.ProviderSandboxID, errors.New("mount failed"))
+
+		var sbxState, workState string
+		var stopReason *string
+		if err := database.SQLDB().QueryRowContext(ctx, `SELECT s.state, s.stop_reason, w.state FROM environment_sandboxes s JOIN environment_work w ON w.uuid=s.work_uuid WHERE s.uuid=$1`, record.UUID).Scan(&sbxState, &stopReason, &workState); err != nil {
+			t.Fatal(err)
+		}
+		if sbxState != "stopping" || stopReason == nil || *stopReason != "creation_failed" || workState != "queued" {
+			t.Fatalf("after failed kill: sbx=%q stopReason=%v work=%q, want stopping/creation_failed/queued", sbxState, stopReason, workState)
+		}
+		if _, err := database.SQLDB().ExecContext(ctx, `UPDATE environment_work SET claim_expires_at = NOW() - INTERVAL '1 second' WHERE uuid=$1`, work.UUID); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := database.PollNextEnvironmentWork(ctx, "worker-s2", 30*time.Second)
+		if err == nil && claimed != nil && claimed.UUID == work.UUID {
+			t.Fatalf("work %s claimed while failed-kill sandbox is still stopping", work.UUID)
+		}
+		candidates, err := database.ListSandboxReclaimCandidates(ctx, time.Now().UTC(), "", 50, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundCandidate := false
+		for _, c := range candidates {
+			if c.SandboxUUID == record.UUID && c.Reclaiming {
+				foundCandidate = true
+			}
+		}
+		if !foundCandidate {
+			t.Fatalf("stopping sandbox %s missing from reclaim candidates: %+v", record.UUID, candidates)
+		}
+		if completed, err := database.CompleteSandboxReclamation(ctx, db.SandboxReclaimTarget{
+			OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
+			SandboxUUID: record.UUID, ProviderSandboxID: *record.ProviderSandboxID,
+		}); err != nil || !completed {
+			t.Fatalf("CompleteSandboxReclamation = (%t, %v)", completed, err)
+		}
+		claimed, err = database.PollNextEnvironmentWork(ctx, "worker-s2", 30*time.Second)
+		if err != nil || claimed == nil || claimed.UUID != work.UUID {
+			t.Fatalf("PollNextEnvironmentWork after reclamation = (%+v, %v), want %s", claimed, err, work.UUID)
+		}
+	})
 }

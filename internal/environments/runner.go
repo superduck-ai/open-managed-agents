@@ -393,6 +393,12 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 
 	ctx = run.begin(ctx, "e2b_create")
 	createStartedAt := time.Now()
+	createMetadata := make(map[string]string, len(resolution.Metadata)+1)
+	for k, v := range resolution.Metadata {
+		createMetadata[k] = v
+	}
+	createMetadata["oma_sandbox_uuid"] = record.UUID
+	resolution.Metadata = createMetadata
 	sandbox, err := r.provider.Create(ctx, env, work, resolution)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, "", err)
@@ -914,7 +920,7 @@ func (r *Runner) retireConflictedBrainSandbox(
 	if !retired || sharedProvider {
 		return
 	}
-	_ = r.killProviderSandbox(providerSandboxID)
+	r.killOrDeferOwnedSandbox(context.WithoutCancel(ctx), record, providerSandboxID)
 }
 func (r *Runner) provisionCreatedSandboxPackages(
 	ctx context.Context,
@@ -1091,28 +1097,54 @@ func (r *Runner) retireReplacedSandboxPreparation(
 	return retired, killVetoed || sharedProvider
 }
 
-func (r *Runner) isSandboxConfirmedStopped(ctx context.Context, record db.EnvironmentSandbox) bool {
-	state, found, err := r.db.GetEnvironmentSandboxStopStatus(ctx, record.WorkspaceUUID, record.ExternalID)
-	return err == nil && found && state == "stopped"
+func (r *Runner) sandboxStoppedStatus(ctx context.Context, record db.EnvironmentSandbox, providerSandboxID string) (bool, bool) {
+	state, boundID, found, err := r.db.GetEnvironmentSandboxStopTarget(ctx, record.WorkspaceUUID, record.ExternalID)
+	if err != nil || !found || state != "stopped" {
+		return false, false
+	}
+	return true, boundID != nil && providerSandboxID != "" && *boundID == providerSandboxID
+}
+
+func (r *Runner) killOrDeferOwnedSandbox(baseCtx context.Context, record db.EnvironmentSandbox, providerSandboxID string) {
+	killErr := r.killProviderSandbox(providerSandboxID)
+	if killErr == nil || providerSandboxID == "" {
+		return
+	}
+	deferCtx, cancel := context.WithTimeout(baseCtx, r.failCleanupTimeout())
+	defer cancel()
+	deferred, err := r.db.DeferFailedEnvironmentSandboxKill(deferCtx, record.WorkspaceUUID, record.UUID, record.ExternalID, providerSandboxID, killErr.Error())
+	if err != nil {
+		if r.logger != nil {
+			r.logger.ErrorContext(deferCtx, "defer failed sandbox kill to stopping", "sandbox_id", record.ExternalID, "provider_sandbox_id", providerSandboxID, "kill_error", killErr, "error", err)
+		}
+		return
+	}
+	if deferred && r.logger != nil {
+		r.logger.WarnContext(deferCtx, "deferred failed sandbox kill to lifecycle sweep", "sandbox_id", record.ExternalID, "provider_sandbox_id", providerSandboxID, "error", killErr)
+	}
 }
 
 func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string, cause error, bindState sandboxBindState) bool {
+	baseCtx := context.WithoutCancel(ctx)
 	killed := false
 	killVetoed := false
 	confirmedUnbound := bindState == sandboxBindConfirmedUnbound
-	killOnce := func() {
+	killOnce := func(deferOnErr bool) {
 		if !killed && !killVetoed {
 			killed = true
-			r.killProviderSandbox(providerSandboxID)
+			if deferOnErr {
+				r.killOrDeferOwnedSandbox(baseCtx, record, providerSandboxID)
+				return
+			}
+			_ = r.killProviderSandbox(providerSandboxID)
 		}
 	}
 	defer func() {
 		if confirmedUnbound {
-			killOnce()
+			killOnce(false)
 		}
 	}()
 	cause = errors.Join(cause, context.Cause(ctx))
-	baseCtx := context.WithoutCancel(ctx)
 	cleanupCtx, cancel := context.WithTimeout(baseCtx, r.failCleanupTimeout())
 	defer cancel()
 	ctx = cleanupCtx
@@ -1124,18 +1156,23 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 			if !retired {
 				return false
 			}
-			killOnce()
+			killOnce(true)
 			return true
 		}
 		if found && pending.UUID == record.UUID {
-			if bindState == sandboxBindUnknown && pending.ProviderSandboxID == nil {
+			if pending.ProviderSandboxID == nil || (providerSandboxID != "" && *pending.ProviderSandboxID != providerSandboxID) {
 				confirmedUnbound = true
 			}
 			if pending.State == "stopping" {
 				return true
 			}
-		} else if !found && r.isSandboxConfirmedStopped(ctx, record) {
-			return true
+		} else if !found {
+			if stopped, boundToProvider := r.sandboxStoppedStatus(ctx, record, providerSandboxID); stopped {
+				if !boundToProvider && bindState != sandboxBindUnknown {
+					confirmedUnbound = true
+				}
+				return true
+			}
 		}
 	}
 	currentWork, err := r.db.GetEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
@@ -1150,6 +1187,9 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 	}
 	failResult, failErr := r.failOwnedSandboxWithRetry(baseCtx, record, *work, providerSandboxID, cause)
 	if failErr != nil {
+		if bindState == sandboxBindCommitUncertain {
+			confirmedUnbound = true
+		}
 		return false
 	}
 	if failResult.SharedProvider {
@@ -1159,7 +1199,7 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 		return true
 	}
 	if failResult.Replaced {
-		killOnce()
+		killOnce(true)
 		return true
 	}
 	if !failResult.Requeued {
@@ -1167,15 +1207,24 @@ func (r *Runner) failCreatedSandboxAttempt(ctx context.Context, record db.Enviro
 		_, _ = r.db.StopEnvironmentWork(stopCtx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
 		stopCancel()
 	}
-	killOnce()
+	killOnce(true)
 	return false
 }
 
 func (r *Runner) stopCreatedSandbox(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerSandboxID string) {
+	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
+	if providerSandboxID != "" {
+		_, _ = r.db.MarkEnvironmentSandboxStopping(ctx, record.WorkspaceUUID, record.ExternalID, "work_stopped", &providerSandboxID, nil)
+		if err := r.killProviderSandbox(providerSandboxID); err != nil {
+			if r.logger != nil {
+				r.logger.WarnContext(ctx, "kill stopped sandbox deferred to sweep", "sandbox_id", record.ExternalID, "provider_sandbox_id", providerSandboxID, "error", err)
+			}
+			_, _ = r.db.RecordEnvironmentSandboxStoppingError(ctx, record.WorkspaceUUID, record.ExternalID, providerSandboxID, err.Error())
+			return
+		}
+	}
 	now := time.Now().UTC()
 	_ = r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "stopped", &providerSandboxID, nil, &now)
-	_, _ = r.db.StopEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, true)
-	_ = r.killProviderSandbox(providerSandboxID)
 }
 
 func (r *Runner) prepareManagedAgentLaunch(

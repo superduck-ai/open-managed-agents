@@ -166,6 +166,7 @@ type EnvironmentSandboxMapper interface {
 	MarkBrainRunning(ctx context.Context, params environmentSandboxMarkRunningParams) (sandboxStateTransitionRow, error)
 	RetireCreating(ctx context.Context, params environmentSandboxRetireCreatingParams) (int64, error)
 	FailOwned(ctx context.Context, params environmentSandboxFailParams) (int64, error)
+	DeferFailedKillToStopping(ctx context.Context, params environmentSandboxRetireCreatingParams) (sandboxPhaseSnapshotRow, error)
 	ClaimStopping(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)
 	FindStopStatus(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxStopStatusRow, bool, error)
 	RecordStoppingError(ctx context.Context, params environmentSandboxForceStopParams) (int64, error)

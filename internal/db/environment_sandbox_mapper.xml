@@ -423,6 +423,37 @@
           </if>
     </update>
 
+    <update id="DeferFailedKillToStopping" result="returning" resultType="sandboxPhaseSnapshotRow">
+        WITH target AS (
+            SELECT sandbox.uuid,
+                sandbox.state AS prev_state, sandbox.phase_state AS prev_phase_state,
+                sandbox.phase_started_at AS prev_phase_started_at, sandbox.lease_expires_at AS prev_lease_expires_at,
+                sandbox.port_protected_until AS prev_port_protected_until, clock_timestamp() AS db_now
+            FROM environment_sandboxes sandbox
+            WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID}
+              AND sandbox.uuid = #{params.SandboxUUID}
+              AND sandbox.external_id = #{params.ExternalID}
+              AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
+              AND sandbox.state = 'failed'
+            FOR UPDATE OF sandbox
+        )
+        UPDATE environment_sandboxes sandbox
+        SET state = 'stopping',
+            phase_state = 'stopping',
+            stop_reason = COALESCE(sandbox.stop_reason, 'creation_failed'),
+            phase_started_at = GREATEST(target.prev_phase_started_at, target.db_now),
+            lease_expires_at = NULL,
+            pause_pending_until = NULL,
+            port_protected_until = NULL,
+            stopped_at = NULL,
+            last_error = #{params.LastError,sensitive=true},
+            updated_at = target.db_now
+        FROM target
+        WHERE sandbox.uuid = target.uuid
+        RETURNING target.prev_state, target.prev_phase_state, target.prev_phase_started_at,
+            target.prev_lease_expires_at, target.prev_port_protected_until, target.db_now
+    </update>
+
     <update id="ClaimStopping" result="rows">
         UPDATE environment_sandboxes
         SET state = 'stopping',

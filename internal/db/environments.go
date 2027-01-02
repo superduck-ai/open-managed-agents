@@ -710,6 +710,42 @@ func (d *DB) GetEnvironmentSandboxStopStatus(ctx context.Context, workspaceUUID,
 	return row.State, found, err
 }
 
+func (d *DB) GetEnvironmentSandboxStopTarget(ctx context.Context, workspaceUUID, externalID string) (string, *string, bool, error) {
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindStopStatus(ctx, workspaceUUID, externalID)
+	return row.State, row.ProviderSandboxID, found, err
+}
+
+func (d *DB) DeferFailedEnvironmentSandboxKill(ctx context.Context, workspaceUUID, sandboxUUID, externalID, providerSandboxID, lastError string) (bool, error) {
+	var deferred bool
+	var delta SandboxPhaseDelta
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
+			return err
+		}
+		row, err := mapper.DeferFailedKillToStopping(ctx, environmentSandboxRetireCreatingParams{
+			WorkspaceUUID:     workspaceUUID,
+			SandboxUUID:       sandboxUUID,
+			ExternalID:        externalID,
+			ProviderSandboxID: providerSandboxID,
+			LastError:         lastError,
+		})
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		deferred = true
+		delta = row.delta()
+		return nil
+	})
+	if err == nil && deferred {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
+	return deferred, err
+}
+
 type EnvironmentSandboxForceStopClaim string
 
 const (

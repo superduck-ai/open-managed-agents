@@ -363,6 +363,14 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			},
 			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $2", "resolved.removal_reason", "session_archived", "session_deleted"},
 		}},
+		{"defer failed kill to stopping", mapperBuilderContract{
+			statement: environmentSandboxMapperDeferFailedKillToStoppingStatement,
+			bound:     buildEnvironmentSandboxMapperDeferFailedKillToStopping(yourbatis.DialectPostgres, retireParams),
+			wantID:    "EnvironmentSandboxMapper.DeferFailedKillToStopping", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"params.WorkspaceUUID", "params.SandboxUUID", "params.ExternalID", "params.ProviderSandboxID", "params.LastError"},
+			wantSensitiveArgumentNames: []string{"params.LastError"},
+			wantSQLFragments:           []string{"sandbox.state = 'failed'", "SET state = 'stopping'", "phase_state = 'stopping'", "COALESCE(sandbox.stop_reason, 'creation_failed')", "FOR UPDATE OF sandbox"},
+		}},
 		{"mark brain running", mapperBuilderContract{
 			statement: environmentSandboxMapperMarkBrainRunningStatement,
 			bound:     buildEnvironmentSandboxMapperMarkBrainRunning(yourbatis.DialectPostgres, markRunningParams),

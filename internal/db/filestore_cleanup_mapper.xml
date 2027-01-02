@@ -245,17 +245,6 @@
             AND fs.workspace_uuid = j.workspace_uuid
     </select>
 
-    <update id="AttachObjectVersion" result="rows">
-        UPDATE jobs
-        SET payload = payload || jsonb_build_object(
-                'etag', CAST(#{params.ETag} AS text),
-                'version_id', CAST(#{params.VersionID} AS text)
-            ), updated_at = now()
-        WHERE external_id = #{params.JobExternalID} AND type = #{params.JobType}
-            AND status IN ('pending', 'retry')
-            AND payload-&gt;&gt;'workspace_uuid' = CAST(#{params.WorkspaceUUID} AS text)
-    </update>
-
     <update id="CompletePendingObjectJob" result="rows">
         UPDATE jobs
         SET status = 'completed', locked_by = NULL, locked_until = NULL, updated_at = now()
@@ -304,7 +293,6 @@
             AND payload-&gt;&gt;'workspace_uuid' = CAST(#{params.WorkspaceUUID} AS text)
             AND payload-&gt;&gt;'bucket' = #{params.Bucket}
             AND payload-&gt;&gt;'key' = #{params.Key}
-            AND COALESCE(payload-&gt;&gt;'version_id', '') = #{params.VersionID}
     </update>
 
     <select id="ListSubtreeFiles" resultType="sessionResourceFileRow">

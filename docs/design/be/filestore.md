@@ -393,7 +393,7 @@ Files metadata/download 只解析真实 File ID。Input 实例沿用 Source File
 
 上传保持流式：请求 body 不落本地临时文件，AWS v2 multipart uploader 使用有限 part size 和并发度；读取过程中同时计算实际字节数、MD5 和 SHA-256。`storage.max_file_bytes` 在流式边界执行，`storage.workspace_limit_bytes` 配额同时统计普通 Files API 对象和 `file_ownership='owned'` 的 Session File；`referenced` Input 不重复计费，Skill Archive 继续不进入 Files 或 Filestore 用量。
 
-正常配额检查通过事务尾部的单行原子条件更新（`WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta`）维护当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长，且不需要跨 Session 持有独占的 `LockWorkspace` 串行锁；仅在账本行尚未初始化或触发配额/下溢拒绝时回退到 `EnsureWorkspaceStorageUsage` + `SELECT ... FOR UPDATE` 以保持精确错误语义。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage`（及清理异常触发的账本重算）在持有独占 `LockWorkspace` 且锁定 `workspace_storage_usage` 行（`FOR UPDATE`）后再聚合事实表，避免与并发 Filestore 写入产生增量覆盖，但不进入普通请求路径。
+正常配额检查通过事务尾部的单行原子条件更新（`WorkspaceStorageUsageMapper.ApplyWorkspaceStorageDelta`）维护当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长，且不需要跨 Session 持有独占的 `LockWorkspace` 串行锁；当净存储增量为 0（`filesDelta == 0 && filestoreDelta == 0`，如 0 字节写入或同尺寸覆盖）时直接早退，跳过对 `workspace_storage_usage` 热门行的锁与更新；仅在非零增量且账本行尚未初始化或触发配额/下溢拒绝时回退到 `EnsureWorkspaceStorageUsage` + `SELECT ... FOR UPDATE` 以保持精确错误语义。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage`（及清理异常触发的账本重算）在持有独占 `LockWorkspace` 且锁定 `workspace_storage_usage` 行（`FOR UPDATE`）后再聚合事实表，避免与并发 Filestore 写入产生增量覆盖，但不进入普通请求路径。
 
 ```mermaid
 sequenceDiagram
@@ -401,19 +401,18 @@ sequenceDiagram
 	participant D as PostgreSQL
 	participant O as S3
 	participant C as Cleanup worker
-	S->>D: enqueue delayed orphan guard
+	S->>D: enqueue delayed orphan guard (versionless, unique UUIDv4 key)
 	S->>O: stream upload/copy to immutable key
 	alt upload/copy returns an error before Resource transaction
-		S->>O: best-effort delete unique key with unknown version
+		S->>O: best-effort delete unique key (exact version if known, else AllVersions)
 		S->>D: complete guard only after delete/not-found
 	else object write succeeds
 		O-->>S: ETag + VersionID
-		S->>D: attach exact object version to guard
-		S->>D: transaction: validate parent/quota, mutate Resource + File, cancel guard
+		S->>D: transaction: validate parent/quota, mutate Resource + File, cancel guard by (workspace, job, bucket, key)
 	end
 	alt Resource transaction fails, outcome is uncertain, or process crashes
 		D-->>S: pending cleanup job remains unless commit canceled it
-		C->>O: delayed guard deletes only an unreferenced object
+		C->>O: delayed guard deletes all versions of the unreferenced unique key
 	end
 ```
 
@@ -427,7 +426,7 @@ sequenceDiagram
 
 `expires_at` 只影响 Resource 和 Catalog 查询的可见性。cleanup worker 不做全局到期扫描，也不会仅因到期自动软删除 Resource、释放配额或创建对象清理任务；持久化对象继续由覆盖、递归 namespace 清理或 Session cleanup 等既有生命周期路径处理。
 
-若进程在上传完成后、回填 VersionID 前退出，orphan guard 会以空 VersionID 进入清理。由于 blob key 每次写入都唯一，这不会误删其他 Resource 引用的对象。
+`orphan_guard` 哨兵行不在上传后额外发起独立数据库事务回填 `ETag`/`VersionID`，而是保持空 `VersionID` 并由写事务按 `(workspace_uuid, external_id, bucket, key)` 原子取消；若写事务失败、结果未知或进程退出，后台清理 worker 会对空 `VersionID` 任务执行 `AllVersions: true` 删除。由于每次上传/复制都会生成全新 UUIDv4 的不可变 blob key，这不会误删其他 Resource 引用的对象，并把单次 `createFile` 的独立 PostgreSQL 写事务数从 3 降至 2（哨兵入队 + 元数据写事务）。
 
 namespace 写入通过共享/独占两级工作区锁与单 filesystem 锁保持无死锁与跨路径一致性：所有 Filestore namespace mutation（`withFilestoreNamespaceMutation`）在事务最开始先获取与 `LockWorkspace` 同一 64 位键上的共享事务咨询锁 `LockWorkspaceShared`（`pg_advisory_xact_lock_shared`），随后再按固定顺序获取 `FindFilesystemForMutation`（`FOR UPDATE`）、`LockFilesystem`、文件/资源行与 `workspace_storage_usage`。因此同工作区下不同 Session 的 Filestore 写入互相兼容、保持全并发，不再因全局独占 `LockWorkspace` 串行阻塞；同时 Session 创建、Input 挂载/解绑、配额重算、Files API 写入/删除与后台清理继续获取同一键上的独占 `LockWorkspace`（`pg_advisory_xact_lock`），与全部 Filestore 破坏性变更严格互斥，彻底消除“并发挂载后活对象被入队删除”与“双文件挂载 vs 覆盖式 `moveFile` 触发 PostgreSQL `40P01` 死锁”。需要判断 Resource 是否过期时使用 PostgreSQL `now()`，不依赖应用进程时钟。
 
@@ -436,16 +435,18 @@ namespace 写入通过共享/独占两级工作区锁与单 filesystem 锁保持
 - 鉴权阶段 `FindTokenScope` 已在 SQL 中强制 `w.archived_at IS NULL`，并直接投影 filesystem 的 `session_uuid`、`code_session_uuid`、`created_by_api_key_uuid` 与时间戳到 `filestore.Principal`，移除冗余 `GetAdminWorkspace`、`GetFilestoreFilesystem` 与 `FindFilesystemByUUID` 查询。单文件读取（`GetSessionResourceFileForFilesystem`）仍在同一查询中校验活动 filesystem（匹配 `(filesystem_uuid, workspace_uuid, session_uuid)` 且 `deleted_at IS NULL`，虚拟根目录 `/` 同样校验未退役），确保在途已鉴权请求在 `DeleteSession` 后立即返回不存在。
 - 直接写入固定不可变根目录 `/outputs/<file>` 时跳过上传前父目录预检，仍保留嵌套子目录的上传前预检以及写事务内的权威父目录校验（`FindResourceFileWithParent` 单查询同时校验父目录并读取目标路径）。
 - `InsertOwnedFileAndResource`、`UpdateOwnedFileAndResource` 与 `MoveResourceFile` 均通过 CTE 直接返回完整 `sessionResourceFileRow`，省去写入后的回查；`findPutFilestoreFileTargetsTx` 对父目录行直接按 `Path`/`Kind` 分类，避免无谓的 JSON/metadata 展开。
-- 以 `yourbatis.WithLogger` 实测（不含 `BEGIN`/`COMMIT` 与 S3），`/outputs/<file>` 四类写入路径的 SQL 数量如下（优化前新文件 18 条、覆盖 19 条）：
+- 以 `yourbatis.WithLogger` 实测（不含 `BEGIN`/`COMMIT` 与 S3），`/outputs/<file>` 单次 `createFile` 仅包含 2 次独立 PostgreSQL 写事务（哨兵入队 + `PutFilestoreFile`），六类写入路径的 SQL 数量如下（优化前新文件 18 条/3 写事务、覆盖 19 条/3 写事务）：
 
-| `createFile` 场景（`/outputs/<file>`） | 总 SQL 数 | 写事务内 SQL 数 | 说明 |
-| --- | ---: | ---: | --- |
-| 首次写入（`workspace_storage_usage` 行不存在） | 13 | 10 | 含条件更新未命中后的 `Ensure` / `FOR UPDATE` / `Update` 初始化路径 |
-| 稳态新文件（`workspace_storage_usage` 行已存在） | 10 | 7 | 含 `LockWorkspaceShared` 与单次原子条件配额更新 |
-| 稳态覆盖替换对象 | 12 | 9 | 额外包含 `HasMountedSourceReference` 与旧对象 cleanup job 写入 |
-| 超配额覆盖拒绝 | 14 | 11 | 含引用检查、旧对象 job、条件更新未命中后的配额回查并整体回滚 |
+| `createFile` 场景（`/outputs/<file>`） | 独立写事务数 | 总 SQL 数 | 写事务内 SQL 数 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| 首次写入（`workspace_storage_usage` 行不存在） | 2 | 12 | 10 | 含条件更新未命中后的 `Ensure` / `FOR UPDATE` / `Update` 初始化路径 |
+| 稳态新文件（`workspace_storage_usage` 行已存在） | 2 | 9 | 7 | 含 `LockWorkspaceShared` 与单次原子条件配额更新 |
+| 稳态 0 字节新文件 | 2 | 8 | 6 | 净增量为 0，直接跳过 `workspace_storage_usage` 行锁与更新 |
+| 稳态同尺寸覆盖替换对象 | 2 | 10 | 8 | 含引用检查与旧对象清理任务，净增量为 0 跳过配额行锁与更新 |
+| 稳态异尺寸覆盖替换对象 | 2 | 11 | 9 | 额外包含 `HasMountedSourceReference`、旧对象 cleanup job 与单次配额更新 |
+| 超配额覆盖拒绝 | 2 | 13 | 11 | 含引用检查、旧对象 job、条件更新未命中后的配额回查并整体回滚 |
 
-- HTTP OTel 观测通过挂载 `filestore.Handler.Router()` 精细暴露子路由，对 `POST /v1/filestore/fs/createFile`、`POST /v1/filestore/fs/moveFile` 与 `POST /v1/filestore/fs/removeFile` 开启 root span 与 `http.server.request.duration` 直方图指标，其余高频读/列目录/元数据接口保持静默。
+- HTTP OTel 观测通过挂载 `filestore.Handler.Router()` 精细暴露子路由，对 `POST /v1/filestore/fs/createFile`、`POST /v1/filestore/fs/moveFile` 与 `POST /v1/filestore/fs/removeFile` 采用 `measuredRequest`（仅记录 `http.server.request.duration` 直方图指标，不建每请求 root span），其余全部 `/v1/filestore/fs/*` 路由（含读/列目录/元数据/目录变更/未匹配路径）默认保持 `unobservedRequest`。
 
 ## Wire contract
 

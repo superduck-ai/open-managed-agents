@@ -159,9 +159,6 @@ func TestServiceCreateFileHotPathSkipsRedundantLookups(t *testing.T) {
 			enqueueCleanupFn: func(_ context.Context, _ db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
 				return job, nil
 			},
-			attachCleanupFn: func(context.Context, string, string, string, string) error {
-				return nil
-			},
 			putFileFn: func(_ context.Context, input db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
 				return db.FilestoreMutationResult{
 					Node: serviceTestFileEntryFromBlob(filesystem, "file_hot", input.Path, input.Blob),
@@ -475,17 +472,16 @@ func TestServiceCreateFileLeavesGuardWhenDatabaseCommitOutcomeIsUnknown(t *testi
 	filesystem := serviceTestFilesystem()
 	job := db.FilestoreObjectCleanupJob{UUID: "00000000-0000-4000-8000-000000000092", ExternalID: "cleanup_commit_failure"}
 	var uploadedKey string
+	var enqueuedInput db.EnqueueFilestoreObjectCleanupJobInput
 	database := &fakeServiceDatabase{
 		getFilesystemFn: serviceFilesystemLookup(filesystem),
 		getEntryFn:      serviceParentDirectoryLookup(filesystem),
-		enqueueCleanupFn: func(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
+		enqueueCleanupFn: func(_ context.Context, input db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
+			enqueuedInput = input
 			return job, nil
 		},
 		putFileFn: func(context.Context, db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
 			return db.FilestoreMutationResult{}, errors.New("commit result unknown")
-		},
-		attachCleanupFn: func(context.Context, string, string, string, string) error {
-			return nil
 		},
 	}
 	store := &fakeServiceBlobStore{
@@ -505,6 +501,25 @@ func TestServiceCreateFileLeavesGuardWhenDatabaseCommitOutcomeIsUnknown(t *testi
 	assertServiceAPIError(t, apiErr, http.StatusInternalServerError, "internal")
 	if uploadedKey == "" {
 		t.Fatal("upload was not attempted")
+	}
+	if enqueuedInput.Key != uploadedKey || enqueuedInput.VersionID != "" || enqueuedInput.ETag != "" {
+		t.Fatalf("enqueued orphan guard = %+v, want key %q with empty version/etag", enqueuedInput, uploadedKey)
+	}
+	cleanupDB := &fakeFilestoreCleanupDatabase{jobs: []db.FilestoreObjectCleanupJob{{
+		UUID:       job.UUID,
+		ExternalID: job.ExternalID,
+		Bucket:     enqueuedInput.Bucket,
+		Key:        enqueuedInput.Key,
+		VersionID:  enqueuedInput.VersionID,
+	}}}
+	cleanupStore := &fakeCleanupBlobStore{bucket: enqueuedInput.Bucket}
+	worker := NewCleanupWorker(cleanupDB, newFakeCleanupStorageClient(cleanupStore), nil)
+	if err := worker.RunCleanupOnce(context.Background(), "orphan-verify-worker"); err != nil {
+		t.Fatalf("RunCleanupOnce() error = %v", err)
+	}
+	if len(cleanupStore.deleteCalls) != 1 || cleanupStore.deleteCalls[0].key != uploadedKey ||
+		cleanupStore.deleteCalls[0].versionID != "" || !cleanupStore.deleteCalls[0].allVersions {
+		t.Fatalf("cleanup delete calls = %+v, want single AllVersions delete for %q", cleanupStore.deleteCalls, uploadedKey)
 	}
 }
 
@@ -605,10 +620,6 @@ func TestServiceCreateFileStreamsAndPersistsIntegrityMetadata(t *testing.T) {
 	var uploadKey string
 	var uploadOptions storage.UploadOptions
 	var uploadedBody []byte
-	var attachedWorkspaceUUID string
-	var attachedJobExternalID string
-	var attachedETag string
-	var attachedVersionID string
 	database := &fakeServiceDatabase{
 		getFilesystemFn: serviceFilesystemLookup(filesystem),
 		getEntryFn:      serviceParentDirectoryLookup(filesystem),
@@ -619,13 +630,6 @@ func TestServiceCreateFileStreamsAndPersistsIntegrityMetadata(t *testing.T) {
 		putFileFn: func(_ context.Context, input db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
 			putInput = input
 			return db.FilestoreMutationResult{Node: serviceTestFileEntryFromBlob(filesystem, "file_created", input.Path, input.Blob)}, nil
-		},
-		attachCleanupFn: func(_ context.Context, workspaceUUID string, jobExternalID, etag, versionID string) error {
-			attachedWorkspaceUUID = workspaceUUID
-			attachedJobExternalID = jobExternalID
-			attachedETag = etag
-			attachedVersionID = versionID
-			return nil
 		},
 	}
 	store := &fakeServiceBlobStore{
@@ -669,10 +673,6 @@ func TestServiceCreateFileStreamsAndPersistsIntegrityMetadata(t *testing.T) {
 	if enqueueInput.Key != uploadKey || enqueueInput.EntryExternalID != blobUUID || enqueueInput.Bucket != "filestore-test" ||
 		enqueueInput.Reason != "orphan_guard" || !enqueueInput.RunAfter.Equal(serviceTestNow.Add(orphanCleanupDelay)) {
 		t.Fatalf("cleanup enqueue input = %+v", enqueueInput)
-	}
-	if attachedWorkspaceUUID != principal.WorkspaceUUID || attachedJobExternalID != cleanupJob.ExternalID ||
-		attachedETag != "etag-create" || attachedVersionID != "version-create" {
-		t.Fatalf("attached cleanup version = workspace %s, job %q, etag %q, version %q", attachedWorkspaceUUID, attachedJobExternalID, attachedETag, attachedVersionID)
 	}
 	md5Sum := md5.Sum(contents)
 	sha256Sum := sha256.Sum256(contents)
@@ -721,10 +721,6 @@ func TestServiceCopyFilePreservesMetadataAndUsesCopiedObjectIdentity(t *testing.
 	var copiedSourceKey string
 	var copiedDestinationKey string
 	var copyInput db.CopyFilestoreFileInput
-	var attachedWorkspaceUUID string
-	var attachedJobExternalID string
-	var attachedETag string
-	var attachedVersionID string
 	database := &fakeServiceDatabase{
 		getFilesystemFn: serviceFilesystemLookup(filesystem),
 		getEntryFn: func(_ context.Context, _ string, _ string, entryPath string) (db.SessionResourceFile, error) {
@@ -760,13 +756,6 @@ func TestServiceCopyFilePreservesMetadataAndUsesCopiedObjectIdentity(t *testing.
 			}
 			return db.FilestoreMutationResult{Node: serviceTestFileEntryFromBlob(filesystem, "file_copy", input.DestinationPath, blob)}, nil
 		},
-		attachCleanupFn: func(_ context.Context, workspaceUUID string, jobExternalID, etag, versionID string) error {
-			attachedWorkspaceUUID = workspaceUUID
-			attachedJobExternalID = jobExternalID
-			attachedETag = etag
-			attachedVersionID = versionID
-			return nil
-		},
 	}
 	store := &fakeServiceBlobStore{
 		copyFn: func(_ context.Context, sourceKey, destinationKey string) (storage.CopyResult, error) {
@@ -793,10 +782,6 @@ func TestServiceCopyFilePreservesMetadataAndUsesCopiedObjectIdentity(t *testing.
 		t.Fatalf("copy cleanup input = %+v", enqueueInput)
 	}
 	assertCleanupEntryExternalIDMatchesBlobKey(t, enqueueInput)
-	if attachedWorkspaceUUID != principal.WorkspaceUUID || attachedJobExternalID != cleanupJob.ExternalID ||
-		attachedETag != "etag-copy" || attachedVersionID != "version-copy" {
-		t.Fatalf("attached copy cleanup version = workspace %s, job %q, etag %q, version %q", attachedWorkspaceUUID, attachedJobExternalID, attachedETag, attachedVersionID)
-	}
 	if copyInput.SourcePath != "/source.txt" || copyInput.DestinationPath != "/archive/copied.txt" ||
 		copyInput.ExpectedSourceS3Key != stringValue(source.S3Key) || copyInput.ExpectedSourceS3VersionID != stringValue(source.S3VersionID) ||
 		copyInput.DestinationS3Key != copiedDestinationKey || copyInput.DestinationS3ETag != "etag-copy" ||

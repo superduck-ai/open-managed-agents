@@ -29,7 +29,6 @@ func sessionAttachmentTestDatabase(filesystem db.FilestoreFilesystem, put func(d
 		enqueueCleanupFn: func(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
 			return db.FilestoreObjectCleanupJob{ExternalID: "cleanup_attachment"}, nil
 		},
-		attachCleanupFn: func(context.Context, string, string, string, string) error { return nil },
 		putFileFn: func(_ context.Context, input db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
 			return db.FilestoreMutationResult{}, put(input)
 		},

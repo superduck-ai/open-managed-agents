@@ -78,10 +78,9 @@ func TestFilestoreCleanupMapperBuildsPostgresArguments(t *testing.T) {
 				WorkspaceUUID: batch.WorkspaceUUID,
 				Bucket:        "objects",
 				Key:           "key",
-				VersionID:     "version",
 			}),
-			wantArgCount: 6,
-			wantClauses:  []string{"status IN ('pending', 'retry')", "payload->>'version_id'"},
+			wantArgCount: 5,
+			wantClauses:  []string{"status IN ('pending', 'retry')", "payload->>'bucket' = $4", "payload->>'key' = $5"},
 		},
 	}
 
@@ -128,8 +127,6 @@ func TestFilestoreCleanupMapperJobAndSubtreeBuilderContracts(t *testing.T) {
 		JobType:       "cleanup",
 		WorkspaceUUID: "workspace-uuid",
 		LeaseToken:    "worker",
-		ETag:          "etag",
-		VersionID:     "version",
 		Reason:        "temporary",
 		RunAfter:      now,
 		MaxAttempts:   3,
@@ -206,17 +203,6 @@ func TestFilestoreCleanupMapperJobAndSubtreeBuilderContracts(t *testing.T) {
 				wantKind:          yourbatis.StatementSelect,
 				wantArgumentNames: []string{"params.JobType", "params.MaxLeaseAttempts", "params.Limit", "params.JobType", "params.MaxLeaseAttempts", "params.Limit", "params.WorkerID"},
 				wantSQLFragments:  []string{"FOR UPDATE OF j SKIP LOCKED", "leased_jobs AS", "locked_by = $7"},
-			},
-		},
-		{
-			name: "attach object version",
-			contract: mapperBuilderContract{
-				statement:         filestoreCleanupMapperAttachObjectVersionStatement,
-				bound:             buildFilestoreCleanupMapperAttachObjectVersion(yourbatis.DialectPostgres, mutationParams),
-				wantID:            "FilestoreCleanupMapper.AttachObjectVersion",
-				wantKind:          yourbatis.StatementUpdate,
-				wantArgumentNames: []string{"params.ETag", "params.VersionID", "params.JobExternalID", "params.JobType", "params.WorkspaceUUID"},
-				wantSQLFragments:  []string{"jsonb_build_object", "external_id = $3", "status IN ('pending', 'retry')"},
 			},
 		},
 		{
@@ -325,7 +311,6 @@ func TestFilestoreCleanupMapperScopeAndLeaseBuilderContracts(t *testing.T) {
 		WorkspaceUUID: "workspace-uuid",
 		Bucket:        "objects",
 		Key:           "object-key",
-		VersionID:     "version",
 	}
 	tests := []struct {
 		name     string
@@ -376,7 +361,7 @@ func TestFilestoreCleanupMapperScopeAndLeaseBuilderContracts(t *testing.T) {
 			bound:             buildFilestoreCleanupMapperCancelAttachedObjectJob(yourbatis.DialectPostgres, mutationParams),
 			wantID:            "FilestoreCleanupMapper.CancelAttachedObjectJob",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"params.JobExternalID", "params.JobType", "params.WorkspaceUUID", "params.Bucket", "params.Key", "params.VersionID"},
+			wantArgumentNames: []string{"params.JobExternalID", "params.JobType", "params.WorkspaceUUID", "params.Bucket", "params.Key"},
 			wantSQLFragments:  []string{"status = 'canceled'", "payload->>'bucket' = $4", "payload->>'key' = $5"},
 		}},
 	}
@@ -420,10 +405,6 @@ func TestFilestoreCleanupMapperJobAndSubtreeMethodsPropagateExecutionErrors(t *t
 		}}},
 		{name: "lease filesystem jobs", contract: mapperExecutionErrorContract{statementID: "FilestoreCleanupMapper.LeaseFilesystemJobs", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewFilestoreCleanupMapper(executor).LeaseFilesystemJobs(ctx, leaseParams)
-			return err
-		}}},
-		{name: "attach object version", contract: mapperExecutionErrorContract{statementID: "FilestoreCleanupMapper.AttachObjectVersion", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
-			_, err := NewFilestoreCleanupMapper(executor).AttachObjectVersion(ctx, mutationParams)
 			return err
 		}}},
 		{name: "complete pending job", contract: mapperExecutionErrorContract{statementID: "FilestoreCleanupMapper.CompletePendingObjectJob", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {

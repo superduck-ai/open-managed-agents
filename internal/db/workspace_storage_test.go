@@ -1,10 +1,46 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/superduck-ai/yourbatis"
 )
+
+type forbiddenStorageExecutor struct {
+	t *testing.T
+}
+
+func (e forbiddenStorageExecutor) Query(_ context.Context, statement yourbatis.Statement, _ yourbatis.BoundSQL) (*sql.Rows, error) {
+	e.t.Fatalf("unexpected Query(%s) for zero storage delta", statement.ID)
+	return nil, nil
+}
+
+func (e forbiddenStorageExecutor) Exec(_ context.Context, statement yourbatis.Statement, _ yourbatis.BoundSQL) (sql.Result, error) {
+	e.t.Fatalf("unexpected Exec(%s) for zero storage delta", statement.ID)
+	return nil, nil
+}
+
+func (forbiddenStorageExecutor) Dialect() yourbatis.Dialect {
+	return yourbatis.DialectPostgres
+}
+
+func TestApplyWorkspaceStorageDeltaTxSkipsZeroDeltaWithPositiveLimit(t *testing.T) {
+	err := applyWorkspaceStorageDeltaTx(
+		context.Background(),
+		forbiddenStorageExecutor{t: t},
+		"22222222-2222-4222-8222-222222222222",
+		0,
+		0,
+		1024,
+	)
+	if err != nil {
+		t.Fatalf("applyWorkspaceStorageDeltaTx(0, 0, 1024) error = %v", err)
+	}
+}
 
 func TestAddWorkspaceStorageDelta(t *testing.T) {
 	t.Run("rejects underflow and overflow", func(t *testing.T) {

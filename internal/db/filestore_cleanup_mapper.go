@@ -20,7 +20,6 @@ type FilestoreCleanupMapper interface {
 	InsertObjectJob(ctx context.Context, params filestoreCleanupJobInsertParams) (filestoreObjectCleanupJobRow, error)
 	LeaseFilesystemJobs(ctx context.Context, params filestoreCleanupJobLeaseParams) ([]filestoreFilesystemCleanupJobRow, error)
 	LeaseObjectJobs(ctx context.Context, params filestoreCleanupJobLeaseParams) ([]filestoreObjectCleanupJobRow, error)
-	AttachObjectVersion(ctx context.Context, params filestoreCleanupJobMutationParams) (int64, error)
 	CompletePendingObjectJob(ctx context.Context, params filestoreCleanupJobMutationParams) (int64, error)
 	CompleteLeasedObjectJob(ctx context.Context, params filestoreCleanupJobMutationParams) (int64, error)
 	FailLeasedJob(ctx context.Context, params filestoreCleanupJobMutationParams) (int64, error)
@@ -76,8 +75,6 @@ type filestoreCleanupJobMutationParams struct {
 	JobType       string
 	WorkspaceUUID string
 	LeaseToken    string
-	ETag          string
-	VersionID     string
 	Bucket        string
 	Key           string
 	Reason        string

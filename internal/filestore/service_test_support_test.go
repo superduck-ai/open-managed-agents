@@ -180,7 +180,6 @@ type fakeServiceDatabase struct {
 	removeFileFn              func(context.Context, db.RemoveSessionResourceFileInput) (db.FilestoreMutationResult, error)
 	removeDirectoryFn         func(context.Context, db.RemoveFilestoreDirectoryInput) (db.FilestoreMutationResult, error)
 	enqueueCleanupFn          func(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error)
-	attachCleanupFn           func(context.Context, string, string, string, string) error
 	completeCleanupFn         func(context.Context, string) error
 }
 
@@ -273,13 +272,6 @@ func (f *fakeServiceDatabase) EnqueueFilestoreObjectCleanupJob(ctx context.Conte
 		panic("unexpected EnqueueFilestoreObjectCleanupJob call")
 	}
 	return f.enqueueCleanupFn(ctx, input)
-}
-
-func (f *fakeServiceDatabase) AttachFilestoreObjectCleanupJobVersion(ctx context.Context, workspaceUUID string, jobExternalID, etag, versionID string) error {
-	if f.attachCleanupFn == nil {
-		panic("unexpected AttachFilestoreObjectCleanupJobVersion call")
-	}
-	return f.attachCleanupFn(ctx, workspaceUUID, jobExternalID, etag, versionID)
 }
 
 func (f *fakeServiceDatabase) CompleteFilestoreObjectCleanupJob(ctx context.Context, jobUUID string) error {

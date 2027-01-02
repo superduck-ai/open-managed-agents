@@ -40,7 +40,6 @@ type filestoreDatabase interface {
 	RemoveFilestoreFile(context.Context, db.RemoveSessionResourceFileInput) (db.FilestoreMutationResult, error)
 	RemoveFilestoreDirectory(context.Context, db.RemoveFilestoreDirectoryInput) (db.FilestoreMutationResult, error)
 	EnqueueFilestoreObjectCleanupJob(context.Context, db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error)
-	AttachFilestoreObjectCleanupJobVersion(context.Context, string, string, string, string) error
 	CompleteFilestoreObjectCleanupJob(context.Context, string) error
 }
 
@@ -210,17 +209,16 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 	hashedReader := io.TeeReader(uploadReader, io.MultiWriter(md5Hash, sha256Hash))
 	mediaType := normalizeMediaType(params.MediaType)
 	var upload storage.UploadResult
-	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (objectWriteResult, *apiError) {
+	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(objectKey string) (string, *apiError) {
 		var err error
 		upload, err = s.store.Upload(ctx, objectKey, hashedReader, storage.UploadOptions{Size: -1, ContentType: mediaType})
-		result := objectWriteResult{ETag: upload.ETag, VersionID: upload.VersionID}
 		if err != nil {
-			return result, mapBlobstoreError("upload file", err)
+			return upload.VersionID, mapBlobstoreError("upload file", err)
 		}
 		if s.cfg.Storage.MaxFileBytes > 0 && upload.Size > s.cfg.Storage.MaxFileBytes {
-			return result, fileTooLargeError(nil)
+			return upload.VersionID, fileTooLargeError(nil)
 		}
-		return result, nil
+		return upload.VersionID, nil
 	})
 	if apiErr != nil {
 		return fileResponse{}, apiErr
@@ -296,14 +294,13 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 	}
 	now := s.now().UTC()
 	var copyResult storage.CopyResult
-	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(destinationKey string) (objectWriteResult, *apiError) {
+	staged, apiErr := s.stageFilestoreObject(ctx, principal, filesystem, now, func(destinationKey string) (string, *apiError) {
 		var err error
 		copyResult, err = s.store.Copy(ctx, *source.S3Key, destinationKey)
-		result := objectWriteResult{ETag: copyResult.ETag, VersionID: copyResult.VersionID}
 		if err != nil {
-			return result, mapBlobstoreError("copy file", err)
+			return copyResult.VersionID, mapBlobstoreError("copy file", err)
 		}
-		return result, nil
+		return copyResult.VersionID, nil
 	})
 	if apiErr != nil {
 		return fileResponse{}, apiErr
@@ -524,24 +521,17 @@ func (s *Service) enqueueOrphanCleanup(
 	return job, nil
 }
 
-type objectWriteResult struct {
-	ETag      string
-	VersionID string
-}
-
 type stagedFilestoreObject struct {
 	Key        string
 	CleanupJob db.FilestoreObjectCleanupJob
 }
 
-// stageFilestoreObject 统一保护“先写对象、后提交元数据”的非原子窗口。
-// 写入或版本登记失败时立即尝试回收；数据库提交结果未知时则由调用方保留哨兵等待后台裁决。
 func (s *Service) stageFilestoreObject(
 	ctx context.Context,
 	principal Principal,
 	filesystem db.FilestoreFilesystem,
 	now time.Time,
-	write func(string) (objectWriteResult, *apiError),
+	write func(string) (string, *apiError),
 ) (stagedFilestoreObject, *apiError) {
 	blobUUID := uuid.NewV4().String()
 	key := filestoreObjectKey(principal.WorkspaceUUID, filesystem.UUID, blobUUID)
@@ -549,20 +539,15 @@ func (s *Service) stageFilestoreObject(
 	if apiErr != nil {
 		return stagedFilestoreObject{}, apiErr
 	}
-	result, apiErr := write(key)
+	versionID, apiErr := write(key)
 	if apiErr != nil {
-		s.discardOrphan(ctx, cleanupJob, key, result.VersionID)
-		return stagedFilestoreObject{}, apiErr
-	}
-	if apiErr := s.attachOrphanVersion(ctx, principal.WorkspaceUUID, cleanupJob, result.ETag, result.VersionID); apiErr != nil {
-		s.discardOrphan(ctx, cleanupJob, key, result.VersionID)
+		s.discardOrphan(ctx, cleanupJob, key, versionID)
 		return stagedFilestoreObject{}, apiErr
 	}
 	return stagedFilestoreObject{Key: key, CleanupJob: cleanupJob}, nil
 }
 
 func (s *Service) discardOrphan(ctx context.Context, job db.FilestoreObjectCleanupJob, key, versionID string) {
-	// 客户端取消请求后仍给补偿动作一个短暂独立窗口；删除失败则保留任务交由后台重试。
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	deleteOptions := storage.DeleteOptions{VersionID: versionID, AllVersions: versionID == ""}
@@ -570,19 +555,6 @@ func (s *Service) discardOrphan(ctx context.Context, job db.FilestoreObjectClean
 		return
 	}
 	_ = s.db.CompleteFilestoreObjectCleanupJob(cleanupCtx, job.UUID)
-}
-
-func (s *Service) attachOrphanVersion(
-	ctx context.Context,
-	workspaceUUID string,
-	job db.FilestoreObjectCleanupJob,
-	etag string,
-	versionID string,
-) *apiError {
-	if err := s.db.AttachFilestoreObjectCleanupJobVersion(ctx, workspaceUUID, job.ExternalID, etag, versionID); err != nil {
-		return internalError("record uploaded object version", err)
-	}
-	return nil
 }
 
 func validateFilesystemAndPath(filesystemID, value string, allowRoot bool) *apiError {

@@ -54,17 +54,13 @@ var (
 )
 
 var routeTelemetry = map[string]requestTelemetry{
-	"/healthz":                                                  unobservedRequest,
-	"/readyz":                                                   unobservedRequest,
-	"/connector/*":                                              unobservedRequest,
-	"/v1/filestore/fs/listDirectory":                            unobservedRequest,
-	"/v1/filestore/fs/readFile":                                 unobservedRequest,
-	"/v1/filestore/fs/readMetadata":                             unobservedRequest,
-	"/v1/filestore/fs/makeDirectory":                            unobservedRequest,
-	"/v1/filestore/fs/removeDirectory":                          unobservedRequest,
-	"/v1/filestore/fs/copyFile":                                 unobservedRequest,
-	"/v1/filestore/fs/moveDirectory":                            unobservedRequest,
-	"/v1/sessions/{session_id}/events/stream":                   unobservedRequest,
+	"/healthz":                                unobservedRequest,
+	"/readyz":                                 unobservedRequest,
+	"/connector/*":                            unobservedRequest,
+	"/v1/filestore/fs/createFile":             measuredRequest,
+	"/v1/filestore/fs/moveFile":               measuredRequest,
+	"/v1/filestore/fs/removeFile":             measuredRequest,
+	"/v1/sessions/{session_id}/events/stream": unobservedRequest,
 	"/v1/sessions/{session_id}/threads/{thread_id}/stream":      unobservedRequest,
 	"/web-api/sessions/{sessionId}/stream":                      unobservedRequest,
 	"/v1/code/upstreamproxy/ws":                                 unobservedRequest,
@@ -183,7 +179,7 @@ func matchRequestTelemetry(routes chi.Routes, r *http.Request) (string, requestT
 	if policy, ok := routeTelemetry[matched]; ok {
 		return matched, policy
 	}
-	if matched == "" && strings.HasPrefix(r.URL.Path, "/v1/filestore/fs/") {
+	if strings.HasPrefix(r.URL.Path, "/v1/filestore/fs/") {
 		return matched, unobservedRequest
 	}
 	return matched, tracedRequest

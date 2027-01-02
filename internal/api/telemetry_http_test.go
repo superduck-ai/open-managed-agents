@@ -222,9 +222,9 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		{http.MethodGet, "/v1/code/sessions/cse_a/worker/events/stream", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/logs", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/traces", unobservedRequest},
-		{http.MethodPost, "/v1/filestore/fs/createFile", tracedRequest},
-		{http.MethodPost, "/v1/filestore/fs/moveFile", tracedRequest},
-		{http.MethodPost, "/v1/filestore/fs/removeFile", tracedRequest},
+		{http.MethodPost, "/v1/filestore/fs/createFile", measuredRequest},
+		{http.MethodPost, "/v1/filestore/fs/moveFile", measuredRequest},
+		{http.MethodPost, "/v1/filestore/fs/removeFile", measuredRequest},
 		{http.MethodPost, "/v1/filestore/fs/listDirectory", unobservedRequest},
 		{http.MethodPost, "/v1/filestore/fs/readFile", unobservedRequest},
 		{http.MethodPost, "/v1/filestore/fs/readMetadata", unobservedRequest},
@@ -254,7 +254,7 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 	}
 }
 
-func TestFilestoreMutationRoutesEmitSpansAndMetrics(t *testing.T) {
+func TestFilestoreMutationRoutesEmitMetricsWithoutSpans(t *testing.T) {
 	recorder := telemetrytest.SpanRecorder(t)
 	reader := telemetrytest.MetricReader(t)
 	credentials, err := codesessions.NewSessionCredentials(config.Config{})
@@ -271,6 +271,10 @@ func TestFilestoreMutationRoutesEmitSpansAndMetrics(t *testing.T) {
 		"/v1/filestore/fs/listDirectory",
 		"/v1/filestore/fs/readFile",
 		"/v1/filestore/fs/readMetadata",
+		"/v1/filestore/fs/makeDirectory",
+		"/v1/filestore/fs/removeDirectory",
+		"/v1/filestore/fs/copyFile",
+		"/v1/filestore/fs/moveDirectory",
 	} {
 		beforeSpans := len(recorder.Ended())
 		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, quietPath, nil))
@@ -291,12 +295,8 @@ func TestFilestoreMutationRoutesEmitSpansAndMetrics(t *testing.T) {
 			mutationReader := telemetrytest.MetricReader(t)
 			beforeSpans := len(recorder.Ended())
 			server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, mutationPath, nil))
-			spans := recorder.Ended()
-			if len(spans) != beforeSpans+1 {
-				t.Fatalf("%s emitted %d spans, want 1", mutationPath, len(spans)-beforeSpans)
-			}
-			if got := spans[len(spans)-1].Name(); got != "POST "+mutationPath {
-				t.Fatalf("%s span name = %q, want %q", mutationPath, got, "POST "+mutationPath)
+			if len(recorder.Ended()) != beforeSpans {
+				t.Fatalf("%s unexpectedly emitted a span", mutationPath)
 			}
 			telemetrytest.AssertSingle(t, telemetrytest.Collect(t, mutationReader), "http.server.request.duration", 0, map[string]string{
 				"http.request.method":       "POST",

@@ -376,7 +376,7 @@ test('super admin topbar searches organization names and IDs through the platfor
   }) as typeof fetch;
   mount('/platform-admin', 'en');
   fireEvent.click(await screen.findByRole('button', { name: /Search super admin/ }));
-  expect(screen.getByRole('option', { name: /Super administrators/ })).toBeTruthy();
+  expect(await screen.findByRole('option', { name: /Super administrators/ })).toBeTruthy();
   expect(screen.queryByRole('option', { name: /API keys/ })).toBeNull();
   fireEvent.change(screen.getByRole('combobox'), { target: { value: 'Research' } });
   expect(await screen.findByRole('option', { name: /Research team/ })).toBeTruthy();

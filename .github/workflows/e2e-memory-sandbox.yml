@@ -9,6 +9,8 @@ on:
       - 'go.sum'
       - 'justfile'
       - 'scripts/generate-go.sh'
+      - 'scripts/verify-go-test-json.py'
+      - 'scripts/tests/verify_ci_gates_test.py'
       - '.github/workflows/e2e-memory-sandbox.yml'
   push:
     branches:
@@ -20,7 +22,18 @@ on:
       - 'go.sum'
       - 'justfile'
       - 'scripts/generate-go.sh'
+      - 'scripts/verify-go-test-json.py'
+      - 'scripts/tests/verify_ci_gates_test.py'
       - '.github/workflows/e2e-memory-sandbox.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode (local uses e2b-local Docker runtime; hosted requires E2B_E2E_CONFIG_YAML secret)
+        type: choice
+        default: local
+        options:
+          - local
+          - hosted
 
 permissions:
   contents: read
@@ -34,6 +47,10 @@ jobs:
     name: Memory sandbox lifetime
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      E2E_MODE: ${{ inputs.mode || 'local' }}
+      OMA_E2B_LOCAL_IMAGE: ${{ vars.OMA_E2B_LOCAL_IMAGE || 'ghcr.io/superduck-ai/e2b-local:latest' }}
+      OMA_WORKER_CONTROL_IMAGE: ${{ vars.OMA_WORKER_CONTROL_IMAGE || 'ghcr.io/superduck-ai/managed-agent-sandbox:latest' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -44,8 +61,137 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Self-test zero-skip JSON gate verifier
+        run: python3 -m unittest -v scripts/tests/verify_ci_gates_test.py
+
       - name: Generate Go sources
         run: ./scripts/generate-go.sh
 
-      - name: Run Memory Store sandbox lifetime tests
-        run: go test ./tests -tags e2e -count=1 -timeout 25m -run 'TestMemorySandbox'
+      - name: Start isolated local E2B, PostgreSQL 17, and MinIO runtime
+        if: env.E2E_MODE == 'local'
+        run: |
+          set -euo pipefail
+          test -e /dev/fuse || sudo modprobe fuse
+          for image in postgres:17-alpine pgsty/minio:latest "$OMA_E2B_LOCAL_IMAGE" "$OMA_WORKER_CONTROL_IMAGE"; do
+            docker pull "$image"
+          done
+
+          runtime_dir="$RUNNER_TEMP/memory-sandbox-e2e"
+          envd_dir="$runtime_dir/envd-bin"
+          mkdir -p "$envd_dir"
+
+          docker run --rm --user root -v "$envd_dir:/envd-out" --entrypoint sh "$OMA_E2B_LOCAL_IMAGE" \
+            -c 'cp /app/envd-bin/* /envd-out/'
+
+          sed "s|__ENVD_BIN_DIR__|${envd_dir}|g" deploy/docker-compose/e2b-local.yaml > "$runtime_dir/e2b-local.yaml"
+
+          docker run -d --name oma-e2e-pg \
+            --tmpfs /var/lib/postgresql/data:rw,size=1g \
+            -e POSTGRES_USER=oma_e2e \
+            -e POSTGRES_PASSWORD=oma_e2e_pass \
+            -e POSTGRES_DB=oma_e2e \
+            -p 127.0.0.1:15432:5432 \
+            postgres:17-alpine -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+
+          docker run -d --name oma-e2e-minio \
+            -e MINIO_ROOT_USER=minioadmin \
+            -e MINIO_ROOT_PASSWORD=minioadmin \
+            -p 127.0.0.1:19000:9000 \
+            pgsty/minio:latest server /data
+
+          docker run -d --name oma-e2e-e2b \
+            --network host \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$runtime_dir/e2b-local.yaml:/etc/e2b-local/config.yaml:ro" \
+            -v "$envd_dir:$envd_dir:ro" \
+            "$OMA_E2B_LOCAL_IMAGE"
+
+          for i in $(seq 1 40); do
+            if docker exec oma-e2e-pg pg_isready -U oma_e2e -d oma_e2e >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          docker exec oma-e2e-pg psql -U oma_e2e -d oma_e2e -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS pgcrypto;"
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:19000/minio/health/live >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          for i in $(seq 1 40); do
+            if curl -sS http://127.0.0.1:3099/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          ./scripts/generate-upstream-proxy-ca-key.sh "$runtime_dir/proxy-ca.pem" >/dev/null
+
+          cat > "$runtime_dir/config.yaml" <<EOF
+          env: dev
+          server:
+            addr: 127.0.0.1:38080
+          database:
+            url: postgresql://oma_e2e:oma_e2e_pass@127.0.0.1:15432/oma_e2e?sslmode=disable
+          redis:
+            url: redis://127.0.0.1:6379
+          nats:
+            url: nats://127.0.0.1:4222
+          storage:
+            type: s3
+            s3:
+              endpoint: http://127.0.0.1:19000
+              bucket: claude-files
+              region: us-east-1
+              access_key_id: minioadmin
+              secret_access_key: minioadmin
+              force_path_style: true
+          e2b:
+            api_key: e2b_0000000000000000000000000000000000000000
+            api_url: http://127.0.0.1:3099
+            sandbox_url: http://127.0.0.1:3099
+            local_service_host: 127.0.0.1
+            local_port_lookup: true
+            template: ${OMA_WORKER_CONTROL_IMAGE}
+          code_session:
+            upstream_proxy_disable_ssrf_protection: true
+            upstream_proxy_mitm_enabled: true
+            upstream_proxy_ca_key_file: ${runtime_dir}/proxy-ca.pem
+          vault:
+            master_key:
+              local:
+                version: 1
+                kek: "rFF/9K42dW9xtX3zvE3rm6HzJshGCVntS62F2884M78="
+          EOF
+          echo "CONFIG_FILE=$runtime_dir/config.yaml" >> "$GITHUB_ENV"
+
+      - name: Materialize hosted E2B configuration
+        if: env.E2E_MODE == 'hosted'
+        env:
+          HOSTED_CONFIG_YAML: ${{ secrets.E2B_E2E_CONFIG_YAML }}
+        run: |
+          set -euo pipefail
+          if [ -z "$HOSTED_CONFIG_YAML" ]; then
+            echo "ERROR: hosted E2B mode requires secrets.E2B_E2E_CONFIG_YAML; refusing to skip and fake green" >&2
+            exit 1
+          fi
+          umask 077
+          cfg_path="$RUNNER_TEMP/hosted-e2e-config.yaml"
+          printf '%s' "$HOSTED_CONFIG_YAML" > "$cfg_path"
+          echo "CONFIG_FILE=$cfg_path" >> "$GITHUB_ENV"
+
+      - name: Run Memory Store sandbox lifetime tests (strict zero-skip gate)
+        run: |
+          python3 scripts/verify-go-test-json.py \
+            --require-test TestMemorySandboxCrossSessionLifetime \
+            --require-package github.com/superduck-ai/open-managed-agents/tests \
+            -- go test -json ./tests -tags e2e -count=1 -timeout 25m -run '^TestMemorySandboxCrossSessionLifetime$'
+
+      - name: Clean up local E2B runtime containers
+        if: always() && env.E2E_MODE == 'local'
+        run: |
+          docker rm -f oma-e2e-e2b oma-e2e-minio oma-e2e-pg >/dev/null 2>&1 || true
+          docker ps -aq --filter 'name=e2b-envd-' | xargs -r docker rm -f >/dev/null 2>&1 || true

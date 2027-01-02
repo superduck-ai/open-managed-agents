@@ -147,6 +147,7 @@ test('第一步独立完成授权，第三步选择目标后才能保存正式�
   expect(posts[0].body).toEqual({ name: '测试渠道' });
   expect(screen.getByRole('button', { name: '下一步' }).hasAttribute('disabled')).toBe(true);
   bound = true;
+  await waitFor(() => expect(poll).toBeDefined());
   poll!();
   await screen.findByText('飞书绑定成功');
   expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();
@@ -235,6 +236,7 @@ test('已有未绑定渠道在短暂断网后继续同步完整绑定状态', as
   }) as typeof fetch;
   mount(channel, { ...initialValue, agentId: 'agent-test', environmentId: 'env-test' });
   await screen.findByRole('alert');
+  await waitFor(() => expect(poll).toBeDefined());
   poll!();
   await screen.findByText('飞书绑定成功');
   expect(screen.queryByRole('alert')).toBeNull();
@@ -378,6 +380,7 @@ test('授权替换应用 ID 时清除旧密钥，手动路径需要重新填写'
   mount(null, { ...initialValue, app_id: 'cli_old', app_secret: 'old-secret' });
   fireEvent.click(screen.getByRole('button', { name: '使用飞书扫码授权' }));
   await screen.findByText('等待飞书扫码确认');
+  await waitFor(() => expect(poll).toBeDefined());
   poll();
   await screen.findByText('飞书绑定成功');
   fireEvent.click(screen.getByRole('radio', { name: '手动输入' }));

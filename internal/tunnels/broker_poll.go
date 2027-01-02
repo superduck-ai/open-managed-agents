@@ -42,7 +42,7 @@ func (b *Broker) Poll(ctx context.Context, tunnelUUID string, tokenHash [sha256.
 		pollCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	commands, err := b.pollCommands(pollCtx, consumers, tunnelUUID, tokenHash, limit, timeout <= 0)
+	commands, err := b.pollCommands(ctx, pollCtx, consumers, tunnelUUID, tokenHash, limit, timeout <= 0)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -76,7 +76,7 @@ func (b *Broker) pollConsumers(ctx context.Context, tunnelUUID string, channels 
 	return consumers, nil
 }
 
-func (b *Broker) pollCommands(ctx context.Context, consumers []jetstream.Consumer, tunnelUUID string, tokenHash [sha256.Size]byte, limit int, noWait bool) ([]ClaimedCommand, error) {
+func (b *Broker) pollCommands(ctx, waitCtx context.Context, consumers []jetstream.Consumer, tunnelUUID string, tokenHash [sha256.Size]byte, limit int, noWait bool) ([]ClaimedCommand, error) {
 	commands := make([]ClaimedCommand, 0, min(limit, len(consumers)))
 	var firstErr error
 	for _, consumer := range consumers {
@@ -86,8 +86,6 @@ func (b *Broker) pollCommands(ctx context.Context, consumers []jetstream.Consume
 		if len(commands) == limit {
 			break
 		}
-		// Bound SDK preallocation for a single fetch, independently of queue size
-		// and the number of in-flight requests.
 		batch, err := consumer.FetchNoWait(min(limit-len(commands), pollFetchBatchSize))
 		if err == nil {
 			result := b.collectPollBatch(ctx, tunnelUUID, tokenHash, batch)
@@ -101,28 +99,29 @@ func (b *Broker) pollCommands(ctx context.Context, consumers []jetstream.Consume
 	if len(commands) > 0 || firstErr != nil || noWait {
 		return commands, firstErr
 	}
-	for start := 0; ctx.Err() == nil; {
+	for start := 0; waitCtx.Err() == nil; {
 		count := min(limit, len(consumers))
-		result := b.pollRound(ctx, consumers, start, count, tunnelUUID, tokenHash)
+		result := b.pollRoundWithCaller(ctx, waitCtx, consumers, start, count, tunnelUUID, tokenHash)
 		if len(result.commands) > 0 || result.err != nil {
 			return result.commands, result.err
 		}
 		start = (start + count) % len(consumers)
 	}
-	return nil, ctx.Err()
+	return nil, waitCtx.Err()
 }
 
-// A finite round reserves one slot per pull before requesting any messages.
-// All pulls settle before returning: no ready delivery is abandoned for a
-// different channel's first result, and no worker starts another pull.
 func (b *Broker) pollRound(ctx context.Context, consumers []jetstream.Consumer, start, count int, tunnelUUID string, tokenHash [sha256.Size]byte) pollResult {
+	return b.pollRoundWithCaller(ctx, ctx, consumers, start, count, tunnelUUID, tokenHash)
+}
+
+func (b *Broker) pollRoundWithCaller(ctx, waitCtx context.Context, consumers []jetstream.Consumer, start, count int, tunnelUUID string, tokenHash [sha256.Size]byte) pollResult {
 	wait := pollRoundWait
-	if deadline, ok := ctx.Deadline(); ok {
+	if deadline, ok := waitCtx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline))
 	}
 	if wait <= 0 {
-		<-ctx.Done()
-		return pollResult{err: ctx.Err()}
+		<-waitCtx.Done()
+		return pollResult{err: waitCtx.Err()}
 	}
 	results := make(chan pollResult, count)
 	for i := range count {

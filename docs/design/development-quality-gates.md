@@ -68,6 +68,12 @@ review 阶段只允许读取代码，终端记录不完整时允许另写临时�
 
 ## 验收
 
+- `.github/workflows/web-ci.yml` 在 PR 与 `main` 推送时执行 `web/` 的 i18n 校验、TypeScript 构建（`bun run build`）、bundle 检查（`bun run lint:bundle`）和 4 分片并行 Bun 测试；`scripts/verify-bun-test-junit.py` 解析 JUnit XML，强制零跳过、零失败且每个分片至少执行规定数量用例。
+- `.github/workflows/unit-tests.yml` 将默认 Go 单测分 2 路并行执行并开启 `-race`。
+- `.github/workflows/e2e-memory-sandbox.yml` 默认在隔离的本地 `e2b-local` + PostgreSQL 17 + MinIO 环境中执行 `TestMemorySandboxCrossSessionLifetime`，通过 `scripts/verify-go-test-json.py` 解析 `go test -json` 事件流，强制目标测试记录 `pass` 且跳过数为 0；`workflow_dispatch` 选择 `hosted` 模式时缺少配置 secret 直接失败，不再以 `t.Skip` 返回假绿。
+- `.github/workflows/pg-integration-tests.yml` 按包和分片并行执行带 `integration` 标签的 PostgreSQL 17 集成测试（`cmd/vault-migrate`、`internal/{api,channels,db,devinit,environments,platformadmin,platformauth}` 与 `tests/`），每个分片使用独立 tmpfs PostgreSQL 17 实例与按包隔离的数据库，通过 `scripts/select-integration-tests.py`、`scripts/run-pg-integration.sh` 与 `scripts/verify-go-test-json.py` 强制零跳过与实际执行数校验。
+- `python3 -m unittest -v scripts/tests/verify_ci_gates_test.py` 验证 Go `-json` 与 Bun JUnit 门禁解析器的正负样本（跳过、空匹配、先败后过、非零退出码均拒绝）。
+
 生成缓存的验收使用 `go test ./cmd/generate-go -count=1`，覆盖失败、中断、并发、输入和产物变化、删除 Mapper、强制重建、无关代码修改及重启脚本。两个 Just 入口另用 `just --dry-run server` 和 `just --dry-run restart-server` 确认只调用一次重启脚本；Go 单测不依赖 Just。DB 实际生成后执行 `go test ./internal/db -count=1`，确认生成代码可编译且 Mapper 测试通过。
 
 ```bash

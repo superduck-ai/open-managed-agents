@@ -15,8 +15,13 @@ concurrency:
 
 jobs:
   unit-tests:
+    name: Go unit tests -race (shard ${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
@@ -25,5 +30,15 @@ jobs:
           cache: true
       - name: Generate Go sources
         run: ./scripts/generate-go.sh
-      - name: Run unit tests
-        run: go test ./... -count=1
+      - name: Run unit tests with race detector
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: 2
+        run: |
+          mapfile -t pkgs < <(go list ./... | sort | awk -v s="$SHARD" -v n="$TOTAL_SHARDS" '(NR-1) % n == (s-1)')
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "no Go unit packages selected for shard $SHARD/$TOTAL_SHARDS" >&2
+            exit 1
+          fi
+          echo "Running -race unit tests for ${#pkgs[@]} packages (shard $SHARD/$TOTAL_SHARDS)"
+          go test -race -count=1 "${pkgs[@]}"

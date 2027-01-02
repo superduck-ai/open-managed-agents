@@ -1,0 +1,221 @@
+name: Go PG17 integration tests
+
+on:
+  pull_request:
+    paths:
+      - '**/*.go'
+      - 'internal/db/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'scripts/generate-go.sh'
+      - 'scripts/run-pg-integration.sh'
+      - 'scripts/select-integration-tests.py'
+      - 'scripts/verify-go-test-json.py'
+      - 'scripts/tests/verify_ci_gates_test.py'
+      - '.github/workflows/pg-integration-tests.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - '**/*.go'
+      - 'internal/db/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'scripts/generate-go.sh'
+      - 'scripts/run-pg-integration.sh'
+      - 'scripts/select-integration-tests.py'
+      - 'scripts/verify-go-test-json.py'
+      - 'scripts/tests/verify_ci_gates_test.py'
+      - '.github/workflows/pg-integration-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pg-integration-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pg-integration:
+    name: PG17 integration (${{ matrix.shard.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: internal-core
+            kind: multi
+            packages: "./cmd/vault-migrate ./internal/channels ./internal/devinit ./internal/platformadmin ./internal/platformauth"
+            race: "true"
+          - name: internal-api
+            kind: single
+            package: "./internal/api"
+            shard_spec: "1/1"
+            race: "true"
+          - name: internal-env
+            kind: single
+            package: "./internal/environments"
+            shard_spec: "1/1"
+            race: "true"
+          - name: db-1of4
+            kind: single
+            package: "./internal/db"
+            shard_spec: "1/4"
+            race: "true"
+          - name: db-2of4
+            kind: single
+            package: "./internal/db"
+            shard_spec: "2/4"
+            race: "true"
+          - name: db-3of4
+            kind: single
+            package: "./internal/db"
+            shard_spec: "3/4"
+            race: "true"
+          - name: db-4of4
+            kind: single
+            package: "./internal/db"
+            shard_spec: "4/4"
+            race: "true"
+          - name: tests-1of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "1/6"
+            race: "false"
+          - name: tests-2of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "2/6"
+            race: "false"
+          - name: tests-3of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "3/6"
+            race: "false"
+          - name: tests-4of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "4/6"
+            race: "false"
+          - name: tests-5of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "5/6"
+            race: "false"
+          - name: tests-6of6
+            kind: tests
+            package: "./tests"
+            shard_spec: "6/6"
+            race: "false"
+    env:
+      PG_BASE_DSN: postgresql://oma_ci:oma_ci_pass@127.0.0.1:5432/oma_ci?sslmode=disable
+      PG_DOCKER_CONTAINER: oma-ci-pg17
+      PG_ADMIN_USER: oma_ci
+      TEST_REDIS_URL: redis://127.0.0.1:6379
+      TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      TEST_EVENT_PAYLOAD_S3: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Start disposable tmpfs PostgreSQL 17 and supporting services
+        env:
+          SHARD_KIND: ${{ matrix.shard.kind }}
+        run: |
+          set -euo pipefail
+          docker run -d --name oma-ci-pg17 \
+            --tmpfs /var/lib/postgresql/data:rw,noexec,nosuid,size=1g \
+            -e POSTGRES_USER=oma_ci \
+            -e POSTGRES_PASSWORD=oma_ci_pass \
+            -e POSTGRES_DB=oma_ci \
+            -p 127.0.0.1:5432:5432 \
+            postgres:17-alpine \
+            -c fsync=off \
+            -c synchronous_commit=off \
+            -c full_page_writes=off \
+            -c shared_buffers=256MB \
+            -c max_connections=300
+
+          if [ "$SHARD_KIND" = "tests" ]; then
+            docker run -d --name oma-ci-minio \
+              -e MINIO_ROOT_USER=minioadmin \
+              -e MINIO_ROOT_PASSWORD=minioadmin \
+              -p 127.0.0.1:9000:9000 \
+              pgsty/minio:latest server /data
+          fi
+
+          for i in $(seq 1 40); do
+            if docker exec oma-ci-pg17 pg_isready -U oma_ci -d oma_ci >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          if [ "$SHARD_KIND" = "tests" ]; then
+            for i in $(seq 1 40); do
+              if curl -fsS http://127.0.0.1:9000/minio/health/live >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+          fi
+      - name: Generate Go sources
+        run: ./scripts/generate-go.sh
+      - name: Run PG17 integration shard (zero-skip gate)
+        env:
+          SHARD_KIND: ${{ matrix.shard.kind }}
+          SHARD_NAME: ${{ matrix.shard.name }}
+          SHARD_PACKAGE: ${{ matrix.shard.package }}
+          SHARD_PACKAGES: ${{ matrix.shard.packages }}
+          SHARD_SPEC: ${{ matrix.shard.shard_spec }}
+          USE_RACE: ${{ matrix.shard.race }}
+        run: |
+          set -euo pipefail
+          race_flags=()
+          if [ "$USE_RACE" = "true" ]; then
+            race_flags=(-race)
+          fi
+
+          if [ "$SHARD_KIND" = "multi" ]; then
+            for pkg in $SHARD_PACKAGES; do
+              db_suffix="$(printf '%s' "$pkg" | tr -c 'a-z0-9' '_')"
+              regex="$(python3 scripts/select-integration-tests.py --package "$pkg" --format regex)"
+              count="$(python3 scripts/select-integration-tests.py --package "$pkg" --format count)"
+              echo "=== $pkg ($count tagged integration tests) ==="
+              PG_SHARD_DB="oma_ci_${db_suffix}" ./scripts/run-pg-integration.sh "$PG_BASE_DSN" \
+                --min-tests "$count" \
+                --require-package "${pkg#./}" \
+                -- "${race_flags[@]}" -timeout=15m -run "$regex" "$pkg"
+            done
+          elif [ "$SHARD_KIND" = "single" ]; then
+            regex="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" --format regex)"
+            count="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" --format count)"
+            echo "=== $SHARD_PACKAGE shard $SHARD_SPEC ($count tagged integration tests) ==="
+            PG_SHARD_DB="oma_ci_${SHARD_NAME//-/_}" ./scripts/run-pg-integration.sh "$PG_BASE_DSN" \
+              --min-tests "$count" \
+              --require-package "${SHARD_PACKAGE#./}" \
+              -- "${race_flags[@]}" -timeout=15m -run "$regex" "$SHARD_PACKAGE"
+          else
+            regex="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" \
+              --exclude-file 'billing_live_test\.go$' \
+              --exclude-file 'environments_e2b_integration_test\.go$' \
+              --exclude-file '_verify_.*_test\.go$' \
+              --format regex)"
+            count="$(python3 scripts/select-integration-tests.py --package "$SHARD_PACKAGE" --shard "$SHARD_SPEC" \
+              --exclude-file 'billing_live_test\.go$' \
+              --exclude-file 'environments_e2b_integration_test\.go$' \
+              --exclude-file '_verify_.*_test\.go$' \
+              --format count)"
+            echo "=== $SHARD_PACKAGE shard $SHARD_SPEC ($count tagged integration tests) ==="
+            PG_SHARD_DB="oma_ci_${SHARD_NAME//-/_}" ./scripts/run-pg-integration.sh "$PG_BASE_DSN" \
+              --min-tests "$count" \
+              --require-package "${SHARD_PACKAGE#./}" \
+              -- "${race_flags[@]}" -timeout=15m -run "$regex" "$SHARD_PACKAGE"
+          fi
+      - name: Clean up containers
+        if: always()
+        run: docker rm -f oma-ci-pg17 oma-ci-minio >/dev/null 2>&1 || true

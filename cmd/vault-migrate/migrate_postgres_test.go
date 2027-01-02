@@ -136,6 +136,9 @@ func TestMigrationAllStoragePostgres(t *testing.T) {
 		if kind == "mcp_tunnel_token_versions" {
 			scope = "tunnel_uuid uuid,"
 		}
+		if kind == "llm_providers" {
+			scope = "organization_uuid uuid, secret_workspace_uuid uuid,"
+		}
 		timestamps := " version bigint DEFAULT 1, updated_at timestamptz,"
 		if kind == "channel_workspace_credentials" {
 			timestamps = ""
@@ -163,6 +166,8 @@ func TestMigrationAllStoragePostgres(t *testing.T) {
 			exec("INSERT INTO "+kind+" (uuid,organization_uuid,workspace_uuid,"+column+") VALUES ($1,$2,$3,$4)", uuid.NewV4().String(), org, workspace, document)
 		case "mcp_tunnel_token_versions":
 			exec("INSERT INTO "+kind+" (uuid,tunnel_uuid,ciphertext,nonce,wrapped_dek,format_version,key_provider,key_version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", uuid.NewV4().String(), tunnel, original.Ciphertext, original.Nonce, original.WrappedDEK, original.FormatVersion, original.KeyProvider, original.KeyVersion)
+		case "llm_providers":
+			exec("INSERT INTO "+kind+" (uuid,organization_uuid,secret_workspace_uuid,ciphertext,nonce,wrapped_dek,format_version,key_provider,key_version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", uuid.NewV4().String(), org, workspace, original.Ciphertext, original.Nonce, original.WrappedDEK, original.FormatVersion, original.KeyProvider, original.KeyVersion)
 		default:
 			count := 1
 			if kind == "vault_credentials" {

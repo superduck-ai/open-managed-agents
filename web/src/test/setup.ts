@@ -21,10 +21,20 @@ globalScope.HTMLSelectElement = testWindow.HTMLSelectElement;
 globalScope.MutationObserver = testWindow.MutationObserver;
 globalScope.ResizeObserver = testWindow.ResizeObserver;
 globalScope.DOMRect = testWindow.DOMRect;
+globalScope.EventTarget = testWindow.EventTarget;
+globalScope.Event = testWindow.Event;
+globalScope.CustomEvent = testWindow.CustomEvent;
+globalScope.MouseEvent = testWindow.MouseEvent;
+globalScope.KeyboardEvent = testWindow.KeyboardEvent;
+globalScope.FocusEvent = testWindow.FocusEvent;
+globalScope.InputEvent = testWindow.InputEvent;
 globalScope.navigator = testWindow.navigator;
 globalScope.requestAnimationFrame = testWindow.requestAnimationFrame.bind(testWindow);
 globalScope.cancelAnimationFrame = testWindow.cancelAnimationFrame.bind(testWindow);
 globalScope.getComputedStyle = testWindow.getComputedStyle.bind(testWindow);
+
+const { configure } = await import('@testing-library/react');
+configure({ asyncUtilTimeout: 3000 });
 
 Object.defineProperty(testWindow.Node.prototype, Symbol.for('nodejs.util.inspect.custom'), {
   configurable: true,
@@ -41,7 +51,11 @@ if (typeof HTMLElement.prototype.getAnimations !== 'function') {
 }
 
 export function resetTestDom(url: string) {
-  testWindow.history.replaceState(null, '', url);
+  const resolved = new URL(url, 'https://oma.duck.ai/');
+  if (testWindow.location.origin !== resolved.origin) {
+    testWindow.happyDOM.setURL(resolved.href);
+  }
+  testWindow.history.replaceState(null, '', resolved.href);
   testWindow.document.body.innerHTML = '';
   for (const cookie of testWindow.document.cookie.split(';')) {
     const name = cookie.split('=')[0]?.trim();

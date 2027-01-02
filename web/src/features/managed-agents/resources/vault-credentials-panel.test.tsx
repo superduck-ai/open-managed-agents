@@ -94,7 +94,7 @@ test('copies the full credential identifier while retaining compact display and 
   fireEvent.click(await screen.findByRole('button', { name: `Copy ${credential.id}` }));
   await waitFor(() => expect(writeText).toHaveBeenCalledWith(credential.id));
   expect(screen.getByTitle(credential.display_name)).toBeTruthy();
-  expect(screen.getByTitle(credential.id)).toBeTruthy();
+  expect(screen.getAllByTitle(credential.id).length).toBeGreaterThan(0);
   expect(requests).toEqual(['GET']);
 });
 

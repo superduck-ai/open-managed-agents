@@ -435,6 +435,14 @@ test("offline parallel custom tool recovery stays parked on 1-of-2 answered and 
   expect(results).toHaveLength(2);
   expect(results[0]!.data.message.isError).toBe(false);
   expect(results[1]!.data.message.isError).toBe(true);
+  const nextToolResults = (b.requests[1]!.messages as { content?: unknown }[])
+    .flatMap((msg) => (Array.isArray(msg.content) ? msg.content : []))
+    .filter((block: { type?: string }) => block.type === "tool_result") as { tool_use_id: string; content: string | { text: string }[] }[];
+  const rec1Block = nextToolResults.find((block) => block.tool_use_id === "rec_1");
+  const rec1Text = typeof rec1Block?.content === "string"
+    ? rec1Block.content
+    : (rec1Block?.content ?? []).map((part) => part.text).join("\n");
+  expect(rec1Text).toBe(`{"webhooks":["wh_2"]}`);
 });
 
 test("removed custom tool still recovers stored offline answer after restart", async () => {
@@ -618,4 +626,86 @@ test("prefetchMcpApprovals scans a 25-call parallel batch in O(N) while preservi
   expect(approvedIds).toEqual(["b_0"]);
   prefetchMcpApprovals(boundedBridge, bounded, "b_3", (name) => name === "webhook_list", signal);
   expect(approvedIds).toEqual(["b_0", "b_3"]);
+});
+
+test("invalid AskUserQuestion schema never prefetches control_request standalone or mixed after custom tool", async () => {
+  const invalidCases: { label: string; input: Record<string, unknown> }[] = [
+    { label: "empty option object", input: { questions: [{ id: "x", question: "why?", options: [{}] }] } },
+    { label: "string multi_select", input: { questions: [{ id: "x", question: "why?", multi_select: "false" }] } },
+    { label: "numeric header", input: { questions: [{ id: "x", question: "why?", header: 42 }] } },
+  ];
+
+  for (const tc of invalidCases) {
+    const standaloneBackend = new Backend();
+    cleanups.push(async () => standaloneBackend.stop());
+    standaloneBackend.a.launch.tools.push("ask_user_question");
+    const standalone = await createMounted(standaloneBackend, DUCK_BOT_WEBHOOK_TOOLS, true);
+    standaloneBackend.modelScript = [
+      customCallEvents([{ id: "bad_q", name: "AskUserQuestion", input: tc.input }]),
+      textEvents("recovered standalone"),
+    ];
+    await standalone.session.receive("bad_q_standalone", { content: tc.label });
+    const standaloneRequests = [...standaloneBackend.publicLog.values()].filter(event => event.type === "control_request");
+    expect(standaloneRequests).toHaveLength(0);
+    expect(standalone.session.approvals.size).toBe(0);
+    expect(standalone.session.parkedOnApproval).toBe(false);
+    expect(standaloneBackend.statuses.at(-1)).toBe("idle");
+
+    const mixedBackend = new Backend();
+    cleanups.push(async () => mixedBackend.stop());
+    mixedBackend.a.launch.tools.push("ask_user_question");
+    const mixed = await createMounted(mixedBackend, DUCK_BOT_WEBHOOK_TOOLS, true);
+    mixedBackend.modelScript = [
+      customCallEvents([
+        { id: "valid_custom", name: "webhook_list", input: {} },
+        { id: "bad_q_mixed", name: "AskUserQuestion", input: tc.input },
+      ]),
+      textEvents("recovered mixed"),
+    ];
+    mixedBackend.onApproval = async (payload) => {
+      if (payload.request.tool_name !== "webhook_list") return;
+      await mixed.session.control({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: payload.request_id,
+          response: { behavior: "allow", externalResult: { isError: false, content: [{ type: "text", text: "OK" }] } },
+        },
+      });
+    };
+    await mixed.session.receive("bad_q_mixed_turn", { content: tc.label });
+    const mixedRequests = [...mixedBackend.publicLog.values()].filter(event => event.type === "control_request");
+    expect(mixedRequests.map(event => event.request.tool_name)).toEqual(["webhook_list"]);
+    expect(mixed.session.approvals.size).toBe(0);
+    expect(mixed.session.parkedOnApproval).toBe(false);
+    expect(mixedBackend.statuses.at(-1)).toBe("idle");
+  }
+});
+
+test("prefetchMcpApprovals stays O(N) on alternating tool batches", () => {
+  const rawCalls = Array.from({ length: 30 }, (_, i) => ({
+    type: "tool-call" as const,
+    id: ToolCallId(`alt_${i}`),
+    name: i % 2 === 0 ? "webhook_list" : "Bash",
+    arguments: "{}",
+  }));
+  let indexReads = 0;
+  const trackedCalls = new Proxy(rawCalls, {
+    get(target, prop, receiver) {
+      if (typeof prop === "string" && /^\d+$/.test(prop)) indexReads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  let approvals = 0;
+  const bridge = {
+    approve: async () => { approvals++; return { allowed: true }; },
+    runTool: async <T>(_id: string, fn: () => Promise<T>) => fn(),
+    approvalChanged: () => {},
+  };
+  const signal = new AbortController().signal;
+  for (let i = 0; i < rawCalls.length; i += 2) {
+    prefetchMcpApprovals(bridge, trackedCalls, rawCalls[i]!.id, (name) => name === "webhook_list", signal);
+  }
+  expect(approvals).toBe(15);
+  expect(indexReads).toBeLessThanOrEqual(rawCalls.length * 2);
 });

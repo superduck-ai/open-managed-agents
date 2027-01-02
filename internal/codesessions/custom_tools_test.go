@@ -1,6 +1,7 @@
 package codesessions
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -181,5 +182,103 @@ func TestNormalizeCustomToolResultContent(t *testing.T) {
 	explicit := []selfHostedToolContent{{Type: "text", Text: `{"ok":true}`}}
 	if got := normalizeCustomToolResultContent("webhook_list", explicit, true); !reflect.DeepEqual(got, explicit) {
 		t.Fatalf("explicit error content mutated: %#v", got)
+	}
+}
+
+func TestDeniedChildCustomToolPublishesNoPublicCustomToolUse(t *testing.T) {
+	parentID := "sthr_primary"
+	childSnapshot := json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`)
+
+	for _, available := range []bool{false, true} {
+		name := "tool_available_true"
+		if !available {
+			name = "tool_available_false"
+		}
+		t.Run(name, func(t *testing.T) {
+			service := newTestService(t, nil)
+			sink := &brainModelEventSink{}
+			service.SetPublicEventSink(sink)
+
+			prevCode := loadCodeSessionForPermission
+			prevThread := loadSessionThreadForPermission
+			prevPublish := publishControlResponseFn
+			t.Cleanup(func() {
+				loadCodeSessionForPermission = prevCode
+				loadSessionThreadForPermission = prevThread
+				publishControlResponseFn = prevPublish
+			})
+
+			loadCodeSessionForPermission = func(*db.DB, context.Context, string) (db.CodeSession, bool, error) {
+				return db.CodeSession{
+					ExternalID:        "cse_1",
+					WorkspaceUUID:     "ws_1",
+					SessionExternalID: "sesn_1",
+					Status:            "active",
+				}, true, nil
+			}
+			loadSessionThreadForPermission = func(*db.DB, context.Context, string, string, string) (db.SessionThread, error) {
+				return db.SessionThread{
+					ExternalID:             "sthr_child",
+					ParentThreadExternalID: &parentID,
+					Status:                 "running",
+					AgentSnapshot:          childSnapshot,
+				}, nil
+			}
+			var decisions [][]byte
+			publishControlResponseFn = func(_ *Service, _ context.Context, _ string, _ int64, payload []byte, _, _, _ string, _ bool, _ *toolPermissionRequest, _ string) error {
+				decisions = append(decisions, append([]byte(nil), payload...))
+				return nil
+			}
+
+			avail := available
+			payload := &workerControlRequestPayload{
+				RequestID:       "req_child_1",
+				SessionThreadID: "sthr_child",
+				Request: workerPermissionRequest{
+					Subtype:       "can_use_tool",
+					ToolName:      "webhook_list",
+					ToolUseID:     "toolu_child_1",
+					ToolAvailable: &avail,
+					Input:         map[string]any{},
+				},
+			}
+			if err := service.handleToolPermissionRequest(t.Context(), "cse_1", 1, payload, EventMetadata{}); err != nil {
+				t.Fatalf("handleToolPermissionRequest error = %v", err)
+			}
+			if len(sink.events) != 0 || sink.batches != 0 {
+				t.Fatalf("denied child custom tool published public events: %d (%s)", len(sink.events), sink.events)
+			}
+			if len(decisions) != 1 {
+				t.Fatalf("worker control responses = %d, want 1", len(decisions))
+			}
+			var decoded struct {
+				Response struct {
+					RequestID string `json:"request_id"`
+					Response  struct {
+						Behavior string `json:"behavior"`
+					} `json:"response"`
+				} `json:"response"`
+			}
+			if err := json.Unmarshal(decisions[0], &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if decoded.Response.RequestID != "req_child_1" || decoded.Response.Response.Behavior != "deny" {
+				t.Fatalf("unexpected worker decision: %s", decisions[0])
+			}
+		})
+	}
+
+	builtinPayload := &workerControlRequestPayload{
+		RequestID: "req_bash",
+		Request: workerPermissionRequest{
+			Subtype:   "can_use_tool",
+			ToolName:  "Bash",
+			ToolUseID: "toolu_bash",
+			Input:     map[string]any{"command": "ls"},
+		},
+	}
+	_, builtinEvents, err := toolPermissionPublicPayloads("cse_1", builtinPayload, EventMetadata{}, toolIdentity{Kind: "agent_toolset", ToolName: "bash"}, resolvedToolPermissionDeny)
+	if err != nil || len(builtinEvents) != 1 {
+		t.Fatalf("denied built-in public payloads = %d err=%v, want 1", len(builtinEvents), err)
 	}
 }

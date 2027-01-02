@@ -32,6 +32,7 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 	}
 
 	invalidPayloads := []map[string]any{
+		{"custom_tool_use_id": "sevt_1", "is_error": nil},
 		{"custom_tool_use_id": "sevt_1", "is_error": "false"},
 		{"custom_tool_use_id": "sevt_1", "is_error": 1},
 		{"custom_tool_use_id": "sevt_1", "is_error": []any{}},
@@ -54,8 +55,10 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 			t.Fatalf("invalid user.custom_tool_result %#v was unexpectedly accepted", payload)
 		}
 	}
-	if err := validatePublicInputEvent("user.tool_result", map[string]any{"tool_use_id": "sevt_1", "is_error": "false"}); err == nil {
-		t.Fatal("user.tool_result accepted non-boolean is_error")
+	for _, bad := range []any{nil, "false"} {
+		if err := validatePublicInputEvent("user.tool_result", map[string]any{"tool_use_id": "sevt_1", "is_error": bad}); err == nil {
+			t.Fatalf("user.tool_result accepted invalid is_error %#v", bad)
+		}
 	}
 	if err := validatePublicInputEvent("user.custom_tool_result", map[string]any{"custom_tool_use_id": "sevt_1", "is_error": false, "content": []any{map[string]any{"type": "text", "text": "ok"}}}); err != nil {
 		t.Fatalf("corrected boolean is_error reply failed: %v", err)

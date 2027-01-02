@@ -4,6 +4,20 @@ import type { ApprovalDecision, ToolApproval, ToolExecutionBridge } from "./cont
 
 const approvals = new WeakMap<ToolExecutionBridge, Map<string, Promise<ApprovalDecision>>>();
 const prefetched = new WeakMap<ToolExecutionBridge, WeakMap<readonly ToolCallBlock[], Set<string>>>();
+const callIndexes = new WeakMap<readonly ToolCallBlock[], Map<string, number>>();
+
+function indexOfCall(calls: readonly ToolCallBlock[], callId: string): number | undefined {
+  let index = callIndexes.get(calls);
+  if (!index) {
+    index = new Map();
+    for (let i = 0; i < calls.length; i++) {
+      const id = calls[i]!.id;
+      if (!index.has(id)) index.set(id, i);
+    }
+    callIndexes.set(calls, index);
+  }
+  return index.get(callId);
+}
 
 export function approveToolCall(bridge: ToolExecutionBridge, request: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision> {
   let calls = approvals.get(bridge);
@@ -33,11 +47,12 @@ export function prefetchMcpApprovals(
   let byBatch = prefetched.get(bridge);
   let seen = byBatch?.get(calls);
   if (seen?.has(callId)) return;
-  const start = calls.findIndex(call => call.id === callId);
-  if (start < 0) return;
+  const start = indexOfCall(calls, callId);
+  if (start === undefined) return;
   if (!byBatch) prefetched.set(bridge, byBatch = new WeakMap());
   if (!seen) byBatch.set(calls, seen = new Set());
-  for (const call of calls.slice(start)) {
+  for (let i = start; i < calls.length; i++) {
+    const call = calls[i]!;
     if (seen.has(call.id)) break;
     if (!registered(call.name)) break;
     let input: Payload;

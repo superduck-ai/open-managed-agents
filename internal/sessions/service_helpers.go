@@ -416,7 +416,7 @@ func validateToolResultPayload(payload map[string]any, idField string) error {
 	if requiredStringValue(payload, idField) == "" {
 		return fmt.Errorf("%s is required", idField)
 	}
-	if value, ok := payload["is_error"]; ok && value != nil {
+	if value, ok := payload["is_error"]; ok {
 		if _, ok := value.(bool); !ok {
 			return errors.New("is_error must be a boolean")
 		}

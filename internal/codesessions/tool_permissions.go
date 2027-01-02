@@ -76,6 +76,10 @@ func (s *Service) handleToolPermissionRequest(ctx context.Context, codeSessionID
 		permission = resolvedToolPermissionDeny
 	}
 	s.logger.DebugContext(ctx, "resolved tool permission", "code_session_id", codeSessionID, "tool_name", toolName, "tool_kind", identity.Kind, "server_name", identity.ServerName, "normalized_tool_name", identity.ToolName, "permission", permission)
+	if isDeniedCustomTool(identity, permission) {
+		observeToolPermissionDecision(ctx, codeSessionID, toolName, permission, identity)
+		return s.respondToToolPermissionRequest(ctx, codeSessionID, workerEpoch, toolPermissionRequestFromWorkerEvent(payload, meta), permission, "auto-deny", "", "", "")
+	}
 	request, payloads, err := toolPermissionPublicPayloads(codeSessionID, payload, meta, identity, permission)
 	if err != nil {
 		return err
@@ -108,6 +112,14 @@ func (s *Service) handleToolPermissionRequest(ctx context.Context, codeSessionID
 	if err := s.publishWorkerPublicPayloads(ctx, codeSessionID, payloads); err != nil {
 		return err
 	}
+	return s.completeToolPermissionDecision(ctx, codeSessionID, workerEpoch, request, permission, waitForResult)
+}
+
+func isDeniedCustomTool(identity toolIdentity, permission resolvedToolPermission) bool {
+	return permission == resolvedToolPermissionDeny && identity.Kind == "custom"
+}
+
+func (s *Service) completeToolPermissionDecision(ctx context.Context, codeSessionID string, workerEpoch int64, request toolPermissionRequest, permission resolvedToolPermission, waitForResult bool) error {
 	switch permission {
 	case resolvedToolPermissionAllow:
 		if waitForResult {
@@ -133,11 +145,17 @@ func toolPermissionRequestFromWorkerEvent(payload *workerControlRequestPayload, 
 	}
 }
 
+var (
+	loadCodeSessionForPermission   = (*db.DB).GetCodeSession
+	loadSessionThreadForPermission = (*db.DB).GetSessionThread
+	publishControlResponseFn       = (*Service).publishControlResponse
+)
+
 func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID string, claudeToolName string, threadID string) (resolvedToolPermission, toolIdentity, error) {
 	if !s.builtinTools().available(claudeToolName) {
 		return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
 	}
-	codeSession, found, err := s.db.GetCodeSession(ctx, codeSessionID)
+	codeSession, found, err := loadCodeSessionForPermission(s.db, ctx, codeSessionID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}
@@ -145,7 +163,7 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), db.ErrNotFound
 	}
 	if threadID != "" {
-		thread, err := s.db.GetSessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
+		thread, err := loadSessionThreadForPermission(s.db, ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
 		if err != nil {
 			return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), err
 		}
@@ -644,7 +662,7 @@ func (s *Service) sendToolDecision(ctx context.Context, codeSessionID string, wo
 		expectedRequest = &request
 	}
 	wake := inputEventID != "" || request.ToolName == "RequestOAuth"
-	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
+	return publishControlResponseFn(s, ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
 }
 
 // controlResponseUUID preserves the UUIDv5 output previously produced with the
@@ -667,6 +685,9 @@ func controlResponseUUID(codeSessionID, requestID string) string {
 func toolPermissionPublicPayloads(codeSessionID string, payload *workerControlRequestPayload, meta EventMetadata, identity toolIdentity, permission resolvedToolPermission) (toolPermissionRequest, []json.RawMessage, error) {
 	request := toolPermissionRequestFromWorkerEvent(payload, meta)
 	if request.ToolName == "" || request.ToolUseID == "" || request.RequestID == "" {
+		return request, nil, nil
+	}
+	if isDeniedCustomTool(identity, permission) {
 		return request, nil, nil
 	}
 	now := time.Now().UTC()

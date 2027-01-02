@@ -1,7 +1,6 @@
 package codesessions
 
 import (
-	"bytes"
 	"encoding/json"
 	"slices"
 
@@ -73,16 +72,10 @@ type runtimeCustomTool struct {
 }
 
 func isValidCustomToolInputSchema(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return false
+	var schema struct {
+		Type string `json:"type"`
 	}
-	var schema map[string]any
-	if err := json.Unmarshal(trimmed, &schema); err != nil || schema == nil {
-		return false
-	}
-	schemaType, _ := schema["type"].(string)
-	return schemaType == "object"
+	return json.Unmarshal(raw, &schema) == nil && schema.Type == "object"
 }
 
 func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {

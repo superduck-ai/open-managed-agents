@@ -119,11 +119,7 @@ export class SessionRuntime {
         prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
           name => (name === "AskUserQuestion" || this.hasCustomTool(name)) && !!scope.tools.get(name, exec.agent),
           exec.signal,
-          (name, input) => {
-            if (name !== "AskUserQuestion") return true;
-            try { UserQuestions.parseAskUserQuestionArgs(input); return true; }
-            catch { return false; }
-          });
+          (name, input) => name !== "AskUserQuestion" || UserQuestions.isValidAskUserQuestionInput(input));
         return dispatch();
       }
       if (!exec.name.startsWith("mcp__") && toolPermissions[exec.name.toLowerCase()] === "allow") return dispatch();

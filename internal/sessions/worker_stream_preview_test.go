@@ -57,8 +57,8 @@ func TestWorkerPreviewConverterMessageStopClearsAllBlocks(t *testing.T) {
 	if len(events) != 2 {
 		t.Fatalf("preview event count = %d, want two block starts: %#v", len(events), events)
 	}
-	if converter.states.Len() != 0 {
-		t.Fatalf("state after message stop = %d, want zero", converter.states.Len())
+	if testPreviewStateCount(converter) != 0 {
+		t.Fatalf("state after message stop = %d, want zero", testPreviewStateCount(converter))
 	}
 }
 
@@ -66,7 +66,7 @@ func TestWorkerPreviewConverterExpiresBlockLazilyWithoutDroppingActiveMessage(t 
 	converter := newWorkerPreviewConverter()
 	now := time.Now().UTC()
 	scope := previewScope{codeSessionID: "cse_test", workerEpoch: 1, rawSessionID: "raw-session"}
-	converter.states.Add(scope, &previewState{
+	addTestPreviewState(converter, scope, &previewState{
 		messageID: "msg_test",
 		updatedAt: now,
 		blocks: map[int]previewBlock{
@@ -75,7 +75,7 @@ func TestWorkerPreviewConverterExpiresBlockLazilyWithoutDroppingActiveMessage(t 
 		},
 	})
 
-	state, exists := converter.activePreviewState(scope, now)
+	state, exists := converter.shardFor(scope.sessionExternalID).activePreviewState(scope, now)
 	if !exists {
 		t.Fatal("active message state expired with an expired sibling block")
 	}
@@ -92,14 +92,15 @@ func TestWorkerPreviewConverterExpiresDedupEntryLazily(t *testing.T) {
 	batch := previewTestBatch()
 	payload := workerStreamPayload{UUID: "event-test"}
 	now := time.Now().UTC()
+	shard := converter.shardFor(batch.SessionExternalID)
 
-	if converter.isDuplicate(batch, payload, now) {
+	if shard.isDuplicate(batch, payload, now) {
 		t.Fatal("first event was treated as duplicate")
 	}
-	if !converter.isDuplicate(batch, payload, now.Add(previewCacheTTL)) {
+	if !shard.isDuplicate(batch, payload, now.Add(previewCacheTTL)) {
 		t.Fatal("event at dedup expiry boundary was not treated as duplicate")
 	}
-	if converter.isDuplicate(batch, payload, now.Add(previewCacheTTL+time.Nanosecond)) {
+	if shard.isDuplicate(batch, payload, now.Add(previewCacheTTL+time.Nanosecond)) {
 		t.Fatal("expired dedup entry was treated as duplicate")
 	}
 }
@@ -108,19 +109,19 @@ func TestWorkerPreviewConverterResetSessionKeepsOtherSessions(t *testing.T) {
 	converter := newWorkerPreviewConverter()
 	firstScope := previewScope{sessionExternalID: "session-first", codeSessionID: "cse-first", workerEpoch: 1}
 	secondScope := previewScope{sessionExternalID: "session-second", codeSessionID: "cse-second", workerEpoch: 1}
-	converter.states.Add(firstScope, &previewState{})
-	converter.states.Add(secondScope, &previewState{})
+	addTestPreviewState(converter, firstScope, &previewState{})
+	addTestPreviewState(converter, secondScope, &previewState{})
 	firstSeen := seenStreamEventKey{sessionExternalID: "session-first", codeSessionID: "cse-first", workerEpoch: 1, eventUUID: "first"}
 	secondSeen := seenStreamEventKey{sessionExternalID: "session-second", codeSessionID: "cse-second", workerEpoch: 1, eventUUID: "second"}
-	converter.seen.Add(firstSeen, time.Now().UTC())
-	converter.seen.Add(secondSeen, time.Now().UTC())
+	addTestSeenEvent(converter, firstSeen, time.Now().UTC())
+	addTestSeenEvent(converter, secondSeen, time.Now().UTC())
 
 	converter.resetSession("session-first")
 
-	if converter.states.Contains(firstScope) || converter.seen.Contains(firstSeen) {
+	if hasTestPreviewState(converter, firstScope) || hasTestSeenEvent(converter, firstSeen) {
 		t.Fatal("reset session state was retained")
 	}
-	if !converter.states.Contains(secondScope) || !converter.seen.Contains(secondSeen) {
+	if !hasTestPreviewState(converter, secondScope) || !hasTestSeenEvent(converter, secondSeen) {
 		t.Fatal("reset removed another session's preview state")
 	}
 }
@@ -129,17 +130,19 @@ func TestWorkerPreviewConverterEvictsOldestMessageAtCapacity(t *testing.T) {
 	converter := newWorkerPreviewConverter()
 	now := time.Now().UTC()
 	oldestScope := previewScope{codeSessionID: "cse_test", workerEpoch: 1, rawSessionID: "oldest"}
-	converter.startPreviewMessage(oldestScope, "msg_oldest", now)
-	for workerEpoch := int64(2); workerEpoch <= maxPreviewMessages; workerEpoch++ {
-		converter.startPreviewMessage(previewScope{codeSessionID: "cse_test", workerEpoch: workerEpoch}, "msg_test", now)
+	shard := converter.shardFor(oldestScope.sessionExternalID)
+	perShardCap := max(1, (maxPreviewMessages+previewShardCount-1)/previewShardCount)
+	shard.startPreviewMessage(oldestScope, "msg_oldest", now)
+	for workerEpoch := int64(2); workerEpoch <= int64(perShardCap); workerEpoch++ {
+		shard.startPreviewMessage(previewScope{codeSessionID: "cse_test", workerEpoch: workerEpoch}, "msg_test", now)
 	}
-	converter.startPreviewMessage(previewScope{codeSessionID: "cse_test", workerEpoch: maxPreviewMessages + 1}, "msg_newest", now)
+	shard.startPreviewMessage(previewScope{codeSessionID: "cse_test", workerEpoch: int64(perShardCap) + 1}, "msg_newest", now)
 
-	if converter.states.Contains(oldestScope) {
+	if hasTestPreviewState(converter, oldestScope) {
 		t.Fatal("oldest message state was retained beyond LRU capacity")
 	}
-	if converter.states.Len() != maxPreviewMessages {
-		t.Fatalf("message state count = %d, want %d", converter.states.Len(), maxPreviewMessages)
+	if testPreviewStateCount(converter) != perShardCap {
+		t.Fatalf("message state count = %d, want %d", testPreviewStateCount(converter), perShardCap)
 	}
 }
 
@@ -182,8 +185,8 @@ func TestWorkerPreviewConverterFiltersNonPreviewStreamVariantsBeforeDedup(t *tes
 	if len(lastEvents) != 0 {
 		t.Fatalf("terminal preview events = %#v, want none", lastEvents)
 	}
-	if converter.states.Len() != 0 {
-		t.Fatalf("state count after message stop = %d, want zero", converter.states.Len())
+	if testPreviewStateCount(converter) != 0 {
+		t.Fatalf("state count after message stop = %d, want zero", testPreviewStateCount(converter))
 	}
 
 	for _, eventUUID := range []string{
@@ -195,7 +198,7 @@ func TestWorkerPreviewConverterFiltersNonPreviewStreamVariantsBeforeDedup(t *tes
 		"message-delta",
 	} {
 		key := seenStreamEventKey{codeSessionID: first.CodeSessionID, workerEpoch: first.WorkerEpoch, eventUUID: eventUUID}
-		if seen := converter.seen.Contains(key); seen {
+		if seen := hasTestSeenEvent(converter, key); seen {
 			t.Errorf("non-preview stream event %q entered dedup state", eventUUID)
 		}
 	}
@@ -518,9 +521,57 @@ func TestSessionFanoutConvertsWorkerStreamOncePerInstance(t *testing.T) {
 	if events := collectConnectionEvents(t, child, childCh, 2); len(events) != 0 {
 		t.Fatalf("primary preview leaked to child connection: %#v", events)
 	}
-	if seen := receiver.previews.seen.Len(); seen != 3 {
+	if seen := testSeenEventCount(receiver.previews); seen != 3 {
 		t.Fatalf("instance preview dedup state = %d, want one three-event batch", seen)
 	}
+}
+
+func addTestPreviewState(c *workerPreviewConverter, scope previewScope, state *previewState) {
+	shard := c.shardFor(scope.sessionExternalID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.states.Add(scope, state)
+	trackSessionKey(shard.sessionScopes, scope.sessionExternalID, scope, 1)
+}
+
+func hasTestPreviewState(c *workerPreviewConverter, scope previewScope) bool {
+	shard := c.shardFor(scope.sessionExternalID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	return shard.states.Contains(scope)
+}
+
+func addTestSeenEvent(c *workerPreviewConverter, key seenStreamEventKey, at time.Time) {
+	shard := c.shardFor(key.sessionExternalID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.seen.Add(key, at)
+	trackSessionKey(shard.sessionSeen, key.sessionExternalID, key, 1)
+}
+
+func hasTestSeenEvent(c *workerPreviewConverter, key seenStreamEventKey) bool {
+	shard := c.shardFor(key.sessionExternalID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	return shard.seen.Contains(key)
+}
+
+func countPreviewShards(c *workerPreviewConverter, fn func(*workerPreviewShard) int) int {
+	total := 0
+	for i := range c.shards {
+		c.shards[i].mu.Lock()
+		total += fn(&c.shards[i])
+		c.shards[i].mu.Unlock()
+	}
+	return total
+}
+
+func testPreviewStateCount(c *workerPreviewConverter) int {
+	return countPreviewShards(c, func(s *workerPreviewShard) int { return s.states.Len() })
+}
+
+func testSeenEventCount(c *workerPreviewConverter) int {
+	return countPreviewShards(c, func(s *workerPreviewShard) int { return s.seen.Len() })
 }
 
 func TestStreamConnectionResetDropsOrphanDelta(t *testing.T) {

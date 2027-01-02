@@ -14,7 +14,7 @@ func settledThreadInterruptsTx(ctx context.Context, executor yourbatis.Executor,
 		if event.EventType != "user.interrupt" || event.ThreadExternalID == nil {
 			continue
 		}
-		row, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
+		row, err := NewSessionThreadMapper(executor).FindByExternalIDWithoutActivity(ctx, session.WorkspaceUUID, session.UUID, *event.ThreadExternalID)
 		if err != nil {
 			return nil, mapNoRows(err)
 		}
@@ -25,7 +25,7 @@ func settledThreadInterruptsTx(ctx context.Context, executor yourbatis.Executor,
 		if target.ExternalID == primary.ExternalID || target.Status != "idle" {
 			continue
 		}
-		status, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, target.ExternalID)
+		status, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.UUID, target.ExternalID)
 		if err != nil {
 			return nil, err
 		}

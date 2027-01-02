@@ -43,11 +43,10 @@ func (b *NATSBus) receiveMessage(sessionID string, message *nats.Msg) {
 		return
 	}
 	observeFanoutLag(b.ctx, message)
-	b.mu.Lock()
-	handlers := append([]Handler(nil), b.handlers...)
-	b.mu.Unlock()
-	for _, handler := range handlers {
-		handler(b.ctx, sessionID, envelope)
+	if ptr := b.handlers.Load(); ptr != nil {
+		for _, handler := range *ptr {
+			handler(b.ctx, sessionID, envelope)
+		}
 	}
 }
 
@@ -64,11 +63,10 @@ func (b *NATSBus) resetActiveSessions() {
 }
 
 func (b *NATSBus) runResetters(sessionID string) {
-	b.mu.Lock()
-	resetters := append([]ResetHandler(nil), b.resetters...)
-	b.mu.Unlock()
-	for _, reset := range resetters {
-		reset(b.ctx, sessionID)
+	if ptr := b.resetters.Load(); ptr != nil {
+		for _, reset := range *ptr {
+			reset(b.ctx, sessionID)
+		}
 	}
 }
 

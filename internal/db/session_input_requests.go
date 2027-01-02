@@ -46,11 +46,15 @@ func findSessionInputRequest(ctx context.Context, executor yourbatis.Executor, s
 	if err := json.Unmarshal([]byte(row.SettledInputEventIDs), &changes.SettledInputEventIDs); err != nil {
 		return SessionEventChanges{}, false, err
 	}
-	mapper := NewSessionEventMapper(executor)
+	byID, err := prefetchSessionEventsByExternalIDTx(ctx, executor, session.WorkspaceUUID, session.UUID, eventIDs)
+	if err != nil {
+		return SessionEventChanges{}, false, err
+	}
+	changes.Events = make([]SessionEvent, 0, len(eventIDs))
 	for _, id := range eventIDs {
-		event, err := mapper.FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, id)
-		if err != nil {
-			return SessionEventChanges{}, false, err
+		event, ok := byID[id]
+		if !ok {
+			return SessionEventChanges{}, false, ErrNotFound
 		}
 		changes.Events = append(changes.Events, event.event())
 	}

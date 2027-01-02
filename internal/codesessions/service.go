@@ -459,12 +459,27 @@ func (s *Service) AppendWorkerOutputEventsForEpoch(ctx context.Context, route Co
 	if err != nil {
 		return err
 	}
-	// This conditional update is the batch linearization point. It serializes
-	// against worker registration and rejects a worker that has lost its epoch.
+	if isEphemeralStreamOnlyBatch(prepared) {
+		if err := s.db.ValidateCodeSessionWorkerEpoch(ctx, codeSessionID, workerEpoch); err != nil {
+			return err
+		}
+		return s.applyWorkerOutputEvents(ctx, route, workerEpoch, prepared)
+	}
 	if err := s.db.TouchCodeSessionWorkerActivityForEpoch(ctx, codeSessionID, workerEpoch); err != nil {
 		return err
 	}
 	return s.applyWorkerOutputEvents(ctx, route, workerEpoch, prepared)
+}
+
+func isEphemeralStreamOnlyBatch(prepared []preparedWorkerOutputEvent) bool {
+	for _, item := range prepared {
+		switch item.(type) {
+		case preparedStreamAction, preparedNoopAction:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // preparedWorkerOutputEvent is implemented by each prepared worker output

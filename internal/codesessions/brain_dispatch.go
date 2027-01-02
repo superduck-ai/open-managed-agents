@@ -21,7 +21,7 @@ const (
 	brainClaimPollInterval     = time.Second
 	brainClaimMaxBlock         = 30 * time.Second
 	brainClaimExhaustedLimit   = 10
-	brainClaimMaxConcurrentDB  = 4
+	brainClaimMaxConcurrentDB  = 16
 	brainWorkerLeaseTTL        = 20 * time.Second
 	brainWorkerLeaseGrace      = 10 * time.Second
 	brainClaimExhaustedMessage = "The agent worker could not start this session after repeated attempts."

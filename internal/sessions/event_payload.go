@@ -180,7 +180,48 @@ func sessionEventPayloadForResponse(event db.SessionEvent, threadID string) json
 	return eventPayloadForResponse(event.Payload, event.ProcessedAt, threadID)
 }
 
+type eventPayloadHeader struct {
+	Type            string          `json:"type"`
+	CreatedAt       json.RawMessage `json:"created_at"`
+	Content         json.RawMessage `json:"content"`
+	Message         json.RawMessage `json:"message"`
+	ProcessedAt     string          `json:"processed_at"`
+	SessionThreadID string          `json:"session_thread_id"`
+	ThreadID        string          `json:"thread_id"`
+}
+
+func eventPayloadNeedsRewrite(header eventPayloadHeader, processedAt time.Time, threadID string) bool {
+	if len(header.CreatedAt) > 0 {
+		return true
+	}
+	if header.Type == "agent.thinking" && (len(header.Content) > 0 || len(header.Message) > 0) {
+		return true
+	}
+	if header.Type == "user.message" || header.Type == "user.tool_confirmation" {
+		return true
+	}
+	if !processedAt.IsZero() {
+		raw := strings.TrimSpace(header.ProcessedAt)
+		if raw == "" {
+			return true
+		}
+		if _, err := time.Parse(time.RFC3339Nano, raw); err != nil {
+			return true
+		}
+	}
+	threadMessage := header.Type == "agent.thread_message_sent" || header.Type == "agent.thread_message_received"
+	hasOwner := strings.TrimSpace(header.SessionThreadID) != "" || strings.TrimSpace(header.ThreadID) != ""
+	if threadID != "" && (threadMessage || !hasOwner) && header.SessionThreadID != threadID {
+		return true
+	}
+	return false
+}
+
 func eventPayloadForResponse(payloadRaw json.RawMessage, processedAt time.Time, threadID string) json.RawMessage {
+	var header eventPayloadHeader
+	if err := json.Unmarshal(payloadRaw, &header); err == nil && !eventPayloadNeedsRewrite(header, processedAt, threadID) {
+		return payloadRaw
+	}
 	var payload map[string]any
 	if err := json.Unmarshal(payloadRaw, &payload); err != nil {
 		return payloadRaw

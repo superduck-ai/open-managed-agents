@@ -59,21 +59,10 @@ func (h *Handler) handleCodeSessionWorkerTraces(w http.ResponseWriter, r *http.R
 		writeOTLPStatus(w, protocol, http.StatusBadRequest, "invalid OTLP trace payload", "")
 		return
 	}
-	primary, _, err := h.db.GetPrimarySessionThreadExternalID(r.Context(), credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
+	primary, childIDs, err := h.db.ListSessionThreadIdentitiesBySessionUUID(r.Context(), credentialContext.WorkspaceUUID, credentialContext.PublicSessionUUID)
 	if err != nil {
 		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
 		return
-	}
-	threads, err := h.db.ListSessionThreads(r.Context(), credentialContext.WorkspaceUUID, credentialContext.PublicSessionExternalID)
-	if err != nil {
-		h.writeOTLPDatabaseError(w, r, protocol, admitted.codeSessionID, err)
-		return
-	}
-	childIDs := make([]string, 0, len(threads))
-	for _, thread := range threads {
-		if thread.ExternalID != primary {
-			childIDs = append(childIDs, thread.ExternalID)
-		}
 	}
 	rejected, err := h.traceExporter.Export(r.Context(), telemetryexport.Source{
 		OrganizationUUID: credentialContext.OrganizationUUID, WorkspaceUUID: credentialContext.WorkspaceUUID,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 type Kind string
@@ -33,8 +34,8 @@ type EventBus interface {
 }
 
 type LocalBus struct {
-	mu       sync.RWMutex
-	handlers []Handler
+	mu       sync.Mutex
+	handlers atomic.Pointer[[]Handler]
 }
 
 func NewLocal() *LocalBus {
@@ -48,11 +49,10 @@ func (b *LocalBus) Publish(ctx context.Context, sessionID string, envelope Envel
 	if err := validateEnvelope(envelope); err != nil {
 		return err
 	}
-	b.mu.RLock()
-	handlers := append([]Handler(nil), b.handlers...)
-	b.mu.RUnlock()
-	for _, handler := range handlers {
-		handler(ctx, sessionID, envelope)
+	if ptr := b.handlers.Load(); ptr != nil {
+		for _, handler := range *ptr {
+			handler(ctx, sessionID, envelope)
+		}
 	}
 	return nil
 }
@@ -71,7 +71,18 @@ func (b *LocalBus) Register(handler Handler, _ ResetHandler) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.handlers = append(b.handlers, handler)
+	appendAtomicSlice(&b.handlers, handler)
+}
+
+func appendAtomicSlice[T any](slot *atomic.Pointer[[]T], item T) {
+	var current []T
+	if ptr := slot.Load(); ptr != nil {
+		current = *ptr
+	}
+	next := make([]T, len(current)+1)
+	copy(next, current)
+	next[len(current)] = item
+	slot.Store(&next)
 }
 
 func (b *LocalBus) Close() error {

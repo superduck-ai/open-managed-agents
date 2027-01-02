@@ -379,11 +379,12 @@ func (d *DB) UpdateSession(ctx context.Context, next Session, event SessionEvent
 		if err := checkSessionBudget(ctx, executor, updated, replacementLimit); err != nil {
 			return err
 		}
-		primary, err := NewSessionThreadMapper(executor).FindPrimary(ctx, updated.WorkspaceUUID, updated.ExternalID)
+		primary, err := NewSessionThreadMapper(executor).FindPrimaryBySessionUUIDWithoutActivity(ctx, updated.WorkspaceUUID, updated.UUID)
 		if err != nil {
 			return err
 		}
-		write, err := insertSessionEventTx(ctx, executor, &updated, primary.thread(), event, d.RuntimeUSDPerHour())
+		primaryThread := primary.thread()
+		write, err := insertSessionEventTx(ctx, executor, &updated, primaryThread, map[string]string{primaryThread.ExternalID: primaryThread.UUID}, event, d.RuntimeUSDPerHour())
 		stored = write.Event
 		return err
 	})
@@ -635,6 +636,23 @@ func (d *DB) ListSessionThreads(ctx context.Context, workspaceUUID string, sessi
 	mapper := NewSessionThreadMapper(d.mapperDB)
 	rows, err := mapper.List(ctx, workspaceUUID, sessionExternalID)
 	return sessionThreadsFromRows(rows), err
+}
+
+func (d *DB) ListSessionThreadIdentitiesBySessionUUID(ctx context.Context, workspaceUUID, sessionUUID string) (string, []string, error) {
+	rows, err := NewSessionThreadMapper(d.mapperDB).ListStatusBySessionUUID(ctx, workspaceUUID, sessionUUID)
+	if err != nil {
+		return "", nil, err
+	}
+	var primary string
+	children := make([]string, 0, len(rows))
+	for _, row := range rows {
+		if primary == "" && row.IsPrimary {
+			primary = row.ExternalID
+			continue
+		}
+		children = append(children, row.ExternalID)
+	}
+	return primary, children, nil
 }
 
 func (d *DB) ArchiveSessionThread(ctx context.Context, workspaceUUID string, sessionExternalID, threadExternalID string) (SessionThread, SessionRemoval, bool, error) {
@@ -983,7 +1001,7 @@ func (d *DB) GetCodeSessionQuestionResultState(
 		if codeRow.CurrentWorkerEpoch != workerEpoch {
 			return ErrWorkerEpochMismatch
 		}
-		primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, workspaceUUID, codeRow.SessionExternalID)
+		primaryRow, err := NewSessionThreadMapper(executor).FindPrimaryBySessionUUIDWithoutActivity(ctx, workspaceUUID, codeRow.SessionUUID)
 		if err != nil {
 			return mapNoRows(err)
 		}

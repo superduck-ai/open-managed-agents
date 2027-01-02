@@ -91,7 +91,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 		{workspace, "other-session", "", 0},
 		{"98000000-0000-0000-0000-000000000099", "activity-session", "", 0},
 	} {
-		got, err := activityMapper.SumActiveSeconds(ctx, usageTotalsParams(tc.workspace, tc.session, tc.thread))
+		got, err := activityMapper.SumActiveSeconds(ctx, usageTotalsParams(tc.workspace, "", tc.session, tc.thread))
 		if err != nil || got != tc.want {
 			t.Fatalf("scoped activity aggregate=%g want=%g error=%v", got, tc.want, err)
 		}

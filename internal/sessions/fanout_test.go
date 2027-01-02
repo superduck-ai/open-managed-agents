@@ -134,7 +134,7 @@ func TestReceiveSessionEventsFanoutKeepsPreviewForNonTerminalEvent(t *testing.T)
 	bus := &recordingEventBus{}
 	previews := newWorkerPreviewConverter()
 	scope := previewScope{sessionExternalID: "session-test"}
-	previews.states.Add(scope, &previewState{})
+	addTestPreviewState(previews, scope, &previewState{})
 	handler := &Handler{
 		eventBus: bus,
 		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -146,7 +146,7 @@ func TestReceiveSessionEventsFanoutKeepsPreviewForNonTerminalEvent(t *testing.T)
 		SessionExternalID: "session-test",
 		EventType:         "session.status_idle",
 	}})
-	if !previews.states.Contains(scope) {
+	if !hasTestPreviewState(previews, scope) {
 		t.Fatal("non-terminal event cleared preview state")
 	}
 }
@@ -155,7 +155,7 @@ func TestReceiveSessionEventsFanoutDeliversTerminalEventAndClearsPreview(t *test
 	bus := &recordingEventBus{}
 	previews := newWorkerPreviewConverter()
 	scope := previewScope{sessionExternalID: "session-test"}
-	previews.states.Add(scope, &previewState{})
+	addTestPreviewState(previews, scope, &previewState{})
 	handler := &Handler{
 		eventBus: bus,
 		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -174,7 +174,7 @@ func TestReceiveSessionEventsFanoutDeliversTerminalEventAndClearsPreview(t *test
 	if !ok || eventDelivery.event.EventType != "session.status_terminated" {
 		t.Fatalf("terminal delivery = %#v, want session.status_terminated", delivery)
 	}
-	if previews.states.Contains(scope) {
+	if hasTestPreviewState(previews, scope) {
 		t.Fatal("terminal event retained preview state")
 	}
 }

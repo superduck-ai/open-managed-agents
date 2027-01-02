@@ -1,13 +1,15 @@
 package sessions
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,20 +18,30 @@ import (
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 )
 
-type streamHub struct {
+const (
+	streamHubShardCount   = 64
+	streamHubShardMask    = streamHubShardCount - 1
+	maxFinishedPreviewIDs = 64
+)
+
+type streamHubShard struct {
 	mu          sync.Mutex
-	nextSubID   int64
-	subscribers map[int64]*subscriber
+	byID        map[int64]*subscriber
+	bySessionID map[string][]*subscriber
+}
+
+type streamHub struct {
+	nextSubID atomic.Int64
+	shards    [streamHubShardCount]streamHubShard
 }
 
 type subscriber struct {
+	id            int64
 	workspaceUUID string
 	sessionID     string
 	ch            chan streamDelivery
 }
 
-// streamDelivery is implemented by each delivery variant consumed by an SSE
-// connection.
 type streamDelivery interface {
 	implStreamDelivery()
 }
@@ -49,33 +61,75 @@ type streamConnection struct {
 	streamDeltaTypes   map[string]struct{}
 	activePreviewIDs   map[string]struct{}
 	finishedPreviewIDs map[string]struct{}
+	finishedRing       []string
+	finishedRingIdx    int
 	replayedEventIDs   map[string]bool
 }
 
+func fnv1aShardIndex(key string, mask uint32) uint32 {
+	var hash uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		hash ^= uint32(key[i])
+		hash *= 16777619
+	}
+	return hash & mask
+}
+
 func newStreamHub() *streamHub {
-	return &streamHub{subscribers: map[int64]*subscriber{}}
+	h := &streamHub{}
+	for i := range h.shards {
+		h.shards[i].byID = make(map[int64]*subscriber)
+		h.shards[i].bySessionID = make(map[string][]*subscriber)
+	}
+	return h
 }
 
 func (h *streamHub) subscribe(workspaceUUID, sessionID string) (int64, <-chan streamDelivery) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.nextSubID++
-	id := h.nextSubID
+	shardIdx := fnv1aShardIndex(sessionID, streamHubShardMask)
+	seq := h.nextSubID.Add(1)
+	id := (seq << 6) | int64(shardIdx)
 	ch := make(chan streamDelivery, 256)
-	h.subscribers[id] = &subscriber{
+	sub := &subscriber{
+		id:            id,
 		workspaceUUID: workspaceUUID,
 		sessionID:     sessionID,
 		ch:            ch,
 	}
+	shard := &h.shards[shardIdx]
+	shard.mu.Lock()
+	shard.byID[id] = sub
+	shard.bySessionID[sessionID] = append(shard.bySessionID[sessionID], sub)
+	shard.mu.Unlock()
 	return id, ch
 }
 
 func (h *streamHub) unsubscribe(id int64) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if sub, ok := h.subscribers[id]; ok {
-		delete(h.subscribers, id)
+	shardIdx := uint32(id) & streamHubShardMask
+	shard := &h.shards[shardIdx]
+	shard.mu.Lock()
+	if sub, ok := shard.byID[id]; ok {
+		shard.removeLocked(id, sub)
 		close(sub.ch)
+	}
+	shard.mu.Unlock()
+}
+
+func (s *streamHubShard) removeLocked(id int64, sub *subscriber) {
+	delete(s.byID, id)
+	subs := s.bySessionID[sub.sessionID]
+	for i, existing := range subs {
+		if existing.id == id {
+			last := len(subs) - 1
+			subs[i] = subs[last]
+			subs[last] = nil
+			subs = subs[:last]
+			break
+		}
+	}
+	if len(subs) == 0 {
+		delete(s.bySessionID, sub.sessionID)
+	} else {
+		s.bySessionID[sub.sessionID] = subs
 	}
 }
 
@@ -83,49 +137,74 @@ func (h *streamHub) broadcastEvent(event sessionStreamEvent) {
 	if !maevents.IsPublicSessionHistoryEvent(event.EventType) && !maevents.IsStreamDelta(event.EventType) {
 		return
 	}
-	h.broadcastToSession(event.WorkspaceUUID, event.SessionExternalID, sessionEventDelivery{event: event})
-}
-
-func (h *streamHub) broadcastToSession(workspaceUUID, sessionID string, delivery streamDelivery) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for id, sub := range h.subscribers {
-		if sub.workspaceUUID != workspaceUUID || sub.sessionID != sessionID {
+	shard := &h.shards[fnv1aShardIndex(event.SessionExternalID, streamHubShardMask)]
+	shard.mu.Lock()
+	subs := shard.bySessionID[event.SessionExternalID]
+	if len(subs) == 0 {
+		shard.mu.Unlock()
+		return
+	}
+	delivery := sessionEventDelivery{event: event}
+	for i := len(subs) - 1; i >= 0; i-- {
+		sub := subs[i]
+		if sub.workspaceUUID != event.WorkspaceUUID {
 			continue
 		}
-		h.enqueue(id, sub, delivery)
+		shard.enqueueLocked(sub.id, sub, delivery)
 	}
+	shard.mu.Unlock()
 }
 
 func (h *streamHub) resetSession(sessionID string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for id, sub := range h.subscribers {
-		if sub.sessionID != sessionID {
-			continue
-		}
-		h.enqueue(id, sub, streamResetDelivery{})
+	shard := &h.shards[fnv1aShardIndex(sessionID, streamHubShardMask)]
+	shard.mu.Lock()
+	subs := shard.bySessionID[sessionID]
+	for i := len(subs) - 1; i >= 0; i-- {
+		sub := subs[i]
+		shard.enqueueLocked(sub.id, sub, streamResetDelivery{})
 	}
+	shard.mu.Unlock()
 }
 
-func (h *streamHub) enqueue(id int64, sub *subscriber, delivery streamDelivery) {
+func (s *streamHubShard) enqueueLocked(id int64, sub *subscriber, delivery streamDelivery) {
 	select {
 	case sub.ch <- delivery:
 	default:
 		sessionMetrics.Get().sseSubscribersDropped.Add(context.Background(), 1)
-		delete(h.subscribers, id)
+		s.removeLocked(id, sub)
 		close(sub.ch)
 	}
 }
 
 func newStreamConnection(threadID string, primaryThread bool, streamDeltaTypes map[string]struct{}) *streamConnection {
-	return &streamConnection{
-		threadID:           threadID,
-		primaryThread:      primaryThread,
-		streamDeltaTypes:   streamDeltaTypes,
-		activePreviewIDs:   make(map[string]struct{}),
-		finishedPreviewIDs: make(map[string]struct{}),
+	conn := &streamConnection{
+		threadID:         threadID,
+		primaryThread:    primaryThread,
+		streamDeltaTypes: streamDeltaTypes,
 	}
+	if len(streamDeltaTypes) > 0 {
+		conn.activePreviewIDs = make(map[string]struct{})
+		conn.finishedPreviewIDs = make(map[string]struct{})
+	}
+	return conn
+}
+
+func (c *streamConnection) rememberFinishedPreview(id string) {
+	if c.finishedPreviewIDs == nil {
+		c.finishedPreviewIDs = make(map[string]struct{})
+	}
+	if _, exists := c.finishedPreviewIDs[id]; exists {
+		return
+	}
+	if len(c.finishedRing) < maxFinishedPreviewIDs {
+		c.finishedRing = append(c.finishedRing, id)
+	} else {
+		evicted := c.finishedRing[c.finishedRingIdx]
+		delete(c.finishedPreviewIDs, evicted)
+		c.finishedRing[c.finishedRingIdx] = id
+		c.finishedRingIdx = (c.finishedRingIdx + 1) % maxFinishedPreviewIDs
+	}
+	c.finishedPreviewIDs[id] = struct{}{}
 }
 
 func (c *streamConnection) event(delivery streamDelivery) (sessionStreamEvent, bool) {
@@ -151,11 +230,12 @@ func (c *streamConnection) accepts(event sessionStreamEvent) bool {
 			}
 			c.replayedEventIDs[event.ExternalID] = true
 		}
-		delete(c.activePreviewIDs, event.ExternalID)
-		// Only preview subscribers can receive late deltas, so only they remember finished previews.
+		if len(c.activePreviewIDs) > 0 {
+			delete(c.activePreviewIDs, event.ExternalID)
+		}
 		if len(c.streamDeltaTypes) > 0 {
 			for _, id := range previewsFinishedBy(event) {
-				c.finishedPreviewIDs[id] = struct{}{}
+				c.rememberFinishedPreview(id)
 				delete(c.activePreviewIDs, id)
 			}
 		}
@@ -172,9 +252,6 @@ func (c *streamConnection) accepts(event sessionStreamEvent) bool {
 		return false
 	}
 	if event.EventType == previewEventDelta && previewID == "" {
-		// Legacy event_delta payloads predate preview lifecycle IDs. They cannot
-		// be correlated with an event_start, so retain their previous opt-in
-		// delivery behavior for clients requesting stream deltas.
 		return true
 	}
 	if event.EventType == previewEventStart {
@@ -184,6 +261,9 @@ func (c *streamConnection) accepts(event sessionStreamEvent) bool {
 		if _, active := c.activePreviewIDs[previewID]; active {
 			return false
 		}
+		if c.activePreviewIDs == nil {
+			c.activePreviewIDs = make(map[string]struct{})
+		}
 		c.activePreviewIDs[previewID] = struct{}{}
 		return true
 	}
@@ -191,7 +271,6 @@ func (c *streamConnection) accepts(event sessionStreamEvent) bool {
 	return active
 }
 
-// A request end retires only its own previews, including ones whose start arrives after the end.
 func previewsFinishedBy(event sessionStreamEvent) []string {
 	switch event.EventType {
 	case "agent.message", "agent.thinking":
@@ -258,14 +337,14 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request, sessionID
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
-	fmt.Fprint(w, ": connected\n\n")
+	_, _ = io.WriteString(w, ": connected\n\n")
 	flusher.Flush()
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
 		event, err := subscription.receive(ctx, ticker.C)
 		if errors.Is(err, ErrStreamHeartbeat) {
-			fmt.Fprint(w, ": keepalive\n\n")
+			_, _ = io.WriteString(w, ": keepalive\n\n")
 			flusher.Flush()
 			continue
 		}
@@ -297,26 +376,46 @@ func requestedStreamDeltaTypes(r *http.Request) (map[string]struct{}, error) {
 	return types, nil
 }
 
+var sseBufferPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 512))
+	},
+}
+
 func writeSSE(w http.ResponseWriter, event sessionStreamEvent, threadID string) {
 	isPreview := maevents.IsStreamDelta(event.EventType)
 	eventID := event.ExternalID
 	if isPreview {
 		_, eventID = streamPreviewTarget(event)
 	}
+	buf := sseBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
 	if (isPreview || maevents.IsPublicSessionHistoryEvent(event.EventType)) && eventID != "" && !strings.ContainsAny(eventID, "\r\n\x00") {
-		fmt.Fprintf(w, "id: %s\n", eventID)
+		buf.WriteString("id: ")
+		buf.WriteString(eventID)
+		buf.WriteByte('\n')
 	} else if isPreview {
-		fmt.Fprint(w, "id:\n")
+		buf.WriteString("id:\n")
 	}
-	fmt.Fprintf(w, "event: %s\n", event.EventType)
+	buf.WriteString("event: ")
+	buf.WriteString(event.EventType)
+	buf.WriteString("\ndata: ")
 	if isPreview {
-		fmt.Fprintf(w, "data: %s\n\n", event.Payload)
-		return
+		buf.Write(event.Payload)
+	} else {
+		buf.Write(eventPayloadForResponse(event.Payload, event.ProcessedAt, threadID))
 	}
-	fmt.Fprintf(w, "data: %s\n\n", eventPayloadForResponse(event.Payload, event.ProcessedAt, threadID))
+	buf.WriteString("\n\n")
+	_, _ = w.Write(buf.Bytes())
+	if buf.Cap() <= 64*1024 {
+		sseBufferPool.Put(buf)
+	}
 }
 
 func streamPreviewTarget(event sessionStreamEvent) (string, string) {
+	if event.previewParsed {
+		return event.previewType, event.previewID
+	}
 	var payload struct {
 		Event struct {
 			Type string `json:"type"`

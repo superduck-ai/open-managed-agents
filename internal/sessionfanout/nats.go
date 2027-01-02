@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -33,8 +34,8 @@ type NATSBus struct {
 
 	mu            sync.Mutex
 	subscriptions map[string]*natsSubscriptionState
-	handlers      []Handler
-	resetters     []ResetHandler
+	handlers      atomic.Pointer[[]Handler]
+	resetters     atomic.Pointer[[]ResetHandler]
 	installations sync.WaitGroup
 	closed        bool
 	closeOnce     sync.Once
@@ -218,9 +219,9 @@ func (b *NATSBus) Register(handler Handler, reset ResetHandler) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.handlers = append(b.handlers, handler)
+	appendAtomicSlice(&b.handlers, handler)
 	if reset != nil {
-		b.resetters = append(b.resetters, reset)
+		appendAtomicSlice(&b.resetters, reset)
 	}
 }
 

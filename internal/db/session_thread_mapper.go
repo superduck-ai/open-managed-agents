@@ -34,6 +34,13 @@ type sessionThreadNameRow struct {
 	Name       string `db:"name"`
 }
 
+type sessionThreadStatusRow struct {
+	UUID       string `db:"uuid"`
+	ExternalID string `db:"external_id"`
+	IsPrimary  bool   `db:"is_primary"`
+	Status     string `db:"status"`
+}
+
 type sessionThreadWriteParams struct {
 	UUID                   string
 	ExternalID             string
@@ -66,8 +73,11 @@ type SessionThreadMapper interface {
 	Insert(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, bool, error)
 	FindPrimary(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionThreadRow, error)
+	FindPrimaryBySessionUUIDWithoutActivity(ctx context.Context, workspaceUUID, sessionUUID string) (sessionThreadRow, error)
 	FindPrimaryExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (string, bool, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (sessionThreadRow, error)
+	FindByExternalIDWithoutActivity(ctx context.Context, workspaceUUID, sessionUUID, threadExternalID string) (sessionThreadRow, error)
+	ListStatusBySessionUUID(ctx context.Context, workspaceUUID, sessionUUID string) ([]sessionThreadStatusRow, error)
 	ListPage(ctx context.Context, params sessionThreadPageMapperParams) ([]sessionThreadRow, error)
 	List(ctx context.Context, workspaceUUID, sessionExternalID string) ([]sessionThreadRow, error)
 	SetStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID, status string) (int64, error)

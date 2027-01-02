@@ -62,7 +62,6 @@ func TestInternalSubscriptionReplaySuppressesQueuedDuplicates(t *testing.T) {
 	event := sessionStreamEvent{WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true, ExternalID: "history", EventType: "agent.message"}
 	sub.cursorID = "cursor"
 	sub.replay = []sessionStreamEvent{event}
-	sub.replayHistory = sub.replay
 	h.streams.broadcastEvent(event)
 	live := event
 	live.ExternalID = "live"
@@ -156,7 +155,6 @@ func TestInternalSubscriptionReplayAllowsProcessedInputUpdate(t *testing.T) {
 			pending := sessionStreamEvent{WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true, ExternalID: "input", EventType: kind}
 			sub.cursorID = "input"
 			sub.replay = []sessionStreamEvent{pending}
-			sub.replayHistory = sub.replay
 			h.streams.broadcastEvent(pending)
 			processed := pending
 			processed.ProcessedAt = time.Now()

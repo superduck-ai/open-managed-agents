@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	previewShardCount                  = 64
+	previewShardMask                   = previewShardCount - 1
 	previewCacheTTL                    = 30 * time.Minute
 	maxPreviewMessages                 = 10_000
 	maxSeenStreamEvents                = 100_000
@@ -23,10 +25,16 @@ const (
 	workerStreamDeltaText              = "text_delta"
 )
 
+type workerPreviewShard struct {
+	mu            sync.Mutex
+	states        *simplelru.LRU[previewScope, *previewState]
+	seen          *simplelru.LRU[seenStreamEventKey, time.Time]
+	sessionScopes map[string]map[previewScope]struct{}
+	sessionSeen   map[string]map[seenStreamEventKey]struct{}
+}
+
 type workerPreviewConverter struct {
-	mu     sync.Mutex
-	states *simplelru.LRU[previewScope, *previewState]
-	seen   *simplelru.LRU[seenStreamEventKey, time.Time]
+	shards [previewShardCount]workerPreviewShard
 }
 
 type previewScope struct {
@@ -100,19 +108,56 @@ type workerStreamDelta struct {
 	Text string `json:"text"`
 }
 
-func newWorkerPreviewConverter() *workerPreviewConverter {
-	return &workerPreviewConverter{
-		states: newWorkerPreviewLRU[previewScope, *previewState](maxPreviewMessages),
-		seen:   newWorkerPreviewLRU[seenStreamEventKey, time.Time](maxSeenStreamEvents),
-	}
+type previewStartEventEnvelope struct {
+	Type  string                 `json:"type"`
+	Event previewStartEventInner `json:"event"`
 }
 
-func newWorkerPreviewLRU[K comparable, V any](size int) *simplelru.LRU[K, V] {
-	cache, err := simplelru.NewLRU[K, V](size, nil)
+type previewStartEventInner struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+type previewDeltaEventEnvelope struct {
+	Type    string                 `json:"type"`
+	EventID string                 `json:"event_id"`
+	Delta   previewDeltaEventInner `json:"delta"`
+}
+
+type previewDeltaEventInner struct {
+	Type    string              `json:"type"`
+	Index   int                 `json:"index"`
+	Content previewDeltaContent `json:"content"`
+}
+
+func newWorkerPreviewConverter() *workerPreviewConverter {
+	c := &workerPreviewConverter{}
+	perShardStates := max(1, (maxPreviewMessages+previewShardCount-1)/previewShardCount)
+	perShardSeen := max(1, (maxSeenStreamEvents+previewShardCount-1)/previewShardCount)
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.sessionScopes = make(map[string]map[previewScope]struct{})
+		shard.sessionSeen = make(map[string]map[seenStreamEventKey]struct{})
+		shard.states = newWorkerPreviewLRU(perShardStates, func(key previewScope, _ *previewState) {
+			untrackSessionKey(shard.sessionScopes, key.sessionExternalID, key)
+		})
+		shard.seen = newWorkerPreviewLRU(perShardSeen, func(key seenStreamEventKey, _ time.Time) {
+			untrackSessionKey(shard.sessionSeen, key.sessionExternalID, key)
+		})
+	}
+	return c
+}
+
+func newWorkerPreviewLRU[K comparable, V any](size int, onEvict func(K, V)) *simplelru.LRU[K, V] {
+	cache, err := simplelru.NewLRU[K, V](size, onEvict)
 	if err != nil {
 		panic(fmt.Sprintf("create worker preview cache: %v", err))
 	}
 	return cache
+}
+
+func (c *workerPreviewConverter) shardFor(sessionID string) *workerPreviewShard {
+	return &c.shards[fnv1aShardIndex(sessionID, previewShardMask)]
 }
 
 func (c *workerPreviewConverter) convert(message codeSessionStreamFanout) (sessionStreamEvent, bool) {
@@ -120,13 +165,14 @@ func (c *workerPreviewConverter) convert(message codeSessionStreamFanout) (sessi
 	if !ok || !payload.Event.affectsPreview() {
 		return sessionStreamEvent{}, false
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	shard := c.shardFor(message.SessionExternalID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 	now := time.Now().UTC()
-	if c.isDuplicate(message, payload, now) {
+	if shard.isDuplicate(message, payload, now) {
 		return sessionStreamEvent{}, false
 	}
-	return c.applyStreamEvent(message, payload, now)
+	return shard.applyStreamEvent(message, payload, now)
 }
 
 func decodeWorkerStreamPayload(raw json.RawMessage) (workerStreamPayload, bool) {
@@ -160,7 +206,7 @@ func (event workerStreamEvent) affectsPreview() bool {
 	}
 }
 
-func (c *workerPreviewConverter) isDuplicate(batch codeSessionStreamFanout, payload workerStreamPayload, now time.Time) bool {
+func (s *workerPreviewShard) isDuplicate(batch codeSessionStreamFanout, payload workerStreamPayload, now time.Time) bool {
 	if payload.UUID == "" {
 		return false
 	}
@@ -170,15 +216,16 @@ func (c *workerPreviewConverter) isDuplicate(batch codeSessionStreamFanout, payl
 		workerEpoch:       batch.WorkerEpoch,
 		eventUUID:         payload.UUID,
 	}
-	expiresAt, seen := c.seen.Get(key)
+	expiresAt, seen := s.seen.Get(key)
 	if seen && !expiresAt.Before(now) {
 		return true
 	}
-	c.seen.Add(key, now.Add(previewCacheTTL))
+	s.seen.Add(key, now.Add(previewCacheTTL))
+	trackSessionKey(s.sessionSeen, key.sessionExternalID, key, 4)
 	return false
 }
 
-func (c *workerPreviewConverter) applyStreamEvent(batch codeSessionStreamFanout, payload workerStreamPayload, now time.Time) (sessionStreamEvent, bool) {
+func (s *workerPreviewShard) applyStreamEvent(batch codeSessionStreamFanout, payload workerStreamPayload, now time.Time) (sessionStreamEvent, bool) {
 	scope := previewScope{
 		sessionExternalID: batch.SessionExternalID,
 		codeSessionID:     batch.CodeSessionID,
@@ -188,45 +235,66 @@ func (c *workerPreviewConverter) applyStreamEvent(batch codeSessionStreamFanout,
 	}
 	switch payload.Event.Type {
 	case workerStreamEventTypeMessageStart:
-		c.startPreviewMessage(scope, payload.Event.Message.ID, now)
+		s.startPreviewMessage(scope, payload.Event.Message.ID, now)
 	case workerStreamEventTypeContentBlockStart:
-		return c.startPreviewBlock(batch, payload, scope, now)
+		return s.startPreviewBlock(batch, payload, scope, now)
 	case workerStreamEventTypeContentBlockDelta:
-		return c.appendPreviewBlockDelta(batch, payload, scope, now)
+		return s.appendPreviewBlockDelta(batch, payload, scope, now)
 	case workerStreamEventTypeContentBlockStop:
-		c.stopPreviewBlock(scope, *payload.Event.Index, now)
+		s.stopPreviewBlock(scope, *payload.Event.Index, now)
 	case workerStreamEventTypeMessageStop:
-		c.deletePreviewState(scope)
+		s.deletePreviewState(scope)
 	}
 	return sessionStreamEvent{}, false
 }
 
 func (c *workerPreviewConverter) resetSession(sessionID string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, scope := range c.states.Keys() {
-		if scope.sessionExternalID == sessionID {
-			c.states.Remove(scope)
-		}
-	}
-	for _, key := range c.seen.Keys() {
-		if key.sessionExternalID == sessionID {
-			c.seen.Remove(key)
-		}
-	}
+	shard := c.shardFor(sessionID)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	clearSessionKeys(shard.sessionScopes, shard.states, sessionID)
+	clearSessionKeys(shard.sessionSeen, shard.seen, sessionID)
 }
 
-func (c *workerPreviewConverter) startPreviewMessage(scope previewScope, messageID string, now time.Time) {
-	c.deletePreviewState(scope)
-	c.states.Add(scope, &previewState{
+func (s *workerPreviewShard) startPreviewMessage(scope previewScope, messageID string, now time.Time) {
+	s.deletePreviewState(scope)
+	s.states.Add(scope, &previewState{
 		messageID: messageID,
 		blocks:    make(map[int]previewBlock),
 		updatedAt: now,
 	})
+	trackSessionKey(s.sessionScopes, scope.sessionExternalID, scope, 1)
 }
 
-func (c *workerPreviewConverter) startPreviewBlock(batch codeSessionStreamFanout, payload workerStreamPayload, scope previewScope, now time.Time) (sessionStreamEvent, bool) {
-	state, found := c.activePreviewState(scope, now)
+func trackSessionKey[K comparable](index map[string]map[K]struct{}, sessionID string, key K, initialCap int) {
+	keys := index[sessionID]
+	if keys == nil {
+		keys = make(map[K]struct{}, initialCap)
+		index[sessionID] = keys
+	}
+	keys[key] = struct{}{}
+}
+
+func untrackSessionKey[K comparable](index map[string]map[K]struct{}, sessionID string, key K) {
+	if keys := index[sessionID]; keys != nil {
+		delete(keys, key)
+		if len(keys) == 0 {
+			delete(index, sessionID)
+		}
+	}
+}
+
+func clearSessionKeys[K comparable, V any](index map[string]map[K]struct{}, cache *simplelru.LRU[K, V], sessionID string) {
+	if keys := index[sessionID]; keys != nil {
+		delete(index, sessionID)
+		for key := range keys {
+			cache.Remove(key)
+		}
+	}
+}
+
+func (s *workerPreviewShard) startPreviewBlock(batch codeSessionStreamFanout, payload workerStreamPayload, scope previewScope, now time.Time) (sessionStreamEvent, bool) {
+	state, found := s.activePreviewState(scope, now)
 	eventType := publicPreviewEventType(payload.Event.ContentBlock.Type)
 	if !found {
 		return sessionStreamEvent{}, false
@@ -242,11 +310,15 @@ func (c *workerPreviewConverter) startPreviewBlock(batch codeSessionStreamFanout
 	}
 	state.blocks[index] = block
 	state.updatedAt = now
-	return previewSessionEvent(batch, payload, now, block.eventID, previewEventStart, eventStartPayload(block)), true
+	ev := previewSessionEvent(batch, payload, now, block.eventID, previewEventStart, eventStartPayload(block))
+	ev.previewParsed = true
+	ev.previewType = block.eventType
+	ev.previewID = block.eventID
+	return ev, true
 }
 
-func (c *workerPreviewConverter) appendPreviewBlockDelta(batch codeSessionStreamFanout, payload workerStreamPayload, scope previewScope, now time.Time) (sessionStreamEvent, bool) {
-	state, found := c.activePreviewState(scope, now)
+func (s *workerPreviewShard) appendPreviewBlockDelta(batch codeSessionStreamFanout, payload workerStreamPayload, scope previewScope, now time.Time) (sessionStreamEvent, bool) {
+	state, found := s.activePreviewState(scope, now)
 	if !found {
 		return sessionStreamEvent{}, false
 	}
@@ -260,17 +332,20 @@ func (c *workerPreviewConverter) appendPreviewBlockDelta(batch codeSessionStream
 	state.updatedAt = now
 	content := previewDeltaContent{Type: "text", Text: payload.Event.Delta.Text}
 	payloadJSON := eventDeltaPayload(block.eventID, content)
-	return previewSessionEvent(batch, payload, now, block.eventID, previewEventDelta, payloadJSON), true
+	ev := previewSessionEvent(batch, payload, now, block.eventID, previewEventDelta, payloadJSON)
+	ev.previewParsed = true
+	ev.previewID = block.eventID
+	return ev, true
 }
 
-func (c *workerPreviewConverter) activePreviewState(scope previewScope, now time.Time) (*previewState, bool) {
-	state, found := c.states.Get(scope)
+func (s *workerPreviewShard) activePreviewState(scope previewScope, now time.Time) (*previewState, bool) {
+	state, found := s.states.Get(scope)
 	if !found {
 		return nil, false
 	}
 	cutoff := now.Add(-previewCacheTTL)
 	if state.updatedAt.Before(cutoff) {
-		c.deletePreviewState(scope)
+		s.deletePreviewState(scope)
 		return nil, false
 	}
 	for index, block := range state.blocks {
@@ -281,8 +356,8 @@ func (c *workerPreviewConverter) activePreviewState(scope previewScope, now time
 	return state, true
 }
 
-func (c *workerPreviewConverter) stopPreviewBlock(scope previewScope, index int, now time.Time) {
-	if state, found := c.activePreviewState(scope, now); found {
+func (s *workerPreviewShard) stopPreviewBlock(scope previewScope, index int, now time.Time) {
+	if state, found := s.activePreviewState(scope, now); found {
 		if _, exists := state.blocks[index]; !exists {
 			return
 		}
@@ -290,8 +365,8 @@ func (c *workerPreviewConverter) stopPreviewBlock(scope previewScope, index int,
 	}
 }
 
-func (c *workerPreviewConverter) deletePreviewState(scope previewScope) {
-	c.states.Remove(scope)
+func (s *workerPreviewShard) deletePreviewState(scope previewScope) {
+	s.states.Remove(scope)
 }
 
 func previewSessionEvent(batch codeSessionStreamFanout, source workerStreamPayload, processedAt time.Time, externalID, eventType string, payload json.RawMessage) sessionStreamEvent {
@@ -313,24 +388,21 @@ func previewSessionEvent(batch codeSessionStreamFanout, source workerStreamPaylo
 }
 
 func eventStartPayload(block previewBlock) json.RawMessage {
-	payload, _ := json.Marshal(map[string]any{
-		"type": "event_start",
-		"event": map[string]string{
-			"type": block.eventType,
-			"id":   block.eventID,
-		},
+	payload, _ := json.Marshal(previewStartEventEnvelope{
+		Type:  previewEventStart,
+		Event: previewStartEventInner{Type: block.eventType, ID: block.eventID},
 	})
 	return payload
 }
 
 func eventDeltaPayload(eventID string, content previewDeltaContent) json.RawMessage {
-	payload, _ := json.Marshal(map[string]any{
-		"type":     "event_delta",
-		"event_id": eventID,
-		"delta": map[string]any{
-			"type":    "content_delta",
-			"index":   0,
-			"content": content,
+	payload, _ := json.Marshal(previewDeltaEventEnvelope{
+		Type:    previewEventDelta,
+		EventID: eventID,
+		Delta: previewDeltaEventInner{
+			Type:    "content_delta",
+			Index:   0,
+			Content: content,
 		},
 	})
 	return payload

@@ -115,9 +115,7 @@ async function loadImageVersions(
   const cancel = new AbortController();
   const cancelReason = new Error("Sibling image read failed");
   const readSignal = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
-  const loaded = new Array<RequestImageAttachment | undefined>(unique.length);
   const errors = new Array<unknown>(unique.length);
-  let hasError = false;
   let nextIndex = 0;
   await Promise.all(Array.from({ length: Math.min(IMAGE_READ_CONCURRENCY, unique.length) }, async () => {
     while (!readSignal.aborted) {
@@ -125,21 +123,19 @@ async function loadImageVersions(
       if (index >= unique.length) return;
       const image = unique[index]!;
       try {
-        loaded[index] = await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), readSignal);
+        versions.set(image.attachment.attachmentId, await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), readSignal));
       } catch (error) {
         const internalCancel = cancel.signal.aborted && !signal?.aborted
           && (error === cancelReason || (error instanceof Error && error.name === "AbortError"));
         if (!internalCancel) {
           errors[index] = error;
-          hasError = true;
           if (!cancel.signal.aborted) cancel.abort(cancelReason);
         }
       }
     }
   }));
-  if (hasError) for (let i = 0; i < unique.length; i++) if (i in errors) throw errors[i];
+  for (let i = 0; i < unique.length; i++) if (i in errors) throw errors[i];
   signal?.throwIfAborted();
-  for (let i = 0; i < unique.length; i++) versions.set(unique[i]!.attachment.attachmentId, loaded[i]!);
   return versions;
 }
 

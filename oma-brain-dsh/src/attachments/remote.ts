@@ -173,6 +173,7 @@ async function boundedBytes(response: Response, limit: number, signal?: AbortSig
     }
     return new Uint8Array(Buffer.concat(chunks, bytes));
   } catch (error) {
+    signal?.throwIfAborted();
     if (isImageAdmissionError(error) || error instanceof AttachmentError) throw error;
     throw new AttachmentTransportError(error);
   } finally { await reader.cancel().catch(() => undefined); }

@@ -6,7 +6,7 @@ import { AuthContext, type AuthContextValue } from '../../shared/auth/context';
 import { type Organization, type OrganizationProfile } from '../../shared/organization/api';
 import { defaultWorkspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
-import { resetTestDom } from '../../test/setup';
+import { resetTestDom, setTestViewport } from '../../test/setup';
 import { OrganizationSettingsContent } from './OrganizationSettingsPage';
 
 const testingLibrary = await import('@testing-library/react');
@@ -22,6 +22,7 @@ afterEach(() => {
 describe('Organization settings', () => {
   test('renders the official organization shell with persisted organization data', async () => {
     resetTestDom('https://oma.duck.ai/settings/organization');
+    setTestViewport(1280, 900);
     mockOrganizationSettingsApi({
       profile: {
         physical_address: {

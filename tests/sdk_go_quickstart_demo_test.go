@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -199,7 +201,14 @@ func quickstartHostDockerBaseURLFromAddr(addr string) string {
 			port = strings.TrimPrefix(addr, ":")
 		}
 	}
-	return "http://host.docker.internal:" + port
+	return "http://" + net.JoinHostPort(quickstartSandboxIngressHost(), port)
+}
+
+func quickstartSandboxIngressHost() string {
+	if host := strings.TrimSpace(os.Getenv("OMA_SANDBOX_INGRESS_HOST")); host != "" {
+		return host
+	}
+	return "host.docker.internal"
 }
 
 func quickstartHostDockerBaseURLFromServerURL(serverURL string) (string, error) {
@@ -221,7 +230,7 @@ func quickstartHostDockerBaseURLFromServerURL(serverURL string) (string, error) 
 			return "", fmt.Errorf("server URL %q has no port", serverURL)
 		}
 	}
-	return parsed.Scheme + "://host.docker.internal:" + port, nil
+	return parsed.Scheme + "://" + net.JoinHostPort(quickstartSandboxIngressHost(), port), nil
 }
 
 func quickstartLooksLikeLoopbackURL(value string) bool {
@@ -300,12 +309,24 @@ func quickstartEnsureSandboxIngress(t *testing.T, app *testApp) {
 	if quickstartConfiguredSandboxIngressBaseURL(app.cfg) != "" {
 		return
 	}
-	baseURL, err := quickstartHostDockerBaseURLFromServerURL(app.baseURL)
+	sourceURL := app.baseURL
+	if app.server != nil && app.server.Config != nil && app.server.Config.Handler != nil {
+		listener, err := net.Listen("tcp", "0.0.0.0:0")
+		if err != nil {
+			t.Fatalf("listen sandbox ingress server on 0.0.0.0:0: %v", err)
+		}
+		ingressServer := httptest.NewUnstartedServer(app.server.Config.Handler)
+		ingressServer.Listener = listener
+		ingressServer.Start()
+		t.Cleanup(ingressServer.Close)
+		sourceURL = ingressServer.URL
+	}
+	baseURL, err := quickstartHostDockerBaseURLFromServerURL(sourceURL)
 	if err != nil {
-		t.Fatalf("derive host.docker.internal ingress URL from test API server %q: %v", app.baseURL, err)
+		t.Fatalf("derive sandbox ingress URL from test API server %q: %v", sourceURL, err)
 	}
 	app.cfg.CodeSession.SandboxAPIBaseURL = baseURL
-	t.Logf("Using local sandbox ingress URL %s for in-process API server %s", baseURL, app.baseURL)
+	t.Logf("Using local sandbox ingress URL %s for in-process API server %s", baseURL, sourceURL)
 }
 
 func quickstartFindSessionEnvironmentWorkID(t *testing.T, app *testApp, environmentID, sessionID string) string {

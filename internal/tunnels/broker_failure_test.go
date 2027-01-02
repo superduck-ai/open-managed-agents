@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/redis/go-redis/v9"
 )
 
 func TestPollACKFailureDoesNotDeliverCommand(t *testing.T) {
@@ -57,6 +59,33 @@ func TestCanceledPollSettlesLateMessagesWithoutRequeue(t *testing.T) {
 	case <-msg.terminated:
 	default:
 		t.Fatal("late message was not terminated")
+	}
+}
+
+func TestPollWaitTimeoutDoesNotTerminateFetchedBatch(t *testing.T) {
+	b := testNATSBroker(t, brokerTestConfig())
+	const count = 40
+	for i := range count {
+		if err := b.Enqueue(t.Context(), "tunnel", "tunnel", testQueuedCommand(fmt.Sprintf("batch-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.requests.client.AddHook(bindingCommandHook{process: func(_ context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "set" {
+			time.Sleep(2 * time.Millisecond)
+		}
+		return nil
+	}})
+	received := 0
+	for received < count {
+		commands, err := b.Poll(t.Context(), "tunnel", testTokenHash(), []ChannelDeclaration{{Name: "main"}}, count, 5*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(commands) == 0 {
+			t.Fatalf("lost commands after poll wait timeout: got %d want %d", received, count)
+		}
+		received += len(commands)
 	}
 }
 

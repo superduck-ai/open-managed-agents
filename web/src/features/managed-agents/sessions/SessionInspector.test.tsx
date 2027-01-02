@@ -152,12 +152,12 @@ describe('SessionInspector', () => {
     const firstPoint = view.container.querySelector('[data-cost-event-id="usage_first"]')!;
     expect(chart.classList.contains('h-[120px]')).toBe(true);
     expect(chart.querySelectorAll('path')).toHaveLength(2);
-    expect(screen.getAllByText('$1.75')).toHaveLength(2);
+    expect(screen.getAllByText('$1.750000')).toHaveLength(2);
     expect(screen.getByText('Input tokens').parentElement?.textContent).toContain('150');
     expect(screen.getByText('Cache write').parentElement?.textContent).toContain('50');
     expect(screen.getByText('Web searches').parentElement?.textContent).toContain('4');
     expect(screen.getByText('Active time').parentElement?.textContent).toContain('4.0s');
-    expect(firstPoint.getAttribute('aria-label')).toContain('this step $1.25');
+    expect(firstPoint.getAttribute('aria-label')).toContain('this step $1.250000');
     fireEvent.pointerEnter(firstPoint);
     expect(onHoverEvent).toHaveBeenCalledWith('usage_first');
     fireEvent.pointerLeave(firstPoint);

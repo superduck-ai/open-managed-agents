@@ -18,9 +18,11 @@ func TestSelfPairingAllowsPendingAccessRecord(t *testing.T) {
 	store.pairings = []db.ChannelPairingRecord{{Kind: "user", Target: "ou_1", Status: "pending"}}
 	worker.supervisor.ingress = autoPairingIngress{}
 	msg := &channelMessage{MessageID: "om_pending", ChatID: "oc_1", ChatType: "p2p", UserID: "ou_1", Content: "待审批仍应自动配对"}
-	if err := worker.receiveChannelMessage(t.Context(), msg); err != nil || len(store.inputs) == 0 {
-		t.Fatalf("待审批私聊没有进入收件箱：%v inputs=%d", err, len(store.inputs))
+	if err := worker.receiveChannelMessage(t.Context(), msg); err != nil || store.inputCount() == 0 {
+		t.Fatalf("待审批私聊没有进入收件箱：%v inputs=%d", err, store.inputCount())
 	}
+	worker.adapter.(*feishuChannel).Incoming.FlushAll(t.Context())
+	waitForScope(t, worker, "chat:oc_1")
 	if strings.Contains(strings.Join(feishu.text(), "\n"), "等待管理员批准") {
 		t.Fatal("待审批私聊被准入队列拦住")
 	}

@@ -905,7 +905,7 @@ describe('LLM models page', () => {
       fireEvent.change(within(dialog).getByLabelText('Base URL'), {
         target: { value: baseUrl },
       });
-      expect(within(dialog).getByText(`https://chat.example.com/v1/${path}`)).toBeTruthy();
+      expect(within(dialog).getByText(`https://chat.example.com/tenant/v1/v1/${path}`)).toBeTruthy();
       fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
       fireEvent.click(within(dialog).getByRole('tab', { name: /Models/ }));
       fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));

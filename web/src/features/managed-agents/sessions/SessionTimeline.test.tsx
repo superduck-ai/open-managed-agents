@@ -26,9 +26,9 @@ describe('EventsMinimap', () => {
       </>,
     );
 
-    expect(screen.getByText('Running').className).toContain('bg-success-bg');
-    expect(screen.getByText('Queued').className).toContain('bg-warning-bg');
-    expect(screen.getByText('Failed').className).toContain('bg-destructive/10');
+    expect(screen.getByText('Running').className).toContain('status-success');
+    expect(screen.getByText('Queued').className).toContain('status-warning');
+    expect(screen.getByText('Failed').className).toContain('status-danger');
     expect(screen.getByText('Idle').className).toContain('bg-secondary');
   });
 

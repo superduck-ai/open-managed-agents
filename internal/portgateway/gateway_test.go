@@ -299,10 +299,10 @@ func TestGatewaySharesOneWakeAcrossConcurrentRequests(t *testing.T) {
 	h.router.onWait = func(count int64) {
 		if count == callers {
 			released.Do(func() {
-				close(h.sandboxes.release)
 				h.router.mu.Lock()
 				h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
 				h.router.mu.Unlock()
+				close(h.sandboxes.release)
 				close(h.router.online)
 			})
 		}

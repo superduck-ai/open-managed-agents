@@ -61,6 +61,9 @@ func (g *Gateway) wake(resolved target) error {
 	_, err, _ := g.wakes.Do(providerSandboxID, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), g.cfg.WakeTimeout)
 		defer cancel()
+		if _, err := g.router.Lookup(ctx, resolved.session.CodeSessionUUID); err == nil {
+			return nil, nil
+		}
 		err := g.sandboxes.SetTimeout(ctx, providerSandboxID, g.sandboxTimeout)
 		if err == nil {
 			g.renewals.allow(providerSandboxID, time.Now())

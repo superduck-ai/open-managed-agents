@@ -16,6 +16,12 @@ func inputStoreKey(scope db.ChannelInputScope, messageID string) string {
 	return fmt.Sprintf("%v/%s", scope, messageID)
 }
 
+func (f *fakeRuntimeStore) inputCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.inputs)
+}
+
 func (f *fakeRuntimeStore) ReceiveChannelInput(_ context.Context, scope db.ChannelInputScope, input db.ChannelInput) (db.ChannelInput, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -39,7 +39,10 @@ export function extractStaticImports(code, fileName = 'chunk.js') {
 }
 
 export function findCircularDependencies(targetAssetsDir) {
-  const emittedJs = fs.readdirSync(targetAssetsDir).filter((file) => file.endsWith('.js'));
+  const emittedJs = fs
+    .readdirSync(targetAssetsDir)
+    .filter((file) => file.endsWith('.js'))
+    .sort();
   const importGraph = new Map();
   let edgeCount = 0;
   for (const file of emittedJs) {

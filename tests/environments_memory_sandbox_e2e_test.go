@@ -185,18 +185,36 @@ printf 'write-denied\n'
 	}
 
 	rootSandboxPath := sessionresource.MemoryMountRoot + "/" + memorySandboxRootName
-	t.Run("M5-04 M5-05 root and MEMORY.md index writes stay session-local", func(t *testing.T) {
-		writeSandboxFile(t, ctx, sessionA.sandbox, rootSandboxPath, memorySandboxRootBody+"\n")
-		command := "printf '\\n- " + memorySandboxIndexMark + "\\n' >> " + shellPath(sessionresource.MemoryMountRoot+"/MEMORY.md")
-		if stdout, stderr, err := runE2BCommand(ctx, sessionA.sandbox, command, 30*time.Second); err != nil {
-			t.Fatalf("append MEMORY.md index: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+	localScratchPath := "/tmp/" + memorySandboxRootName
+	t.Run("M5-04 M5-05 read-only memory root rejects parent and MEMORY.md writes while scratch stays session-local", func(t *testing.T) {
+		for _, target := range []struct {
+			name    string
+			command string
+		}{
+			{
+				name:    "root file",
+				command: "set +e\nif printf '%s\\n' " + shellPath(memorySandboxRootBody) + " > " + shellPath(rootSandboxPath) + "; then\n\tprintf 'unexpected-success\\n'\n\texit 1\nfi\nprintf 'write-denied\\n'\n",
+			},
+			{
+				name:    "MEMORY.md append",
+				command: "set +e\nif printf '\\n- " + memorySandboxIndexMark + "\\n' >> " + shellPath(sessionresource.MemoryMountRoot+"/MEMORY.md") + "; then\n\tprintf 'unexpected-success\\n'\n\texit 1\nfi\nprintf 'write-denied\\n'\n",
+			},
+		} {
+			stdout, stderr, err := runE2BCommand(ctx, sessionA.sandbox, target.command, 30*time.Second)
+			if err != nil {
+				t.Fatalf("%s probe: %v\nstdout=%s\nstderr=%s", target.name, err, stdout, stderr)
+			}
+			if !strings.Contains(stdout, "write-denied") {
+				t.Fatalf("%s probe stdout=%s stderr=%s", target.name, stdout, stderr)
+			}
 		}
-		if got := waitE2BFileContent(t, ctx, sessionA.sandbox, rootSandboxPath); got != memorySandboxRootBody {
-			t.Fatalf("root file content = %q", got)
+		writeSandboxFile(t, ctx, sessionA.sandbox, localScratchPath, memorySandboxRootBody+"\n")
+		if got := waitE2BFileContent(t, ctx, sessionA.sandbox, localScratchPath); got != memorySandboxRootBody {
+			t.Fatalf("scratch file content = %q", got)
 		}
 		markdown := waitE2BFileContent(t, ctx, sessionA.sandbox, sessionresource.MemoryMountRoot+"/MEMORY.md")
-		if !strings.Contains(markdown, memorySandboxIndexMark) {
-			t.Fatalf("MEMORY.md missing session index:\n%s", markdown)
+		if strings.Contains(markdown, memorySandboxIndexMark) {
+			t.Fatalf("read-only MEMORY.md unexpectedly accepted write:\n%s", markdown)
 		}
 		if _, found := findMemoryByPath(t, app, rwStore.ID, "/"+memorySandboxRootName); found {
 			t.Fatal("root file leaked into the rw store")
@@ -205,7 +223,7 @@ printf 'write-denied\n'
 			t.Fatal("root file leaked into the ro store")
 		}
 		if _, found := findMemoryByPath(t, app, rwStore.ID, "/MEMORY.md"); found {
-			t.Fatal("edited MEMORY.md leaked into the rw store")
+			t.Fatal("MEMORY.md leaked into the rw store")
 		}
 	})
 	if t.Failed() {
@@ -267,14 +285,14 @@ printf 'write-denied\n'
 		return
 	}
 
-	t.Run("M5-04 session B does not inherit A's root file", func(t *testing.T) {
-		command := "if [ -e " + shellPath(rootSandboxPath) + " ]; then printf 'inherited\n'; exit 1; fi; printf 'absent\n'"
+	t.Run("M5-04 session B does not inherit A's local scratch file", func(t *testing.T) {
+		command := "if [ -e " + shellPath(rootSandboxPath) + " ] || [ -e " + shellPath(localScratchPath) + " ]; then printf 'inherited\n'; exit 1; fi; printf 'absent\n'"
 		stdout, stderr, err := runE2BCommand(ctx, sessionB.sandbox, command, 30*time.Second)
 		if err != nil {
-			t.Fatalf("session B root probe: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
+			t.Fatalf("session B scratch probe: %v\nstdout=%s\nstderr=%s", err, stdout, stderr)
 		}
 		if !strings.Contains(stdout, "absent") {
-			t.Fatalf("session B inherited the root file: stdout=%s stderr=%s", stdout, stderr)
+			t.Fatalf("session B inherited A's scratch file: stdout=%s stderr=%s", stdout, stderr)
 		}
 	})
 	if t.Failed() {

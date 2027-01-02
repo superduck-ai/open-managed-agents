@@ -130,6 +130,7 @@ for (const target of ['organization', 'workspace']) {
         }),
     });
     await waitFor(() => expect(screen.getByTestId('state').textContent).toBe('ready'));
+    await waitFor(() => expect(getConsoleRequestContext().organizationUuid).toBe('a'));
     const previousContext = getConsoleRequestContext();
     let pending: Promise<boolean> | undefined;
     await act(async () => {

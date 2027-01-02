@@ -114,7 +114,7 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.getByRole('columnheader', { name: '输入 / 输出 Token' })).toBeTruthy();
     expect(screen.getByRole('columnheader', { name: '费用' })).toBeTruthy();
     expect(screen.getByText('1.2k / 56')).toBeTruthy();
-    expect(screen.getByText(/US\$0\.0123/)).toBeTruthy();
+    expect(screen.getByText(/\$0\.012300/)).toBeTruthy();
     expect(screen.getByText(/分钟前$/)).toBeTruthy();
 
     cleanup();
@@ -3863,8 +3863,8 @@ export function registerManagedAgentsResourceTests() {
     render(<ManagedAgentsPage section="memory-stores" />);
     expect(await screen.findByText('Memory one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete memory store' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete memory store' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
 
     await waitFor(() =>
       expect(

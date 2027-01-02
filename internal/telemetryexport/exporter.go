@@ -48,11 +48,19 @@ func (e *Exporter) Coverage(ctx context.Context, organizationUUID, workspaceUUID
 	return coverage, nil
 }
 
+func (e *Exporter) Destinations(ctx context.Context, organizationUUID, workspaceUUID string) ([]db.TelemetryDestination, error) {
+	return e.store.ListTelemetryDestinationsForWorkspace(ctx, organizationUUID, workspaceUUID)
+}
+
 func (e *Exporter) Export(ctx context.Context, source Source, request *coltracepb.ExportTraceServiceRequest) (int, error) {
-	destinations, err := e.store.ListTelemetryDestinationsForWorkspace(ctx, source.OrganizationUUID, source.WorkspaceUUID)
+	destinations, err := e.Destinations(ctx, source.OrganizationUUID, source.WorkspaceUUID)
 	if err != nil {
 		return 0, err
 	}
+	return e.ExportToDestinations(ctx, source, request, destinations)
+}
+
+func (e *Exporter) ExportToDestinations(ctx context.Context, source Source, request *coltracepb.ExportTraceServiceRequest, destinations []db.TelemetryDestination) (int, error) {
 	deliveries, rejected, err := PrepareDeliveries(request, source, destinations)
 	if err != nil {
 		return rejected, err

@@ -14,5 +14,4 @@ type WorkbenchGeneratedTestCaseMapper interface {
 	DeleteOlderThanLimit(ctx context.Context, organizationUUID string, limit int) error
 	ListForUpdate(ctx context.Context, organizationUUID string) ([]workbenchGeneratedTestCaseRow, error)
 	DeleteByUUID(ctx context.Context, testCaseUUID string) error
-	DeleteByOrganization(ctx context.Context, organizationUUID string) error
 }

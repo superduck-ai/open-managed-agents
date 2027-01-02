@@ -152,7 +152,7 @@ Docker Compose 同样只挂载一份完整 YAML，不再通过 `.env` 插值业�
 部分默认值依赖其他字段，因此只在 YAML 未显式设置对应字段时派生：
 
 - `database.auto_migrate`：`env` 为 `prod` 时默认关闭，`dev` 时默认开启。
-- `bootstrap.seed_api_keys`：未配置时根据 Bootstrap ID 和默认开发 Key 生成一个默认 seed key；显式空列表表示不 seed API key。
+- `bootstrap.seed_api_keys`：`env` 为 `dev` 且未配置时根据 Bootstrap ID 和默认开发 Key 生成一个默认 seed key；`env` 为 `prod` 且未配置时默认为空列表并拒绝显式传入默认开发 Key；显式空列表表示不 seed API key；启动期 seed 采用仅新增策略（`ON CONFLICT DO NOTHING`），不会覆写已有密钥或重新激活已禁用密钥。
 
 `webhook.worker_enabled` 固定默认开启，显式 false 关闭当前实例的投递。
 

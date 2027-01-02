@@ -33,5 +33,5 @@ type WorkbenchEvaluationMapper interface {
 	Find(ctx context.Context, organizationUUID, evaluationUUID string) (workbenchEvaluationRow, error)
 	Upsert(ctx context.Context, params upsertWorkbenchEvaluationParams) (int64, error)
 	Delete(ctx context.Context, organizationUUID, evaluationUUID string) (workbenchEvaluationRow, error)
-	DeleteByOrganization(ctx context.Context, organizationUUID string) error
+	DeleteByPromptRefUUID(ctx context.Context, organizationUUID, promptRefUUID string) error
 }

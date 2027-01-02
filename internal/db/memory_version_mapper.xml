@@ -143,6 +143,18 @@
         AND s3_key IS NOT NULL
     </select>
 
+    <select id="CountUnredactedByObjectKey" result="scalar">
+        SELECT CAST(COUNT(*) AS integer)
+        FROM memory_versions
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND COALESCE(s3_bucket, '') = #{s3Bucket}
+        AND s3_key = #{s3Key}
+        AND redacted_at IS NULL
+        <if test="excludeVersionUUID != ''">
+            AND uuid &lt;&gt; #{excludeVersionUUID}
+        </if>
+    </select>
+
     <update id="RedactByExternalID" result="returning" resultType="memoryVersionRow">
         UPDATE memory_versions
         SET path = NULL,

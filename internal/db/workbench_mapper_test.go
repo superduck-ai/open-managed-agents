@@ -47,12 +47,6 @@ func TestWorkbenchMapperStatements(t *testing.T) {
 		DeletedAt:             &deletedAt,
 		CreatedAt:             now,
 	}
-	resetPromptParams := resetWorkbenchPromptParams{
-		OrganizationUUID:   organizationUUID,
-		PromptUUID:         promptUUID,
-		WorkspaceUUID:      workspaceUUID,
-		WorkspaceDisplayID: "workspace_test",
-	}
 	revisionParams := upsertWorkbenchRevisionParams{
 		OrganizationUUID: organizationUUID,
 		PromptUUID:       promptUUID,
@@ -97,11 +91,18 @@ func TestWorkbenchMapperStatements(t *testing.T) {
 			fragments: []string{"INSERT INTO workbench_prompts", "ON CONFLICT", "RETURNING"},
 		},
 		{
-			name: "reset prompt", statement: workbenchPromptMapperResetAndReturnUUIDStatement,
-			bound: buildWorkbenchPromptMapperResetAndReturnUUID(yourbatis.DialectPostgres, resetPromptParams),
-			id:    "WorkbenchPromptMapper.ResetAndReturnUUID", kind: yourbatis.StatementInsert,
-			values:    []any{organizationUUID, promptUUID, workspaceUUID, "workspace_test"},
-			fragments: []string{"INSERT INTO workbench_prompts", "deleted_at = CURRENT_TIMESTAMP", "RETURNING uuid"},
+			name: "find prompt uuid for update", statement: workbenchPromptMapperFindUUIDForUpdateStatement,
+			bound: buildWorkbenchPromptMapperFindUUIDForUpdate(yourbatis.DialectPostgres, organizationUUID, promptUUID),
+			id:    "WorkbenchPromptMapper.FindUUIDForUpdate", kind: yourbatis.StatementSelect,
+			values:    []any{organizationUUID, promptUUID},
+			fragments: []string{"SELECT uuid", "FROM workbench_prompts", "organization_uuid = $1", "prompt_uuid = $2", "FOR UPDATE"},
+		},
+		{
+			name: "reset prompt by uuid", statement: workbenchPromptMapperResetByUUIDStatement,
+			bound: buildWorkbenchPromptMapperResetByUUID(yourbatis.DialectPostgres, organizationUUID, promptRefUUID),
+			id:    "WorkbenchPromptMapper.ResetByUUID", kind: yourbatis.StatementUpdate,
+			values:    []any{organizationUUID, promptRefUUID},
+			fragments: []string{"UPDATE workbench_prompts", "deleted_at = CURRENT_TIMESTAMP", "organization_uuid = $1", "uuid = $2"},
 		},
 		{
 			name: "find revision", statement: workbenchPromptRevisionMapperFindStatement,
@@ -183,10 +184,11 @@ func TestWorkbenchMapperStatements(t *testing.T) {
 			values: []any{organizationUUID, evaluationUUID}, fragments: []string{"DELETE FROM workbench_evaluations", "evaluation_uuid = $2", "RETURNING"},
 		},
 		{
-			name: "delete evaluations by organization", statement: workbenchEvaluationMapperDeleteByOrganizationStatement,
-			bound: buildWorkbenchEvaluationMapperDeleteByOrganization(yourbatis.DialectPostgres, organizationUUID),
-			id:    "WorkbenchEvaluationMapper.DeleteByOrganization", kind: yourbatis.StatementDelete,
-			values: []any{organizationUUID}, fragments: []string{"DELETE FROM workbench_evaluations", "organization_uuid = $1"},
+			name: "delete evaluations by prompt ref", statement: workbenchEvaluationMapperDeleteByPromptRefUUIDStatement,
+			bound: buildWorkbenchEvaluationMapperDeleteByPromptRefUUID(yourbatis.DialectPostgres, organizationUUID, promptRefUUID),
+			id:    "WorkbenchEvaluationMapper.DeleteByPromptRefUUID", kind: yourbatis.StatementDelete,
+			values:    []any{organizationUUID, organizationUUID, promptRefUUID},
+			fragments: []string{"DELETE FROM workbench_evaluations", "revision_ref_uuid IN", "FROM workbench_prompt_revisions", "prompt_ref_uuid = $3"},
 		},
 		{
 			name: "insert generated test case", statement: workbenchGeneratedTestCaseMapperInsertStatement,
@@ -212,12 +214,6 @@ func TestWorkbenchMapperStatements(t *testing.T) {
 			bound: buildWorkbenchGeneratedTestCaseMapperDeleteByUUID(yourbatis.DialectPostgres, testCaseUUID),
 			id:    "WorkbenchGeneratedTestCaseMapper.DeleteByUUID", kind: yourbatis.StatementDelete,
 			values: []any{testCaseUUID}, fragments: []string{"DELETE FROM workbench_generated_test_cases", "uuid = $1"},
-		},
-		{
-			name: "delete generated test cases by organization", statement: workbenchGeneratedTestCaseMapperDeleteByOrganizationStatement,
-			bound: buildWorkbenchGeneratedTestCaseMapperDeleteByOrganization(yourbatis.DialectPostgres, organizationUUID),
-			id:    "WorkbenchGeneratedTestCaseMapper.DeleteByOrganization", kind: yourbatis.StatementDelete,
-			values: []any{organizationUUID}, fragments: []string{"DELETE FROM workbench_generated_test_cases", "organization_uuid = $1"},
 		},
 	}
 

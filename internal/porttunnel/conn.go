@@ -285,12 +285,14 @@ func (c *Conn) Close(err error) {
 		}
 		c.closeErr = err
 		close(c.closed)
-		code := websocket.CloseNormalClosure
-		if errors.Is(err, errShutdown) {
-			code = websocket.CloseServiceRestart
+		if c.socket != nil {
+			code := websocket.CloseNormalClosure
+			if errors.Is(err, errShutdown) {
+				code = websocket.CloseServiceRestart
+			}
+			_ = c.socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+			_ = c.socket.Close()
 		}
-		_ = c.socket.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
-		_ = c.socket.Close()
 	})
 }
 

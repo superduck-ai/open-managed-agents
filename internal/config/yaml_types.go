@@ -290,7 +290,7 @@ func (input yamlConfig) resolve() Config {
 	cfg.TelemetryExport.WorkerEnabled = input.TelemetryExport.WorkerEnabled.valueOr(true)
 	if input.Bootstrap.SeedAPIKeys.set {
 		cfg.Bootstrap.SeedAPIKeys = input.Bootstrap.SeedAPIKeys.value
-	} else {
+	} else if cfg.Env == EnvironmentDev {
 		setDefaultSeedAPIKeys(&cfg)
 	}
 	return cfg

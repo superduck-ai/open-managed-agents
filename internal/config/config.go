@@ -118,7 +118,7 @@ func validate(cfg Config) error {
 	if err := validateNATSStreams(cfg.NATS); err != nil {
 		return err
 	}
-	if err := validateBootstrapConfig(cfg.Bootstrap); err != nil {
+	if err := validateBootstrapConfig(cfg.Env, cfg.Bootstrap); err != nil {
 		return err
 	}
 	if err := validateAuthConfig(cfg.Env, cfg.Auth); err != nil {
@@ -196,7 +196,7 @@ func validateNATSStreams(cfg NATSConfig) error {
 	return validateWorkerEventStream(cfg.WorkerEventStream)
 }
 
-func validateBootstrapConfig(cfg BootstrapConfig) error {
+func validateBootstrapConfig(environment string, cfg BootstrapConfig) error {
 	required := []struct {
 		name  string
 		value string
@@ -217,6 +217,14 @@ func validateBootstrapConfig(cfg BootstrapConfig) error {
 	address, err := mail.ParseAddress(cfg.UserEmail)
 	if err != nil || address.Address != cfg.UserEmail {
 		return errors.New("bootstrap.user_email must be a valid email address")
+	}
+	for _, seedKey := range cfg.SeedAPIKeys {
+		if strings.TrimSpace(seedKey.ExternalID) == "" || strings.TrimSpace(seedKey.Key) == "" {
+			return errors.New("bootstrap.seed_api_keys entries must include external_id and key")
+		}
+		if environment == EnvironmentProd && strings.TrimSpace(seedKey.Key) == DefaultAPIKey {
+			return errors.New("bootstrap.seed_api_keys must not use the default local development key in prod")
+		}
 	}
 	return nil
 }

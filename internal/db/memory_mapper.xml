@@ -233,6 +233,15 @@
         AND deleted_at IS NULL
     </select>
 
+    <select id="CountActiveByObjectKey" result="scalar">
+        SELECT CAST(COUNT(*) AS integer)
+        FROM memories
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND s3_bucket = #{s3Bucket}
+        AND s3_key = #{s3Key}
+        AND deleted_at IS NULL
+    </select>
+
     <select id="CountActiveByStore" result="scalar">
         SELECT CAST(COUNT(*) AS integer)
         FROM memories

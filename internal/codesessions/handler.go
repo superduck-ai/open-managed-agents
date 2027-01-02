@@ -51,6 +51,10 @@ type Handler struct {
 	loadSessionCore           func(ctx context.Context, workspaceUUID, sessionExternalID string) (db.Session, bool, error)
 	otlpSink                  otlpSink
 	otlpAdmission             *otlpAdmission
+	otlpDBAdmission           chan struct{}
+	otlpDBTimeout             time.Duration
+	authorizeOTLPClaims       func(context.Context, SessionCredentialClaims) error
+	loadOTLPCredentialContext func(context.Context, SessionCredentialClaims, string) (db.CodeSessionCredentialContext, error)
 	traceExporter             *telemetryexport.Exporter
 	traceAdmission            *otlpAdmission
 	brainClaims               BrainClaimAuthenticator
@@ -106,8 +110,12 @@ func NewHandler(cfg config.Config, service *Service, sandboxTimeoutExtender Sand
 		mcpProxyTransport:      newMCPProxyTransport(cfg.CodeSession.UpstreamProxyDisableSSRFProtection),
 		otlpSink:               newOTLPSink(cfg.Observability),
 		otlpAdmission:          newOTLPAdmission(defaultOTLPGlobalConcurrency, defaultOTLPSessionConcurrency),
+		otlpDBAdmission:        make(chan struct{}, defaultOTLPDBConcurrency),
+		otlpDBTimeout:          defaultOTLPDBTimeout,
 		traceAdmission:         newOTLPAdmission(defaultOTLPGlobalConcurrency, defaultOTLPSessionConcurrency),
 	}
+	handler.authorizeOTLPClaims = service.authorizeWorkerClaims
+	handler.loadOTLPCredentialContext = handler.loadOTLPCredentialContextFromDB
 	handler.loadUpstreamPolicyContext = handler.loadUpstreamProxyPolicyContext
 	handler.loadMCPPolicyContext = handler.loadMCPProxyPolicyContext
 	handler.loadMemoryToolMounts = handler.loadSandboxMemoryMounts

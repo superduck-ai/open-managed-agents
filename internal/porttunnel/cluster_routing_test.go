@@ -57,9 +57,16 @@ type cluster struct {
 }
 
 func startCluster(t *testing.T, limits porttunnel.Limits) *cluster {
+	return startClusterWithOptions(t, limits, true)
+}
+
+func startClusterWithOptions(t *testing.T, limits porttunnel.Limits, withNotifier bool) *cluster {
 	t.Helper()
 	redisClient := porttunnel.StartTestRedis(t)
-	connection := porttunnel.StartTestNATS(t)
+	var connection *nats.Conn
+	if withNotifier {
+		connection = porttunnel.StartTestNATS(t)
+	}
 	codec, err := sessionports.NewLabelCodec(bytes.Repeat([]byte{5}, 32))
 	if err != nil {
 		t.Fatal(err)
@@ -90,12 +97,16 @@ func startClusterInstance(t *testing.T, name string, settings *sessionports.Sett
 	instance.owner = instance.forward.Listener.Addr().String() + "#" + name
 	owners := porttunnel.NewRedisOwnerStore(redisClient)
 	signer := porttunnel.NewForwardSigner(settings.ForwardKey())
+	var notifier porttunnel.OnlineNotifier
+	if connection != nil {
+		notifier = porttunnel.NewNATSOnlineNotifier(connection)
+	}
 	var gateway *portgateway.Gateway
 	instance.public = porttunnel.StartTunnelServer(t, porttunnel.TunnelServerOptions{
 		Limits:   limits,
 		Owner:    instance.owner,
 		Owners:   owners,
-		Notifier: porttunnel.NewNATSOnlineNotifier(connection),
+		Notifier: notifier,
 		Fallback: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gateway.Middleware(http.NotFoundHandler()).ServeHTTP(w, r)
 		}),
@@ -202,7 +213,10 @@ func (c *cluster) request(t *testing.T, ctx context.Context, instance *clusterIn
 func (c *cluster) connectOwner(t *testing.T, options porttunnel.FakeClientOptions) {
 	t.Helper()
 	c.b.public.ConnectWithOptions(t, options)
-	porttunnel.WaitFor(t, func() bool { return c.owner(t) == c.b.owner })
+	porttunnel.WaitFor(t, func() bool {
+		owner := c.owner(t)
+		return owner == c.b.owner || strings.HasPrefix(owner, c.b.owner+"@")
+	})
 }
 
 func (c *cluster) dialer(instance *clusterInstance) *websocket.Dialer {
@@ -289,7 +303,7 @@ func TestClusterOwnerWithoutTunnelWaitsForReconnect(t *testing.T) {
 	if response.StatusCode != http.StatusCreated || string(body) != "GET:" {
 		t.Fatalf("status=%d body=%s", response.StatusCode, body)
 	}
-	if owner := c.owner(t); owner != c.a.owner {
+	if owner := c.owner(t); owner != c.a.owner && !strings.HasPrefix(owner, c.a.owner+"@") {
 		t.Fatalf("owner after reconnect = %q", owner)
 	}
 }

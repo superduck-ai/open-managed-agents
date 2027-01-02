@@ -62,10 +62,14 @@ func (s *ForwardServer) Handler() http.Handler {
 }
 
 func (s *ForwardServer) prepare(w http.ResponseWriter, r *http.Request) (forwardTarget, bool) {
+	codeSessionUUID := chi.URLParam(r, "code_session_uuid")
 	if err := s.signer.verify(r, s.registry.Owner()); err != nil {
-		s.logger.WarnContext(r.Context(), "reject session port forward", "remote_addr", r.RemoteAddr, "error", err)
-		writeForwardFailure(w, err)
-		return forwardTarget{}, false
+		_, connOwner, _, ok := s.registry.lookupLocal(codeSessionUUID)
+		if !ok || connOwner == "" || s.signer.verify(r, connOwner) != nil {
+			s.logger.WarnContext(r.Context(), "reject session port forward", "remote_addr", r.RemoteAddr, "error", err)
+			writeForwardFailure(w, err)
+			return forwardTarget{}, false
+		}
 	}
 	port, err := strconv.Atoi(chi.URLParam(r, "port"))
 	if err != nil || port < 1 || port > 65535 {
@@ -77,7 +81,7 @@ func (s *ForwardServer) prepare(w http.ResponseWriter, r *http.Request) (forward
 		writeBadForward(w)
 		return forwardTarget{}, false
 	}
-	tunnel, err := s.registry.Lookup(r.Context(), chi.URLParam(r, "code_session_uuid"))
+	tunnel, err := s.registry.Lookup(r.Context(), codeSessionUUID)
 	if err != nil {
 		writeForwardFailure(w, err)
 		return forwardTarget{}, false

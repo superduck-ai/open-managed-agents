@@ -37,3 +37,52 @@ func TestLoadYAMLRejectsInvalidBootstrapIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestProdSeedKeysOmittedEmptyAndDevDefault(t *testing.T) {
+	t.Run("prod omitted seed_api_keys does not resurrect dev default", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, "env: prod\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Bootstrap.SeedAPIKeys) != 0 {
+			t.Fatalf("prod omitted SeedAPIKeys = %+v, want empty", cfg.Bootstrap.SeedAPIKeys)
+		}
+	})
+
+	t.Run("prod explicit empty seed_api_keys stays empty", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, "env: prod\nbootstrap:\n  seed_api_keys: []\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Bootstrap.SeedAPIKeys) != 0 {
+			t.Fatalf("prod empty SeedAPIKeys = %+v, want empty", cfg.Bootstrap.SeedAPIKeys)
+		}
+	})
+
+	t.Run("prod rejects explicit dev default key", func(t *testing.T) {
+		_, err := loadConfigTestYAML(t, "env: prod\nbootstrap:\n  seed_api_keys:\n    - external_id: api_key_default\n      key: "+DefaultAPIKey+"\n")
+		if err == nil {
+			t.Fatal("prod accepted DefaultAPIKey, want validation error")
+		}
+	})
+
+	t.Run("prod accepts explicit non-default key", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, "env: prod\nbootstrap:\n  seed_api_keys:\n    - external_id: apikey_prod_seed\n      key: sk-ant-prod-explicit-secret\n")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Bootstrap.SeedAPIKeys) != 1 || cfg.Bootstrap.SeedAPIKeys[0].Key != "sk-ant-prod-explicit-secret" {
+			t.Fatalf("SeedAPIKeys = %+v", cfg.Bootstrap.SeedAPIKeys)
+		}
+	})
+
+	t.Run("dev omitted seed_api_keys keeps local default", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, "")
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if len(cfg.Bootstrap.SeedAPIKeys) != 1 || cfg.Bootstrap.SeedAPIKeys[0].Key != DefaultAPIKey {
+			t.Fatalf("dev SeedAPIKeys = %+v, want default key", cfg.Bootstrap.SeedAPIKeys)
+		}
+	})
+}

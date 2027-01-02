@@ -80,6 +80,22 @@ func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
 	}
 	var errs []error
 	for _, job := range jobs {
+		if job.ResourceType == "memory_version" {
+			referenced, refErr := w.database.IsMemoryObjectReferenced(ctx, job.WorkspaceUUID, job.Bucket, job.Key)
+			if refErr != nil {
+				delay := retryDelay(job.Attempts + 1)
+				if markErr := w.database.FailObjectCleanupJob(ctx, job.UUID, job.Attempts, refErr.Error(), delay, defaultMaxAttempts); markErr != nil {
+					errs = append(errs, fmt.Errorf("mark cleanup job %s retry: %w", job.ExternalID, markErr))
+				}
+				continue
+			}
+			if referenced {
+				if err := w.database.CompleteObjectCleanupJob(ctx, job.UUID, job.ResourceType); err != nil {
+					errs = append(errs, fmt.Errorf("complete cleanup job %s: %w", job.ExternalID, err))
+				}
+				continue
+			}
+		}
 		store, storeErr := w.client.ForBucket(job.Bucket)
 		if storeErr != nil {
 			if err := w.database.FailObjectCleanupJob(ctx, job.UUID, job.Attempts, storeErr.Error(), time.Hour, defaultMaxAttempts); err != nil {

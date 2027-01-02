@@ -142,7 +142,7 @@ func TestStartWithForwardingClaimsOwnerAndServesSignedForwards(t *testing.T) {
 	connectRuntimeTunnel(t, runtime.Registry)
 	WaitFor(t, func() bool {
 		got, _ := harness.redis.Get(ownerKey(TestCodeSessionUUID))
-		return got == owner
+		return ownerBelongsTo(got, owner)
 	})
 	response, err := sendSignedForward(t, addr, owner)
 	if err != nil {

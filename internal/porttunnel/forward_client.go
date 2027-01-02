@@ -133,7 +133,7 @@ func (t *remoteTunnel) signedHeader(method, path string, request forwardRequest)
 	}
 	header := http.Header{}
 	header.Set(forwardRequestHeader, encoded)
-	header.Set(forwardSignatureHeader, t.client.signer.sign(method, path, t.owner, encoded))
+	header.Set(forwardSignatureHeader, t.client.signer.sign(method, path, ownerInstance(t.owner), encoded))
 	return header, nil
 }
 

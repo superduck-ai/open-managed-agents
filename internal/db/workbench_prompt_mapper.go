@@ -33,16 +33,10 @@ type upsertWorkbenchPromptParams struct {
 	CreatedAt             time.Time
 }
 
-type resetWorkbenchPromptParams struct {
-	OrganizationUUID   string
-	PromptUUID         string
-	WorkspaceUUID      string
-	WorkspaceDisplayID string
-}
-
 type WorkbenchPromptMapper interface {
 	FindByPromptUUID(ctx context.Context, organizationUUID, promptUUID string) (workbenchPromptRow, error)
+	FindUUIDForUpdate(ctx context.Context, organizationUUID, promptUUID string) (string, bool, error)
 	ListByWorkspace(ctx context.Context, organizationUUID, workspaceUUID string) ([]workbenchPromptRow, error)
 	Upsert(ctx context.Context, params upsertWorkbenchPromptParams) (workbenchPromptRow, error)
-	ResetAndReturnUUID(ctx context.Context, params resetWorkbenchPromptParams) (string, error)
+	ResetByUUID(ctx context.Context, organizationUUID, promptRefUUID string) error
 }

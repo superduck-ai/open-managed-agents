@@ -1998,14 +1998,37 @@ func (h *workbenchHandler) deletePrompt(r *http.Request, promptID string) error 
 		}
 	}
 	promptKey := workbenchPromptStoreKey(r, promptID)
+	revisionPrefix := promptKey + "\x00"
+	revisionIDs := map[string]struct{}{}
+	if latestID, ok := workbenchLocalLatestRevisionIDs.Load(promptKey); ok {
+		if revisionID, ok := latestID.(string); ok && strings.TrimSpace(revisionID) != "" {
+			revisionIDs[strings.TrimSpace(revisionID)] = struct{}{}
+		}
+	}
+	workbenchLocalRevisions.Range(func(key any, _ any) bool {
+		keyString, ok := key.(string)
+		if !ok || !strings.HasPrefix(keyString, revisionPrefix) {
+			return true
+		}
+		revisionID := strings.TrimSpace(strings.TrimPrefix(keyString, revisionPrefix))
+		if revisionID != "" {
+			revisionIDs[revisionID] = struct{}{}
+		}
+		return true
+	})
 	workbenchLocalDeletedPrompts.Store(promptKey, true)
 	workbenchLocalPromptNames.Delete(promptKey)
 	workbenchLocalPromptSharing.Delete(promptKey)
 	workbenchLocalLatestRevisionIDs.Delete(promptKey)
-	workbenchDeleteMapStringPrefix(&workbenchLocalRevisions, promptKey+"\x00")
-	workbenchDeleteMapStringPrefix(&workbenchLocalKV, promptKey+"\x00")
-	workbenchDeleteMapStringPrefix(&workbenchLocalEvaluations, workbenchEvaluationOrgPrefix(r))
-	workbenchDeleteMapStringPrefix(&workbenchLocalGeneratedTestCases, workbenchGeneratedTestCaseStoreKey(r))
+	workbenchDeleteMapStringPrefix(&workbenchLocalRevisions, revisionPrefix)
+	workbenchDeleteMapStringPrefix(&workbenchLocalKV, revisionPrefix)
+	if len(revisionIDs) > 0 {
+		workbenchLocalEvaluationMu.Lock()
+		for revisionID := range revisionIDs {
+			workbenchLocalEvaluations.Delete(workbenchEvaluationStoreKey(r, revisionID))
+		}
+		workbenchLocalEvaluationMu.Unlock()
+	}
 	if promptID == workbenchDefaultPromptID {
 		return h.undeletePrompt(r, promptID, "default")
 	}

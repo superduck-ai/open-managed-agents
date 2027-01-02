@@ -68,32 +68,22 @@
         <include refid="columns"/>
     </insert>
 
-    <insert id="ResetAndReturnUUID" result="returning" resultType="string">
-        INSERT INTO workbench_prompts (
-            organization_uuid,
-            prompt_uuid,
-            workspace_uuid,
-            workspace_display_id,
-            name,
-            deleted_at,
-            created_at,
-            updated_at
-        ) VALUES (
-            #{params.OrganizationUUID},
-            #{params.PromptUUID},
-            #{params.WorkspaceUUID},
-            #{params.WorkspaceDisplayID},
-            '',
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP,
-            CURRENT_TIMESTAMP
-        )
-        ON CONFLICT (organization_uuid, prompt_uuid) DO UPDATE SET
-            name = '',
+    <select id="FindUUIDForUpdate" result="optional" resultType="string">
+        SELECT uuid
+        FROM workbench_prompts
+        WHERE organization_uuid = #{organizationUUID}
+        AND prompt_uuid = #{promptUUID}
+        FOR UPDATE
+    </select>
+
+    <update id="ResetByUUID" result="exec">
+        UPDATE workbench_prompts
+        SET name = '',
             is_shared_with_workspace = FALSE,
             latest_revision_uuid = NULL,
             deleted_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP
-        RETURNING uuid
-    </insert>
+        WHERE organization_uuid = #{organizationUUID}
+        AND uuid = #{promptRefUUID}
+    </update>
 </mapper>

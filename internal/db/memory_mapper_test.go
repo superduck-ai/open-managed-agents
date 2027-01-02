@@ -256,6 +256,13 @@ func TestMemoryMapperBuilderContracts(t *testing.T) {
 			fragments:     []string{"CAST(COUNT(*) AS integer)", "workspace_uuid = $1", "current_version_uuid = $3"},
 		},
 		{
+			statement: memoryMapperCountActiveByObjectKeyStatement,
+			bound:     buildMemoryMapperCountActiveByObjectKey(yourbatis.DialectPostgres, "workspace-uuid", "bucket", "key"),
+			id:        "MemoryMapper.CountActiveByObjectKey", kind: yourbatis.StatementSelect,
+			argumentNames: []string{"workspaceUUID", "s3Bucket", "s3Key"},
+			fragments:     []string{"CAST(COUNT(*) AS integer)", "workspace_uuid = $1", "s3_bucket = $2", "s3_key = $3", "deleted_at IS NULL"},
+		},
+		{
 			statement: memoryMapperCountActiveByStoreStatement,
 			bound:     buildMemoryMapperCountActiveByStore(yourbatis.DialectPostgres, "workspace-uuid", "store-id"),
 			id:        "MemoryMapper.CountActiveByStore", kind: yourbatis.StatementSelect,
@@ -404,6 +411,13 @@ func TestMemoryVersionMapperBuilderContracts(t *testing.T) {
 			fragments:     []string{"FROM memory_versions", "workspace_uuid = $1", "memory_store_uuid = $2", "s3_key IS NOT NULL"},
 		},
 		{
+			statement: memoryVersionMapperCountUnredactedByObjectKeyStatement,
+			bound:     buildMemoryVersionMapperCountUnredactedByObjectKey(yourbatis.DialectPostgres, "workspace-uuid", "bucket", "key", "exclude-uuid"),
+			id:        "MemoryVersionMapper.CountUnredactedByObjectKey", kind: yourbatis.StatementSelect,
+			argumentNames: []string{"workspaceUUID", "s3Bucket", "s3Key", "excludeVersionUUID"},
+			fragments:     []string{"CAST(COUNT(*) AS integer)", "workspace_uuid = $1", "COALESCE(s3_bucket, '') = $2", "s3_key = $3", "redacted_at IS NULL", "uuid <> $4"},
+		},
+		{
 			statement: memoryVersionMapperRedactByExternalIDStatement,
 			bound:     buildMemoryVersionMapperRedactByExternalID(yourbatis.DialectPostgres, redactParams),
 			id:        "MemoryVersionMapper.RedactByExternalID", kind: yourbatis.StatementUpdate,
@@ -522,6 +536,10 @@ func TestMemoryMapperExecutionModes(t *testing.T) {
 			_, err := NewMemoryMapper(executor).CountActiveHead(ctx, "workspace", "store", "version")
 			return err
 		}},
+		{statementID: "MemoryMapper.CountActiveByObjectKey", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+			_, err := NewMemoryMapper(executor).CountActiveByObjectKey(ctx, "workspace", "bucket", "key")
+			return err
+		}},
 		{statementID: "MemoryMapper.CountActiveByStore", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewMemoryMapper(executor).CountActiveByStore(ctx, "workspace", "store")
 			return err
@@ -547,6 +565,10 @@ func TestMemoryMapperExecutionModes(t *testing.T) {
 		}},
 		{statementID: "MemoryVersionMapper.ListObjectRefsByStoreUUID", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewMemoryVersionMapper(executor).ListObjectRefsByStoreUUID(ctx, "workspace", "store")
+			return err
+		}},
+		{statementID: "MemoryVersionMapper.CountUnredactedByObjectKey", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
+			_, err := NewMemoryVersionMapper(executor).CountUnredactedByObjectKey(ctx, "workspace", "bucket", "key", "")
 			return err
 		}},
 		{statementID: "MemoryVersionMapper.RedactByExternalID", kind: yourbatis.StatementUpdate, query: true, call: func(executor yourbatis.Executor) error {

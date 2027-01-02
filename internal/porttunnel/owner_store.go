@@ -3,6 +3,7 @@ package porttunnel
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -17,7 +18,7 @@ const (
 type OwnerStore interface {
 	Get(ctx context.Context, codeSessionUUID string) (string, error)
 	Claim(ctx context.Context, codeSessionUUID, owner string) error
-	Refresh(ctx context.Context, codeSessionUUID, owner string) error
+	Refresh(ctx context.Context, codeSessionUUID, owner string) (bool, error)
 	Release(ctx context.Context, codeSessionUUID, owner string) error
 }
 
@@ -31,6 +32,19 @@ func NewRedisOwnerStore(client *redis.Client) *RedisOwnerStore {
 
 func ownerKey(codeSessionUUID string) string {
 	return ownerKeyPrefix + codeSessionUUID
+}
+
+func formatConnOwner(instanceOwner, connID string) string {
+	return instanceOwner + "@" + connID
+}
+
+func ownerInstance(owner string) string {
+	instance, _, _ := strings.Cut(owner, "@")
+	return instance
+}
+
+func ownerBelongsTo(owner, instanceOwner string) bool {
+	return ownerInstance(owner) == instanceOwner
 }
 
 var refreshOwnerScript = redis.NewScript(`if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("PEXPIRE", KEYS[1], ARGV[2]) end return redis.call("SET", KEYS[1], ARGV[1], "PX", ARGV[2], "NX") and 1 or 0`)
@@ -49,8 +63,12 @@ func (s *RedisOwnerStore) Claim(ctx context.Context, codeSessionUUID, owner stri
 	return s.client.Set(ctx, ownerKey(codeSessionUUID), owner, ownerTTL).Err()
 }
 
-func (s *RedisOwnerStore) Refresh(ctx context.Context, codeSessionUUID, owner string) error {
-	return refreshOwnerScript.Run(ctx, s.client, []string{ownerKey(codeSessionUUID)}, owner, ownerTTL.Milliseconds()).Err()
+func (s *RedisOwnerStore) Refresh(ctx context.Context, codeSessionUUID, owner string) (bool, error) {
+	refreshed, err := refreshOwnerScript.Run(ctx, s.client, []string{ownerKey(codeSessionUUID)}, owner, ownerTTL.Milliseconds()).Int64()
+	if err != nil {
+		return false, err
+	}
+	return refreshed == 1, nil
 }
 
 func (s *RedisOwnerStore) Release(ctx context.Context, codeSessionUUID, owner string) error {

@@ -182,6 +182,12 @@ type MoveMemoryInput struct {
 	DestinationPath                    string
 	SourceVersionUUID                  string
 	SourceVersionExternalID            string
+	ContentProvided                    bool
+	ContentSizeBytes                   int64
+	ContentSHA256                      string
+	S3Bucket                           string
+	S3Key                              string
+	BaseVersionExternalID              string
 	DestinationDeleteVersionUUID       string
 	DestinationDeleteVersionExternalID string
 	Actor                              MemoryActor
@@ -580,6 +586,12 @@ func (d *DB) MoveMemory(ctx context.Context, input MoveMemoryInput) (MemoryMutat
 			VersionUUID:           input.SourceVersionUUID,
 			VersionExternalID:     input.SourceVersionExternalID,
 			Path:                  &destPath,
+			ContentProvided:       input.ContentProvided,
+			ContentSizeBytes:      input.ContentSizeBytes,
+			ContentSHA256:         input.ContentSHA256,
+			S3Bucket:              input.S3Bucket,
+			S3Key:                 input.S3Key,
+			BaseVersionExternalID: input.BaseVersionExternalID,
 			Actor:                 input.Actor,
 			Now:                   input.Now,
 		})
@@ -701,9 +713,13 @@ func (d *DB) RedactMemoryVersion(ctx context.Context, workspaceUUID, memoryStore
 	var updated MemoryVersion
 	var ref *ObjectRef
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		storeMapper := NewMemoryStoreMapper(executor)
 		memoryMapper := NewMemoryMapper(executor)
 		versionMapper := NewMemoryVersionMapper(executor)
 
+		if _, txErr := storeMapper.FindForUpdate(ctx, workspaceUUID, memoryStoreExternalID); txErr != nil {
+			return mapNoRows(txErr)
+		}
 		row, txErr := versionMapper.FindForUpdate(ctx, workspaceUUID, memoryStoreExternalID, versionExternalID)
 		version, txErr := memoryVersionFromMapperRow(row, txErr)
 		if txErr != nil {
@@ -722,17 +738,25 @@ func (d *DB) RedactMemoryVersion(ctx context.Context, workspaceUUID, memoryStore
 		}
 
 		if version.S3Key != nil && *version.S3Key != "" {
-			ref = &ObjectRef{
-				WorkspaceUUID: version.WorkspaceUUID,
-				ResourceType:  "memory_version",
-				ResourceID:    version.ExternalID,
-				Key:           *version.S3Key,
-			}
+			bucket := ""
 			if version.S3Bucket != nil {
-				ref.Bucket = *version.S3Bucket
+				bucket = *version.S3Bucket
 			}
-			if txErr = enqueueObjectCleanupRef(ctx, executor, *ref); txErr != nil {
-				return txErr
+			referenced, refErr := isMemoryObjectReferenced(ctx, memoryMapper, versionMapper, version.WorkspaceUUID, bucket, *version.S3Key, version.UUID)
+			if refErr != nil {
+				return refErr
+			}
+			if !referenced {
+				ref = &ObjectRef{
+					WorkspaceUUID: version.WorkspaceUUID,
+					ResourceType:  "memory_version",
+					ResourceID:    version.ExternalID,
+					Bucket:        bucket,
+					Key:           *version.S3Key,
+				}
+				if txErr = enqueueObjectCleanupRef(ctx, executor, *ref); txErr != nil {
+					return txErr
+				}
 			}
 		}
 		row, txErr = versionMapper.RedactByExternalID(ctx, redactMemoryVersionParams{
@@ -750,6 +774,36 @@ func (d *DB) RedactMemoryVersion(ctx context.Context, workspaceUUID, memoryStore
 		return txErr
 	})
 	return updated, ref, err
+}
+
+func (d *DB) IsMemoryObjectReferenced(ctx context.Context, workspaceUUID, bucket, key string) (bool, error) {
+	if key == "" {
+		return false, nil
+	}
+	return isMemoryObjectReferenced(ctx, NewMemoryMapper(d.mapperDB), NewMemoryVersionMapper(d.mapperDB), workspaceUUID, bucket, key, "")
+}
+
+func isMemoryObjectReferenced(
+	ctx context.Context,
+	memoryMapper MemoryMapper,
+	versionMapper MemoryVersionMapper,
+	workspaceUUID string,
+	bucket string,
+	key string,
+	excludeVersionUUID string,
+) (bool, error) {
+	liveHeads, err := memoryMapper.CountActiveByObjectKey(ctx, workspaceUUID, bucket, key)
+	if err != nil {
+		return false, err
+	}
+	if liveHeads > 0 {
+		return true, nil
+	}
+	otherVersions, err := versionMapper.CountUnredactedByObjectKey(ctx, workspaceUUID, bucket, key, excludeVersionUUID)
+	if err != nil {
+		return false, err
+	}
+	return otherVersions > 0, nil
 }
 
 func applyMemoryUpdate(

@@ -117,8 +117,7 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 		return sessionEventBatchResult{}, err
 	}
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(events)+2)}
-	// The Session lock makes proxy finals and Worker echoes compare against one
-	// committed source at a time, even when they arrive on different API instances.
+	alreadyTerminated := session.Status == "terminated"
 	echoKeys := make(map[string]map[string]int)
 	for _, event := range events {
 		var echo struct {
@@ -168,6 +167,9 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 		if !errors.Is(mapNoRows(err), ErrNotFound) {
 			return sessionEventBatchResult{}, err
 		}
+		if rejectsTerminatedHistoryEvent(alreadyTerminated, event.EventType) {
+			return sessionEventBatchResult{}, ErrInvalidState
+		}
 		batch, err := sessionEventBatchTx(ctx, executor, session, primary, &worker, event)
 		if err != nil {
 			return sessionEventBatchResult{}, err
@@ -191,6 +193,14 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 	}
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
 	return result, nil
+}
+
+func rejectsTerminatedHistoryEvent(alreadyTerminated bool, eventType string) bool {
+	if !alreadyTerminated || eventType == "session.deleted" {
+		return false
+	}
+	category := maevents.CategoryFor(eventType)
+	return category != maevents.CategorySessionStatus && category != maevents.CategoryThreadStatus
 }
 
 func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, codeSessionInputStateRow, error) {

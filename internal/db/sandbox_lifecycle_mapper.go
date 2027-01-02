@@ -10,6 +10,7 @@ import (
 type sandboxLifecycleRow struct {
 	OrganizationUUID      string  `db:"organization_uuid"`
 	WorkspaceUUID         string  `db:"workspace_uuid"`
+	SessionUUID           string  `db:"session_uuid"`
 	SessionExternalID     string  `db:"session_external_id"`
 	CodeSessionExternalID string  `db:"code_session_external_id"`
 	CodeSessionUUID       string  `db:"code_session_uuid"`
@@ -17,6 +18,7 @@ type sandboxLifecycleRow struct {
 	ProviderSandboxID     string  `db:"provider_sandbox_id"`
 	State                 string  `db:"state"`
 	StopReason            *string `db:"stop_reason"`
+	SessionRetired        bool    `db:"session_retired"`
 }
 
 type sandboxLifecycleScope struct {

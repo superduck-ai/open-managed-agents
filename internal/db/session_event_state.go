@@ -51,7 +51,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 		thread = row.thread()
 	}
-	if thread.Status == "terminated" && isThread {
+	if session.Status == "terminated" || thread.Status == "terminated" {
 		return nil, nil
 	}
 	var payload sessionStatusPayload
@@ -322,15 +322,14 @@ func newSessionStatusEvent(source SessionEvent, eventType string, thread Session
 }
 
 func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, event SessionEvent) (bool, error) {
-	if event.threadStatusMirror {
-		return true, nil
-	}
 	if event.EventType == "session.deleted" {
 		return true, nil
 	}
+	if event.threadStatusMirror {
+		return session.Status != "terminated", nil
+	}
 	if event.EventType == "session.usage" {
-		// Usage closes a turn: skip repeated idle reports and idles while another thread still runs.
-		if session.Status == "idle" {
+		if session.Status == "idle" || session.Status == "terminated" {
 			return false, nil
 		}
 		threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
@@ -342,6 +341,9 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 	status, isThread := maevents.ThreadStatus(event.EventType)
 	current, threadID := session.Status, ""
 	if isThread {
+		if session.Status == "terminated" {
+			return false, nil
+		}
 		threadID = event.StatusThreadID
 		if threadID == "" {
 			threadID = primary.ExternalID
@@ -351,11 +353,17 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 			return false, mapNoRows(err)
 		}
 		current = row.Status
+		if current == "terminated" {
+			return false, nil
+		}
 	} else {
 		var isStatus bool
 		status, isStatus = maevents.SessionStatus(event.EventType)
 		if !isStatus {
 			return true, nil
+		}
+		if current == "terminated" {
+			return false, nil
 		}
 		if status == "idle" {
 			threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
@@ -453,13 +461,20 @@ func applySessionEventState(ctx context.Context, executor yourbatis.Executor, se
 		return false, err
 	}
 	if status, ok := maevents.SessionStatus(event.EventType); ok {
+		if session.Status == "terminated" {
+			return false, nil
+		}
 		if (status == "rescheduling" || status == "terminated") && session.Status == "running" {
 			if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
 				return false, err
 			}
 		}
-		if _, err := mapper.SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, status); err != nil {
+		rows, err := mapper.SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, status)
+		if err != nil {
 			return false, err
+		}
+		if rows == 0 {
+			return false, nil
 		}
 		terminated := session.Status != "terminated" && status == "terminated"
 		session.Status = status

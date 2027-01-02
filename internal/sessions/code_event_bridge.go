@@ -28,15 +28,21 @@ func (h *Handler) ProcessCodeSessionInputs(ctx context.Context, codeSession db.C
 
 func (h *Handler) PublishCodeSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
 	route := codesessions.CodeSessionStreamRoute{CodeSessionID: codeSession.ExternalID, WorkspaceUUID: codeSession.WorkspaceUUID, SessionExternalID: codeSession.SessionExternalID}
-	return h.publishCodeSessionEvents(ctx, route, payloads, nil)
+	return h.publishCodeSessionEvents(ctx, route, payloads, nil, nil)
+}
+
+func (h *Handler) PublishCodeSessionEventsForEpoch(ctx context.Context, codeSession db.CodeSession, workerEpoch int64, payloads []json.RawMessage) error {
+	route := codesessions.CodeSessionStreamRoute{CodeSessionID: codeSession.ExternalID, WorkspaceUUID: codeSession.WorkspaceUUID, SessionExternalID: codeSession.SessionExternalID}
+	fence := &db.SessionWorkerEpochFence{CodeSessionExternalID: codeSession.ExternalID, WorkerEpoch: workerEpoch}
+	return h.publishCodeSessionEvents(ctx, route, payloads, nil, fence)
 }
 
 func (h *Handler) PublishBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, payloads []json.RawMessage) error {
 	route := codesessions.CodeSessionStreamRoute{CodeSessionID: claim.CodeSessionExternalID, WorkspaceUUID: claim.WorkspaceUUID, SessionExternalID: claim.SessionExternalID}
-	return h.publishCodeSessionEvents(ctx, route, payloads, &claim)
+	return h.publishCodeSessionEvents(ctx, route, payloads, &claim, nil)
 }
 
-func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessions.CodeSessionStreamRoute, payloads []json.RawMessage, claim *db.CodeSessionClaim) error {
+func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessions.CodeSessionStreamRoute, payloads []json.RawMessage, claim *db.CodeSessionClaim, fence *db.SessionWorkerEpochFence) error {
 	if h == nil || len(payloads) == 0 {
 		return nil
 	}
@@ -81,7 +87,7 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 	if len(events) == 0 {
 		return nil
 	}
-	changes, err := h.appendCodeSessionEvents(ctx, session, events, claim)
+	changes, err := h.appendCodeSessionEvents(ctx, session, events, claim, fence)
 	if err != nil {
 		if errors.Is(err, db.ErrInvalidState) && !hasModelRequest {
 			return nil
@@ -89,17 +95,23 @@ func (h *Handler) publishCodeSessionEvents(ctx context.Context, route codesessio
 		return err
 	}
 	h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+	if changes.SessionTerminated || len(changes.RetiredCodeSessionIDs) > 0 {
+		h.enqueueSessionSandboxReclaims(ctx, session)
+	}
 	h.publishSessionEvents(ctx, changes.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
 	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }
 
-func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent, claim *db.CodeSessionClaim) (db.SessionEventChanges, error) {
+func (h *Handler) appendCodeSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent, claim *db.CodeSessionClaim, fence *db.SessionWorkerEpochFence) (db.SessionEventChanges, error) {
 	if h.appendCodeEvents != nil {
 		return h.appendCodeEvents(ctx, session, events, claim)
 	}
 	if claim != nil {
 		return h.eventPayloads.AppendBrainClaimFailure(ctx, *claim, events)
+	}
+	if fence != nil {
+		return h.eventPayloads.AppendSessionEventsIfAbsentForEpoch(ctx, session.WorkspaceUUID, session.ExternalID, *fence, events)
 	}
 	return h.eventPayloads.AppendSessionEventsIfAbsent(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }

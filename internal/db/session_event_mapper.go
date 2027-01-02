@@ -133,6 +133,7 @@ type SessionEventMapper interface {
 		workspaceUUID string,
 		sessionUUID string,
 	) ([]sessionEventRow, error)
+	ListPendingWorkerInputs(ctx context.Context, cutoff time.Time, limit int) ([]sessionEventRow, error)
 	ListRuntimeUsagePoints(ctx context.Context, params runtimeUsageQuery) ([]runtimeUsagePointRow, error)
 	ListAdminUsagePoints(ctx context.Context, params adminUsageQuery) ([]adminUsagePointRow, error)
 }

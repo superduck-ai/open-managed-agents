@@ -604,7 +604,7 @@ func (s *Service) applyNonStreamWorkerOutputEvent(ctx context.Context, codeSessi
 	case preparedControlAction:
 		return s.handleToolPermissionRequest(ctx, codeSessionID, workerEpoch, &prepared.request, prepared.metadata)
 	case preparedPublicAction:
-		return s.publishWorkerPublicPayloads(ctx, codeSessionID, prepared.payloads)
+		return s.publishWorkerPublicPayloadsForEpoch(ctx, codeSessionID, workerEpoch, prepared.payloads)
 	default:
 		return fmt.Errorf("unsupported non-stream worker output event %T", workerOutputEvent)
 	}
@@ -675,7 +675,7 @@ func (s *Service) publishPreparedInboundEvent(ctx context.Context, prepared prep
 	return nil
 }
 
-func (s *Service) publishWorkerPublicPayloads(ctx context.Context, codeSessionID string, payloads []json.RawMessage) error {
+func (s *Service) publishWorkerPublicPayloadsForEpoch(ctx context.Context, codeSessionID string, workerEpoch int64, payloads []json.RawMessage) error {
 	if len(payloads) == 0 {
 		return nil
 	}
@@ -686,7 +686,7 @@ func (s *Service) publishWorkerPublicPayloads(ctx context.Context, codeSessionID
 	if !found {
 		return db.ErrNotFound
 	}
-	if err := s.publishPublicPayloadsForCodeSession(ctx, codeSession, payloads); err != nil {
+	if err := s.publishPublicPayloadsForCodeSessionEpoch(ctx, codeSession, workerEpoch, payloads); err != nil {
 		return err
 	}
 	if !usesBrainClaimTransport(codeSession) {
@@ -708,16 +708,19 @@ func (s *Service) publishPublicPayloads(ctx context.Context, codeSessionID strin
 	if !found {
 		return db.ErrNotFound
 	}
-	return s.publishPublicPayloadsForCodeSession(ctx, codeSession, payloads)
+	return s.publishPublicPayloadsForCodeSessionEpoch(ctx, codeSession, 0, payloads)
 }
 
-func (s *Service) publishPublicPayloadsForCodeSession(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
+func (s *Service) publishPublicPayloadsForCodeSessionEpoch(ctx context.Context, codeSession db.CodeSession, workerEpoch int64, payloads []json.RawMessage) error {
 	if s.sink == nil {
 		return nil
 	}
 	enriched, err := s.enrichSubagentLifecycle(ctx, codeSession, payloads)
 	if err != nil {
 		return err
+	}
+	if workerEpoch > 0 {
+		return s.sink.PublishCodeSessionEventsForEpoch(ctx, codeSession, workerEpoch, enriched)
 	}
 	return s.sink.PublishCodeSessionEvents(ctx, codeSession, enriched)
 }

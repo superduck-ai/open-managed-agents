@@ -186,6 +186,13 @@ func (s *Store) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, 
 	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, s.database.AppendSessionEventsIfAbsent, nil, nil, nil, nil)
 }
 
+func (s *Store) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID, sessionID string, fence db.SessionWorkerEpochFence, events []db.SessionEvent) (db.SessionEventChanges, error) {
+	appendForEpoch := func(ctx context.Context, workspaceUUID, sessionID string, prepared []db.SessionEvent) (db.SessionEventChanges, error) {
+		return s.database.AppendSessionEventsIfAbsentForEpoch(ctx, workspaceUUID, sessionID, fence, prepared)
+	}
+	return s.appendPublic(ctx, workspaceUUID, sessionID, events, nil, appendForEpoch, nil, nil, nil, nil)
+}
+
 func (s *Store) AppendBrainClaimFailure(ctx context.Context, claim db.CodeSessionClaim, events []db.SessionEvent) (db.SessionEventChanges, error) {
 	appendFailure := func(ctx context.Context, _, _ string, prepared []db.SessionEvent) (db.SessionEventChanges, error) {
 		return s.database.AppendBrainClaimFailure(ctx, claim, prepared)

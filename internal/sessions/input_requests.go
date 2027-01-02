@@ -35,6 +35,9 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 	defer cancel()
 	if !changes.Replayed {
 		h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+		if changes.SessionTerminated || len(changes.RetiredCodeSessionIDs) > 0 {
+			h.enqueueSessionSandboxReclaims(ctx, session)
+		}
 		recordAcceptedSessionEvents(ctx, changes.Events)
 		h.publishSessionEvents(ctx, changes.Events)
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)

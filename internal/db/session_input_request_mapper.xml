@@ -22,4 +22,31 @@
       AND request_key = #{request.Key}
       AND fingerprint = #{request.Fingerprint}
   </update>
+  <select id="ListPendingHandoffs" resultType="pendingSessionInputRequestRow">
+    SELECT r.organization_uuid, r.workspace_uuid, r.session_uuid,
+           s.external_id AS session_external_id,
+           r.request_key, r.fingerprint,
+           CAST(r.event_ids AS text) AS event_ids,
+           CAST(r.settled_input_event_ids AS text) AS settled_input_event_ids
+    FROM session_input_requests r
+    JOIN sessions s
+      ON s.uuid = r.session_uuid
+     AND s.organization_uuid = r.organization_uuid
+     AND s.workspace_uuid = r.workspace_uuid
+     AND s.deleted_at IS NULL
+     AND s.archived_at IS NULL
+     AND s.status &lt;&gt; 'terminated'
+    WHERE NOT r.handoff_completed
+      AND r.created_at &lt;= #{cutoff}
+      AND EXISTS (
+          SELECT 1 FROM code_sessions cs
+          WHERE cs.organization_uuid = r.organization_uuid
+            AND cs.workspace_uuid = r.workspace_uuid
+            AND cs.session_uuid = r.session_uuid
+            AND cs.status = 'active'
+            AND cs.deleted_at IS NULL
+      )
+    ORDER BY r.created_at ASC, r.id ASC
+    LIMIT #{limit}
+  </select>
 </mapper>

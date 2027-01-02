@@ -58,8 +58,38 @@ func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimT
 		if !found {
 			return nil
 		}
-		if current.reclaimTarget().Reclaiming {
+		if current.isStoppingReclaim() {
 			target, claimed = current.reclaimTarget(), true
+			return nil
+		}
+		if current.State == "running" && current.SessionRetired {
+			if _, _, err := NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil {
+				return err
+			}
+			if current.CodeSessionExternalID != "" {
+				if _, _, err := NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID); err != nil {
+					return err
+				}
+			}
+			current, found, err = mapper.LockTarget(ctx, target.scope())
+			if err != nil || !found {
+				return err
+			}
+			if current.isStoppingReclaim() {
+				target, claimed = current.reclaimTarget(), true
+				return nil
+			}
+			if current.State != "running" || !current.SessionRetired {
+				return nil
+			}
+			if err := mapper.BeginRemovalStop(ctx, current.OrganizationUUID, current.WorkspaceUUID, current.SessionUUID); err != nil {
+				return err
+			}
+			reloaded, found, err := mapper.FindTarget(ctx, target.scope())
+			if err != nil || !found || !reloaded.isStoppingReclaim() {
+				return err
+			}
+			target, claimed = reloaded.reclaimTarget(), true
 			return nil
 		}
 		if !allowNewClaim {
@@ -114,7 +144,7 @@ func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxRecla
 		if !found {
 			return nil
 		}
-		if current.StopReason == nil || (*current.StopReason != "session_archived" && *current.StopReason != "session_deleted") {
+		if !isRemovalStopReason(current.StopReason) {
 			if _, _, err := NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil {
 				return err
 			}
@@ -140,7 +170,7 @@ func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxRecla
 			return nil
 		}
 		completed = true
-		if current.StopReason != nil && (*current.StopReason == "session_archived" || *current.StopReason == "session_deleted") {
+		if isRemovalStopReason(current.StopReason) {
 			return nil
 		}
 		// Input accepted during deletion uses the existing missing-sandbox recovery path.
@@ -155,8 +185,23 @@ func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxRecla
 	return completed, err
 }
 
+func isRemovalStopReason(reason *string) bool {
+	if reason == nil {
+		return false
+	}
+	return *reason == "session_archived" || *reason == "session_deleted" || *reason == "session_terminated"
+}
+
+func (r sandboxLifecycleRow) isStoppingReclaim() bool {
+	return r.State == "stopping" && r.StopReason != nil && (*r.StopReason == "idle_timeout" || isRemovalStopReason(r.StopReason))
+}
+
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {
-	return SandboxReclaimTarget{OrganizationUUID: r.OrganizationUUID, WorkspaceUUID: r.WorkspaceUUID,
-		SandboxUUID: r.SandboxUUID, ProviderSandboxID: r.ProviderSandboxID,
-		Reclaiming: r.State == "stopping" && r.StopReason != nil && (*r.StopReason == "idle_timeout" || *r.StopReason == "session_archived" || *r.StopReason == "session_deleted")}
+	return SandboxReclaimTarget{
+		OrganizationUUID:  r.OrganizationUUID,
+		WorkspaceUUID:     r.WorkspaceUUID,
+		SandboxUUID:       r.SandboxUUID,
+		ProviderSandboxID: r.ProviderSandboxID,
+		Reclaiming:        r.isStoppingReclaim() || (r.State == "running" && r.SessionRetired),
+	}
 }

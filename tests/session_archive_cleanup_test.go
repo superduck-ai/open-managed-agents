@@ -378,7 +378,7 @@ func TestSessionTerminationBatchAndReplay(t *testing.T) {
 	}
 }
 
-func TestSessionTerminationBatchKeepsActiveWorkers(t *testing.T) {
+func TestSessionTerminationBatchKeepsTerminatedStateMonotonic(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		t.Run(strconv.FormatBool(history), func(t *testing.T) {
 			f := newSessionCleanupFixture(t)
@@ -387,23 +387,23 @@ func TestSessionTerminationBatchKeepsActiveWorkers(t *testing.T) {
 			running.UUID = uuid.NewV4().String()
 			running.ExternalID += "_running"
 			running.EventType = "session.status_running"
-			if changes, err := appendCleanupEventBatch(t.Context(), f.app.db, worker, []db.SessionEvent{terminationEvent(worker), running}, history); err != nil || len(changes.RetiredCodeSessionIDs) != 0 {
-				t.Fatalf("active session retirement: %+v error=%v", changes, err)
+			if changes, err := appendCleanupEventBatch(t.Context(), f.app.db, worker, []db.SessionEvent{terminationEvent(worker), running}, history); err != nil || len(changes.RetiredCodeSessionIDs) != 1 {
+				t.Fatalf("terminated batch must retire worker: %+v error=%v", changes, err)
 			}
 			session, found, err := f.app.db.GetSession(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
-			if err != nil || !found || session.Status != "running" {
-				t.Fatalf("final batch status: %+v %v", session, err)
+			if err != nil || !found || session.Status != "terminated" {
+				t.Fatalf("final batch status = %q, want terminated (err=%v)", session.Status, err)
 			}
 			primary, found, err := f.app.db.GetPrimarySessionThread(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
-			if err != nil || !found || primary.Status != "running" {
-				t.Fatalf("final primary thread status: %+v %v", primary, err)
+			if err != nil || !found || primary.Status != "terminated" {
+				t.Fatalf("final primary thread status = %q, want terminated (err=%v)", primary.Status, err)
 			}
 			oldEpoch, err := strconv.ParseInt(epoch, 10, 64)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.app.db.ValidateCodeSessionWorkerEpoch(t.Context(), worker.ExternalID, oldEpoch); err != nil {
-				t.Fatalf("active worker revoked: %v", err)
+			if err := f.app.db.ValidateCodeSessionWorkerEpoch(t.Context(), worker.ExternalID, oldEpoch); !errors.Is(err, db.ErrWorkerEpochMismatch) {
+				t.Fatalf("terminated worker epoch still valid: %v", err)
 			}
 		})
 	}

@@ -46,4 +46,14 @@ func TestSessionInputRequestMapperBindings(t *testing.T) {
 	if !slices.Equal(values, []any{"org", "workspace", "session", "request", "fingerprint", `["event"]`, `[]`}) {
 		t.Fatalf("回执参数顺序错误: %v", values)
 	}
+	cutoff := time.Date(2026, time.August, 5, 12, 0, 0, 0, time.UTC)
+	pending := buildSessionInputRequestMapperListPendingHandoffs(yourbatis.DialectPostgres, cutoff, 64)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sessionInputRequestMapperListPendingHandoffsStatement,
+		bound:             pending,
+		wantID:            "SessionInputRequestMapper.ListPendingHandoffs",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"cutoff", "limit"},
+		wantSQLFragments:  []string{"NOT r.handoff_completed", "r.created_at <= $1", "s.status <> 'terminated'", "cs.status = 'active'", "LIMIT $2"},
+	})
 }

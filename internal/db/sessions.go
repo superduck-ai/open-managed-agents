@@ -415,11 +415,17 @@ func (d *DB) SetSessionStatus(ctx context.Context, workspaceUUID string, externa
 		if err != nil {
 			return err
 		}
-		if _, err := mapper.SetStatus(ctx, workspaceUUID, externalID, status); err != nil {
+		if session.Status == "terminated" && status != "terminated" {
+			return ErrInvalidState
+		}
+		rows, err := mapper.SetStatus(ctx, workspaceUUID, externalID, status)
+		if err != nil {
 			return err
 		}
 		removal.Session = session
-		removal.Session.Status = status
+		if rows > 0 {
+			removal.Session.Status = status
+		}
 		if status == "terminated" && session.Status != "terminated" {
 			return d.retireSessionWorkersTx(ctx, executor, &removal)
 		}
@@ -678,6 +684,7 @@ func (d *DB) ArchiveSessionThread(ctx context.Context, workspaceUUID string, ses
 				return err
 			}
 			if result.SessionTerminated {
+				removal.Session.Status = "terminated"
 				if err := d.retireSessionWorkersTx(ctx, executor, &removal); err != nil {
 					return err
 				}
@@ -860,8 +867,10 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 		}
 		changes.Events = result.Events
 		changes.SettledInputEventIDs = result.SettledInputEventIDs
+		changes.SessionTerminated = result.SessionTerminated
 		if result.SessionTerminated {
 			removal := SessionRemoval{Session: session}
+			removal.Session.Status = "terminated"
 			if txErr := d.retireSessionWorkersTx(ctx, executor, &removal); txErr != nil {
 				return txErr
 			}
@@ -887,15 +896,24 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 	return changes, nil
 }
 
+type SessionWorkerEpochFence struct {
+	CodeSessionExternalID string
+	WorkerEpoch           int64
+}
+
 func (d *DB) AppendSessionEventsIfAbsent(ctx context.Context, workspaceUUID string, sessionExternalID string, events []SessionEvent) (SessionEventChanges, error) {
-	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil)
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil, nil)
+}
+
+func (d *DB) AppendSessionEventsIfAbsentForEpoch(ctx context.Context, workspaceUUID string, sessionExternalID string, fence SessionWorkerEpochFence, events []SessionEvent) (SessionEventChanges, error) {
+	return d.appendSessionEventsIfAbsent(ctx, workspaceUUID, sessionExternalID, events, nil, &fence)
 }
 
 func (d *DB) AppendBrainClaimFailure(ctx context.Context, claim CodeSessionClaim, events []SessionEvent) (SessionEventChanges, error) {
-	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim)
+	return d.appendSessionEventsIfAbsent(ctx, claim.WorkspaceUUID, claim.SessionExternalID, events, &claim, nil)
 }
 
-func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim) (SessionEventChanges, error) {
+func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, claim *CodeSessionClaim, fence *SessionWorkerEpochFence) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -903,7 +921,15 @@ func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, ses
 		if txErr != nil {
 			return txErr
 		}
+		if fence != nil {
+			if err := verifySessionWorkerEpochFenceTx(ctx, executor, session, *fence); err != nil {
+				return err
+			}
+		}
 		if session.ArchivedAt != nil {
+			return ErrInvalidState
+		}
+		if fence != nil && session.Status == "terminated" {
 			return ErrInvalidState
 		}
 		if claim != nil {
@@ -920,6 +946,7 @@ func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, ses
 			return txErr
 		}
 		changes.Events = result.Events
+		changes.SessionTerminated = result.SessionTerminated
 		if result.SessionTerminated {
 			removal := SessionRemoval{Session: session}
 			if txErr := d.retireSessionWorkersTx(ctx, executor, &removal); txErr != nil {
@@ -933,6 +960,26 @@ func (d *DB) appendSessionEventsIfAbsent(ctx context.Context, workspaceUUID, ses
 		return SessionEventChanges{}, err
 	}
 	return changes, nil
+}
+
+func verifySessionWorkerEpochFenceTx(ctx context.Context, executor yourbatis.Executor, session Session, fence SessionWorkerEpochFence) error {
+	if fence.CodeSessionExternalID == "" || fence.WorkerEpoch <= 0 {
+		return ErrWorkerEpochMismatch
+	}
+	worker, found, err := NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, fence.CodeSessionExternalID)
+	if err != nil {
+		return err
+	}
+	if !found || worker.WorkspaceUUID != session.WorkspaceUUID || worker.OrganizationUUID != session.OrganizationUUID || worker.SessionUUID != session.UUID {
+		return ErrNotFound
+	}
+	if worker.CurrentWorkerEpoch != fence.WorkerEpoch {
+		return ErrWorkerEpochMismatch
+	}
+	if worker.Status != "active" {
+		return ErrInvalidState
+	}
+	return nil
 }
 
 func (d *DB) GetSessionEvent(ctx context.Context, workspaceUUID string, sessionExternalID string, eventExternalID string) (SessionEvent, error) {

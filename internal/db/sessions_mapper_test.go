@@ -333,9 +333,9 @@ func TestSessionRunningIntervalSQL(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionMapperSetUsageStatement, bound: setUsage,
 		wantID: "SessionMapper.SetUsage", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID", "usage"},
-		wantSensitiveArgumentNames: []string{"usage", "usage"},
-		wantSQLFragments:           []string{"SET usage = CAST($1 AS jsonb), updated_at = NOW()", "usage IS DISTINCT FROM CAST($4 AS jsonb)"},
+		wantArgumentNames:          []string{"usage", "workspaceUUID", "sessionExternalID"},
+		wantSensitiveArgumentNames: []string{"usage"},
+		wantSQLFragments:           []string{"FROM (SELECT CAST($1 AS jsonb) AS incoming) v", "session_active_milliseconds", "runtime_cost_usd", "sessions.usage IS DISTINCT FROM"},
 	})
 	found := buildSessionEventMapperFindLatestSessionRunning(yourbatis.DialectPostgres, "workspace-uuid", "ses_test")
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -448,6 +448,27 @@ func TestSessionEventQueueMapperContracts(t *testing.T) {
 			wantID:    "SessionEventMapper.MarkInputProcessed", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"processedAt", "workspaceUUID", "sessionExternalID", "eventExternalID"},
 			wantSQLFragments:  []string{"UPDATE session_events SET processed_at = $1", "workspace_uuid = $2", "session_external_id = $3", "external_id = $4", "event_type IN ('user.message', 'user.tool_confirmation')", "processed_at IS NULL", "RETURNING"},
+		},
+		{
+			statement: sessionEventMapperListPendingWorkerInputsStatement,
+			bound:     buildSessionEventMapperListPendingWorkerInputs(yourbatis.DialectPostgres, now, 64),
+			wantID:    "SessionEventMapper.ListPendingWorkerInputs", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"cutoff", "limit"},
+			wantSQLFragments:  []string{"FROM code_sessions cs", "cs.status = 'active'", "s.status <> 'terminated'", "e.processed_at IS NULL", "NOT e.claim_exhausted", "e.created_at <= $1", "LIMIT $2"},
+		},
+		{
+			statement: sessionMapperSetStatusStatement,
+			bound:     buildSessionMapperSetStatus(yourbatis.DialectPostgres, "workspace", "session", "running"),
+			wantID:    "SessionMapper.SetStatus", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"status", "workspaceUUID", "sessionExternalID"},
+			wantSQLFragments:  []string{"SET status = $1", "workspace_uuid = $2", "external_id = $3", "status <> 'terminated'"},
+		},
+		{
+			statement: sessionThreadMapperSetStatusStatement,
+			bound:     buildSessionThreadMapperSetStatus(yourbatis.DialectPostgres, "workspace", "session", "thread", "running"),
+			wantID:    "SessionThreadMapper.SetStatus", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"status", "status", "workspaceUUID", "sessionExternalID", "threadExternalID"},
+			wantSQLFragments:  []string{"SET status = $1", "workspace_uuid = $3", "session_external_id = $4", "external_id = $5", "status <> 'terminated'"},
 		},
 	} {
 		assertMapperBuilderContract(t, contract)

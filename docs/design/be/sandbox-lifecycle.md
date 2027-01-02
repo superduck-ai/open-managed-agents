@@ -31,7 +31,7 @@ Worker 会把“是否允许新领取”作为显式条件传给事务；关闭�
 | --- | --- | --- |
 | code_sessions | idle_since | 连续 idle 起点；heartbeat 不刷新，重复 idle 保留，业务输入、非 idle 状态和凭证轮换清空 |
 | code_sessions | port_last_access_at | 最近一次经端口网关的访问（见 `session-port-access.md`）；在 `idle_timeout` 内的 Session 不被领取回收，端口访问不清空 `idle_since` |
-| environment_sandboxes | stop_reason | idle 回收使用 `idle_timeout`，Session 归档使用 `session_archived`，用于识别删除重试及已回收记录 |
+| environment_sandboxes | stop_reason | idle 回收使用 `idle_timeout`，Session 归档使用 `session_archived`，Session 删除使用 `session_deleted`，Session 终态（主线程归档或 `session.status_terminated`）使用 `session_terminated`，用于识别删除重试及已回收记录 |
 
 复用已有的沙箱状态：
 
@@ -61,9 +61,10 @@ Debug 模式仍执行同一个 DELETE，不会在数据库已推进到 stopped �
 
 ## Session 归档清理
 
-Cloud Session 的 archive 在同一个 Yourbatis 事务内归档 Session、终止对应 Code Session，
-停止关联 Work，并将所有有 Provider ID 且未 stopped 的关联沙箱标记为
-`stopping + session_archived`。事务失败时这些状态一起回滚；重复 archive 不重新打开已删除的沙箱。
+Cloud Session 的 archive、主线程归档触发整会话终止，以及 `session.status_terminated` 事件都在同一个 Yourbatis 事务内终止对应 Code Session、
+停止关联 Work，并将所有有 Provider ID 且未 stopped 的关联沙箱同步标记为
+`stopping + session_archived` / `session_deleted` / `session_terminated`。事务失败时这些状态一起回滚；重复归档或终止不重新打开已删除的沙箱。
+候选扫描与回收领取同时兜底覆盖 `sandbox.state = 'running'` 且父 Session 或最新 Code Session 已为 `terminated` 的孤儿沙箱，保证终态会话的计费沙箱不会脱离回收。
 归档保持 Session 历史、Transcript 和已持久化 Filestore 文件不变，不执行文件或对象清理。
 沙箱本地临时文件和未上传缓存不保留。
 

@@ -325,6 +325,7 @@ func NewServer(deps ServerDeps) *Server {
 	s.registerPlatformConsoleRoutes(router, workbenchLogger, mcpCatalogHandler, mcpServerHandler, evaluationHandler)
 	if deps.ToolCallContext != nil {
 		go s.codeSessions.RunToolCallMaintenance(deps.ToolCallContext)
+		codesessions.NewWorkerInputOutboxWorker(codeSessionService, componentLogger("worker_input_outbox")).Start(deps.ToolCallContext)
 	}
 	s.router = router
 	return s

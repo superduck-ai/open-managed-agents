@@ -14,6 +14,7 @@ import (
 type SessionEventChanges struct {
 	Replayed              bool
 	InputHandoffCompleted bool
+	SessionTerminated     bool
 	Events                []SessionEvent
 	SettledInputEventIDs  []string
 	RetiredCodeSessionIDs []string
@@ -63,6 +64,9 @@ func prepareSessionRemovalTx(ctx context.Context, executor yourbatis.Executor, w
 
 func (d *DB) retireSessionWorkersTx(ctx context.Context, executor yourbatis.Executor, removal *SessionRemoval) error {
 	session := removal.Session
+	if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID); err != nil {
+		return err
+	}
 	if err := NewEnvironmentWorkMapper(executor).StopWithoutSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID); err != nil {
 		return err
 	}

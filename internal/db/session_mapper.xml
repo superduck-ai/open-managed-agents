@@ -164,14 +164,37 @@
         RETURNING <include refid="columns"/>
     </update>
 
+    <sql id="mergedUsage">
+        (
+            v.incoming
+            || CASE
+                WHEN COALESCE(CAST(sessions.usage-&gt;&gt;'session_active_milliseconds' AS bigint), 0)
+                     &gt; COALESCE(CAST(v.incoming-&gt;&gt;'session_active_milliseconds' AS bigint), 0)
+                THEN jsonb_build_object('session_active_milliseconds', sessions.usage-&gt;'session_active_milliseconds')
+                ELSE CAST('{}' AS jsonb)
+            END
+            || CASE
+                WHEN NULLIF(sessions.usage-&gt;&gt;'runtime_cost_usd', '') IS NOT NULL
+                 AND (
+                     NULLIF(v.incoming-&gt;&gt;'runtime_cost_usd', '') IS NULL
+                     OR CAST(sessions.usage-&gt;&gt;'runtime_cost_usd' AS numeric)
+                        &gt; CAST(v.incoming-&gt;&gt;'runtime_cost_usd' AS numeric)
+                 )
+                THEN jsonb_build_object('runtime_cost_usd', sessions.usage-&gt;'runtime_cost_usd')
+                ELSE CAST('{}' AS jsonb)
+            END
+        )
+    </sql>
+
     <update id="SetUsage" result="rows">
         UPDATE sessions
-        SET usage = CAST(#{usage,sensitive=true} AS jsonb),
+        SET usage = <include refid="mergedUsage"/>,
             updated_at = NOW()
-        WHERE workspace_uuid = #{workspaceUUID}
-        AND external_id = #{sessionExternalID}
-        AND deleted_at IS NULL
-        AND usage IS DISTINCT FROM CAST(#{usage,sensitive=true} AS jsonb)
+        FROM (SELECT CAST(#{usage,sensitive=true} AS jsonb) AS incoming) v
+        WHERE sessions.workspace_uuid = #{workspaceUUID}
+        AND sessions.external_id = #{sessionExternalID}
+        AND sessions.deleted_at IS NULL
+        AND sessions.usage IS DISTINCT FROM <include refid="mergedUsage"/>
     </update>
 
     <update id="SetBudgetReached" result="rows">
@@ -190,6 +213,7 @@
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
+        AND status &lt;&gt; 'terminated'
     </update>
 
     <update id="AddActiveMilliseconds" result="returning" resultType="sessionUsageRow">

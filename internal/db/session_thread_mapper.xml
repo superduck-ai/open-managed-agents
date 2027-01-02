@@ -124,6 +124,7 @@
         AND session_external_id = #{sessionExternalID}
         AND external_id = #{threadExternalID}
         AND deleted_at IS NULL
+        AND status &lt;&gt; 'terminated'
     </update>
 
     <update id="Archive" result="returning" resultType="sessionThreadRow">

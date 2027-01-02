@@ -545,4 +545,31 @@
         RETURNING <include refid="columns"/>)
         SELECT <include refid="columns"/> FROM updated
     </select>
+    <select id="ListPendingWorkerInputs" resultType="sessionEventRow">
+        SELECT
+            e.uuid, e.external_id, e.organization_uuid, e.workspace_uuid,
+            e.session_uuid, e.session_external_id, e.thread_uuid, e.thread_external_id,
+            e.event_type, e.payload, e.payload_blob_uuid, e.tool_use_id,
+            e.processed_at, e.created_at, e.deleted_at
+        FROM code_sessions cs
+        JOIN sessions s
+          ON s.uuid = cs.session_uuid
+         AND s.organization_uuid = cs.organization_uuid
+         AND s.workspace_uuid = cs.workspace_uuid
+         AND s.deleted_at IS NULL
+         AND s.archived_at IS NULL
+         AND s.status &lt;&gt; 'terminated'
+        JOIN session_events e
+          ON e.workspace_uuid = cs.workspace_uuid
+         AND e.session_external_id = cs.session_external_id
+         AND e.processed_at IS NULL
+         AND e.deleted_at IS NULL
+         AND e.event_type IN ('user.message', 'user.tool_confirmation')
+         AND NOT e.claim_exhausted
+         AND e.created_at &lt;= #{cutoff}
+        WHERE cs.status = 'active'
+          AND cs.deleted_at IS NULL
+        ORDER BY e.created_at ASC, e.id ASC
+        LIMIT #{limit}
+    </select>
 </mapper>

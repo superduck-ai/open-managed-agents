@@ -145,7 +145,7 @@ func (s *Service) handleOAuthRequest(ctx context.Context, codeSessionID string, 
 	if err != nil {
 		return err
 	}
-	return s.publishWorkerPublicPayloads(ctx, codeSessionID, []json.RawMessage{raw, pending})
+	return s.publishWorkerPublicPayloadsForEpoch(ctx, codeSessionID, workerEpoch, []json.RawMessage{raw, pending})
 }
 
 func OAuthGranted(text string) bool {

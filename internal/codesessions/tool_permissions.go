@@ -105,7 +105,7 @@ func (s *Service) handleToolPermissionRequest(ctx context.Context, codeSessionID
 		}
 		payloads = append(payloads, pending)
 	}
-	if err := s.publishWorkerPublicPayloads(ctx, codeSessionID, payloads); err != nil {
+	if err := s.publishWorkerPublicPayloadsForEpoch(ctx, codeSessionID, workerEpoch, payloads); err != nil {
 		return err
 	}
 	switch permission {

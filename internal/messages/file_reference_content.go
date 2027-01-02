@@ -1,8 +1,11 @@
 package messages
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -38,42 +41,169 @@ type messageInlineFileSource struct {
 	Data      string `json:"data"`
 }
 
+var errExpectedJSONObject = errors.New("expected JSON object")
+
+type byteSpanReplacement struct {
+	start int
+	end   int
+	data  []byte
+}
+
 func resolveMessageFileReferences(body []byte, load messageFileLoader) ([]byte, *httpapi.Error) {
-	var request map[string]json.RawMessage
-	if json.Unmarshal(body, &request) != nil {
+	msgStart, msgEnd, found, err := locateTopLevelFieldSpan(body, "messages")
+	if err != nil {
 		return nil, fileReferenceInvalidRequestError()
 	}
-	var messages []map[string]json.RawMessage
-	if json.Unmarshal(request["messages"], &messages) != nil {
+	if !found {
 		return body, nil
 	}
-	changed := false
-	for _, message := range messages {
-		content, replaced, err := resolveMessageFileContent(message["content"], load)
-		if err != nil {
-			return nil, err
-		}
-		if replaced {
-			message["content"] = content
-			changed = true
-		}
+	resolvedMessages, changed, apiErr := spliceMessagesFileReferences(body[msgStart:msgEnd], load)
+	if apiErr != nil {
+		return nil, apiErr
 	}
 	if !changed {
 		return body, nil
 	}
-	encoded, err := json.Marshal(messages)
-	if err != nil {
-		return nil, fileReferenceInvalidRequestError()
-	}
-	request["messages"] = encoded
-	encoded, err = json.Marshal(request)
-	if err != nil {
-		return nil, fileReferenceInvalidRequestError()
-	}
+	encoded := applyByteSpanReplacements(body, []byteSpanReplacement{{start: msgStart, end: msgEnd, data: resolvedMessages}})
 	if int64(len(encoded)) > llmproviders.MaxMessagesRequestBodyBytes {
 		return nil, fileReferenceTooLargeError()
 	}
 	return encoded, nil
+}
+
+func spliceMessagesFileReferences(raw []byte, load messageFileLoader) ([]byte, bool, *httpapi.Error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return raw, false, nil
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '[' {
+		return raw, false, nil
+	}
+	var replacements []byteSpanReplacement
+	for decoder.More() {
+		itemStart := jsonValueStart(raw, int(decoder.InputOffset()))
+		var item json.RawMessage
+		if err := decoder.Decode(&item); err != nil {
+			return raw, false, nil
+		}
+		itemEnd := int(decoder.InputOffset())
+		contentStart, contentEnd, hasContent, spanErr := locateTopLevelFieldSpan(raw[itemStart:itemEnd], "content")
+		if spanErr != nil {
+			if errors.Is(spanErr, errExpectedJSONObject) {
+				return raw, false, nil
+			}
+			return nil, false, fileReferenceInvalidRequestError()
+		}
+		if !hasContent {
+			continue
+		}
+		absStart := itemStart + contentStart
+		absEnd := itemStart + contentEnd
+		content, replaced, apiErr := resolveMessageFileContent(raw[absStart:absEnd], load)
+		if apiErr != nil {
+			return nil, false, apiErr
+		}
+		if replaced {
+			replacements = append(replacements, byteSpanReplacement{start: absStart, end: absEnd, data: content})
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return raw, false, nil
+	}
+	if len(replacements) == 0 {
+		return raw, false, nil
+	}
+	return applyByteSpanReplacements(raw, replacements), true, nil
+}
+
+func locateTopLevelFieldSpan(body []byte, targetKey string) (int, int, bool, error) {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	token, err := decoder.Token()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	delim, ok := token.(json.Delim)
+	if !ok || delim != '{' {
+		return 0, 0, false, errExpectedJSONObject
+	}
+	found := false
+	start := 0
+	end := 0
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return 0, 0, false, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return 0, 0, false, errors.New("expected JSON string key")
+		}
+		valStart := jsonValueStart(body, int(decoder.InputOffset()))
+		var skipped json.RawMessage
+		if err := decoder.Decode(&skipped); err != nil {
+			return 0, 0, false, err
+		}
+		valEnd := int(decoder.InputOffset())
+		if key == targetKey {
+			if found {
+				return 0, 0, false, errors.New("duplicate JSON key")
+			}
+			found = true
+			start = valStart
+			end = valEnd
+		}
+	}
+	if _, err := decoder.Token(); err != nil {
+		return 0, 0, false, err
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return 0, 0, false, errors.New("unexpected trailing JSON data")
+	}
+	return start, end, found, nil
+}
+
+func jsonValueStart(body []byte, offset int) int {
+	for offset < len(body) {
+		switch body[offset] {
+		case ' ', '\t', '\r', '\n', ':', ',':
+			offset++
+		default:
+			return offset
+		}
+	}
+	return offset
+}
+
+func applyByteSpanReplacements(source []byte, replacements []byteSpanReplacement) []byte {
+	delta := 0
+	for _, rep := range replacements {
+		delta += len(rep.data) - (rep.end - rep.start)
+	}
+	out := make([]byte, 0, len(source)+delta)
+	cursor := 0
+	for _, rep := range replacements {
+		out = append(out, source[cursor:rep.start]...)
+		out = append(out, rep.data...)
+		cursor = rep.end
+	}
+	out = append(out, source[cursor:]...)
+	return out
+}
+
+func marshalNoEscapeHTML(value any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	out := buf.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	return out, nil
 }
 
 func resolveMessageFileContent(raw json.RawMessage, load messageFileLoader) (json.RawMessage, bool, *httpapi.Error) {
@@ -105,17 +235,19 @@ func resolveMessageFileContent(raw json.RawMessage, load messageFileLoader) (jso
 			replacement, err = resolvedMessageFileBlock(raw, block, file)
 			replaced = true
 		case block.Type == "tool_result":
-			content, updated, childErr := resolveMessageFileContent(block.Content, load)
+			contentStart, contentEnd, hasContent, spanErr := locateTopLevelFieldSpan(raw, "content")
+			if spanErr != nil {
+				return nil, false, fileReferenceInvalidRequestError()
+			}
+			if !hasContent {
+				continue
+			}
+			content, updated, childErr := resolveMessageFileContent(raw[contentStart:contentEnd], load)
 			if childErr != nil {
 				return nil, false, childErr
 			}
 			if updated {
-				var envelope map[string]json.RawMessage
-				if json.Unmarshal(raw, &envelope) != nil {
-					return nil, false, fileReferenceInvalidRequestError()
-				}
-				envelope["content"] = content
-				replacement, _ = json.Marshal(envelope)
+				replacement = applyByteSpanReplacements(raw, []byteSpanReplacement{{start: contentStart, end: contentEnd, data: content}})
 				replaced = true
 			}
 		}
@@ -130,7 +262,7 @@ func resolveMessageFileContent(raw json.RawMessage, load messageFileLoader) (jso
 	if !changed {
 		return raw, false, nil
 	}
-	encoded, err := json.Marshal(blocks)
+	encoded, err := marshalNoEscapeHTML(blocks)
 	if err != nil {
 		return nil, false, fileReferenceInvalidRequestError()
 	}
@@ -150,8 +282,8 @@ func resolvedMessageFileBlock(raw json.RawMessage, block messageFileBlock, file 
 			return nil, fileReferenceInvalidRequestError()
 		}
 		if !attributes.Citations.Enabled {
-			document, _ := json.Marshal(messageFileText{Type: "document", Title: attributes.Title, Context: attributes.Context, Content: string(file.data)})
-			encoded, _ := json.Marshal(struct {
+			document, _ := marshalNoEscapeHTML(messageFileText{Type: "document", Title: attributes.Title, Context: attributes.Context, Content: string(file.data)})
+			encoded, _ := marshalNoEscapeHTML(struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
 			}{Type: "text", Text: string(document)})
@@ -165,8 +297,8 @@ func resolvedMessageFileBlock(raw json.RawMessage, block messageFileBlock, file 
 	default:
 		return nil, fileReferenceInvalidTypeError()
 	}
-	envelope["source"], _ = json.Marshal(source)
-	encoded, err := json.Marshal(envelope)
+	envelope["source"], _ = marshalNoEscapeHTML(source)
+	encoded, err := marshalNoEscapeHTML(envelope)
 	if err != nil {
 		return nil, fileReferenceInvalidRequestError()
 	}

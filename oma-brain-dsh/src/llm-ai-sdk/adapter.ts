@@ -22,7 +22,9 @@ export class AiSdkAdapter extends LlmAdapter {
     const context = modelErrorContext(request, route);
     let result: LanguageModelV4StreamResult;
     try {
-      const build = () => callOptions(this.options.history?.(request) ?? request, route, this.options.attachments);
+      const normalized = this.options.history?.(request) ?? request;
+      const projection = await this.options.prepareProjection?.(normalized, route);
+      const build = () => callOptions(normalized, route, this.options.attachments, projection);
       const call = await (this.options.callScope ? this.options.callScope(request, build) : build());
       this.options.onCallStart?.(request);
       result = await route.model.doStream(call);

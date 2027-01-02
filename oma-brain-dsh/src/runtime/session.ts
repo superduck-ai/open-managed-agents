@@ -64,7 +64,10 @@ export class SessionRuntime {
 
   private async install(agentScope: Context): Promise<void> {
     const scope = agentScope.isolate("sandboxExecutor", this.sandboxScope);
-    scope.effect(() => () => this.externalMcp.close());
+    scope.effect(() => () => {
+      this.config.toolSearch?.dispose();
+      return this.externalMcp.close();
+    });
     if (!this.parent?.handle) {
       await (this.config.setup ?? this.parent?.config.setup)?.(scope);
     }
@@ -94,7 +97,12 @@ export class SessionRuntime {
     }, scope.get("sandboxExecutor")!, async (serverName) => {
       await this.hooks.onExternalMcpConnectionFailure?.(serverName);
     }, this.parent ? this.config.id : undefined);
+    this.config.toolSearch?.registerTool(scope);
     scope.on("tools/pre-execute", async (exec, next) => {
+      if (this.config.toolSearch) {
+        const guard = this.config.toolSearch.checkExecutionAllowed(exec.name);
+        if (!guard.allowed) return { kind: "deny", reason: guard.reason || "Tool use denied by user constraint" };
+      }
       const decision = await next();
       if (decision.kind !== "allow") return decision;
       if (scope.tools.get(exec.name, exec.agent)) return decision;
@@ -105,16 +113,22 @@ export class SessionRuntime {
       return approval.allowed ? decision : { kind: "deny", reason: approval.reason || "Tool use denied by OMA" };
     });
     scope.on("tools/execute", async (exec, next) => {
+      if (this.config.toolSearch) {
+        const guard = this.config.toolSearch.checkExecutionAllowed(exec.name);
+        if (!guard.allowed) throw new Error(guard.reason || "Tool use denied by user constraint");
+      }
       if (exec.agent) {
         await this.ctx.sessions.flush(exec.agent.session);
         await this.ctx.get("ccrReplication")?.flush(exec.agent.session.id);
       }
       exec.signal.throwIfAborted();
       const dispatch = () => traceHooks.runTool(this.config.id, exec.callId, next);
+      if (this.config.toolSearch?.isTrustedInternalSearchTool(scope.tools.get(exec.name, exec.agent))) return dispatch();
       if (exec.name === "AskUserQuestion" || exec.name === "skill") return dispatch();
       if (!exec.name.startsWith("mcp__") && toolPermissions[exec.name.toLowerCase()] === "allow") return dispatch();
       prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
-        name => name.startsWith("mcp__") && !!scope.tools.get(name, exec.agent), exec.signal);
+        name => name.startsWith("mcp__") && !!scope.tools.get(name, exec.agent)
+          && (this.config.toolSearch ? this.config.toolSearch.checkExecutionAllowed(name).allowed : true), exec.signal);
       const approval = await approveToolCall(this.bridge, {
         callId: exec.callId, toolName: exec.name, input: object(exec.arguments), available: true,
       }, exec.signal);
@@ -243,6 +257,13 @@ export class SessionRuntime {
       const message = hooks.messageId === undefined
         ? createUserMessage({ source: { kind: "user" }, content })
         : freezeMessage({ id: MessageId(hooks.messageId), role: "user", source: { kind: "user" }, content });
+      if (this.config.toolSearch) {
+        const userText = content
+          .filter((block): block is Extract<ContentBlock, { type: "text" }> => block.type === "text")
+          .map(block => block.text)
+          .join("\n");
+        this.config.toolSearch.bindUserInput(String(message.id), userText);
+      }
       if (this.config.refreshSessionContext) {
         try {
           await this.config.refreshSessionContext(this.abort.signal);

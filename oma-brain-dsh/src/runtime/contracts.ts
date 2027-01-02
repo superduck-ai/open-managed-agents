@@ -152,6 +152,13 @@ export interface SessionRuntimeConfig {
   bindThread?(id: string): () => void;
   modelMessageID?(sessionId: string): string | undefined;
   modelRequestID?(sessionId: string): string | undefined;
+  toolSearch?: {
+    bindUserInput(inputId: string, userText: string): void;
+    checkExecutionAllowed(toolName: string, description?: string, server?: string): { allowed: boolean; reason?: string };
+    isTrustedInternalSearchTool(toolRef: object | undefined): boolean;
+    registerTool(scope: Context): (() => void) | undefined;
+    dispose(): void;
+  };
 }
 
 export type ToolExecutionContext = Pick<

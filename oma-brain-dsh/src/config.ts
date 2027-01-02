@@ -80,3 +80,16 @@ export function required(name: string): string {
   if (!value) throw new Error(`${name} is required`);
   return value;
 }
+
+const VALID_TOOL_SEARCH_MODES = new Set(["off", "compact_skills", "messages_references"]);
+
+export function readToolSearchMode(
+  env: Record<string, string | undefined> = process.env,
+): "off" | "compact_skills" | "messages_references" {
+  const raw = env.OMA_BRAIN_TOOL_SEARCH_MODE?.trim();
+  if (!raw) return "off";
+  if (!VALID_TOOL_SEARCH_MODES.has(raw)) {
+    throw new ConfigurationError(`OMA_BRAIN_TOOL_SEARCH_MODE must be one of: ${[...VALID_TOOL_SEARCH_MODES].join(", ")}`);
+  }
+  return raw as "off" | "compact_skills" | "messages_references";
+}

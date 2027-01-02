@@ -531,12 +531,7 @@ func addTestPreviewState(c *workerPreviewConverter, scope previewScope, state *p
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	shard.states.Add(scope, state)
-	scopes := shard.sessionScopes[scope.sessionExternalID]
-	if scopes == nil {
-		scopes = make(map[previewScope]struct{}, 1)
-		shard.sessionScopes[scope.sessionExternalID] = scopes
-	}
-	scopes[scope] = struct{}{}
+	trackSessionKey(shard.sessionScopes, scope.sessionExternalID, scope, 1)
 }
 
 func hasTestPreviewState(c *workerPreviewConverter, scope previewScope) bool {
@@ -546,27 +541,12 @@ func hasTestPreviewState(c *workerPreviewConverter, scope previewScope) bool {
 	return shard.states.Contains(scope)
 }
 
-func testPreviewStateCount(c *workerPreviewConverter) int {
-	total := 0
-	for i := range c.shards {
-		c.shards[i].mu.Lock()
-		total += c.shards[i].states.Len()
-		c.shards[i].mu.Unlock()
-	}
-	return total
-}
-
 func addTestSeenEvent(c *workerPreviewConverter, key seenStreamEventKey, at time.Time) {
 	shard := c.shardFor(key.sessionExternalID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	shard.seen.Add(key, at)
-	seenKeys := shard.sessionSeen[key.sessionExternalID]
-	if seenKeys == nil {
-		seenKeys = make(map[seenStreamEventKey]struct{}, 1)
-		shard.sessionSeen[key.sessionExternalID] = seenKeys
-	}
-	seenKeys[key] = struct{}{}
+	trackSessionKey(shard.sessionSeen, key.sessionExternalID, key, 1)
 }
 
 func hasTestSeenEvent(c *workerPreviewConverter, key seenStreamEventKey) bool {
@@ -576,14 +556,22 @@ func hasTestSeenEvent(c *workerPreviewConverter, key seenStreamEventKey) bool {
 	return shard.seen.Contains(key)
 }
 
-func testSeenEventCount(c *workerPreviewConverter) int {
+func countPreviewShards(c *workerPreviewConverter, fn func(*workerPreviewShard) int) int {
 	total := 0
 	for i := range c.shards {
 		c.shards[i].mu.Lock()
-		total += c.shards[i].seen.Len()
+		total += fn(&c.shards[i])
 		c.shards[i].mu.Unlock()
 	}
 	return total
+}
+
+func testPreviewStateCount(c *workerPreviewConverter) int {
+	return countPreviewShards(c, func(s *workerPreviewShard) int { return s.states.Len() })
+}
+
+func testSeenEventCount(c *workerPreviewConverter) int {
+	return countPreviewShards(c, func(s *workerPreviewShard) int { return s.seen.Len() })
 }
 
 func TestStreamConnectionResetDropsOrphanDelta(t *testing.T) {

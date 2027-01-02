@@ -12,6 +12,21 @@ import (
 	"time"
 )
 
+var (
+	benchPreviewStartPayload = json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
+	benchPreviewBlockPayload = json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
+	benchPreviewDeltaPayload = json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"tok"}}}`)
+)
+
+func emitPreviewTurn(conv *workerPreviewConverter, hub *streamHub, base codeSessionStreamFanout, payloads ...json.RawMessage) {
+	for _, payload := range payloads {
+		base.Payload = payload
+		if ev, ok := conv.convert(base); ok && hub != nil {
+			hub.broadcastEvent(ev)
+		}
+	}
+}
+
 func setupStreamHub5000(b testing.TB) (*streamHub, []string, func()) {
 	b.Helper()
 	hub := newStreamHub()
@@ -74,22 +89,15 @@ func BenchmarkStreamHubBroadcast5000Sessions(b *testing.B) {
 func BenchmarkWorkerPreviewConverter5000SessionsDelta(b *testing.B) {
 	conv := newWorkerPreviewConverter()
 	sessionIDs := make([]string, 5000)
-	startPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
-	blockPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
-	deltaPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"tok"}}}`)
 	for i := range 5000 {
 		sid := fmt.Sprintf("sesn_prev_%05d", i)
 		sessionIDs[i] = sid
-		base := codeSessionStreamFanout{
+		emitPreviewTurn(conv, nil, codeSessionStreamFanout{
 			WorkspaceUUID:     "ws-scale-1",
 			SessionExternalID: sid,
 			CodeSessionID:     fmt.Sprintf("cses_%05d", i),
 			WorkerEpoch:       1,
-		}
-		base.Payload = startPayload
-		conv.convert(base)
-		base.Payload = blockPayload
-		conv.convert(base)
+		}, benchPreviewStartPayload, benchPreviewBlockPayload)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -102,7 +110,7 @@ func BenchmarkWorkerPreviewConverter5000SessionsDelta(b *testing.B) {
 				SessionExternalID: sessionIDs[idx],
 				CodeSessionID:     fmt.Sprintf("cses_%05d", idx),
 				WorkerEpoch:       1,
-				Payload:           deltaPayload,
+				Payload:           benchPreviewDeltaPayload,
 			})
 		}
 	})
@@ -241,23 +249,15 @@ func TestScale5000InFlightFootprintAndLatency(t *testing.T) {
 func TestShardedHubAndPreviewCleanupAcross50000ShortLivedSessions(t *testing.T) {
 	hub := newStreamHub()
 	conv := newWorkerPreviewConverter()
-	startPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-start","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
-	blockPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-block","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
-	deltaPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-delta","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}`)
+	payloads := []json.RawMessage{
+		json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-start","event":{"type":"message_start","message":{"id":"msg_1"}}}`),
+		json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-block","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`),
+		json.RawMessage(`{"type":"stream_event","session_id":"raw","uuid":"u-delta","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}`),
+	}
 	for i := range 50000 {
 		sid := fmt.Sprintf("sesn_churn_%05d", i)
 		id, _ := hub.subscribe("ws-1", sid)
-		base := codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: fmt.Sprintf("cses_%05d", i), WorkerEpoch: 1}
-		base.Payload = startPayload
-		conv.convert(base)
-		base.Payload = blockPayload
-		if ev, ok := conv.convert(base); ok {
-			hub.broadcastEvent(ev)
-		}
-		base.Payload = deltaPayload
-		if ev, ok := conv.convert(base); ok {
-			hub.broadcastEvent(ev)
-		}
+		emitPreviewTurn(conv, hub, codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: fmt.Sprintf("cses_%05d", i), WorkerEpoch: 1}, payloads...)
 		conv.resetSession(sid)
 		hub.unsubscribe(id)
 	}
@@ -277,9 +277,6 @@ func TestShardedHubAndPreviewCleanupAcross50000ShortLivedSessions(t *testing.T) 
 func TestStreamHubAndPreviewConcurrentRace(t *testing.T) {
 	hub := newStreamHub()
 	conv := newWorkerPreviewConverter()
-	startPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"message_start","message":{"id":"msg_1"}}}`)
-	blockPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"content_block_start","index":0,"content_block":{"type":"text"}}}`)
-	deltaPayload := json.RawMessage(`{"type":"stream_event","session_id":"raw","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}}`)
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Add(1)
@@ -288,17 +285,8 @@ func TestStreamHubAndPreviewConcurrentRace(t *testing.T) {
 			for i := range 200 {
 				sid := fmt.Sprintf("sesn_race_%02d", (worker+i)%16)
 				id, _ := hub.subscribe("ws-1", sid)
-				base := codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: "cses_race", WorkerEpoch: int64(worker + 1)}
-				base.Payload = startPayload
-				conv.convert(base)
-				base.Payload = blockPayload
-				if ev, ok := conv.convert(base); ok {
-					hub.broadcastEvent(ev)
-				}
-				base.Payload = deltaPayload
-				if ev, ok := conv.convert(base); ok {
-					hub.broadcastEvent(ev)
-				}
+				emitPreviewTurn(conv, hub, codeSessionStreamFanout{WorkspaceUUID: "ws-1", SessionExternalID: sid, CodeSessionID: "cses_race", WorkerEpoch: int64(worker + 1)},
+					benchPreviewStartPayload, benchPreviewBlockPayload, benchPreviewDeltaPayload)
 				if i%5 == 0 {
 					hub.resetSession(sid)
 					conv.resetSession(sid)

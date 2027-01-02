@@ -139,20 +139,10 @@ func newWorkerPreviewConverter() *workerPreviewConverter {
 		shard.sessionScopes = make(map[string]map[previewScope]struct{})
 		shard.sessionSeen = make(map[string]map[seenStreamEventKey]struct{})
 		shard.states = newWorkerPreviewLRU(perShardStates, func(key previewScope, _ *previewState) {
-			if scopes := shard.sessionScopes[key.sessionExternalID]; scopes != nil {
-				delete(scopes, key)
-				if len(scopes) == 0 {
-					delete(shard.sessionScopes, key.sessionExternalID)
-				}
-			}
+			untrackSessionKey(shard.sessionScopes, key.sessionExternalID, key)
 		})
 		shard.seen = newWorkerPreviewLRU(perShardSeen, func(key seenStreamEventKey, _ time.Time) {
-			if seenKeys := shard.sessionSeen[key.sessionExternalID]; seenKeys != nil {
-				delete(seenKeys, key)
-				if len(seenKeys) == 0 {
-					delete(shard.sessionSeen, key.sessionExternalID)
-				}
-			}
+			untrackSessionKey(shard.sessionSeen, key.sessionExternalID, key)
 		})
 	}
 	return c
@@ -231,12 +221,7 @@ func (s *workerPreviewShard) isDuplicate(batch codeSessionStreamFanout, payload 
 		return true
 	}
 	s.seen.Add(key, now.Add(previewCacheTTL))
-	seenKeys := s.sessionSeen[key.sessionExternalID]
-	if seenKeys == nil {
-		seenKeys = make(map[seenStreamEventKey]struct{}, 4)
-		s.sessionSeen[key.sessionExternalID] = seenKeys
-	}
-	seenKeys[key] = struct{}{}
+	trackSessionKey(s.sessionSeen, key.sessionExternalID, key, 4)
 	return false
 }
 
@@ -267,18 +252,8 @@ func (c *workerPreviewConverter) resetSession(sessionID string) {
 	shard := c.shardFor(sessionID)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if scopes := shard.sessionScopes[sessionID]; scopes != nil {
-		delete(shard.sessionScopes, sessionID)
-		for scope := range scopes {
-			shard.states.Remove(scope)
-		}
-	}
-	if seenKeys := shard.sessionSeen[sessionID]; seenKeys != nil {
-		delete(shard.sessionSeen, sessionID)
-		for key := range seenKeys {
-			shard.seen.Remove(key)
-		}
-	}
+	clearSessionKeys(shard.sessionScopes, shard.states, sessionID)
+	clearSessionKeys(shard.sessionSeen, shard.seen, sessionID)
 }
 
 func (s *workerPreviewShard) startPreviewMessage(scope previewScope, messageID string, now time.Time) {
@@ -288,12 +263,34 @@ func (s *workerPreviewShard) startPreviewMessage(scope previewScope, messageID s
 		blocks:    make(map[int]previewBlock),
 		updatedAt: now,
 	})
-	scopes := s.sessionScopes[scope.sessionExternalID]
-	if scopes == nil {
-		scopes = make(map[previewScope]struct{}, 1)
-		s.sessionScopes[scope.sessionExternalID] = scopes
+	trackSessionKey(s.sessionScopes, scope.sessionExternalID, scope, 1)
+}
+
+func trackSessionKey[K comparable](index map[string]map[K]struct{}, sessionID string, key K, initialCap int) {
+	keys := index[sessionID]
+	if keys == nil {
+		keys = make(map[K]struct{}, initialCap)
+		index[sessionID] = keys
 	}
-	scopes[scope] = struct{}{}
+	keys[key] = struct{}{}
+}
+
+func untrackSessionKey[K comparable](index map[string]map[K]struct{}, sessionID string, key K) {
+	if keys := index[sessionID]; keys != nil {
+		delete(keys, key)
+		if len(keys) == 0 {
+			delete(index, sessionID)
+		}
+	}
+}
+
+func clearSessionKeys[K comparable, V any](index map[string]map[K]struct{}, cache *simplelru.LRU[K, V], sessionID string) {
+	if keys := index[sessionID]; keys != nil {
+		delete(index, sessionID)
+		for key := range keys {
+			cache.Remove(key)
+		}
+	}
 }
 
 func (s *workerPreviewShard) startPreviewBlock(batch codeSessionStreamFanout, payload workerStreamPayload, scope previewScope, now time.Time) (sessionStreamEvent, bool) {

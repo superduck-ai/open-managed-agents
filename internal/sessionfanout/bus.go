@@ -71,14 +71,18 @@ func (b *LocalBus) Register(handler Handler, _ ResetHandler) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var current []Handler
-	if ptr := b.handlers.Load(); ptr != nil {
+	appendAtomicSlice(&b.handlers, handler)
+}
+
+func appendAtomicSlice[T any](slot *atomic.Pointer[[]T], item T) {
+	var current []T
+	if ptr := slot.Load(); ptr != nil {
 		current = *ptr
 	}
-	next := make([]Handler, len(current)+1)
+	next := make([]T, len(current)+1)
 	copy(next, current)
-	next[len(current)] = handler
-	b.handlers.Store(&next)
+	next[len(current)] = item
+	slot.Store(&next)
 }
 
 func (b *LocalBus) Close() error {

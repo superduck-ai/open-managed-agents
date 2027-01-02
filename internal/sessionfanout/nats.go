@@ -219,23 +219,9 @@ func (b *NATSBus) Register(handler Handler, reset ResetHandler) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var currentHandlers []Handler
-	if ptr := b.handlers.Load(); ptr != nil {
-		currentHandlers = *ptr
-	}
-	nextHandlers := make([]Handler, len(currentHandlers)+1)
-	copy(nextHandlers, currentHandlers)
-	nextHandlers[len(currentHandlers)] = handler
-	b.handlers.Store(&nextHandlers)
+	appendAtomicSlice(&b.handlers, handler)
 	if reset != nil {
-		var currentResetters []ResetHandler
-		if ptr := b.resetters.Load(); ptr != nil {
-			currentResetters = *ptr
-		}
-		nextResetters := make([]ResetHandler, len(currentResetters)+1)
-		copy(nextResetters, currentResetters)
-		nextResetters[len(currentResetters)] = reset
-		b.resetters.Store(&nextResetters)
+		appendAtomicSlice(&b.resetters, reset)
 	}
 }
 

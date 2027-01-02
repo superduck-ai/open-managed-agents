@@ -129,11 +129,12 @@ test("OMA Messages adapter maps Anthropic controls, tools, results and cache usa
     content: [{ type: "text", text: "permission denied" }], isError: true,
   });
   const chunks = await collect(new AiSdkAdapter(omaModelOptions(api)).stream(request));
-  expect(body).toMatchObject({ model: "test-model", stream: true, system: [{ type: "text", text: "instructions" }], max_tokens: 1234,
-    temperature: 0.2, tools: [{ name: "Bash", input_schema: { type: "object" } }] });
+  expect(body).toMatchObject({ model: "test-model", stream: true,
+    system: [{ type: "text", text: "instructions", cache_control: { type: "ephemeral" } }], max_tokens: 1234,
+    temperature: 0.2, tools: [{ name: "Bash", input_schema: { type: "object" }, cache_control: { type: "ephemeral" } }] });
   expect(body).not.toHaveProperty("thinking");
   expect(body.tools[0]).not.toHaveProperty("eager_input_streaming");
-  expect(body.messages[1].content).toEqual([{ type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" } }]);
+  expect(body.messages[1].content).toEqual([{ type: "tool_use", id: "call", name: "Bash", input: { command: "pwd" }, cache_control: { type: "ephemeral" } }]);
   expect(body.messages[2].content).toEqual([{ type: "tool_result", tool_use_id: "call", is_error: true,
     content: "permission denied" }]);
   expect(chunks).toContainEqual({ type: "usage", usage: {

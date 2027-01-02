@@ -291,7 +291,7 @@ describe("original dsh loop over CCRv2", () => {
     expect(b.requests).toHaveLength(2);
     const blocks = b.requests[1]!.messages.flatMap((m: Payload) => m.content);
     expect(blocks).toContainEqual({ type: "tool_use", id: "call_1", name: "Bash",
-      input: { __unparsedToolInput: { raw, len: raw.length } } });
+      input: { __unparsedToolInput: { raw, len: raw.length } }, cache_control: { type: "ephemeral" } });
     const result = blocks.find((block: Payload) => block.type === "tool_result");
     expect(result).toMatchObject({ tool_use_id: "call_1", is_error: true });
     expect(typeof result.content).toBe("string");

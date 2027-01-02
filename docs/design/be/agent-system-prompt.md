@@ -21,7 +21,7 @@ flowchart TB
 | L3 | Agent `system`，或子 Agent 的 specialist 指令 | 原样插入，不做变量插值 |
 | L4 | `cwd`、`memory_catalog_prompt` | 工作目录、Memory 目录 |
 
-DSH 只注册一个 `complete: true` 的 section，各层在 `oma-brain-dsh/src/prompt/assemble.ts` 中按上表顺序用空行拼接。`dsh-system-prompt` 会把所有 section 拼成单一字符串，模型请求也以单个 `system` 字符串发送，因此缓存只能依赖前缀匹配：会话级数据必须位于 L3 之后，不能插入平台规则中间。
+DSH 只注册一个 `complete: true` 的 section，各层在 `oma-brain-dsh/src/prompt/assemble.ts` 中按上表顺序用空行拼接。`dsh-system-prompt` 会把所有 section 拼成单一字符串，模型请求也以单个 `system` 文本块发送，因此缓存只能依赖前缀匹配：会话级数据必须位于 L3 之后，不能插入平台规则中间。在 Anthropic Messages 路由（`oma-messages-v1`）下，`oma-brain-dsh/src/llm-ai-sdk/prompt.ts` 会按名称稳定排序工具定义，并在工具定义尾部、非空 `system` 尾部及倒数第二轮已完成历史消息的最后一个可缓存内容块注入 `cache_control: { type: "ephemeral" }`（总断点数严格 ≤ 3，留有余量满足 Anthropic 4 断点上限，且跳过 `thinking`/`redacted_thinking` 块）；非 Anthropic 路由（`responses`、`chat_completions`）不注入任何 `cache_control` 字段。回归验收见 `oma-brain-dsh/tests/prompt-cache.test.ts`。
 
 ## Skill 目录与加载
 

@@ -282,6 +282,38 @@ test("compression hands a released slot to the waiting caller before a newcomer"
   expect(maximum).toBe(2);
 });
 
+test("readImageRequest bounds read and conversion together and skips queued work on abort", async () => {
+  const f = await storeFixture();
+  const ref = await f.run(() => f.store.saveImage({ data: Buffer.from(png, "base64"), mediaType: "image/png" }));
+  let active = 0;
+  let maxActive = 0;
+  let readCount = 0;
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const originalRead = f.store.readImage.bind(f.store);
+  f.store.readImage = async (targetRef, signal) => {
+    const slot = readCount++;
+    active++;
+    maxActive = Math.max(maxActive, active);
+    try {
+      if (slot < 2) await gates[slot]!.promise;
+      return await originalRead(targetRef, signal);
+    } finally {
+      active--;
+    }
+  };
+  const aborted = new AbortController();
+  const first = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }));
+  const second = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }));
+  const queued = f.run(() => f.store.readImageRequest(ref, { width: 1, height: 1, maxBytes: 1024 }, aborted.signal));
+  aborted.abort(new Error("cancelled while queued"));
+  await expect(queued).rejects.toThrow("cancelled while queued");
+  gates[0]!.resolve();
+  gates[1]!.resolve();
+  await Promise.all([first, second]);
+  expect(maxActive).toBe(2);
+  expect(readCount).toBe(2);
+});
+
 test("adapter pricing defaults unspecified modalities to text", () => {
   const adapter = new AiSdkAdapter({ route: () => { throw new Error("pricing must not request a route"); } });
   const result = adapter.imageRequestPricing("test", "test").priceImages([{ type: "image", attachment: {

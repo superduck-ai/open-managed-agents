@@ -8,6 +8,7 @@ import {
 import type { AiSdkRoute } from "./route.ts";
 
 const wireEffortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
+const IMAGE_READ_CONCURRENCY = 4;
 const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" } as const;
 const ANTHROPIC_CACHE_PROVIDER_OPTIONS: SharedV4ProviderOptions = {
   anthropic: { cacheControl: EPHEMERAL_CACHE_CONTROL },
@@ -83,22 +84,12 @@ function scanMessages(input: GenerateOptions["messages"]): {
   for (let i = 0; i < input.length; i++) {
     const message = input[i]!;
     let current = message;
-    if (message.role === "tool" && message.isError) {
-      let hasNonText = false;
-      for (let j = 0; j < message.content.length; j++) {
-        if (message.content[j]!.type !== "text") {
-          hasNonText = true;
-          break;
-        }
-      }
-      if (hasNonText) {
-        if (!messages) messages = input.slice(0, i);
-        current = { ...message, content: message.content.filter(block => block.type === "text") };
-      }
+    if (message.role === "tool" && message.isError && message.content.some(block => block.type !== "text")) {
+      if (!messages) messages = input.slice(0, i);
+      current = { ...message, content: message.content.filter(block => block.type === "text") };
     }
     if (messages) messages.push(current);
-    for (let j = 0; j < current.content.length; j++) {
-      const block = current.content[j]!;
+    for (const block of current.content) {
       if (block.type === "image" && !block.offloaded) images.push(block);
     }
   }
@@ -114,39 +105,56 @@ async function loadImageVersions(
   if (!attachments) throw new LlmError("Image attachment storage is unavailable", "INVALID_ARGS");
   const unique: ImageBlock[] = [];
   const seen = new Set<string>();
-  for (let i = 0; i < images.length; i++) {
-    const image = images[i]!;
-    const id = image.attachment.attachmentId;
-    if (!seen.has(id)) {
-      seen.add(id);
-      unique.push(image);
-    }
-  }
-  const loaded = await Promise.all(
-    unique.map((image) => attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), signal)),
-  );
+  for (const image of images) if (!seen.has(image.attachment.attachmentId)) { seen.add(image.attachment.attachmentId); unique.push(image); }
   const versions = new Map<string, RequestImageAttachment>();
-  for (let i = 0; i < unique.length; i++) {
-    versions.set(unique[i]!.attachment.attachmentId, loaded[i]!);
+  if (unique.length === 1) {
+    const image = unique[0]!;
+    versions.set(image.attachment.attachmentId, await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), signal));
+    return versions;
   }
+  const cancel = new AbortController();
+  const cancelReason = new Error("Sibling image read failed");
+  const readSignal = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
+  const loaded = new Array<RequestImageAttachment | undefined>(unique.length);
+  const errors = new Array<unknown>(unique.length);
+  let hasError = false;
+  let nextIndex = 0;
+  await Promise.all(Array.from({ length: Math.min(IMAGE_READ_CONCURRENCY, unique.length) }, async () => {
+    while (!readSignal.aborted) {
+      const index = nextIndex++;
+      if (index >= unique.length) return;
+      const image = unique[index]!;
+      try {
+        loaded[index] = await attachments.readImageRequest(image.attachment, imageTarget(image.attachment, route.imageInput), readSignal);
+      } catch (error) {
+        const internalCancel = cancel.signal.aborted && !signal?.aborted
+          && (error === cancelReason || (error instanceof Error && error.name === "AbortError"));
+        if (!internalCancel) {
+          errors[index] = error;
+          hasError = true;
+          if (!cancel.signal.aborted) cancel.abort(cancelReason);
+        }
+      }
+    }
+  }));
+  if (hasError) for (let i = 0; i < unique.length; i++) if (i in errors) throw errors[i];
+  signal?.throwIfAborted();
+  for (let i = 0; i < unique.length; i++) versions.set(unique[i]!.attachment.attachmentId, loaded[i]!);
   return versions;
 }
 
 function sortTools<T extends { name: string }>(tools: readonly T[]): readonly T[] {
-  let sorted = true;
   for (let i = 1; i < tools.length; i++) {
     if (tools[i - 1]!.name > tools[i]!.name) {
-      sorted = false;
-      break;
+      return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     }
   }
-  if (sorted) return tools;
-  return [...tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return tools;
 }
 
 function buildTools(tools: GenerateOptions["tools"], isAnthropic: boolean): LanguageModelV4CallOptions["tools"] {
   if (!tools?.length) return undefined;
-  const ordered = sortTools(tools);
+  const ordered = isAnthropic ? sortTools(tools) : tools;
   const lastIndex = ordered.length - 1;
   return ordered.map((tool, index) => ({
     type: "function" as const,
@@ -222,62 +230,47 @@ function wireRole(message: LanguageModelV4Message): "assistant" | "user" {
 }
 
 function withAnthropicCacheControl(existing?: SharedV4ProviderOptions): SharedV4ProviderOptions {
-  if (!existing) return ANTHROPIC_CACHE_PROVIDER_OPTIONS;
-  return {
-    ...existing,
-    anthropic: {
-      ...existing.anthropic,
-      cacheControl: EPHEMERAL_CACHE_CONTROL,
-    },
-  };
+  return existing
+    ? { ...existing, anthropic: { ...existing.anthropic, cacheControl: EPHEMERAL_CACHE_CONTROL } }
+    : ANTHROPIC_CACHE_PROVIDER_OPTIONS;
 }
 
-function findAssistantCacheablePart(content: readonly AssistantPart[]): AssistantPart | undefined {
-  let index = content.length - 1;
-  while (index >= 0) {
-    while (index >= 0 && content[index]!.type === "reasoning") index--;
-    if (index < 0) return undefined;
-    let lastToolCall: AssistantPart | undefined;
-    let lastNonToolCall: AssistantPart | undefined;
-    while (index >= 0 && content[index]!.type !== "reasoning") {
-      const part = content[index]!;
+function findAssistantGroupCacheablePart(
+  messages: readonly LanguageModelV4Message[],
+  start: number,
+  end: number,
+): AssistantPart | undefined {
+  let lastToolCall: AssistantPart | undefined;
+  let lastNonToolCall: AssistantPart | undefined;
+  for (let m = end; m >= start; m--) {
+    const content = (messages[m] as Extract<LanguageModelV4Message, { role: "assistant" }>).content;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const part = content[i]!;
+      if (part.type === "reasoning") {
+        if (lastToolCall) return lastToolCall;
+        if (lastNonToolCall) return lastNonToolCall;
+        continue;
+      }
       if (part.type === "tool-call") {
         if (!lastToolCall) lastToolCall = part;
       } else if (part.type !== "text" || part.text.trim().length > 0) {
         if (!lastNonToolCall) lastNonToolCall = part;
       }
-      index--;
     }
-    if (lastToolCall) return lastToolCall;
-    if (lastNonToolCall) return lastNonToolCall;
   }
-  return undefined;
+  return lastToolCall ?? lastNonToolCall;
 }
 
-function markMessageCacheControl(message: LanguageModelV4Message): boolean {
-  if (message.role === "assistant") {
-    const target = findAssistantCacheablePart(message.content);
-    if (!target) return false;
-    target.providerOptions = withAnthropicCacheControl(target.providerOptions);
-    return true;
-  }
-  if (message.role === "user") {
-    for (let i = message.content.length - 1; i >= 0; i--) {
-      const part = message.content[i]!;
-      if (part.type === "file" || (part.type === "text" && part.text.length > 0)) {
-        part.providerOptions = withAnthropicCacheControl(part.providerOptions);
-        return true;
-      }
-    }
-    return false;
-  }
-  if (message.role === "tool") {
-    for (let i = message.content.length - 1; i >= 0; i--) {
-      const part = message.content[i]!;
-      if (part.type === "tool-result") {
-        part.providerOptions = withAnthropicCacheControl(part.providerOptions);
-        return true;
-      }
+function markUserOrToolCacheControl(message: LanguageModelV4Message): boolean {
+  if (message.role !== "user" && message.role !== "tool") return false;
+  for (let i = message.content.length - 1; i >= 0; i--) {
+    const part = message.content[i]!;
+    const cacheable = message.role === "tool"
+      ? part.type === "tool-result"
+      : part.type === "file" || (part.type === "text" && part.text.trim().length > 0);
+    if (cacheable) {
+      part.providerOptions = withAnthropicCacheControl(part.providerOptions);
+      return true;
     }
   }
   return false;
@@ -288,15 +281,26 @@ function applyAnthropicHistoryCacheControl(messages: LanguageModelV4Prompt): voi
   const lastRole = wireRole(messages[messages.length - 1]!);
   let cursor = messages.length - 2;
   while (cursor >= 0 && wireRole(messages[cursor]!) === lastRole) cursor--;
-  for (; cursor >= 0; cursor--) {
-    if (markMessageCacheControl(messages[cursor]!)) return;
+  while (cursor >= 0) {
+    const message = messages[cursor]!;
+    if (message.role === "assistant") {
+      let start = cursor;
+      while (start > 0 && messages[start - 1]!.role === "assistant") start--;
+      const target = findAssistantGroupCacheablePart(messages, start, cursor);
+      if (target) {
+        target.providerOptions = withAnthropicCacheControl(target.providerOptions);
+        return;
+      }
+      cursor = start - 1;
+      continue;
+    }
+    if (markUserOrToolCacheControl(message)) return;
+    cursor--;
   }
 }
 
 function userParts(blocks: readonly ContentBlock[], versions: Map<string, RequestImageAttachment> | undefined): UserPart[] {
-  const parts = new Array<UserPart>(blocks.length);
-  for (let i = 0; i < blocks.length; i++) parts[i] = userPart(blocks[i]!, versions);
-  return parts;
+  return blocks.map(block => userPart(block, versions));
 }
 
 function userPart(block: ContentBlock, versions: Map<string, RequestImageAttachment> | undefined): UserPart {
@@ -346,15 +350,8 @@ function reasoningPart(text: string, replay: SignedReasoning, route: AiSdkRoute)
 }
 
 function toolResult(message: ToolResultMessage, toolNames: Map<string, string>, content: UserPart[]): Extract<LanguageModelV4Message, { role: "tool" }>["content"][number] {
-  let hasFile = false;
-  for (let i = 0; i < content.length; i++) {
-    if (content[i]!.type === "file") {
-      hasFile = true;
-      break;
-    }
-  }
   const toolName = toolNames.get(message.toolCallId) ?? "";
-  if (!message.isError && hasFile) {
+  if (!message.isError && content.some(part => part.type === "file")) {
     return { type: "tool-result", toolCallId: message.toolCallId, toolName, output: { type: "content", value: content } };
   }
   const value = content.length === 1 && content[0]!.type === "text"
@@ -398,39 +395,28 @@ export function estimateJsonBytes(value: unknown): number {
 }
 
 export function estimateJsonBytesUpperBound(value: unknown): number {
-  return estimateJsonValueBytes(value, upperBoundStringBytes) ?? 0;
+  return estimateJsonValueBytes(value, str => 2 + 6 * str.length) ?? 0;
 }
 
 function estimateJsonValueBytes(value: unknown, stringBytes: (str: string) => number): number | undefined {
   if (value === null) return 4;
-  switch (typeof value) {
-    case "string":
-      return stringBytes(value);
-    case "number":
-      return Number.isFinite(value) ? String(value).length : 4;
-    case "boolean":
-      return value ? 4 : 5;
-    case "object":
-      return estimateJsonObjectBytes(value, stringBytes);
-    default:
-      return undefined;
-  }
+  if (typeof value === "string") return stringBytes(value);
+  if (typeof value === "number") return Number.isFinite(value) ? String(value).length : 4;
+  if (typeof value === "boolean") return value ? 4 : 5;
+  if (typeof value === "object") return estimateJsonObjectBytes(value, stringBytes);
+  return undefined;
 }
 
 function estimateJsonObjectBytes(value: object, stringBytes: (str: string) => number): number | undefined {
   if (value instanceof Uint8Array) return 2 + base64Length(value.byteLength);
+  if (value instanceof URL) return stringBytes(value.href);
   if (Array.isArray(value)) {
     let bytes = 2;
     for (let i = 0; i < value.length; i++) {
       if (i > 0) bytes += 1;
-      const itemBytes = estimateJsonValueBytes(value[i], stringBytes);
-      bytes += itemBytes === undefined ? 4 : itemBytes;
+      bytes += estimateJsonValueBytes(value[i], stringBytes) ?? 4;
     }
     return bytes;
-  }
-  const maybeToJson = (value as { toJSON?: unknown }).toJSON;
-  if (typeof maybeToJson === "function") {
-    return estimateJsonValueBytes(maybeToJson.call(value), stringBytes);
   }
   let bytes = 2;
   let first = true;
@@ -444,10 +430,6 @@ function estimateJsonObjectBytes(value: object, stringBytes: (str: string) => nu
     bytes += stringBytes(key) + 1 + propBytes;
   }
   return bytes;
-}
-
-function upperBoundStringBytes(str: string): number {
-  return 2 + 6 * str.length;
 }
 
 function jsonStringBytes(str: string): number {

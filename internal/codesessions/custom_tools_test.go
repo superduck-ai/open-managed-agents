@@ -130,6 +130,23 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 		}
 	}
 
+	for _, malformed := range []string{
+		`{"tools":[{"type":"custom","name":"webhook_list"}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":{"type":"array"}}]}`,
+	} {
+		tools, err := runtimeRootToolsets(json.RawMessage(malformed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := runtimeCustomTools(tools); len(got) != 0 {
+			t.Fatalf("malformed snapshot %s exposed runtime custom tools: %#v", malformed, got)
+		}
+		if gotPerm, _ := resolveToolPermissionFromAgentSnapshot(json.RawMessage(malformed), "webhook_list"); gotPerm != resolvedToolPermissionDeny {
+			t.Fatalf("malformed snapshot %s permission = %s, want deny", malformed, gotPerm)
+		}
+	}
+
 	bashPerm, bashIdentity := resolveToolPermissionFromAgentSnapshot(snapshot, "Bash")
 	if bashPerm != resolvedToolPermissionAsk || bashIdentity.Kind != "agent_toolset" {
 		t.Fatalf("built-in bash policy affected: (%s, %+v)", bashPerm, bashIdentity)

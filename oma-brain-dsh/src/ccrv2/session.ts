@@ -29,6 +29,7 @@ import { appendedSystemContext } from "./system-context.ts";
 import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { TRACE_TURNS_METADATA, traceHooks, traceTurnsOf, type TurnTrace } from "../observability/trace-context.ts";
 import { parseAskUserQuestionArgs, resolveQuestionExternalResult } from "../user-questions/index.ts";
+import { isExternalCustomToolName } from "../custom-tools/index.ts";
 
 declare module "@deepseek-ai/dsh-session/types" {
   interface PluginRecordMap {
@@ -642,10 +643,6 @@ export class CcrSession {
     return completions;
   }
 
-  private isCustomTool(name?: string): boolean {
-    return !!name && (this.runtime.config.customTools ?? []).some((tool) => tool.name === name);
-  }
-
   private async canContinueRecoveredCustomTool(
     events: readonly SessionEvent[],
     last: Extract<SessionEvent, { type: "tool/result" }>,
@@ -656,7 +653,7 @@ export class CcrSession {
       (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
         event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
     );
-    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion" && !this.isCustomTool(call.data.name))) return undefined;
+    if (!stepCalls.length || stepCalls.some(call => !isExternalCustomToolName(call.data.name))) return undefined;
     const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
     for (const event of events) {
       if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
@@ -807,7 +804,7 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
-      if (!threadId && (toolName === "AskUserQuestion" || this.isCustomTool(toolName))) {
+      if (!threadId && toolName && isExternalCustomToolName(toolName)) {
         this.forceReplicationFlushBeforeModelRequest = true;
       }
       this.activity.end(owner, "tool_exec", callId);

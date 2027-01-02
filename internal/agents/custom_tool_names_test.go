@@ -34,7 +34,7 @@ func TestCustomToolsRejectReservedAntPrefixAndCollidingNames(t *testing.T) {
 		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err == nil {
 			t.Fatalf("reserved custom tool %q was unexpectedly accepted", name)
 		}
-		snapshot, _ := json.Marshal(map[string]any{"tools": []map[string]any{{"type": "custom", "name": name}}})
+		snapshot, _ := json.Marshal(map[string]any{"tools": []map[string]any{{"type": "custom", "name": name, "description": "collision test", "input_schema": map[string]any{"type": "object"}}}})
 		if err := ValidateSnapshotCustomTools(snapshot); err == nil {
 			t.Fatalf("legacy snapshot with reserved custom tool %q was unexpectedly accepted", name)
 		}
@@ -139,14 +139,24 @@ func TestCustomToolsAcceptDuckBotWebhookSchemas(t *testing.T) {
 	}
 }
 
-func TestValidateSnapshotCustomToolsRejectsDuplicatesAndIgnoresEmpty(t *testing.T) {
+func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t *testing.T) {
 	for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`), json.RawMessage(`{}`), json.RawMessage(`{"tools":[]}`)} {
 		if err := ValidateSnapshotCustomTools(raw); err != nil {
 			t.Fatalf("ValidateSnapshotCustomTools(%s) = %v", string(raw), err)
 		}
 	}
-	dup := json.RawMessage(`{"tools":[{"type":"custom","name":"lookup"},{"type":"custom","name":"lookup"}]}`)
-	if err := ValidateSnapshotCustomTools(dup); err == nil {
-		t.Fatal("duplicate custom tool names in snapshot were accepted")
+	malformed := []string{
+		`{`,
+		`{"tools":{}}`,
+		`{"tools":[null]}`,
+		`{"tools":[{"type":"custom","name":42},{"type":"custom","name":"Bash"}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list"}]}`,
+		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
+		`{"tools":[{"type":"custom","name":"lookup","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"lookup","description":"b","input_schema":{"type":"object"}}]}`,
+	}
+	for _, raw := range malformed {
+		if err := ValidateSnapshotCustomTools(json.RawMessage(raw)); err == nil {
+			t.Fatalf("malformed snapshot %s was unexpectedly accepted", raw)
+		}
 	}
 }

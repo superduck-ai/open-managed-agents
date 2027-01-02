@@ -416,14 +416,16 @@ func validateToolResultPayload(payload map[string]any, idField string) error {
 	if requiredStringValue(payload, idField) == "" {
 		return fmt.Errorf("%s is required", idField)
 	}
+	if value, ok := payload["is_error"]; ok && value != nil {
+		if _, ok := value.(bool); !ok {
+			return errors.New("is_error must be a boolean")
+		}
+	}
 	return validateContentBlocks(payload, "content", false)
 }
 
 func validateCustomToolResultPayload(payload map[string]any) error {
-	if requiredStringValue(payload, "custom_tool_use_id") == "" {
-		return errors.New("custom_tool_use_id is required")
-	}
-	if err := validateContentBlocks(payload, "content", false); err != nil {
+	if err := validateToolResultPayload(payload, "custom_tool_use_id"); err != nil {
 		return err
 	}
 	items, _ := payload["content"].([]any)

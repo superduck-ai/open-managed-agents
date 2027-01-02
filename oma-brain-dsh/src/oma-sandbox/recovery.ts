@@ -13,6 +13,7 @@ import { CANCELLATION_UNCONFIRMED, type SandboxCalls } from "./client.ts";
 import { SessionParkedError, validatedExternalToolResult, type RecoveredQuestionResult, type SandboxRecovery, type ThreadMcpContext } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
 import { parseAskUserQuestionArgs, renderQuestionAnswers, resolveQuestionExternalResult } from "../user-questions/index.ts";
+import { isExternalCustomToolName } from "../custom-tools/index.ts";
 import { object, type Payload } from "../json.ts";
 
 const names = new Set(sandboxToolDefinitions().map(tool => tool.name));
@@ -31,10 +32,6 @@ async function settledCall(sandbox: SandboxCalls, callId: string, signal: AbortS
     if (signal.aborted) throw error;
     return { isError: true, errorCode: "TOOL_OUTCOME_UNKNOWN", content: [{ type: "text", text: CANCELLATION_UNCONFIRMED }] };
   }
-}
-
-function isExternalCustomTool(name: string, customToolNames?: ReadonlySet<string>): boolean {
-  return name === "AskUserQuestion" || Boolean(customToolNames?.has(name));
 }
 
 function recoveredQuestionResult(
@@ -111,7 +108,7 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
       if (event.type === "tool/result") pending.delete(event.data.message.toolCallId);
     }
     const questionCalls = !threadId && recovery?.questionResult
-      ? [...pending].filter(([, event]) => isExternalCustomTool(event.data.name, customToolNames))
+      ? [...pending].filter(([callId, event]) => !authorizations.has(callId) && isExternalCustomToolName(event.data.name))
       : [];
     const questionSettled: { event: Extract<SessionEvent, { type: "tool/call" }>; result: Payload; code?: string }[] = [];
     if (questionCalls.length) {
@@ -125,6 +122,9 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
       }
       for (const { callId, event, response } of queried) {
         if (response.status === "pending") continue;
+        if (response.status === "not_requested" && event.data.name !== "AskUserQuestion" && !customToolNames?.has(event.data.name)) {
+          continue;
+        }
         const recovered = recoveredQuestionResult(event, response);
         recovery!.onQuestionRecovered?.(callId, { verified: recovered.verified, interrupted: recovered.interrupted });
         questionSettled.push({ event, result: recovered.result, code: recovered.code });
@@ -140,7 +140,7 @@ export async function recoverSandboxCalls(ctx: Context, sandbox: SandboxCalls, i
     }
     const calls = [...pending].filter(([callId, event]) => {
       const name = event.data.name;
-      if (isExternalCustomTool(name, customToolNames)) return false;
+      if (!authorizations.has(callId) && isExternalCustomToolName(name)) return false;
       if (name.startsWith("mcp__")) return !!mcp && authorizations.has(callId);
       return names.has(name) || authorizations.has(callId);
     });

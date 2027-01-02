@@ -4,13 +4,16 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ToolCallId } from "@deepseek-ai/dsh-llm";
 import { Context } from "@deepseek-ai/cordis";
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
 import { createOmaSession } from "../src/oma-session.ts";
 import { validateCustomTools, type CustomToolDefinition } from "../src/custom-tools/index.ts";
+import { prefetchMcpApprovals } from "../src/runtime/tool-approvals.ts";
 import { openWorkerSession } from "../src/worker-session.ts";
-import { Backend, eventually, textEvents, toolEvents } from "./backend.ts";
+import { Backend, eventually, modelSystemText, textEvents, toolEvents } from "./backend.ts";
+import { subagentScripts } from "./subagent-tools.ts";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -308,7 +311,7 @@ test("custom tool handles is_error, empty content, and multi-text blocks cleanly
   expect(results[1]!.is_error).toBe(false);
   expect(results[1]!.content[0]!.text).toBe("line-1\nline-2");
   expect(results[2]!.is_error).toBe(true);
-  expect(results[2]!.content[0]!.text).toContain("Custom tool execution failed.");
+  expect(results[2]!.content[0]!.text).toBe("Custom tool execution failed.");
   expect(b.sandboxCount).toBe(0);
 });
 
@@ -432,4 +435,187 @@ test("offline parallel custom tool recovery stays parked on 1-of-2 answered and 
   expect(results).toHaveLength(2);
   expect(results[0]!.data.message.isError).toBe(false);
   expect(results[1]!.data.message.isError).toBe(true);
+});
+
+test("removed custom tool still recovers stored offline answer after restart", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await parkOnCustomCalls(b, [{ id: "removed_1", name: "webhook_list", input: {} }], "removed_input");
+  b.questionResults.set("removed_1", {
+    status: "answered",
+    content: [{ type: "text", text: "TOK" }],
+    is_error: false,
+    interrupted_after: false,
+  });
+  b.modelScript = [textEvents("done after removal")];
+  await createMounted(b, [], true);
+  await eventually(() => b.requests.length === 2);
+  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
+  expect(b.requests).toHaveLength(2);
+  expect(JSON.stringify(b.requests[1])).toContain("TOK");
+  expect(b.sandboxCount).toBe(0);
+});
+
+test("subagent child threads do not expose root custom tools", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  const { session } = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
+  subagentScripts(
+    b,
+    [customCallEvents([{ id: "delegate_1", name: "subagent", input: { description: "child", prompt: "inspect tools" } }]), textEvents("parent done")],
+    [textEvents("child done")],
+  );
+  b.onDelegationApproval = async (payload) => {
+    await session.control({
+      type: "control_response",
+      response: { subtype: "success", request_id: payload.request_id, response: { behavior: "allow" } },
+    });
+  };
+  await session.receive("child_isolation", { content: "delegate work" });
+  const parentRequest = b.requests.find(req => !modelSystemText(req).includes("# Subagent rules"))!;
+  const childRequest = b.requests.find(req => modelSystemText(req).includes("# Subagent rules"))!;
+  expect(parentRequest.tools.some((tool: { name: string }) => tool.name === "webhook_list")).toBe(true);
+  expect(childRequest.tools.some((tool: { name: string }) => tool.name === "webhook_list")).toBe(false);
+});
+
+test("mixed custom tool and AskUserQuestion emit both requests before parking and resume together", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  b.a.launch.tools.push("ask_user_question");
+  const { session, close } = await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
+  b.modelScript = [customCallEvents([
+    { id: "mix_custom", name: "webhook_list", input: {} },
+    { id: "mix_question", name: "AskUserQuestion", input: { questions: [{ id: "x", question: "why?" }] } },
+  ])];
+  const turn = session.receive("mix_turn", { content: "mix custom and question" }).catch(() => {});
+  await eventually(() => b.statuses.includes("requires_action"));
+  await eventually(() => [...b.publicLog.values()].filter(event => event.type === "control_request").length === 2);
+  const emittedNames = [...b.publicLog.values()]
+    .filter(event => event.type === "control_request")
+    .map(event => event.request.tool_name);
+  expect(emittedNames).toEqual(["webhook_list", "AskUserQuestion"]);
+  session.stop();
+  await turn;
+  await close();
+  b.a.worker_epoch++;
+
+  b.questionResults.set("mix_custom", {
+    status: "answered",
+    content: [{ type: "text", text: "TOK" }],
+    is_error: false,
+    interrupted_after: false,
+  });
+  b.questionResults.set("mix_question", {
+    status: "answered",
+    content: [{ type: "text", text: JSON.stringify({ answers: [{ id: "x", selected: [], custom: "yes" }] }) }],
+    is_error: false,
+    interrupted_after: false,
+  });
+  b.modelScript = [textEvents("done mixed")];
+  await createMounted(b, DUCK_BOT_WEBHOOK_TOOLS, true);
+  await eventually(() => b.requests.length === 2);
+  await eventually(() => [...b.publicLog.values()].some(event => event.type === "result"));
+  expect(b.requests).toHaveLength(2);
+  expect(JSON.stringify(b.requests[1])).toContain("TOK");
+  expect(JSON.stringify(b.requests[1])).toContain("yes");
+  expect(b.sandboxCount).toBe(0);
+});
+
+for (const errorText of ["boom", ""]) {
+  test(`live and offline custom tool error text match identically (${errorText || "empty fallback"})`, async () => {
+    const expectedText = errorText || "Custom tool execution failed.";
+    const extractToolResult = (request: { messages?: { content: unknown }[] }) => {
+      for (const msg of request.messages ?? []) {
+        if (!Array.isArray(msg.content)) continue;
+        const block = msg.content.find((item: { type?: string }) => item.type === "tool_result") as
+          | { is_error?: boolean; content?: string | { type: string; text: string }[] }
+          | undefined;
+        if (block) {
+          const text = typeof block.content === "string"
+            ? block.content
+            : (block.content ?? []).map((part) => part.text).join("\n");
+          return { isError: block.is_error, text };
+        }
+      }
+      throw new Error("Missing tool_result block in next model request");
+    };
+
+    const liveBackend = new Backend();
+    cleanups.push(async () => liveBackend.stop());
+    const live = await createMounted(liveBackend, DUCK_BOT_WEBHOOK_TOOLS, true);
+    liveBackend.modelScript = [customCallEvents([{ id: "err_live", name: "webhook_list", input: {} }]), textEvents("ok")];
+    liveBackend.onApproval = async (payload) => {
+      await live.session.control({
+        type: "control_response",
+        response: {
+          subtype: "success",
+          request_id: payload.request_id,
+          response: {
+            behavior: "allow",
+            externalResult: { isError: true, content: errorText ? [{ type: "text", text: errorText }] : [] },
+          },
+        },
+      });
+    };
+    await live.session.receive("err_live_turn", { content: "run" });
+    const liveResult = extractToolResult(liveBackend.requests[1]!);
+
+    const offlineBackend = new Backend();
+    cleanups.push(async () => offlineBackend.stop());
+    await parkOnCustomCalls(offlineBackend, [{ id: "err_offline", name: "webhook_list", input: {} }], "err_offline_turn");
+    offlineBackend.questionResults.set("err_offline", {
+      status: "answered",
+      content: errorText ? [{ type: "text", text: errorText }] : [],
+      is_error: true,
+      interrupted_after: false,
+    });
+    offlineBackend.modelScript = [textEvents("ok")];
+    await createMounted(offlineBackend, DUCK_BOT_WEBHOOK_TOOLS, true);
+    await eventually(() => offlineBackend.requests.length === 2);
+    const offlineResult = extractToolResult(offlineBackend.requests[1]!);
+
+    expect(liveResult).toEqual({ isError: true, text: expectedText });
+    expect(offlineResult).toEqual(liveResult);
+  });
+}
+
+test("prefetchMcpApprovals scans a 25-call parallel batch in O(N) while preserving boundaries", () => {
+  const calls = Array.from({ length: 25 }, (_, i) => ({
+    type: "tool-call" as const,
+    id: ToolCallId(`c_${i}`),
+    name: "webhook_list",
+    arguments: "{}",
+  }));
+  let checks = 0;
+  let approvals = 0;
+  const bridge = {
+    approve: async () => { approvals++; return { allowed: true }; },
+    runTool: async <T>(_id: string, fn: () => Promise<T>) => fn(),
+    approvalChanged: () => {},
+  };
+  const signal = new AbortController().signal;
+  for (const call of calls) {
+    prefetchMcpApprovals(bridge, calls, call.id, () => { checks++; return true; }, signal);
+  }
+  expect(checks).toBe(25);
+  expect(approvals).toBe(25);
+
+  const bounded = [
+    { type: "tool-call" as const, id: ToolCallId("b_0"), name: "webhook_list", arguments: "{}" },
+    { type: "tool-call" as const, id: ToolCallId("b_1"), name: "Bash", arguments: "{}" },
+    { type: "tool-call" as const, id: ToolCallId("b_2"), name: "webhook_list", arguments: "not-json" },
+    { type: "tool-call" as const, id: ToolCallId("b_3"), name: "webhook_list", arguments: "{}" },
+  ];
+  const approvedIds: string[] = [];
+  const boundedBridge = {
+    approve: async (req: { callId: string }) => { approvedIds.push(req.callId); return { allowed: true }; },
+    runTool: async <T>(_id: string, fn: () => Promise<T>) => fn(),
+    approvalChanged: () => {},
+  };
+  prefetchMcpApprovals(boundedBridge, bounded, "b_0", (name) => name === "webhook_list", signal);
+  expect(approvedIds).toEqual(["b_0"]);
+  prefetchMcpApprovals(boundedBridge, bounded, "b_2", (name) => name === "webhook_list", signal);
+  expect(approvedIds).toEqual(["b_0"]);
+  prefetchMcpApprovals(boundedBridge, bounded, "b_3", (name) => name === "webhook_list", signal);
+  expect(approvedIds).toEqual(["b_0", "b_3"]);
 });

@@ -42,6 +42,7 @@ export function apply(ctx: Context, config: Config): void {
     description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. Wait for their answer before continuing.",
     parameters,
     output: { schema: output, render: (_args, value) => renderQuestionAnswers(value) },
+    isConcurrencySafe: () => true,
     execute: async (args, exec) => {
       validateQuestionArgs(args.questions);
       const decision = await approveToolCall(config.bridge, {

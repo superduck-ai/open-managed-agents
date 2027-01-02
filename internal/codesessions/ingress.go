@@ -743,6 +743,9 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))
 		return
 	}
+	if threadID != "" {
+		sessionContext["custom_tools"] = make([]runtimeCustomTool, 0)
+	}
 	external, err := h.service.selfHostedCodeSession(r.Context(), record.ExternalID)
 	if err != nil {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))

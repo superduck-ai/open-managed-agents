@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
@@ -95,7 +96,7 @@ func (s *Service) GetWorkerQuestionResult(ctx context.Context, claims SessionCre
 	if err := json.Unmarshal(restoredAnchor.Payload, &anchor); err != nil {
 		return nil, err
 	}
-	if anchor.Name != "AskUserQuestion" && !isConfiguredCustomTool(state.AgentSnapshot, anchor.Name) {
+	if !isRecoverableCustomToolName(anchor.Name) {
 		return workerQuestionStatusResponse{Status: "not_requested"}, nil
 	}
 	if state.Answer != nil {
@@ -118,13 +119,17 @@ func (s *Service) GetWorkerQuestionResult(ctx context.Context, claims SessionCre
 	if state.InterruptedAfterAnchor {
 		return workerQuestionStatusResponse{Status: "interrupted"}, nil
 	}
-	if isPendingCustomToolResult(state.CodeSession.WorkerExternalMetadata, state.AgentSnapshot, claims.SessionID, state.PrimaryThreadID, anchorExternalID, callID) {
+	if isPendingCustomToolResult(state.CodeSession.WorkerExternalMetadata, claims.SessionID, state.PrimaryThreadID, anchorExternalID, callID) {
 		return workerQuestionStatusResponse{Status: "pending"}, nil
 	}
 	return workerQuestionStatusResponse{Status: "interrupted"}, nil
 }
 
-func isPendingCustomToolResult(raw json.RawMessage, agentSnapshot json.RawMessage, codeSessionID, primaryThreadID, anchorExternalID, callID string) bool {
+func isRecoverableCustomToolName(toolName string) bool {
+	return toolName == "AskUserQuestion" || agents.ValidateCustomToolName(toolName) == nil
+}
+
+func isPendingCustomToolResult(raw json.RawMessage, codeSessionID, primaryThreadID, anchorExternalID, callID string) bool {
 	request, err := toolPermissionRequestFromMetadata(raw, codeSessionID, anchorExternalID)
 	if err != nil {
 		return false
@@ -132,7 +137,7 @@ func isPendingCustomToolResult(raw json.RawMessage, agentSnapshot json.RawMessag
 	if request.PublicEventID != anchorExternalID || request.ToolUseID != callID || request.EventType != "agent.custom_tool_use" {
 		return false
 	}
-	if managedAgentToolName(request.ToolName) != "ask_user_question" && !isConfiguredCustomTool(agentSnapshot, request.ToolName) {
+	if managedAgentToolName(request.ToolName) != "ask_user_question" && agents.ValidateCustomToolName(request.ToolName) != nil {
 		return false
 	}
 	return request.SessionThreadID == "" || request.SessionThreadID == primaryThreadID

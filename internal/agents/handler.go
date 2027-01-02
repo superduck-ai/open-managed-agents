@@ -1251,26 +1251,36 @@ func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
 		return nil
 	}
 	var parsed struct {
-		Tools []struct {
-			Type string `json:"type"`
-			Name string `json:"name"`
-		} `json:"tools"`
+		Tools json.RawMessage `json:"tools"`
 	}
 	if err := json.Unmarshal(snapshot, &parsed); err != nil {
+		return errors.New("agent snapshot is invalid")
+	}
+	if len(parsed.Tools) == 0 || httpapi.IsJSONNull(parsed.Tools) {
 		return nil
 	}
+	var tools []map[string]any
+	if err := json.Unmarshal(parsed.Tools, &tools); err != nil {
+		return errors.New("agent snapshot tools must be an array")
+	}
 	seen := make(map[string]struct{})
-	for _, tool := range parsed.Tools {
-		if tool.Type != "custom" {
+	for _, tool := range tools {
+		if tool == nil {
+			return errors.New("agent snapshot tool must be an object")
+		}
+		toolType, _ := tool["type"].(string)
+		if toolType != "custom" {
 			continue
 		}
-		if err := ValidateCustomToolName(tool.Name); err != nil {
+		custom, err := normalizeCustomTool(tool)
+		if err != nil {
 			return err
 		}
-		if _, exists := seen[tool.Name]; exists {
+		name := custom["name"].(string)
+		if _, exists := seen[name]; exists {
 			return errors.New("custom tool names must be unique")
 		}
-		seen[tool.Name] = struct{}{}
+		seen[name] = struct{}{}
 	}
 	return nil
 }

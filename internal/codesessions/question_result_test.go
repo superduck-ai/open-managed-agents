@@ -237,20 +237,18 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantContent: []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}},
 			},
 			{
-				name: "configured custom tool pending returns pending",
+				name: "persisted custom tool pending returns pending regardless of later tool edits",
 				state: db.CodeSessionQuestionResultState{
 					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("webhook_list", "sthr_primary")},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
 					PrimaryThreadID: "sthr_primary",
 					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
 				},
 				wantStatus: "pending",
 			},
 			{
-				name: "configured custom tool answered preserves text blocks",
+				name: "persisted custom tool answered preserves text blocks even after tool removed from snapshot",
 				state: db.CodeSessionQuestionResultState{
 					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
 					PrimaryThreadID: "sthr_primary",
 					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
 					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}}),
@@ -261,10 +259,9 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantContent: []selfHostedToolContent{{Type: "text", Text: `{"webhooks":[]}`}},
 			},
 			{
-				name: "configured custom tool answered with empty content preserves empty slice",
+				name: "persisted custom tool answered with empty content preserves empty slice",
 				state: db.CodeSessionQuestionResultState{
 					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
 					PrimaryThreadID: "sthr_primary",
 					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
 					Answer:          answerEvent(false, nil),
@@ -275,10 +272,9 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantContent: []selfHostedToolContent{},
 			},
 			{
-				name: "configured custom tool error with empty content uses custom tool fallback",
+				name: "persisted custom tool error with empty content uses custom tool fallback",
 				state: db.CodeSessionQuestionResultState{
 					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: json.RawMessage(`{}`)},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
 					PrimaryThreadID: "sthr_primary",
 					Anchor:          anchorEvent("agent.custom_tool_use", "webhook_list"),
 					Answer:          answerEvent(true, nil),
@@ -289,20 +285,18 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				wantContent: []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}},
 			},
 			{
-				name: "unconfigured custom tool returns not_requested",
+				name: "reserved non-custom tool name returns not_requested",
 				state: db.CodeSessionQuestionResultState{
-					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("mystery_tool", "sthr_primary")},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("Bash", "sthr_primary")},
 					PrimaryThreadID: "sthr_primary",
-					Anchor:          anchorEvent("agent.custom_tool_use", "mystery_tool"),
+					Anchor:          anchorEvent("agent.custom_tool_use", "Bash"),
 				},
 				wantStatus: "not_requested",
 			},
 			{
-				name: "RequestOAuth in legacy snapshot still returns not_requested",
+				name: "RequestOAuth still returns not_requested and never leaks payload",
 				state: db.CodeSessionQuestionResultState{
 					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("RequestOAuth", "sthr_primary")},
-					AgentSnapshot:   json.RawMessage(`{"tools":[{"type":"custom","name":"RequestOAuth","description":"Legacy","input_schema":{"type":"object"}}]}`),
 					PrimaryThreadID: "sthr_primary",
 					Anchor:          anchorEvent("agent.custom_tool_use", "RequestOAuth"),
 					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"secret":"nope"}`}}),

@@ -108,7 +108,6 @@ export function isShutdownCancel(reason: unknown): boolean {
 export interface ThreadMcpContext {
   config: unknown;
   fetcher: typeof fetch;
-  customTools?: CustomToolDefinition[];
 }
 
 export interface SandboxRecovery {

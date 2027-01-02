@@ -54,7 +54,6 @@ export function createOmaSession(
       return {
         config: context.mcp_config,
         fetcher: externalMcpFetch(api, assignment.session_id, threadId),
-        customTools: context.custom_tools ?? [],
       };
     },
     refreshTools: async (signal) => {

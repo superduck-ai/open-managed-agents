@@ -32,6 +32,9 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 	}
 
 	invalidPayloads := []map[string]any{
+		{"custom_tool_use_id": "sevt_1", "is_error": "false"},
+		{"custom_tool_use_id": "sevt_1", "is_error": 1},
+		{"custom_tool_use_id": "sevt_1", "is_error": []any{}},
 		{"custom_tool_use_id": "sevt_1", "content": []any{
 			map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
 		}},
@@ -51,33 +54,57 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 			t.Fatalf("invalid user.custom_tool_result %#v was unexpectedly accepted", payload)
 		}
 	}
+	if err := validatePublicInputEvent("user.tool_result", map[string]any{"tool_use_id": "sevt_1", "is_error": "false"}); err == nil {
+		t.Fatal("user.tool_result accepted non-boolean is_error")
+	}
+	if err := validatePublicInputEvent("user.custom_tool_result", map[string]any{"custom_tool_use_id": "sevt_1", "is_error": false, "content": []any{map[string]any{"type": "text", "text": "ok"}}}); err != nil {
+		t.Fatalf("corrected boolean is_error reply failed: %v", err)
+	}
 }
 
-func TestCreateSessionRejectsLegacySnapshotWithForbiddenCustomToolName(t *testing.T) {
-	handler := &Handler{
-		loadAgent: func(context.Context, string, string, int) (db.Agent, error) {
-			return db.Agent{
-				UUID:           "agent-uuid",
-				ExternalID:     "agent_legacy",
-				CurrentVersion: 1,
-				Model:          json.RawMessage(`{"id":"claude-opus-4-6"}`),
-				MCPServers:     json.RawMessage(`[]`),
-				Skills:         json.RawMessage(`[]`),
-				Tools:          json.RawMessage(`[{"type":"custom","name":"ant__forbidden","description":"legacy","input_schema":{"type":"object"}}]`),
-			}, nil
-		},
+func TestCreateSessionRejectsLegacySnapshotWithForbiddenOrMalformedCustomTools(t *testing.T) {
+	cases := []string{
+		`[{"type":"custom","name":"ant__forbidden","description":"legacy","input_schema":{"type":"object"}}]`,
+		`[{"type":"custom","name":42},{"type":"custom","name":"Bash"}]`,
+		`[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]`,
 	}
-	req := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
-	principal := auth.Principal{WorkspaceUUID: "ws-1", OrganizationUUID: "org-1"}
-	_, err := handler.createFromBody(req, principal, sessionCreateRequest{
-		Agent:         json.RawMessage(`"agent_legacy"`),
-		EnvironmentID: json.RawMessage(`"env_1"`),
-	})
-	if err == nil {
-		t.Fatal("expected legacy forbidden custom tool snapshot to fail session creation")
+	for _, tools := range cases {
+		handler := &Handler{
+			loadAgent: func(context.Context, string, string, int) (db.Agent, error) {
+				return db.Agent{
+					UUID:           "agent-uuid",
+					ExternalID:     "agent_legacy",
+					CurrentVersion: 1,
+					Model:          json.RawMessage(`{"id":"claude-opus-4-6"}`),
+					MCPServers:     json.RawMessage(`[]`),
+					Skills:         json.RawMessage(`[]`),
+					Tools:          json.RawMessage(tools),
+				}, nil
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+		principal := auth.Principal{WorkspaceUUID: "ws-1", OrganizationUUID: "org-1"}
+		_, err := handler.createFromBody(req, principal, sessionCreateRequest{
+			Agent:         json.RawMessage(`"agent_legacy"`),
+			EnvironmentID: json.RawMessage(`"env_1"`),
+		})
+		if err == nil {
+			t.Fatalf("expected legacy custom tool snapshot %s to fail session creation", tools)
+		}
+		appErr, ok := errors.AsType[*apperr.Error](err)
+		if !ok || appErr.Kind != apperr.InvalidArgument {
+			t.Fatalf("expected invalid argument *apperr.Error for %s, got %v", tools, err)
+		}
 	}
-	appErr, ok := errors.AsType[*apperr.Error](err)
-	if !ok || appErr.Kind != apperr.InvalidArgument {
-		t.Fatalf("expected invalid argument *apperr.Error, got %v", err)
+
+	patched, err := patchSessionAgent(
+		json.RawMessage(`{"tools":[{"type":"custom","name":"ant__forbidden","description":"legacy","input_schema":{"type":"object"}}],"mcp_servers":[],"skills":[]}`),
+		json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`),
+	)
+	if err != nil {
+		t.Fatalf("replacing invalid stored custom tools failed: %v", err)
+	}
+	if len(patched) == 0 {
+		t.Fatal("patched snapshot was empty")
 	}
 }

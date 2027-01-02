@@ -160,6 +160,9 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 				return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
 			}
 			permission, identity := resolveToolPermissionFromAgentSnapshot(thread.AgentSnapshot, claudeToolName)
+			if identity.Kind == "custom" {
+				return resolvedToolPermissionDeny, identity, nil
+			}
 			return permission, identity, nil
 		}
 	}

@@ -1,6 +1,7 @@
 package codesessions
 
 import (
+	"bytes"
 	"encoding/json"
 	"slices"
 
@@ -71,14 +72,32 @@ type runtimeCustomTool struct {
 	InputSchema json.RawMessage `json:"input_schema"`
 }
 
+func isValidCustomToolInputSchema(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(trimmed, &schema); err != nil || schema == nil {
+		return false
+	}
+	schemaType, _ := schema["type"].(string)
+	return schemaType == "object"
+}
+
+func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {
+	return tool.Type == "custom" &&
+		agents.ValidateCustomToolName(tool.Name) == nil &&
+		len(tool.Description) >= 1 &&
+		len(tool.Description) <= 1024 &&
+		isValidCustomToolInputSchema(tool.InputSchema)
+}
+
 func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
 	custom := make([]runtimeCustomTool, 0)
 	seen := make(map[string]struct{})
 	for _, tool := range tools {
-		if tool.Type != "custom" || agents.ValidateCustomToolName(tool.Name) != nil {
-			continue
-		}
-		if tool.Description == "" || len(tool.InputSchema) == 0 {
+		if !isValidRuntimeCustomTool(tool) {
 			continue
 		}
 		if _, exists := seen[tool.Name]; exists {
@@ -99,20 +118,11 @@ func resolveConfiguredCustomToolName(tools []toolPermissionToolset, toolName str
 		return "", false
 	}
 	for _, tool := range tools {
-		if tool.Type == "custom" && tool.Name == toolName {
+		if tool.Name == toolName && isValidRuntimeCustomTool(tool) {
 			return tool.Name, true
 		}
 	}
 	return "", false
-}
-
-func isConfiguredCustomTool(agentSnapshot json.RawMessage, toolName string) bool {
-	tools, err := runtimeRootToolsets(agentSnapshot)
-	if err != nil {
-		return false
-	}
-	_, ok := resolveConfiguredCustomToolName(tools, toolName)
-	return ok
 }
 
 func (c builtinToolCatalog) toolEnabled(snapshot json.RawMessage, name string) (bool, error) {

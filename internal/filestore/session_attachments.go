@@ -78,10 +78,13 @@ func (s *Service) PutSessionAttachment(ctx context.Context, target SessionAttach
 		OrphanCleanupJobExternalID: staged.CleanupJob.ExternalID,
 		Now:                        now,
 	})
-	if errors.Is(err, db.ErrFilestorePathExists) {
-		return nil
-	}
 	if err != nil {
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
+		if errors.Is(err, db.ErrFilestorePathExists) {
+			return nil
+		}
 		return fmt.Errorf("record attachment: %w", err)
 	}
 	return nil

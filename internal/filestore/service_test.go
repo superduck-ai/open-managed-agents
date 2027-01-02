@@ -523,6 +523,54 @@ func TestServiceCreateFileLeavesGuardWhenDatabaseCommitOutcomeIsUnknown(t *testi
 	}
 }
 
+func TestServiceCreateFileReclaimsOrphanOnDefiniteRollbackAndEnqueuesRecoveryOnDeleteFailure(t *testing.T) {
+	t.Parallel()
+
+	filesystem := serviceTestFilesystem()
+	initialJob := db.FilestoreObjectCleanupJob{UUID: "00000000-0000-4000-8000-000000000095", ExternalID: "cleanup_initial"}
+	var enqueued []db.EnqueueFilestoreObjectCleanupJobInput
+	var deleteCalls int
+	database := &fakeServiceDatabase{
+		getFilesystemFn: serviceFilesystemLookup(filesystem),
+		getEntryFn:      serviceParentDirectoryLookup(filesystem),
+		enqueueCleanupFn: func(_ context.Context, input db.EnqueueFilestoreObjectCleanupJobInput) (db.FilestoreObjectCleanupJob, error) {
+			enqueued = append(enqueued, input)
+			return initialJob, nil
+		},
+		putFileFn: func(context.Context, db.PutFilestoreFileInput) (db.FilestoreMutationResult, error) {
+			return db.FilestoreMutationResult{}, db.ErrFilestoreCleanupJobNotCancelable
+		},
+	}
+	store := &fakeServiceBlobStore{
+		uploadFn: func(_ context.Context, _ string, body io.Reader, _ storage.UploadOptions) (storage.UploadResult, error) {
+			data, err := io.ReadAll(body)
+			return storage.UploadResult{Size: int64(len(data)), ETag: "etag-late", VersionID: "v-late"}, err
+		},
+		deleteFn: func(_ context.Context, _ string, opts storage.DeleteOptions) error {
+			deleteCalls++
+			if !opts.AllVersions || opts.VersionID != "" {
+				t.Fatalf("delete options = %+v, want AllVersions with empty VersionID", opts)
+			}
+			return errors.New("temporary s3 outage")
+		},
+	}
+	service := newServiceUnderTest(filestoreTestConfig(100, 0, "filestore-test"), database, store)
+	_, apiErr := service.CreateFile(context.Background(), serviceTestPrincipal(), createFileParams{
+		FilesystemID: filesystem.ExternalID,
+		Path:         "/late.txt",
+		MediaType:    "text/plain",
+	}, strings.NewReader("payload"))
+
+	assertServiceAPIError(t, apiErr, http.StatusInternalServerError, "internal")
+	if deleteCalls != 1 {
+		t.Fatalf("deleteCalls = %d, want 1", deleteCalls)
+	}
+	if len(enqueued) != 2 || enqueued[1].Key != enqueued[0].Key || enqueued[1].VersionID != "" ||
+		enqueued[1].Reason != "orphan_guard_recovery" || !enqueued[1].RunAfter.Equal(serviceTestNow) {
+		t.Fatalf("enqueued jobs = %+v, want initial guard + immediate recovery job", enqueued)
+	}
+}
+
 func TestServiceReadFileReturnsEmptyBodyWithoutObjectLookup(t *testing.T) {
 	t.Parallel()
 

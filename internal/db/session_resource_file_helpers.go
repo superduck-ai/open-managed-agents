@@ -25,6 +25,7 @@ func withFilestoreNamespaceMutation[T any](
 	fn func(yourbatis.Executor, FilestoreFilesystem) (T, error),
 ) (T, error) {
 	var result T
+	commitAttempted := false
 	err := database.Transaction(ctx, func(executor yourbatis.Executor) error {
 		storageMapper := NewWorkspaceStorageUsageMapper(executor)
 		if err := storageMapper.LockWorkspaceShared(ctx, workspaceUUID); err != nil {
@@ -46,10 +47,17 @@ func withFilestoreNamespaceMutation[T any](
 			return err
 		}
 		result, err = fn(executor, filesystem)
-		return err
+		if err != nil {
+			return err
+		}
+		commitAttempted = true
+		return nil
 	})
 	if err != nil {
 		var zero T
+		if !commitAttempted {
+			return zero, wrapFilestoreMutationRolledBack(err)
+		}
 		return zero, err
 	}
 	return result, nil

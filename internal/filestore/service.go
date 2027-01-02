@@ -249,8 +249,9 @@ func (s *Service) CreateFile(ctx context.Context, principal Principal, params cr
 		Now:                        now,
 	})
 	if err != nil {
-		// Commit 报错时事务结果可能未知：保留延迟清理哨兵，而不立即删除可能已被有效记录引用的对象。
-		// 若提交其实成功，事务已原子取消该哨兵；否则后台清理会在宽限期后回收对象。
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
 		return fileResponse{}, mapDatabaseError("create file", err)
 	}
 	payload, err := filePayloadFromEntry(result.Node, filesystem.ExternalID)
@@ -322,7 +323,9 @@ func (s *Service) CopyFile(ctx context.Context, principal Principal, request cop
 		Now:                        now,
 	})
 	if err != nil {
-		// 与 CreateFile 相同，提交结果未知时由延迟哨兵裁决，避免误删已提交的新副本。
+		if db.IsFilestoreMutationRolledBack(err) {
+			s.discardOrphan(ctx, principal, filesystem, staged, "")
+		}
 		return fileResponse{}, mapDatabaseError("copy file", err)
 	}
 	payload, err := filePayloadFromEntry(result.Node, filesystem.ExternalID)
@@ -522,6 +525,7 @@ func (s *Service) enqueueOrphanCleanup(
 }
 
 type stagedFilestoreObject struct {
+	BlobUUID   string
 	Key        string
 	CleanupJob db.FilestoreObjectCleanupJob
 }
@@ -539,22 +543,38 @@ func (s *Service) stageFilestoreObject(
 	if apiErr != nil {
 		return stagedFilestoreObject{}, apiErr
 	}
+	staged := stagedFilestoreObject{BlobUUID: blobUUID, Key: key, CleanupJob: cleanupJob}
 	versionID, apiErr := write(key)
 	if apiErr != nil {
-		s.discardOrphan(ctx, cleanupJob, key, versionID)
+		s.discardOrphan(ctx, principal, filesystem, staged, versionID)
 		return stagedFilestoreObject{}, apiErr
 	}
-	return stagedFilestoreObject{Key: key, CleanupJob: cleanupJob}, nil
+	return staged, nil
 }
 
-func (s *Service) discardOrphan(ctx context.Context, job db.FilestoreObjectCleanupJob, key, versionID string) {
+func (s *Service) discardOrphan(
+	ctx context.Context,
+	principal Principal,
+	filesystem db.FilestoreFilesystem,
+	staged stagedFilestoreObject,
+	versionID string,
+) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	deleteOptions := storage.DeleteOptions{VersionID: versionID, AllVersions: versionID == ""}
-	if err := s.store.Delete(cleanupCtx, key, deleteOptions); err != nil && !errors.Is(err, storage.ErrNotFound) {
+	if err := s.store.Delete(cleanupCtx, staged.Key, deleteOptions); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		_, _ = s.db.EnqueueFilestoreObjectCleanupJob(cleanupCtx, db.EnqueueFilestoreObjectCleanupJobInput{
+			WorkspaceUUID:   principal.WorkspaceUUID,
+			FilesystemUUID:  filesystem.UUID,
+			EntryExternalID: staged.BlobUUID,
+			Bucket:          s.store.Name(),
+			Key:             staged.Key,
+			Reason:          "orphan_guard_recovery",
+			RunAfter:        s.now().UTC(),
+		})
 		return
 	}
-	_ = s.db.CompleteFilestoreObjectCleanupJob(cleanupCtx, job.UUID)
+	_ = s.db.CompleteFilestoreObjectCleanupJob(cleanupCtx, staged.CleanupJob.UUID)
 }
 
 func validateFilesystemAndPath(filesystemID, value string, allowRoot bool) *apiError {

@@ -67,14 +67,8 @@ func newFilestoreHotpathFixture(t *testing.T) filestoreHotpathFixture {
 		apiKeyUUID, "apikey_hot_"+uuid.NewV4().String()[:8], wsUUID, "hash_"+uuid.NewV4().String())
 
 	return filestoreHotpathFixture{
-		ctx:        ctx,
-		mapperDB:   mapperDB,
-		store:      store,
-		orgUUID:    orgUUID,
-		wsUUID:     wsUUID,
-		wsExtID:    wsExtID,
-		userUUID:   userUUID,
-		apiKeyUUID: apiKeyUUID,
+		ctx: ctx, mapperDB: mapperDB, store: store,
+		orgUUID: orgUUID, wsUUID: wsUUID, wsExtID: wsExtID, userUUID: userUUID, apiKeyUUID: apiKeyUUID,
 	}
 }
 
@@ -82,8 +76,6 @@ func (f filestoreHotpathFixture) provisionSessionFilesystem(t *testing.T, tag st
 	t.Helper()
 	sessionUUID := uuid.NewV4().String()
 	sessionExtID := "sesn_hot_" + tag + "_" + uuid.NewV4().String()[:8]
-	envUUID := uuid.NewV4().String()
-	agentUUID := uuid.NewV4().String()
 	execMapperFixtureSQL(t, f.ctx, f.mapperDB, `
 		INSERT INTO sessions (
 			uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid,
@@ -92,7 +84,7 @@ func (f filestoreHotpathFixture) provisionSessionFilesystem(t *testing.T, tag st
 		)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1, '{}'::jsonb, 'running')`,
 		sessionUUID, sessionExtID, f.orgUUID, f.wsUUID, f.apiKeyUUID,
-		envUUID, "env_hot_"+tag, agentUUID, "agent_hot_"+tag)
+		uuid.NewV4().String(), "env_hot_"+tag, uuid.NewV4().String(), "agent_hot_"+tag)
 	fs, _, err := f.store.ProvisionFilestoreFilesystem(f.ctx, ProvisionFilestoreFilesystemInput{
 		ExternalID:          "claude_chat_" + tag + "_" + uuid.NewV4().String()[:8],
 		OrganizationUUID:    f.orgUUID,
@@ -105,6 +97,52 @@ func (f filestoreHotpathFixture) provisionSessionFilesystem(t *testing.T, tag st
 		t.Fatalf("ProvisionFilestoreFilesystem(%s): %v", tag, err)
 	}
 	return sessionUUID, sessionExtID, fs
+}
+
+func (f filestoreHotpathFixture) putFile(fsUUID, entryPath string, blob FilestoreFileBlob, limit int64, guardExternalID string) (FilestoreMutationResult, error) {
+	return f.store.PutFilestoreFile(f.ctx, PutFilestoreFileInput{
+		WorkspaceUUID:              f.wsUUID,
+		FilesystemUUID:             fsUUID,
+		Path:                       entryPath,
+		Blob:                       blob,
+		OverwriteExisting:          true,
+		OrphanCleanupJobExternalID: guardExternalID,
+		WorkspaceStorageLimitBytes: limit,
+		Now:                        time.Now().UTC(),
+	})
+}
+
+func (f filestoreHotpathFixture) enqueueGuard(t *testing.T, fsUUID, entryID, bucket, key string, runAfter time.Time) FilestoreObjectCleanupJob {
+	t.Helper()
+	job, err := f.store.EnqueueFilestoreObjectCleanupJob(f.ctx, EnqueueFilestoreObjectCleanupJobInput{
+		WorkspaceUUID: f.wsUUID, FilesystemUUID: fsUUID, EntryExternalID: entryID,
+		Bucket: bucket, Key: key, Reason: "orphan_guard", RunAfter: runAfter,
+	})
+	if err != nil {
+		t.Fatalf("EnqueueFilestoreObjectCleanupJob(%s): %v", entryID, err)
+	}
+	return job
+}
+
+func (f filestoreHotpathFixture) jobStatus(t *testing.T, jobUUID string) string {
+	t.Helper()
+	var status string
+	if err := f.mapperDB.SQLDB().QueryRowContext(f.ctx, "SELECT status FROM jobs WHERE uuid = $1", jobUUID).Scan(&status); err != nil {
+		t.Fatalf("query job status: %v", err)
+	}
+	return status
+}
+
+func (f filestoreHotpathFixture) countedDB(record func(string)) *DB {
+	return &DB{
+		mapperDB: yourbatis.NewDB(
+			f.mapperDB.SQLDB(),
+			yourbatis.DialectPostgres,
+			yourbatis.WithLogger(yourbatis.LoggerFunc(func(_ context.Context, event yourbatis.Event) {
+				record(event.Statement.ID)
+			})),
+		),
+	}
 }
 
 func testFilestoreBlob(key string, size int64, body string) FilestoreFileBlob {
@@ -148,15 +186,7 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			_, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-				WorkspaceUUID:              fx.wsUUID,
-				FilesystemUUID:             filesystems[idx].UUID,
-				Path:                       "/outputs/concurrent.md",
-				Blob:                       testFilestoreBlob(fmt.Sprintf("blob-conc-%d", idx), fileSize, "content"),
-				OverwriteExisting:          true,
-				WorkspaceStorageLimitBytes: quotaLimit,
-				Now:                        time.Now().UTC(),
-			})
+			_, err := fx.putFile(filesystems[idx].UUID, "/outputs/concurrent.md", testFilestoreBlob(fmt.Sprintf("blob-conc-%d", idx), fileSize, "content"), quotaLimit, "")
 			results <- err
 		}(i)
 	}
@@ -178,12 +208,8 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 	if succeeded != 2 || limitExceeded != 4 {
 		t.Fatalf("concurrent quota results: succeeded=%d limitExceeded=%d, want 2 and 4", succeeded, limitExceeded)
 	}
-	usageBytes, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID)
-	if err != nil {
-		t.Fatalf("GetWorkspaceStorageBytes: %v", err)
-	}
-	if usageBytes != 200 {
-		t.Fatalf("workspace storage bytes = %d, want 200", usageBytes)
+	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 200 {
+		t.Fatalf("workspace storage bytes = (%d, %v), want (200, nil)", got, err)
 	}
 
 	var winnerFS FilestoreFilesystem
@@ -197,15 +223,7 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 		t.Fatal("could not locate winning filesystem")
 	}
 
-	smaller, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             winnerFS.UUID,
-		Path:                       "/outputs/concurrent.md",
-		Blob:                       testFilestoreBlob("blob-smaller", 40, "small"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: quotaLimit,
-		Now:                        time.Now().UTC(),
-	})
+	smaller, err := fx.putFile(winnerFS.UUID, "/outputs/concurrent.md", testFilestoreBlob("blob-smaller", 40, "small"), quotaLimit, "")
 	if err != nil {
 		t.Fatalf("overwrite smaller: %v", err)
 	}
@@ -216,15 +234,7 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 		t.Fatalf("usage after smaller overwrite = (%d, %v), want (140, nil)", got, err)
 	}
 
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             winnerFS.UUID,
-		Path:                       "/outputs/concurrent.md",
-		Blob:                       testFilestoreBlob("blob-too-big", 200, "too-big"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: quotaLimit,
-		Now:                        time.Now().UTC(),
-	}); !errors.Is(err, ErrStorageLimitExceeded) {
+	if _, err := fx.putFile(winnerFS.UUID, "/outputs/concurrent.md", testFilestoreBlob("blob-too-big", 200, "too-big"), quotaLimit, ""); !errors.Is(err, ErrStorageLimitExceeded) {
 		t.Fatalf("oversized overwrite error = %v, want ErrStorageLimitExceeded", err)
 	}
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 140 {
@@ -232,10 +242,7 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 	}
 
 	if _, err := fx.store.RemoveFilestoreFile(fx.ctx, RemoveSessionResourceFileInput{
-		WorkspaceUUID:  fx.wsUUID,
-		FilesystemUUID: winnerFS.UUID,
-		Path:           "/outputs/concurrent.md",
-		Now:            time.Now().UTC(),
+		WorkspaceUUID: fx.wsUUID, FilesystemUUID: winnerFS.UUID, Path: "/outputs/concurrent.md", Now: time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("RemoveFilestoreFile: %v", err)
 	}
@@ -243,16 +250,7 @@ func TestPutFilestoreFileConcurrentMultiSessionQuotaPostgres(t *testing.T) {
 		t.Fatalf("usage after delete = (%d, %v), want (100, nil)", got, err)
 	}
 
-	const largeLimit = int64(500) << 30
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             winnerFS.UUID,
-		Path:                       "/outputs/large-limit.md",
-		Blob:                       testFilestoreBlob("blob-large-limit", 25, "large-limit-content"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: largeLimit,
-		Now:                        time.Now().UTC(),
-	}); err != nil {
+	if _, err := fx.putFile(winnerFS.UUID, "/outputs/large-limit.md", testFilestoreBlob("blob-large-limit", 25, "large-limit-content"), int64(500)<<30, ""); err != nil {
 		t.Fatalf("PutFilestoreFile with >int32 limit: %v", err)
 	}
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 125 {
@@ -264,33 +262,13 @@ func TestPutFilestoreFileParentValidationPostgres(t *testing.T) {
 	fx := newFilestoreHotpathFixture(t)
 	_, _, fs := fx.provisionSessionFilesystem(t, "parent")
 
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:  fx.wsUUID,
-		FilesystemUUID: fs.UUID,
-		Path:           "/outputs/missing/report.md",
-		Blob:           testFilestoreBlob("blob-missing-parent", 12, "hello"),
-		Now:            time.Now().UTC(),
-	}); !errors.Is(err, ErrFilestoreParentMissing) {
+	if _, err := fx.putFile(fs.UUID, "/outputs/missing/report.md", testFilestoreBlob("blob-missing-parent", 12, "hello"), 0, ""); !errors.Is(err, ErrFilestoreParentMissing) {
 		t.Fatalf("missing nested parent error = %v, want ErrFilestoreParentMissing", err)
 	}
-
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:  fx.wsUUID,
-		FilesystemUUID: fs.UUID,
-		Path:           "/outputs/file.md",
-		Blob:           testFilestoreBlob("blob-file-parent", 12, "hello"),
-		Now:            time.Now().UTC(),
-	}); err != nil {
+	if _, err := fx.putFile(fs.UUID, "/outputs/file.md", testFilestoreBlob("blob-file-parent", 12, "hello"), 0, ""); err != nil {
 		t.Fatalf("create base file: %v", err)
 	}
-
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:  fx.wsUUID,
-		FilesystemUUID: fs.UUID,
-		Path:           "/outputs/file.md/child.md",
-		Blob:           testFilestoreBlob("blob-not-dir", 12, "hello"),
-		Now:            time.Now().UTC(),
-	}); !errors.Is(err, ErrFilestoreNotDirectory) {
+	if _, err := fx.putFile(fs.UUID, "/outputs/file.md/child.md", testFilestoreBlob("blob-not-dir", 12, "hello"), 0, ""); !errors.Is(err, ErrFilestoreNotDirectory) {
 		t.Fatalf("file-as-parent error = %v, want ErrFilestoreNotDirectory", err)
 	}
 }
@@ -299,22 +277,12 @@ func TestMoveFilestoreFileSyncsOwnedFilenameAndProtectsReferencedPostgres(t *tes
 	fx := newFilestoreHotpathFixture(t)
 	sessionUUID, sessionExtID, fs := fx.provisionSessionFilesystem(t, "move")
 
-	created, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:  fx.wsUUID,
-		FilesystemUUID: fs.UUID,
-		Path:           "/outputs/draft.md",
-		Blob:           testFilestoreBlob("blob-draft", 50, "draft"),
-		Now:            time.Now().UTC(),
-	})
+	created, err := fx.putFile(fs.UUID, "/outputs/draft.md", testFilestoreBlob("blob-draft", 50, "draft"), 0, "")
 	if err != nil {
 		t.Fatalf("create draft.md: %v", err)
 	}
 	moved, err := fx.store.MoveFilestoreFile(fx.ctx, MoveFilestoreFileInput{
-		WorkspaceUUID:   fx.wsUUID,
-		FilesystemUUID:  fs.UUID,
-		SourcePath:      "/outputs/draft.md",
-		DestinationPath: "/outputs/final.md",
-		Now:             time.Now().UTC(),
+		WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, SourcePath: "/outputs/draft.md", DestinationPath: "/outputs/final.md", Now: time.Now().UTC(),
 	})
 	if err != nil {
 		t.Fatalf("MoveFilestoreFile owned: %v", err)
@@ -324,11 +292,8 @@ func TestMoveFilestoreFileSyncsOwnedFilenameAndProtectsReferencedPostgres(t *tes
 	}
 
 	files, err := fx.store.ListFiles(fx.ctx, fx.wsUUID, sessionExtID)
-	if err != nil {
-		t.Fatalf("ListFiles(session): %v", err)
-	}
-	if len(files) != 1 || files[0].Filename != "final.md" {
-		t.Fatalf("session files after move = %+v, want single file with filename final.md", files)
+	if err != nil || len(files) != 1 || files[0].Filename != "final.md" {
+		t.Fatalf("session files after move = (%+v, %v), want single file final.md", files, err)
 	}
 
 	srcFileUUID := uuid.NewV4().String()
@@ -356,20 +321,13 @@ func TestMoveFilestoreFileSyncsOwnedFilenameAndProtectsReferencedPostgres(t *tes
 		uuid.NewV4().String(), "sesrsc_ref_"+uuid.NewV4().String()[:8], fx.orgUUID, fx.wsUUID, sessionUUID, sessionExtID, refFileUUID, srcFileUUID)
 
 	if _, err := fx.store.MoveFilestoreFile(fx.ctx, MoveFilestoreFileInput{
-		WorkspaceUUID:   fx.wsUUID,
-		FilesystemUUID:  fs.UUID,
-		SourcePath:      "/uploads/uploaded.txt",
-		DestinationPath: "/uploads/renamed.txt",
-		Now:             time.Now().UTC(),
+		WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, SourcePath: "/uploads/uploaded.txt", DestinationPath: "/uploads/renamed.txt", Now: time.Now().UTC(),
 	}); !errors.Is(err, ErrPreconditionFailed) {
 		t.Fatalf("MoveFilestoreFile referenced error = %v, want ErrPreconditionFailed", err)
 	}
 	refRecord, err := fx.store.GetFileByUUID(fx.ctx, fx.wsUUID, refFileUUID)
-	if err != nil {
-		t.Fatalf("GetFileByUUID referenced: %v", err)
-	}
-	if refRecord.Filename != "uploaded.txt" {
-		t.Fatalf("referenced filename = %q, want uploaded.txt", refRecord.Filename)
+	if err != nil || refRecord.Filename != "uploaded.txt" {
+		t.Fatalf("referenced file = (%+v, %v), want filename uploaded.txt", refRecord, err)
 	}
 }
 
@@ -377,37 +335,16 @@ func TestResolveFilestoreTokenScopeReturnsMetadataAndRejectsArchivedWorkspacePos
 	fx := newFilestoreHotpathFixture(t)
 	sessionUUID, _, fs := fx.provisionSessionFilesystem(t, "scope")
 
-	scope, err := fx.store.ResolveFilestoreTokenScope(
-		fx.ctx,
-		fx.orgUUID,
-		fx.userUUID,
-		fx.wsUUID,
-		fx.wsExtID,
-		fx.wsExtID,
-		fs.ExternalID,
-		"",
-	)
+	scope, err := fx.store.ResolveFilestoreTokenScope(fx.ctx, fx.orgUUID, fx.userUUID, fx.wsUUID, fx.wsExtID, fx.wsExtID, fs.ExternalID, "")
 	if err != nil {
 		t.Fatalf("ResolveFilestoreTokenScope active: %v", err)
 	}
-	if scope.SessionUUID != sessionUUID || scope.FilesystemUUID != fs.UUID {
-		t.Fatalf("token scope = %+v, want session=%s fs=%s", scope, sessionUUID, fs.UUID)
-	}
-	if scope.CreatedByAPIKeyUUID == nil || *scope.CreatedByAPIKeyUUID != fx.apiKeyUUID {
-		t.Fatalf("token scope CreatedByAPIKeyUUID = %v, want %s", scope.CreatedByAPIKeyUUID, fx.apiKeyUUID)
+	if scope.SessionUUID != sessionUUID || scope.FilesystemUUID != fs.UUID || scope.CreatedByAPIKeyUUID == nil || *scope.CreatedByAPIKeyUUID != fx.apiKeyUUID {
+		t.Fatalf("token scope = %+v, want session=%s fs=%s apiKey=%s", scope, sessionUUID, fs.UUID, fx.apiKeyUUID)
 	}
 
 	execMapperFixtureSQL(t, fx.ctx, fx.mapperDB, `UPDATE workspaces SET archived_at = now() WHERE uuid = $1`, fx.wsUUID)
-	if _, err := fx.store.ResolveFilestoreTokenScope(
-		fx.ctx,
-		fx.orgUUID,
-		fx.userUUID,
-		fx.wsUUID,
-		fx.wsExtID,
-		fx.wsExtID,
-		fs.ExternalID,
-		"",
-	); !errors.Is(err, ErrNotFound) {
+	if _, err := fx.store.ResolveFilestoreTokenScope(fx.ctx, fx.orgUUID, fx.userUUID, fx.wsUUID, fx.wsExtID, fx.wsExtID, fs.ExternalID, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("ResolveFilestoreTokenScope archived error = %v, want ErrNotFound", err)
 	}
 }
@@ -488,31 +425,24 @@ func (f filestoreHotpathFixture) hasBlockedQuery(pattern string) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = rows.Close() }()
-	found := false
 	for rows.Next() {
 		var query string
-		if scanErr := rows.Scan(&query); scanErr != nil {
-			return false, scanErr
+		if err := rows.Scan(&query); err != nil {
+			return false, err
 		}
 		if strings.Contains(strings.ToLower(query), pattern) {
-			found = true
+			return true, nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	return found, nil
+	return false, rows.Err()
 }
 
 func (f filestoreHotpathFixture) waitForBlockedQuery(pattern string) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		found, err := f.hasBlockedQuery(pattern)
-		if err != nil {
+		if err != nil || found {
 			return err
-		}
-		if found {
-			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -563,10 +493,7 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 				{pathA, "objA", 10},
 				{pathB, "objB", 20},
 			} {
-				if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-					WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: item.path,
-					Blob: testFilestoreBlob(item.key, item.size, item.key), OverwriteExisting: true, Now: time.Now().UTC(),
-				}); err != nil {
+				if _, err := fx.putFile(fs.UUID, item.path, testFilestoreBlob(item.key, item.size, item.key), 0, ""); err != nil {
 					t.Fatalf("seed %s: %v", item.path, err)
 				}
 			}
@@ -614,10 +541,7 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 						WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: pathB, Now: time.Now().UTC(),
 					})
 				case "overwrite":
-					_, mutErr = fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-						WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: pathB,
-						Blob: testFilestoreBlob("objC", 30, "objC"), OverwriteExisting: true, Now: time.Now().UTC(),
-					})
+					_, mutErr = fx.putFile(fs.UUID, pathB, testFilestoreBlob("objC", 30, "objC"), 0, "")
 				case "copy":
 					_, mutErr = fx.store.CopyFilestoreFile(fx.ctx, CopyFilestoreFileInput{
 						WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, SourcePath: pathA, DestinationPath: pathB,
@@ -647,29 +571,20 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 			if waitErr != nil {
 				t.Fatalf("mutation did not wait on shared workspace lock: %v (bind=%v mut=%v)", waitErr, bindErr, mutErr)
 			}
-			if bindErr != nil {
-				t.Fatalf("bind error = %v, want nil", bindErr)
+			if bindErr != nil || !errors.Is(mutErr, ErrFileInUse) {
+				t.Fatalf("bindErr=%v mutErr=%v, want (nil, ErrFileInUse)", bindErr, mutErr)
 			}
-			if !errors.Is(mutErr, ErrFileInUse) {
-				t.Fatalf("mutation error = %v, want ErrFileInUse", mutErr)
-			}
-			jobs, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "regression", 10, 10)
-			if err != nil {
-				t.Fatalf("LeaseFilestoreObjectCleanupJobs: %v", err)
-			}
-			if len(jobs) != 0 {
-				t.Fatalf("leased cleanup jobs = %+v, want 0", jobs)
+			if jobs, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "regression", 10, 10); err != nil || len(jobs) != 0 {
+				t.Fatalf("leased cleanup jobs = (%+v, %v), want 0", jobs, err)
 			}
 		})
 	}
 
-	t.Run("writer_first_remove_rejects_bind", func(t *testing.T) {
+	runWriterFirst := func(t *testing.T, tag string, mutate func(filestoreHotpathFixture, yourbatis.Executor, FilestoreFilesystem) (FilestoreMutationResult, error)) (filestoreHotpathFixture, CreateSessionInput, error) {
+		t.Helper()
 		fx := newFilestoreHotpathFixture(t)
-		_, sessionExtID, fs := fx.provisionSessionFilesystem(t, "wfirst_rm")
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/b",
-			Blob: testFilestoreBlob("objB", 20, "objB"), OverwriteExisting: true, Now: time.Now().UTC(),
-		}); err != nil {
+		_, sessionExtID, fs := fx.provisionSessionFilesystem(t, tag)
+		if _, err := fx.putFile(fs.UUID, "/outputs/b", testFilestoreBlob("objB", 20, "objB"), 0, ""); err != nil {
 			t.Fatalf("seed b: %v", err)
 		}
 		files, err := fx.store.ListFiles(fx.ctx, fx.wsUUID, sessionExtID)
@@ -682,69 +597,7 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 		mutErrCh, bindErrCh := make(chan error, 1), make(chan error, 1)
 		go func() {
 			_, err := withFilestoreNamespaceMutation(fx.ctx, fx.mapperDB, fx.wsUUID, fs.UUID, func(tx yourbatis.Executor, filesystem FilestoreFilesystem) (FilestoreMutationResult, error) {
-				entry, err := getActiveSessionResourceFileForMutation(fx.ctx, tx, filesystem, "/outputs/b")
-				if err != nil {
-					return FilestoreMutationResult{}, err
-				}
-				if _, _, err := enqueueOwnedSessionResourceFileCleanupJobTx(fx.ctx, tx, sessionResourceFileCleanupScope{
-					WorkspaceUUID: fx.wsUUID, FilesystemUUID: filesystem.UUID,
-				}, entry, "remove_file", time.Now().UTC()); err != nil {
-					return FilestoreMutationResult{}, err
-				}
-				if err := retireSessionResourceFileTx(fx.ctx, tx, fx.wsUUID, entry.UUID, time.Now().UTC()); err != nil {
-					return FilestoreMutationResult{}, err
-				}
-				if err := applyWorkspaceStorageDeltaTx(fx.ctx, tx, fx.wsUUID, 0, -entry.OwnedBytes(), 0); err != nil {
-					return FilestoreMutationResult{}, err
-				}
-				close(ready)
-				<-release
-				return FilestoreMutationResult{Node: entry}, nil
-			})
-			mutErrCh <- err
-		}()
-		<-ready
-		go func() {
-			_, _, _, _, err := fx.store.CreateSession(fx.ctx, input)
-			bindErrCh <- err
-		}()
-		waitErr := fx.waitForBlockedQuery("pg_advisory_xact_lock(")
-		close(release)
-		mutErr, bindErr := <-mutErrCh, <-bindErrCh
-		if waitErr != nil {
-			t.Fatalf("binder did not wait on exclusive workspace lock: %v", waitErr)
-		}
-		if mutErr != nil {
-			t.Fatalf("remove mutation error = %v", mutErr)
-		}
-		if !errors.Is(bindErr, ErrFileReferenceNotFound) {
-			t.Fatalf("bind error = %v, want ErrFileReferenceNotFound", bindErr)
-		}
-	})
-
-	t.Run("writer_first_overwrite_exposes_replacement_to_bind", func(t *testing.T) {
-		fx := newFilestoreHotpathFixture(t)
-		_, sessionExtID, fs := fx.provisionSessionFilesystem(t, "wfirst_ow")
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/b",
-			Blob: testFilestoreBlob("objB", 20, "objB"), OverwriteExisting: true, Now: time.Now().UTC(),
-		}); err != nil {
-			t.Fatalf("seed b: %v", err)
-		}
-		files, err := fx.store.ListFiles(fx.ctx, fx.wsUUID, sessionExtID)
-		if err != nil || len(files) != 1 {
-			t.Fatalf("ListFiles: %+v, %v", files, err)
-		}
-		input := fx.createSessionInputForFiles(files[0].ExternalID)
-
-		ready, release := make(chan struct{}), make(chan struct{})
-		mutErrCh, bindErrCh := make(chan error, 1), make(chan error, 1)
-		go func() {
-			_, err := withFilestoreNamespaceMutation(fx.ctx, fx.mapperDB, fx.wsUUID, fs.UUID, func(tx yourbatis.Executor, filesystem FilestoreFilesystem) (FilestoreMutationResult, error) {
-				res, err := putFilestoreFileTx(fx.ctx, tx, filesystem, putFilestoreFileTxInput{
-					WorkspaceUUID: fx.wsUUID, Path: "/outputs/b",
-					Blob: testFilestoreBlob("objC", 30, "objC"), OverwriteExisting: true, Now: time.Now().UTC(),
-				})
+				res, err := mutate(fx, tx, filesystem)
 				close(ready)
 				<-release
 				return res, err
@@ -762,12 +615,48 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 		if waitErr != nil {
 			t.Fatalf("binder did not wait on exclusive workspace lock: %v", waitErr)
 		}
-		if mutErr != nil || bindErr != nil {
-			t.Fatalf("writer-first overwrite mut=%v bind=%v", mutErr, bindErr)
+		if mutErr != nil {
+			t.Fatalf("writer mutation error = %v", mutErr)
 		}
-		mounted, err := fx.store.ListFiles(fx.ctx, fx.wsUUID, input.Session.ExternalID)
-		if err != nil || len(mounted) != 1 || mounted[0].S3Key != "objC" {
-			t.Fatalf("mounted files = %+v (err=%v), want single file referencing replacement objC", mounted, err)
+		return fx, input, bindErr
+	}
+
+	t.Run("writer_first_remove_rejects_bind", func(t *testing.T) {
+		_, _, bindErr := runWriterFirst(t, "wfirst_rm", func(fx filestoreHotpathFixture, tx yourbatis.Executor, filesystem FilestoreFilesystem) (FilestoreMutationResult, error) {
+			entry, err := getActiveSessionResourceFileForMutation(fx.ctx, tx, filesystem, "/outputs/b")
+			if err != nil {
+				return FilestoreMutationResult{}, err
+			}
+			if _, _, err := enqueueOwnedSessionResourceFileCleanupJobTx(fx.ctx, tx, sessionResourceFileCleanupScope{
+				WorkspaceUUID: fx.wsUUID, FilesystemUUID: filesystem.UUID,
+			}, entry, "remove_file", time.Now().UTC()); err != nil {
+				return FilestoreMutationResult{}, err
+			}
+			if err := retireSessionResourceFileTx(fx.ctx, tx, fx.wsUUID, entry.UUID, time.Now().UTC()); err != nil {
+				return FilestoreMutationResult{}, err
+			}
+			if err := applyWorkspaceStorageDeltaTx(fx.ctx, tx, fx.wsUUID, 0, -entry.OwnedBytes(), 0); err != nil {
+				return FilestoreMutationResult{}, err
+			}
+			return FilestoreMutationResult{Node: entry}, nil
+		})
+		if !errors.Is(bindErr, ErrFileReferenceNotFound) {
+			t.Fatalf("bind error = %v, want ErrFileReferenceNotFound", bindErr)
+		}
+	})
+
+	t.Run("writer_first_overwrite_exposes_replacement_to_bind", func(t *testing.T) {
+		fx, input, bindErr := runWriterFirst(t, "wfirst_ow", func(fx filestoreHotpathFixture, tx yourbatis.Executor, filesystem FilestoreFilesystem) (FilestoreMutationResult, error) {
+			return putFilestoreFileTx(fx.ctx, tx, filesystem, putFilestoreFileTxInput{
+				WorkspaceUUID: fx.wsUUID, Path: "/outputs/b",
+				Blob: testFilestoreBlob("objC", 30, "objC"), OverwriteExisting: true, Now: time.Now().UTC(),
+			})
+		})
+		if bindErr != nil {
+			t.Fatalf("writer-first overwrite bind error = %v", bindErr)
+		}
+		if mounted, err := fx.store.ListFiles(fx.ctx, fx.wsUUID, input.Session.ExternalID); err != nil || len(mounted) != 1 || mounted[0].S3Key != "objC" {
+			t.Fatalf("mounted files = (%+v, %v), want single file referencing replacement objC", mounted, err)
 		}
 	})
 
@@ -788,16 +677,13 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 		}
 		go run(fs1, in1)
 		go run(fs2, in2)
-		select {
-		case <-in1:
-		case <-time.After(3 * time.Second):
-			t.Fatal("session 1 did not acquire shared workspace lock")
-		}
-		select {
-		case <-in2:
-		case <-time.After(3 * time.Second):
-			close(release)
-			t.Fatal("session 2 was blocked by session 1 under shared workspace lock")
+		for _, ch := range []chan struct{}{in1, in2} {
+			select {
+			case <-ch:
+			case <-time.After(3 * time.Second):
+				close(release)
+				t.Fatal("session blocked under shared workspace lock")
+			}
 		}
 		close(release)
 		for range 2 {
@@ -815,10 +701,7 @@ func TestFilestoreMutationsSerializeAgainstConcurrentBindPostgres(t *testing.T) 
 func TestGetSessionResourceFileForFilesystemRejectsRetiredFilesystemPostgres(t *testing.T) {
 	fx := newFilestoreHotpathFixture(t)
 	_, sessionExtID, fs := fx.provisionSessionFilesystem(t, "retire")
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/b",
-		Blob: testFilestoreBlob("objB", 20, "objB"), OverwriteExisting: true, Now: time.Now().UTC(),
-	}); err != nil {
+	if _, err := fx.putFile(fs.UUID, "/outputs/b", testFilestoreBlob("objB", 20, "objB"), 0, ""); err != nil {
 		t.Fatalf("seed b: %v", err)
 	}
 	if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, "/outputs/b"); err != nil {
@@ -835,27 +718,17 @@ func TestGetSessionResourceFileForFilesystemRejectsRetiredFilesystemPostgres(t *
 	if _, err := fx.store.GetSessionResourceFile(fx.ctx, fx.wsUUID, fs.UUID, "/outputs/b"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("GetSessionResourceFile after delete = %v, want ErrNotFound", err)
 	}
-	if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, "/outputs/b"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetSessionResourceFileForFilesystem(/outputs/b) after delete = %v, want ErrNotFound", err)
-	}
-	if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, "/"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("GetSessionResourceFileForFilesystem(/) after delete = %v, want ErrNotFound", err)
+	for _, entryPath := range []string{"/outputs/b", "/"} {
+		if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, entryPath); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetSessionResourceFileForFilesystem(%s) after delete = %v, want ErrNotFound", entryPath, err)
+		}
 	}
 }
 
 func TestPutFilestoreFileZeroDeltaSkipsWorkspaceStorageLockPostgres(t *testing.T) {
 	fx := newFilestoreHotpathFixture(t)
 	_, _, fs := fx.provisionSessionFilesystem(t, "zerodelta")
-
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             fs.UUID,
-		Path:                       "/outputs/same.txt",
-		Blob:                       testFilestoreBlob("zero-seed", 50, "seed"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: 1024,
-		Now:                        time.Now().UTC(),
-	}); err != nil {
+	if _, err := fx.putFile(fs.UUID, "/outputs/same.txt", testFilestoreBlob("zero-seed", 50, "seed"), 1024, ""); err != nil {
 		t.Fatalf("seed same.txt: %v", err)
 	}
 
@@ -863,9 +736,7 @@ func TestPutFilestoreFileZeroDeltaSkipsWorkspaceStorageLockPostgres(t *testing.T
 		t.Helper()
 		var updatedAt time.Time
 		if err := fx.mapperDB.SQLDB().QueryRowContext(
-			fx.ctx,
-			"SELECT updated_at FROM workspace_storage_usage WHERE workspace_uuid = $1",
-			fx.wsUUID,
+			fx.ctx, "SELECT updated_at FROM workspace_storage_usage WHERE workspace_uuid = $1", fx.wsUUID,
 		).Scan(&updatedAt); err != nil {
 			t.Fatalf("query workspace_storage_usage.updated_at: %v", err)
 		}
@@ -874,8 +745,7 @@ func TestPutFilestoreFileZeroDeltaSkipsWorkspaceStorageLockPostgres(t *testing.T
 	updatedBefore := readUpdatedAt()
 	time.Sleep(15 * time.Millisecond)
 
-	lockHeld := make(chan struct{})
-	releaseLock := make(chan struct{})
+	lockHeld, releaseLock := make(chan struct{}), make(chan struct{})
 	lockErrCh := make(chan error, 1)
 	go func() {
 		lockErrCh <- fx.mapperDB.Transaction(fx.ctx, func(tx yourbatis.Executor) error {
@@ -901,41 +771,28 @@ func TestPutFilestoreFileZeroDeltaSkipsWorkspaceStorageLockPostgres(t *testing.T
 
 	var mu sync.Mutex
 	var statements []string
-	countedDB := &DB{
-		mapperDB: yourbatis.NewDB(
-			fx.mapperDB.SQLDB(),
-			yourbatis.DialectPostgres,
-			yourbatis.WithLogger(yourbatis.LoggerFunc(func(_ context.Context, event yourbatis.Event) {
-				mu.Lock()
-				statements = append(statements, event.Statement.ID)
-				mu.Unlock()
-			})),
-		),
-	}
+	countedDB := fx.countedDB(func(id string) {
+		mu.Lock()
+		statements = append(statements, id)
+		mu.Unlock()
+	})
 
-	zeroCases := []struct {
-		name string
-		path string
-		key  string
-		size int64
+	for _, tc := range []struct {
+		name, path, key string
+		size            int64
 	}{
-		{name: "zero_byte_create", path: "/outputs/empty.txt", key: "zero-empty", size: 0},
-		{name: "same_size_overwrite", path: "/outputs/same.txt", key: "zero-same-2", size: 50},
-	}
-	for _, tc := range zeroCases {
+		{"zero_byte_create", "/outputs/empty.txt", "zero-empty", 0},
+		{"same_size_overwrite", "/outputs/same.txt", "zero-same-2", 50},
+	} {
 		mu.Lock()
 		statements = nil
 		mu.Unlock()
 		done := make(chan error, 1)
 		go func() {
 			_, err := countedDB.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-				WorkspaceUUID:              fx.wsUUID,
-				FilesystemUUID:             fs.UUID,
-				Path:                       tc.path,
-				Blob:                       testFilestoreBlob(tc.key, tc.size, tc.key),
-				OverwriteExisting:          true,
-				WorkspaceStorageLimitBytes: 1024,
-				Now:                        time.Now().UTC(),
+				WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: tc.path,
+				Blob: testFilestoreBlob(tc.key, tc.size, tc.key), OverwriteExisting: true,
+				WorkspaceStorageLimitBytes: 1024, Now: time.Now().UTC(),
 			})
 			done <- err
 		}()
@@ -972,56 +829,25 @@ func TestPutFilestoreFileZeroDeltaSkipsWorkspaceStorageLockPostgres(t *testing.T
 
 	growErrCh := make(chan error, 1)
 	go func() {
-		_, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID:              fx.wsUUID,
-			FilesystemUUID:             fs.UUID,
-			Path:                       "/outputs/grow.txt",
-			Blob:                       testFilestoreBlob("zero-grow", 20, "grow"),
-			OverwriteExisting:          true,
-			WorkspaceStorageLimitBytes: 1024,
-			Now:                        time.Now().UTC(),
-		})
+		_, err := fx.putFile(fs.UUID, "/outputs/grow.txt", testFilestoreBlob("zero-grow", 20, "grow"), 1024, "")
 		growErrCh <- err
 	}()
-
 	waitErr := fx.waitForBlockedQuery("workspace_storage_usage")
 	close(releaseLock)
-	lockErr := <-lockErrCh
-	growErr := <-growErrCh
-	if waitErr != nil {
-		t.Fatalf("positive-delta write did not wait on workspace_storage_usage row lock: %v (lock=%v grow=%v)", waitErr, lockErr, growErr)
-	}
-	if lockErr != nil || growErr != nil {
-		t.Fatalf("lock release results: lockErr=%v growErr=%v", lockErr, growErr)
+	lockErr, growErr := <-lockErrCh, <-growErrCh
+	if waitErr != nil || lockErr != nil || growErr != nil {
+		t.Fatalf("positive-delta lock check: wait=%v lock=%v grow=%v", waitErr, lockErr, growErr)
 	}
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 70 {
 		t.Fatalf("usage after positive-delta write = (%d, %v), want (70, nil)", got, err)
 	}
-
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             fs.UUID,
-		Path:                       "/outputs/grow.txt",
-		Blob:                       testFilestoreBlob("zero-over-limit", 100, "over-limit"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: 100,
-		Now:                        time.Now().UTC(),
-	}); !errors.Is(err, ErrStorageLimitExceeded) {
+	if _, err := fx.putFile(fs.UUID, "/outputs/grow.txt", testFilestoreBlob("zero-over-limit", 100, "over-limit"), 100, ""); !errors.Is(err, ErrStorageLimitExceeded) {
 		t.Fatalf("over-limit positive-delta error = %v, want ErrStorageLimitExceeded", err)
 	}
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 70 {
 		t.Fatalf("usage after rejected write = (%d, %v), want (70, nil)", got, err)
 	}
-
-	if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-		WorkspaceUUID:              fx.wsUUID,
-		FilesystemUUID:             fs.UUID,
-		Path:                       "/outputs/same.txt",
-		Blob:                       testFilestoreBlob("zero-shrink", 20, "shrink"),
-		OverwriteExisting:          true,
-		WorkspaceStorageLimitBytes: 100,
-		Now:                        time.Now().UTC(),
-	}); err != nil {
+	if _, err := fx.putFile(fs.UUID, "/outputs/same.txt", testFilestoreBlob("zero-shrink", 20, "shrink"), 100, ""); err != nil {
 		t.Fatalf("negative-delta overwrite error: %v", err)
 	}
 	if got, err := fx.store.GetWorkspaceStorageBytes(fx.ctx, fx.wsUUID); err != nil || got != 40 {
@@ -1035,83 +861,36 @@ func TestPutFilestoreFileOrphanGuardCancelAndFailureSafetyPostgres(t *testing.T)
 
 	t.Run("cancels_versionless_guard_when_blob_has_version_id", func(t *testing.T) {
 		blob := testFilestoreBlob("guard-ok", 16, "guard-ok")
-		job, err := fx.store.EnqueueFilestoreObjectCleanupJob(fx.ctx, EnqueueFilestoreObjectCleanupJobInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, EntryExternalID: "guard-ok",
-			Bucket: blob.S3Bucket, Key: blob.S3Key, Reason: "orphan_guard", RunAfter: time.Now().Add(time.Hour),
-		})
-		if err != nil {
-			t.Fatalf("EnqueueFilestoreObjectCleanupJob: %v", err)
-		}
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/guard-ok.txt",
-			Blob: blob, OverwriteExisting: true, OrphanCleanupJobExternalID: job.ExternalID,
-			WorkspaceStorageLimitBytes: 1024, Now: time.Now().UTC(),
-		}); err != nil {
+		job := fx.enqueueGuard(t, fs.UUID, "guard-ok", blob.S3Bucket, blob.S3Key, time.Now().Add(time.Hour))
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-ok.txt", blob, 1024, job.ExternalID); err != nil {
 			t.Fatalf("PutFilestoreFile: %v", err)
 		}
-		var status string
-		if err := fx.mapperDB.SQLDB().QueryRowContext(
-			fx.ctx, "SELECT status FROM jobs WHERE uuid = $1", job.UUID,
-		).Scan(&status); err != nil {
-			t.Fatalf("query job status: %v", err)
-		}
-		if status != "canceled" {
+		if status := fx.jobStatus(t, job.UUID); status != "canceled" {
 			t.Fatalf("orphan guard status = %q, want canceled", status)
 		}
 	})
 
 	t.Run("rejects_mismatched_key_or_leased_guard", func(t *testing.T) {
 		blob := testFilestoreBlob("guard-mismatch", 16, "guard-mismatch")
-		otherJob, err := fx.store.EnqueueFilestoreObjectCleanupJob(fx.ctx, EnqueueFilestoreObjectCleanupJobInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, EntryExternalID: "other-key",
-			Bucket: blob.S3Bucket, Key: "different-key", Reason: "orphan_guard", RunAfter: time.Now().Add(time.Hour),
-		})
-		if err != nil {
-			t.Fatalf("EnqueueFilestoreObjectCleanupJob mismatch: %v", err)
-		}
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/guard-mismatch.txt",
-			Blob: blob, OverwriteExisting: true, OrphanCleanupJobExternalID: otherJob.ExternalID,
-			WorkspaceStorageLimitBytes: 1024, Now: time.Now().UTC(),
-		}); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) {
-			t.Fatalf("mismatched guard error = %v, want ErrFilestoreCleanupJobNotCancelable", err)
+		otherJob := fx.enqueueGuard(t, fs.UUID, "other-key", blob.S3Bucket, "different-key", time.Now().Add(time.Hour))
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-mismatch.txt", blob, 1024, otherJob.ExternalID); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) || !IsFilestoreMutationRolledBack(err) {
+			t.Fatalf("mismatched guard error = %v, want rolled-back ErrFilestoreCleanupJobNotCancelable", err)
 		}
 
 		leasedBlob := testFilestoreBlob("guard-leased", 16, "guard-leased")
-		leasedJob, err := fx.store.EnqueueFilestoreObjectCleanupJob(fx.ctx, EnqueueFilestoreObjectCleanupJobInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, EntryExternalID: "leased-key",
-			Bucket: leasedBlob.S3Bucket, Key: leasedBlob.S3Key, Reason: "orphan_guard", RunAfter: time.Now().Add(-time.Minute),
-		})
-		if err != nil {
-			t.Fatalf("EnqueueFilestoreObjectCleanupJob leased: %v", err)
-		}
-		leased, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "test-worker", 10, 10)
-		if err != nil || len(leased) == 0 {
+		leasedJob := fx.enqueueGuard(t, fs.UUID, "leased-key", leasedBlob.S3Bucket, leasedBlob.S3Key, time.Now().Add(-time.Minute))
+		if leased, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "test-worker", 10, 10); err != nil || len(leased) == 0 {
 			t.Fatalf("LeaseFilestoreObjectCleanupJobs = (%+v, %v)", leased, err)
 		}
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/guard-leased.txt",
-			Blob: leasedBlob, OverwriteExisting: true, OrphanCleanupJobExternalID: leasedJob.ExternalID,
-			WorkspaceStorageLimitBytes: 1024, Now: time.Now().UTC(),
-		}); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) {
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-leased.txt", leasedBlob, 1024, leasedJob.ExternalID); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) {
 			t.Fatalf("leased guard error = %v, want ErrFilestoreCleanupJobNotCancelable", err)
 		}
 	})
 
 	t.Run("failed_put_leaves_pending_versionless_guard_for_all_versions_cleanup", func(t *testing.T) {
 		blob := testFilestoreBlob("guard-failed", 2000, "guard-failed")
-		job, err := fx.store.EnqueueFilestoreObjectCleanupJob(fx.ctx, EnqueueFilestoreObjectCleanupJobInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, EntryExternalID: "guard-failed",
-			Bucket: blob.S3Bucket, Key: blob.S3Key, Reason: "orphan_guard", RunAfter: time.Now().Add(time.Hour),
-		})
-		if err != nil {
-			t.Fatalf("EnqueueFilestoreObjectCleanupJob failed: %v", err)
-		}
-		if _, err := fx.store.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
-			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: "/outputs/guard-failed.txt",
-			Blob: blob, OverwriteExisting: true, OrphanCleanupJobExternalID: job.ExternalID,
-			WorkspaceStorageLimitBytes: 100, Now: time.Now().UTC(),
-		}); !errors.Is(err, ErrStorageLimitExceeded) {
+		job := fx.enqueueGuard(t, fs.UUID, "guard-failed", blob.S3Bucket, blob.S3Key, time.Now().Add(time.Hour))
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-failed.txt", blob, 100, job.ExternalID); !errors.Is(err, ErrStorageLimitExceeded) {
 			t.Fatalf("failed put error = %v, want ErrStorageLimitExceeded", err)
 		}
 		execMapperFixtureSQL(t, fx.ctx, fx.mapperDB, "UPDATE jobs SET run_after = now() - interval '1 second' WHERE uuid = $1", job.UUID)
@@ -1132,43 +911,64 @@ func TestPutFilestoreFileOrphanGuardCancelAndFailureSafetyPostgres(t *testing.T)
 			t.Fatalf("orphan guard job %s was not leased after failed PutFilestoreFile", job.UUID)
 		}
 	})
+
+	t.Run("rejects_retry_guard_after_partial_cleanup", func(t *testing.T) {
+		blob := testFilestoreBlob("guard-retry", 16, "guard-retry")
+		job := fx.enqueueGuard(t, fs.UUID, "guard-retry", blob.S3Bucket, blob.S3Key, time.Now().Add(-time.Minute))
+		if leased, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "partial-worker", 10, 10); err != nil || len(leased) == 0 {
+			t.Fatalf("LeaseFilestoreObjectCleanupJobs = (%+v, %v)", leased, err)
+		}
+		if err := fx.store.FailLeasedFilestoreObjectCleanupJob(fx.ctx, job.UUID, "partial-worker", "403 deleting old version", time.Minute, 10); err != nil {
+			t.Fatalf("FailLeasedFilestoreObjectCleanupJob: %v", err)
+		}
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-retry.txt", blob, 1024, job.ExternalID); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) || !IsFilestoreMutationRolledBack(err) {
+			t.Fatalf("retry guard error = %v, want rolled-back ErrFilestoreCleanupJobNotCancelable", err)
+		}
+		if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, "/outputs/guard-retry.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("resource after rejected retry guard = %v, want ErrNotFound", err)
+		}
+		if status := fx.jobStatus(t, job.UUID); status != "retry" {
+			t.Fatalf("retry guard status = %q, want retry", status)
+		}
+	})
+
+	t.Run("rejects_expired_lease_guard_after_worker_crash", func(t *testing.T) {
+		blob := testFilestoreBlob("guard-expired-lease", 16, "guard-expired-lease")
+		job := fx.enqueueGuard(t, fs.UUID, "guard-expired-lease", blob.S3Bucket, blob.S3Key, time.Now().Add(-time.Minute))
+		if leased, err := fx.store.LeaseFilestoreObjectCleanupJobs(fx.ctx, "crashed-worker", 10, 10); err != nil || len(leased) == 0 {
+			t.Fatalf("LeaseFilestoreObjectCleanupJobs = (%+v, %v)", leased, err)
+		}
+		execMapperFixtureSQL(t, fx.ctx, fx.mapperDB, "UPDATE jobs SET locked_until = now() - interval '1 minute' WHERE uuid = $1", job.UUID)
+		if _, err := fx.putFile(fs.UUID, "/outputs/guard-expired-lease.txt", blob, 1024, job.ExternalID); !errors.Is(err, ErrFilestoreCleanupJobNotCancelable) {
+			t.Fatalf("expired-lease guard error = %v, want ErrFilestoreCleanupJobNotCancelable", err)
+		}
+		if _, err := fx.store.GetSessionResourceFileForFilesystem(fx.ctx, fs, "/outputs/guard-expired-lease.txt"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("resource after rejected expired-lease guard = %v, want ErrNotFound", err)
+		}
+	})
 }
 
 func TestPutFilestoreFileMeasuredSQLCountsPostgres(t *testing.T) {
 	fx := newFilestoreHotpathFixture(t)
 	_, _, fs := fx.provisionSessionFilesystem(t, "sqlcount")
 	var statements []string
-	countedDB := &DB{
-		mapperDB: yourbatis.NewDB(
-			fx.mapperDB.SQLDB(),
-			yourbatis.DialectPostgres,
-			yourbatis.WithLogger(yourbatis.LoggerFunc(func(_ context.Context, event yourbatis.Event) {
-				statements = append(statements, event.Statement.ID)
-			})),
-		),
-	}
+	countedDB := fx.countedDB(func(id string) { statements = append(statements, id) })
 
-	steps := []struct {
-		name         string
-		path         string
-		key          string
-		size         int64
-		wantTotal    int
-		wantTx       int
-		wantWriteTxs int
-		wantNoDelta  bool
-		wantErr      error
+	for _, step := range []struct {
+		name, path, key   string
+		size              int64
+		wantTotal, wantTx int
+		wantNoDelta       bool
+		wantErr           error
 	}{
-		{name: "first_write_usage_row_absent", path: "/outputs/a", key: "k0", size: 1, wantTotal: 12, wantTx: 10, wantWriteTxs: 2},
-		{name: "steady_new_file", path: "/outputs/b", key: "k1", size: 2, wantTotal: 9, wantTx: 7, wantWriteTxs: 2},
-		{name: "steady_new_zero_byte_file", path: "/outputs/empty", key: "k_zero", size: 0, wantTotal: 8, wantTx: 6, wantWriteTxs: 2, wantNoDelta: true},
-		{name: "steady_overwrite_same_size", path: "/outputs/b", key: "k_same", size: 2, wantTotal: 10, wantTx: 8, wantWriteTxs: 2, wantNoDelta: true},
-		{name: "steady_overwrite_replace", path: "/outputs/b", key: "k2", size: 3, wantTotal: 11, wantTx: 9, wantWriteTxs: 2},
-		{name: "over_quota_replacement", path: "/outputs/b", key: "k3", size: 4, wantTotal: 13, wantTx: 11, wantWriteTxs: 2, wantErr: ErrStorageLimitExceeded},
-	}
-	for _, step := range steps {
+		{"first_write_usage_row_absent", "/outputs/a", "k0", 1, 12, 10, false, nil},
+		{"steady_new_file", "/outputs/b", "k1", 2, 9, 7, false, nil},
+		{"steady_new_zero_byte_file", "/outputs/empty", "k_zero", 0, 8, 6, true, nil},
+		{"steady_overwrite_same_size", "/outputs/b", "k_same", 2, 10, 8, true, nil},
+		{"steady_overwrite_replace", "/outputs/b", "k2", 3, 11, 9, false, nil},
+		{"over_quota_replacement", "/outputs/b", "k3", 4, 13, 11, false, ErrStorageLimitExceeded},
+	} {
 		statements = nil
-		writeTxs := 0
 		if _, err := countedDB.ResolveFilestoreTokenScope(fx.ctx, fx.orgUUID, fx.userUUID, fx.wsUUID, fx.wsExtID, fx.wsExtID, fs.ExternalID, ""); err != nil {
 			t.Fatalf("%s ResolveFilestoreTokenScope: %v", step.name, err)
 		}
@@ -1180,23 +980,19 @@ func TestPutFilestoreFileMeasuredSQLCountsPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s EnqueueFilestoreObjectCleanupJob: %v", step.name, err)
 		}
-		writeTxs++
 		preTxCount := len(statements)
 		_, putErr := countedDB.PutFilestoreFile(fx.ctx, PutFilestoreFileInput{
 			WorkspaceUUID: fx.wsUUID, FilesystemUUID: fs.UUID, Path: step.path,
 			Blob: blob, OverwriteExisting: true, OrphanCleanupJobExternalID: job.ExternalID,
 			WorkspaceStorageLimitBytes: 4, Now: time.Now().UTC(),
 		})
-		writeTxs++
 		if !errors.Is(putErr, step.wantErr) {
 			t.Fatalf("%s PutFilestoreFile err = %v, want %v", step.name, putErr, step.wantErr)
 		}
-		totalCount := len(statements)
-		txCount := totalCount - preTxCount
-		t.Logf("%s: total=%d tx=%d writeTxs=%d statements=%v", step.name, totalCount, txCount, writeTxs, statements)
-		if totalCount != step.wantTotal || txCount != step.wantTx || writeTxs != step.wantWriteTxs {
-			t.Fatalf("%s SQL/TX counts = (total %d, tx %d, writeTxs %d), want (%d, %d, %d): %v",
-				step.name, totalCount, txCount, writeTxs, step.wantTotal, step.wantTx, step.wantWriteTxs, statements)
+		totalCount, txCount := len(statements), len(statements)-preTxCount
+		t.Logf("%s: total=%d tx=%d statements=%v", step.name, totalCount, txCount, statements)
+		if totalCount != step.wantTotal || txCount != step.wantTx {
+			t.Fatalf("%s SQL counts = (total %d, tx %d), want (%d, %d): %v", step.name, totalCount, txCount, step.wantTotal, step.wantTx, statements)
 		}
 		if step.wantNoDelta {
 			for _, stmtID := range statements {

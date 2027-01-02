@@ -275,7 +275,9 @@
         UPDATE jobs
         SET status = 'canceled', locked_by = NULL, locked_until = NULL, updated_at = now()
         WHERE external_id = #{params.JobExternalID} AND type = #{params.JobType}
-            AND status IN ('pending', 'retry')
+            AND status = 'pending'
+            AND attempts = 0
+            AND COALESCE(CAST(payload-&gt;&gt;'lease_attempts' AS integer), 0) = 0
             AND payload-&gt;&gt;'workspace_uuid' = CAST(#{params.WorkspaceUUID} AS text)
     </update>
 
@@ -289,7 +291,9 @@
         UPDATE jobs
         SET status = 'canceled', locked_by = NULL, locked_until = NULL, updated_at = now()
         WHERE external_id = #{params.JobExternalID} AND type = #{params.JobType}
-            AND status IN ('pending', 'retry')
+            AND status = 'pending'
+            AND attempts = 0
+            AND COALESCE(CAST(payload-&gt;&gt;'lease_attempts' AS integer), 0) = 0
             AND payload-&gt;&gt;'workspace_uuid' = CAST(#{params.WorkspaceUUID} AS text)
             AND payload-&gt;&gt;'bucket' = #{params.Bucket}
             AND payload-&gt;&gt;'key' = #{params.Key}

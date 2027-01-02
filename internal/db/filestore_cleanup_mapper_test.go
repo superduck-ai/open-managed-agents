@@ -80,7 +80,7 @@ func TestFilestoreCleanupMapperBuildsPostgresArguments(t *testing.T) {
 				Key:           "key",
 			}),
 			wantArgCount: 5,
-			wantClauses:  []string{"status IN ('pending', 'retry')", "payload->>'bucket' = $4", "payload->>'key' = $5"},
+			wantClauses:  []string{"status = 'pending'", "attempts = 0", "lease_attempts", "payload->>'bucket' = $4", "payload->>'key' = $5"},
 		},
 	}
 
@@ -246,7 +246,7 @@ func TestFilestoreCleanupMapperJobAndSubtreeBuilderContracts(t *testing.T) {
 				wantID:            "FilestoreCleanupMapper.CancelPendingObjectJob",
 				wantKind:          yourbatis.StatementUpdate,
 				wantArgumentNames: []string{"params.JobExternalID", "params.JobType", "params.WorkspaceUUID"},
-				wantSQLFragments:  []string{"status = 'canceled'", "external_id = $1", "workspace_uuid' = CAST($3 AS text)"},
+				wantSQLFragments:  []string{"status = 'canceled'", "status = 'pending'", "attempts = 0", "lease_attempts", "external_id = $1", "workspace_uuid' = CAST($3 AS text)"},
 			},
 		},
 		{
@@ -362,7 +362,7 @@ func TestFilestoreCleanupMapperScopeAndLeaseBuilderContracts(t *testing.T) {
 			wantID:            "FilestoreCleanupMapper.CancelAttachedObjectJob",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.JobExternalID", "params.JobType", "params.WorkspaceUUID", "params.Bucket", "params.Key"},
-			wantSQLFragments:  []string{"status = 'canceled'", "payload->>'bucket' = $4", "payload->>'key' = $5"},
+			wantSQLFragments:  []string{"status = 'canceled'", "status = 'pending'", "attempts = 0", "lease_attempts", "payload->>'bucket' = $4", "payload->>'key' = $5"},
 		}},
 	}
 

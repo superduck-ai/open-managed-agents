@@ -408,15 +408,22 @@ sequenceDiagram
 		S->>D: complete guard only after delete/not-found
 	else object write succeeds
 		O-->>S: ETag + VersionID
-		S->>D: transaction: validate parent/quota, mutate Resource + File, cancel guard by (workspace, job, bucket, key)
+		S->>D: transaction: validate parent/quota, mutate Resource + File, cancel untouched pending guard (status='pending', attempts=0, lease_attempts=0)
 	end
-	alt Resource transaction fails, outcome is uncertain, or process crashes
+	alt Resource transaction definitely rolled back before COMMIT
+		S->>O: best-effort AllVersions delete unique key
+		alt delete succeeds or not-found
+			S->>D: best-effort complete original guard
+		else delete fails
+			S->>D: enqueue immediate versionless orphan_guard_recovery job
+		end
+	else COMMIT outcome is uncertain or process crashes
 		D-->>S: pending cleanup job remains unless commit canceled it
 		C->>O: delayed guard deletes all versions of the unreferenced unique key
 	end
 ```
 
-进入 Resource + File 写事务后，service 不根据返回的 `COMMIT` error 立即删除对象：网络型错误可能使提交结果未知。事务若实际成功，guard 已在同一事务内取消；若没有提交，pending guard 会在延迟窗口后清理对象。只有在尚未进入事务且能确定没有 Resource 引用时，才执行 best-effort 立即删除。
+进入 Resource + File 写事务后，service 严格区分“确定未提交的回滚（`db.IsFilestoreMutationRolledBack`）”与“结果未知的 `COMMIT` 错误”：网络型 `COMMIT` 错误可能已成功提交，service 不得立即删除或重投清理任务，仍由同一事务内原子取消/保留的原始哨兵裁决；而事务明确在 `COMMIT` 前回滚（包括哨兵已被 worker 租约/重试/完成导致的 `ErrFilestoreCleanupJobNotCancelable`，以及 `ErrFilestorePathExists` 等取消前失败）时，service 立即执行 `AllVersions: true` 删除并在删除失败时补投立即可执行的 `orphan_guard_recovery` 持久任务，防止晚到上传在原哨兵已完成后泄漏。
 
 `file_ownership='owned'` 的普通 File 覆盖、删除和递归删除在同一个数据库事务中软删除/替换 Resource 与 File、更新用量账本，并写入 `filestore_object_cleanup` job。`referenced` Input 禁止通用 mutation；删除它只退休 Resource 与实例 File 元数据，不进入对象清理或容量释放。领域模型和写入 SQL 都只把显式 `owned` 当作可 mutation、可计费和可清理节点，缺失或未知 ownership 失败关闭。独立 worker 按 job 中的 bucket、key 和 VersionID 幂等删除 Owned File 对象；provider not-found 视为成功，失败使用有界重试与租约保护。
 
@@ -426,7 +433,7 @@ sequenceDiagram
 
 `expires_at` 只影响 Resource 和 Catalog 查询的可见性。cleanup worker 不做全局到期扫描，也不会仅因到期自动软删除 Resource、释放配额或创建对象清理任务；持久化对象继续由覆盖、递归 namespace 清理或 Session cleanup 等既有生命周期路径处理。
 
-`orphan_guard` 哨兵行不在上传后额外发起独立数据库事务回填 `ETag`/`VersionID`，而是保持空 `VersionID` 并由写事务按 `(workspace_uuid, external_id, bucket, key)` 原子取消；若写事务失败、结果未知或进程退出，后台清理 worker 会对空 `VersionID` 任务执行 `AllVersions: true` 删除。由于每次上传/复制都会生成全新 UUIDv4 的不可变 blob key，这不会误删其他 Resource 引用的对象，并把单次 `createFile` 的独立 PostgreSQL 写事务数从 3 降至 2（哨兵入队 + 元数据写事务）。
+`orphan_guard` 哨兵行不在上传后额外发起独立数据库事务回填 `ETag`/`VersionID`，而是保持空 `VersionID` 并由写事务按 `(workspace_uuid, external_id, bucket, key)` 仅取消尚未被任何 worker 租约或重试过的原始 `pending` 哨兵（`status = 'pending' AND attempts = 0 AND COALESCE(CAST(payload->>'lease_attempts' AS integer), 0) = 0`），彻底杜绝部分版本删除后进入 `retry` 的哨兵被晚到写事务取消并提交已删版本；若写事务结果未知或进程退出，后台清理 worker 会对空 `VersionID` 任务执行 `AllVersions: true` 删除。由于每次上传/复制都会生成全新 UUIDv4 的不可变 blob key，这不会误删其他 Resource 引用的对象，并把单次 `createFile` 的独立 PostgreSQL 写事务数从 3 降至 2（哨兵入队 + 元数据写事务）。
 
 namespace 写入通过共享/独占两级工作区锁与单 filesystem 锁保持无死锁与跨路径一致性：所有 Filestore namespace mutation（`withFilestoreNamespaceMutation`）在事务最开始先获取与 `LockWorkspace` 同一 64 位键上的共享事务咨询锁 `LockWorkspaceShared`（`pg_advisory_xact_lock_shared`），随后再按固定顺序获取 `FindFilesystemForMutation`（`FOR UPDATE`）、`LockFilesystem`、文件/资源行与 `workspace_storage_usage`。因此同工作区下不同 Session 的 Filestore 写入互相兼容、保持全并发，不再因全局独占 `LockWorkspace` 串行阻塞；同时 Session 创建、Input 挂载/解绑、配额重算、Files API 写入/删除与后台清理继续获取同一键上的独占 `LockWorkspace`（`pg_advisory_xact_lock`），与全部 Filestore 破坏性变更严格互斥，彻底消除“并发挂载后活对象被入队删除”与“双文件挂载 vs 覆盖式 `moveFile` 触发 PostgreSQL `40P01` 死锁”。需要判断 Resource 是否过期时使用 PostgreSQL `now()`，不依赖应用进程时钟。
 

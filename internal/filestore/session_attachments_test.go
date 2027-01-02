@@ -88,11 +88,25 @@ func TestPutSessionAttachmentTreatsExistingPathAsAlreadyStored(t *testing.T) {
 
 	filesystem := serviceTestFilesystem()
 	database, _ := sessionAttachmentTestDatabase(filesystem, func(db.PutFilestoreFileInput) error { return db.ErrFilestorePathExists })
+	completeCalled := false
+	database.completeCleanupFn = func(_ context.Context, _ string) error {
+		completeCalled = true
+		return nil
+	}
 	var uploaded []byte
-	service := newServiceUnderTest(filestoreTestConfig(1024, 0, "filestore-test"), database, uploadingBlobStore(&uploaded))
+	store := uploadingBlobStore(&uploaded)
+	deletedAllVersions := false
+	store.deleteFn = func(_ context.Context, _ string, opts storage.DeleteOptions) error {
+		deletedAllVersions = opts.AllVersions && opts.VersionID == ""
+		return nil
+	}
+	service := newServiceUnderTest(filestoreTestConfig(1024, 0, "filestore-test"), database, store)
 
 	if err := service.PutSessionAttachment(context.Background(), sessionAttachmentTarget(filesystem), "image/png", strings.NewReader("png")); err != nil {
 		t.Fatalf("PutSessionAttachment() error = %v", err)
+	}
+	if !deletedAllVersions || !completeCalled {
+		t.Fatalf("duplicate attachment cleanup = (deletedAllVersions=%t, completeCalled=%t)", deletedAllVersions, completeCalled)
 	}
 }
 

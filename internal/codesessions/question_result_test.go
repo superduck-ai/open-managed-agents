@@ -293,16 +293,6 @@ func TestHandleGetCodeSessionWorkerQuestionResult(t *testing.T) {
 				},
 				wantStatus: "not_requested",
 			},
-			{
-				name: "RequestOAuth still returns not_requested and never leaks payload",
-				state: db.CodeSessionQuestionResultState{
-					CodeSession:     db.CodeSession{ExternalID: codeID, WorkerExternalMetadata: pendingMeta("RequestOAuth", "sthr_primary")},
-					PrimaryThreadID: "sthr_primary",
-					Anchor:          anchorEvent("agent.custom_tool_use", "RequestOAuth"),
-					Answer:          answerEvent(false, []selfHostedToolContent{{Type: "text", Text: `{"secret":"nope"}`}}),
-				},
-				wantStatus: "not_requested",
-			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

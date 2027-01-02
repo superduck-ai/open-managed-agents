@@ -16,6 +16,8 @@ import (
 func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *testing.T) {
 	validPayloads := []map[string]any{
 		{"custom_tool_use_id": "sevt_1"},
+		{"custom_tool_use_id": "sevt_1", "is_error": nil},
+		{"custom_tool_use_id": "sevt_1", "is_error": false},
 		{"custom_tool_use_id": "sevt_1", "content": []any{}},
 		{"custom_tool_use_id": "sevt_1", "is_error": true},
 		{"custom_tool_use_id": "sevt_1", "is_error": true, "content": []any{}},
@@ -30,21 +32,25 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 			t.Fatalf("valid user.custom_tool_result %#v failed: %v", payload, err)
 		}
 	}
+	for _, validToolResult := range []map[string]any{
+		{"tool_use_id": "sevt_1"},
+		{"tool_use_id": "sevt_1", "is_error": nil},
+		{"tool_use_id": "sevt_1", "is_error": false},
+		{"tool_use_id": "sevt_1", "is_error": true},
+	} {
+		if err := validatePublicInputEvent("user.tool_result", validToolResult); err != nil {
+			t.Fatalf("valid user.tool_result %#v failed: %v", validToolResult, err)
+		}
+	}
 
 	invalidPayloads := []map[string]any{
-		{"custom_tool_use_id": "sevt_1", "is_error": nil},
 		{"custom_tool_use_id": "sevt_1", "is_error": "false"},
+		{"custom_tool_use_id": "sevt_1", "is_error": "true"},
 		{"custom_tool_use_id": "sevt_1", "is_error": 1},
 		{"custom_tool_use_id": "sevt_1", "is_error": []any{}},
-		{"custom_tool_use_id": "sevt_1", "content": []any{
-			map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
-		}},
-		{"custom_tool_use_id": "sevt_1", "content": []any{
-			map[string]any{"type": "document", "source": map[string]any{"type": "text", "media_type": "text/plain", "data": "hello"}},
-		}},
-		{"custom_tool_use_id": "sevt_1", "content": []any{
-			map[string]any{"type": "search_result"},
-		}},
+		{"custom_tool_use_id": "sevt_1", "content": []any{map[string]any{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}}},
+		{"custom_tool_use_id": "sevt_1", "content": []any{map[string]any{"type": "document", "source": map[string]any{"type": "text", "media_type": "text/plain", "data": "hello"}}}},
+		{"custom_tool_use_id": "sevt_1", "content": []any{map[string]any{"type": "search_result"}}},
 		{"custom_tool_use_id": "sevt_1", "content": []any{
 			map[string]any{"type": "text", "text": "ok"},
 			map[string]any{"type": "image", "source": map[string]any{"type": "url", "url": "https://example.com/a.png"}},
@@ -55,13 +61,10 @@ func TestCustomToolResultValidationAllowsEmptyContentAndRejectsNonTextBlocks(t *
 			t.Fatalf("invalid user.custom_tool_result %#v was unexpectedly accepted", payload)
 		}
 	}
-	for _, bad := range []any{nil, "false"} {
+	for _, bad := range []any{"false", "true", 1, []any{}} {
 		if err := validatePublicInputEvent("user.tool_result", map[string]any{"tool_use_id": "sevt_1", "is_error": bad}); err == nil {
 			t.Fatalf("user.tool_result accepted invalid is_error %#v", bad)
 		}
-	}
-	if err := validatePublicInputEvent("user.custom_tool_result", map[string]any{"custom_tool_use_id": "sevt_1", "is_error": false, "content": []any{map[string]any{"type": "text", "text": "ok"}}}); err != nil {
-		t.Fatalf("corrected boolean is_error reply failed: %v", err)
 	}
 }
 

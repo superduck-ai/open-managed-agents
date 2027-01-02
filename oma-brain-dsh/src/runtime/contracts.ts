@@ -167,7 +167,7 @@ export type ToolExecutionContext = Pick<
 >;
 
 export interface ToolApproval {
-  kind?: "oauth";
+  kind?: "oauth" | "custom_tool";
   callId: string;
   toolName: string;
   input: Payload;

@@ -90,8 +90,8 @@ export class SessionRuntime {
       threadId: this.parent ? this.config.id : undefined,
     });
     if (!this.parent) this.questionTools = await scope.plugin(UserQuestions, { bridge: this.bridge, tools: this.config.tools });
-    if (!this.parent) this.customTools = await scope.plugin(CustomTools, { bridge: this.bridge, customTools: this.config.customTools });
     this.hostTools = await this.config.setupTools?.(scope, this.bridge, this.config.tools, this.parent ? this.config.id : undefined, toolPermissions);
+    if (!this.parent) this.customTools = await scope.plugin(CustomTools, { bridge: this.bridge, customTools: this.config.customTools, reservedTools: this.config.tools });
     await this.externalMcp.register(scope, this.bridge, this.abort.signal, async (serverName, phase) => {
       await this.hooks.onExternalMcpAuthenticationFailure?.(serverName, phase);
     }, scope.get("sandboxExecutor")!, async (serverName) => {
@@ -114,14 +114,7 @@ export class SessionRuntime {
       }
       exec.signal.throwIfAborted();
       const dispatch = () => traceHooks.runTool(this.config.id, exec.callId, next);
-      if (exec.name === "skill") return dispatch();
-      if (exec.name === "AskUserQuestion" || this.hasCustomTool(exec.name)) {
-        prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
-          name => (name === "AskUserQuestion" || this.hasCustomTool(name)) && !!scope.tools.get(name, exec.agent),
-          exec.signal,
-          (name, input) => name !== "AskUserQuestion" || UserQuestions.isValidAskUserQuestionInput(input));
-        return dispatch();
-      }
+      if (exec.name === "skill" || exec.name === "AskUserQuestion" || this.hasCustomTool(exec.name)) return dispatch();
       if (!exec.name.startsWith("mcp__") && toolPermissions[exec.name.toLowerCase()] === "allow") return dispatch();
       prefetchMcpApprovals(this.bridge, this.toolCalls, exec.callId,
         name => name.startsWith("mcp__") && !!scope.tools.get(name, exec.agent), exec.signal);
@@ -229,7 +222,7 @@ export class SessionRuntime {
     const nextCustomTools = next.customTools ?? [];
     if (JSON.stringify(nextCustomTools) !== JSON.stringify(this.config.customTools ?? [])) {
       if (this.customTools) {
-        this.customTools.update({ bridge: this.bridge, customTools: nextCustomTools });
+        this.customTools.update({ bridge: this.bridge, customTools: nextCustomTools, reservedTools: this.config.tools });
         await this.customTools.await();
       }
       this.config.customTools = nextCustomTools;
@@ -238,7 +231,7 @@ export class SessionRuntime {
     this.config.externalMcpConfig = next.externalMcpConfig;
   }
 
-  private hasCustomTool(name: string): boolean {
+  hasCustomTool(name: string): boolean {
     return (this.config.customTools ?? []).some((tool) => tool.name === name);
   }
 

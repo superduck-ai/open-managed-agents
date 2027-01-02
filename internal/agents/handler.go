@@ -43,30 +43,11 @@ var (
 	customToolNamePattern   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	mcpToolNamePattern      = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 	reservedCustomToolNames = map[string]struct{}{
-		"bash":                 {},
-		"read":                 {},
-		"write":                {},
-		"edit":                 {},
-		"multiedit":            {},
-		"glob":                 {},
-		"grep":                 {},
-		"web_search":           {},
-		"websearch":            {},
-		"web_fetch":            {},
-		"webfetch":             {},
-		"ask_user_question":    {},
-		"askuserquestion":      {},
-		sessionports.ToolName:  {},
-		"requestoauth":         {},
-		"request_oauth":        {},
-		"run_code":             {},
-		"skill":                {},
-		"subagent":             {},
-		"list_agents":          {},
-		"send_message":         {},
-		"interrupt_agent":      {},
-		"list_subagent_models": {},
-		"todo_write":           {},
+		"bash": {}, "read": {}, "write": {}, "edit": {}, "multiedit": {}, "glob": {}, "grep": {},
+		"web_search": {}, "websearch": {}, "web_fetch": {}, "webfetch": {},
+		"ask_user_question": {}, "askuserquestion": {}, sessionports.ToolName: {},
+		"requestoauth": {}, "request_oauth": {}, "run_code": {}, "skill": {}, "subagent": {},
+		"list_agents": {}, "send_message": {}, "interrupt_agent": {}, "list_subagent_models": {}, "todo_write": {},
 	}
 )
 
@@ -1062,11 +1043,11 @@ func normalizeTools(raw json.RawMessage, mcpServers json.RawMessage) (json.RawMe
 			if err != nil {
 				return nil, err
 			}
-			customName := custom["name"].(string)
-			if _, exists := seenCustomTools[customName]; exists {
+			customKey := strings.ToLower(custom["name"].(string))
+			if _, exists := seenCustomTools[customKey]; exists {
 				return nil, errors.New("custom tool names must be unique")
 			}
-			seenCustomTools[customName] = struct{}{}
+			seenCustomTools[customKey] = struct{}{}
 			normalized = append(normalized, custom)
 		default:
 			return nil, errors.New("tools.type must be agent_toolset_20260401, mcp_toolset, or custom")
@@ -1246,6 +1227,16 @@ func ValidateCustomToolName(name string) error {
 	return nil
 }
 
+func ValidateCustomToolMetadata(name, description string) error {
+	if err := ValidateCustomToolName(name); err != nil {
+		return err
+	}
+	if n := utf8.RuneCountInString(description); n < 1 || n > 1024 {
+		return errors.New("custom tool description must be between 1 and 1024 characters")
+	}
+	return nil
+}
+
 func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
 	if len(snapshot) == 0 || httpapi.IsJSONNull(snapshot) {
 		return nil
@@ -1268,31 +1259,27 @@ func ValidateSnapshotCustomTools(snapshot json.RawMessage) error {
 		if tool == nil {
 			return errors.New("agent snapshot tool must be an object")
 		}
-		toolType, _ := tool["type"].(string)
-		if toolType != "custom" {
+		if toolType, _ := tool["type"].(string); toolType != "custom" {
 			continue
 		}
 		custom, err := normalizeCustomTool(tool)
 		if err != nil {
 			return err
 		}
-		name := custom["name"].(string)
-		if _, exists := seen[name]; exists {
+		key := strings.ToLower(custom["name"].(string))
+		if _, exists := seen[key]; exists {
 			return errors.New("custom tool names must be unique")
 		}
-		seen[name] = struct{}{}
+		seen[key] = struct{}{}
 	}
 	return nil
 }
 
 func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
 	name, _ := tool["name"].(string)
-	if err := ValidateCustomToolName(name); err != nil {
-		return nil, err
-	}
 	description, _ := tool["description"].(string)
-	if len(description) < 1 || len(description) > 1024 {
-		return nil, errors.New("custom tool description must be between 1 and 1024 characters")
+	if err := ValidateCustomToolMetadata(name, description); err != nil {
+		return nil, err
 	}
 	schema, ok := tool["input_schema"].(map[string]any)
 	if !ok {

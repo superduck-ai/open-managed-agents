@@ -3,7 +3,9 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,38 +59,13 @@ func TestRuntimeCustomToolsAndSessionContext(t *testing.T) {
 }
 
 func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
-	snapshot := json.RawMessage(`{
-		"tools": [
-			{
-				"type": "agent_toolset_20260401",
-				"configs": [{"name": "bash", "enabled": true, "permission_policy": {"type": "always_ask"}}]
-			},
-			{
-				"type": "custom",
-				"name": "webhook_propose",
-				"description": "Propose webhook",
-				"input_schema": {"type": "object"}
-			},
-			{
-				"type": "custom",
-				"name": "ant__forbidden",
-				"description": "Legacy invalid",
-				"input_schema": {"type": "object"}
-			},
-			{
-				"type": "custom",
-				"name": "RequestOAuth",
-				"description": "Legacy oauth",
-				"input_schema": {"type": "object"}
-			},
-			{
-				"type": "custom",
-				"name": "run_code",
-				"description": "Legacy dsh",
-				"input_schema": {"type": "object"}
-			}
-		]
-	}`)
+	snapshot := json.RawMessage(`{"tools":[
+		{"type":"agent_toolset_20260401","configs":[{"name":"bash","enabled":true,"permission_policy":{"type":"always_ask"}}]},
+		{"type":"custom","name":"webhook_propose","description":"Propose webhook","input_schema":{"type":"object"}},
+		{"type":"custom","name":"ant__forbidden","description":"Legacy invalid","input_schema":{"type":"object"}},
+		{"type":"custom","name":"RequestOAuth","description":"Legacy oauth","input_schema":{"type":"object"}},
+		{"type":"custom","name":"run_code","description":"Legacy dsh","input_schema":{"type":"object"}}
+	]}`)
 
 	perm, identity := resolveToolPermissionFromAgentSnapshot(snapshot, "webhook_propose")
 	if perm != resolvedToolPermissionAllow || identity.Kind != "custom" || identity.ToolName != "webhook_propose" {
@@ -164,6 +141,39 @@ func TestCustomToolPermissionResolutionAndPublicPayload(t *testing.T) {
 	if bashPerm != resolvedToolPermissionAsk || bashIdentity.Kind != "agent_toolset" {
 		t.Fatalf("built-in bash policy affected: (%s, %+v)", bashPerm, bashIdentity)
 	}
+
+	for _, count := range []int{400, 1024} {
+		desc := strings.Repeat("中", count)
+		snap := json.RawMessage(`{"tools":[{"type":"custom","name":"zh_tool","description":"` + desc + `","input_schema":{"type":"object"}}]}`)
+		tools, err := runtimeRootToolsets(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := runtimeCustomTools(tools); len(got) != 1 || got[0].Name != "zh_tool" {
+			t.Fatalf("%d-rune description dropped from runtimeCustomTools: %#v", count, got)
+		}
+		if p, _ := resolveToolPermissionFromAgentSnapshot(snap, "zh_tool"); p != resolvedToolPermissionAllow {
+			t.Fatalf("%d-rune description permission = %s, want allow", count, p)
+		}
+	}
+	overSnap := json.RawMessage(`{"tools":[{"type":"custom","name":"zh_tool","description":"` + strings.Repeat("中", 1025) + `","input_schema":{"type":"object"}}]}`)
+	overTools, err := runtimeRootToolsets(overSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runtimeCustomTools(overTools); len(got) != 0 {
+		t.Fatalf("1025-rune description exposed: %#v", got)
+	}
+	if p, _ := resolveToolPermissionFromAgentSnapshot(overSnap, "zh_tool"); p != resolvedToolPermissionDeny {
+		t.Fatalf("1025-rune description permission = %s, want deny", p)
+	}
+	dupTools, err := runtimeRootToolsets(json.RawMessage(`{"tools":[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runtimeCustomTools(dupTools); len(got) != 1 || got[0].Name != "get_weather" {
+		t.Fatalf("case-insensitive duplicate custom tools not deduplicated: %#v", got)
+	}
 }
 
 func TestModelToolUsePayloadSkipsCustomTools(t *testing.T) {
@@ -179,65 +189,60 @@ func TestModelToolUsePayloadSkipsCustomTools(t *testing.T) {
 }
 
 func TestNormalizeCustomToolResultContent(t *testing.T) {
-	askErr := normalizeCustomToolResultContent("AskUserQuestion", nil, true)
-	if !reflect.DeepEqual(askErr, []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}) {
-		t.Fatalf("askErr = %#v", askErr)
-	}
-	customErr := normalizeCustomToolResultContent("webhook_list", nil, true)
-	if !reflect.DeepEqual(customErr, []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}}) {
-		t.Fatalf("customErr = %#v", customErr)
-	}
-	emptyOK := normalizeCustomToolResultContent("webhook_list", nil, false)
-	if emptyOK == nil || len(emptyOK) != 0 {
-		t.Fatalf("emptyOK = %#v, want non-nil empty slice", emptyOK)
-	}
 	explicit := []selfHostedToolContent{{Type: "text", Text: `{"ok":true}`}}
-	if got := normalizeCustomToolResultContent("webhook_list", explicit, true); !reflect.DeepEqual(got, explicit) {
-		t.Fatalf("explicit error content mutated: %#v", got)
+	cases := []struct {
+		toolName string
+		content  []selfHostedToolContent
+		isError  bool
+		want     []selfHostedToolContent
+	}{
+		{"AskUserQuestion", nil, true, []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}},
+		{"webhook_list", nil, true, []selfHostedToolContent{{Type: "text", Text: "Custom tool execution failed."}}},
+		{"webhook_list", nil, false, []selfHostedToolContent{}},
+		{"webhook_list", explicit, true, explicit},
 	}
+	for _, tc := range cases {
+		got := normalizeCustomToolResultContent(tc.toolName, tc.content, tc.isError)
+		if got == nil || !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("normalizeCustomToolResultContent(%q, %#v, %t) = %#v, want %#v", tc.toolName, tc.content, tc.isError, got, tc.want)
+		}
+	}
+}
+
+type fakeToolPermissionDB struct {
+	codeSession db.CodeSession
+	thread      db.SessionThread
+}
+
+func (f fakeToolPermissionDB) GetCodeSession(context.Context, string) (db.CodeSession, bool, error) {
+	return f.codeSession, true, nil
+}
+
+func (f fakeToolPermissionDB) GetSessionThread(context.Context, string, string, string) (db.SessionThread, error) {
+	return f.thread, nil
+}
+
+func (f fakeToolPermissionDB) GetSessionCore(context.Context, string, string) (db.Session, bool, error) {
+	return db.Session{}, false, nil
 }
 
 func TestDeniedChildCustomToolPublishesNoPublicCustomToolUse(t *testing.T) {
 	parentID := "sthr_primary"
 	childSnapshot := json.RawMessage(`{"tools":[{"type":"custom","name":"webhook_list","description":"List","input_schema":{"type":"object"}}]}`)
+	store := fakeToolPermissionDB{
+		codeSession: db.CodeSession{ExternalID: "cse_1", WorkspaceUUID: "ws_1", SessionExternalID: "sesn_1", Status: "active"},
+		thread:      db.SessionThread{ExternalID: "sthr_child", ParentThreadExternalID: &parentID, Status: "running", AgentSnapshot: childSnapshot},
+	}
 
 	for _, available := range []bool{false, true} {
-		name := "tool_available_true"
-		if !available {
-			name = "tool_available_false"
-		}
-		t.Run(name, func(t *testing.T) {
+		t.Run(fmt.Sprintf("tool_available_%t", available), func(t *testing.T) {
 			service := newTestService(t, nil)
+			service.permissionDB = store
 			sink := &brainModelEventSink{}
 			service.SetPublicEventSink(sink)
 
-			prevCode := loadCodeSessionForPermission
-			prevThread := loadSessionThreadForPermission
-			prevPublish := publishControlResponseFn
-			t.Cleanup(func() {
-				loadCodeSessionForPermission = prevCode
-				loadSessionThreadForPermission = prevThread
-				publishControlResponseFn = prevPublish
-			})
-
-			loadCodeSessionForPermission = func(*db.DB, context.Context, string) (db.CodeSession, bool, error) {
-				return db.CodeSession{
-					ExternalID:        "cse_1",
-					WorkspaceUUID:     "ws_1",
-					SessionExternalID: "sesn_1",
-					Status:            "active",
-				}, true, nil
-			}
-			loadSessionThreadForPermission = func(*db.DB, context.Context, string, string, string) (db.SessionThread, error) {
-				return db.SessionThread{
-					ExternalID:             "sthr_child",
-					ParentThreadExternalID: &parentID,
-					Status:                 "running",
-					AgentSnapshot:          childSnapshot,
-				}, nil
-			}
 			var decisions [][]byte
-			publishControlResponseFn = func(_ *Service, _ context.Context, _ string, _ int64, payload []byte, _, _, _ string, _ bool, _ *toolPermissionRequest, _ string) error {
+			service.controlResponseWriter = func(_ context.Context, _ string, _ int64, payload []byte, _, _, _ string, _ bool, _ *toolPermissionRequest, _ string) error {
 				decisions = append(decisions, append([]byte(nil), payload...))
 				return nil
 			}
@@ -247,11 +252,8 @@ func TestDeniedChildCustomToolPublishesNoPublicCustomToolUse(t *testing.T) {
 				RequestID:       "req_child_1",
 				SessionThreadID: "sthr_child",
 				Request: workerPermissionRequest{
-					Subtype:       "can_use_tool",
-					ToolName:      "webhook_list",
-					ToolUseID:     "toolu_child_1",
-					ToolAvailable: &avail,
-					Input:         map[string]any{},
+					Subtype: "can_use_tool", ToolName: "webhook_list", ToolUseID: "toolu_child_1",
+					ToolAvailable: &avail, Input: map[string]any{},
 				},
 			}
 			if err := service.handleToolPermissionRequest(t.Context(), "cse_1", 1, payload, EventMetadata{}); err != nil {

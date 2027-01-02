@@ -24,21 +24,8 @@ func TestBrainCustomToolsWaitAndResume(t *testing.T) {
 		t.Run(scenario.name, func(t *testing.T) {
 			app := newPayloadIntegrationApp(t, newFakeStore("brain-custom-tool"))
 			worker, epoch := newPayloadIntegrationSessionWithAgent(t, app, `{
-				"model": "claude-opus-4-6",
-				"name": "custom-tools",
-				"tools": [{
-					"type": "custom",
-					"name": "webhook_propose",
-					"description": "Propose a webhook automation.",
-					"input_schema": {
-						"type": "object",
-						"properties": {
-							"name": {"type": "string"},
-							"subjectFrom": {"type": ["string", "null"]}
-						},
-						"required": ["name"]
-					}
-				}]
+				"model":"claude-opus-4-6","name":"custom-tools",
+				"tools":[{"type":"custom","name":"webhook_propose","description":"Propose a webhook automation.","input_schema":{"type":"object","properties":{"name":{"type":"string"},"subjectFrom":{"type":["string","null"]}},"required":["name"]}}]
 			}`)
 			postCodeSessionWorkerEvents(t, app, worker.ExternalID, internalPayloadRequest(epoch,
 				`{"type":"control_request","uuid":"custom-1","request_id":"custom-1","request":{"subtype":"can_use_tool","tool_name":"webhook_propose","tool_use_id":"custom-call-1","input":{"name":"deploy-alert","subjectFrom":null}}}`))

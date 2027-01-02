@@ -128,8 +128,6 @@ func (s *Service) completeToolPermissionDecision(ctx context.Context, codeSessio
 		return s.respondToToolPermissionRequest(ctx, codeSessionID, workerEpoch, request, permission, "auto-approve", "", "", "")
 	case resolvedToolPermissionDeny:
 		return s.respondToToolPermissionRequest(ctx, codeSessionID, workerEpoch, request, permission, "auto-deny", "", "", "")
-	case resolvedToolPermissionAsk:
-		return nil
 	default:
 		return nil
 	}
@@ -145,17 +143,25 @@ func toolPermissionRequestFromWorkerEvent(payload *workerControlRequestPayload, 
 	}
 }
 
-var (
-	loadCodeSessionForPermission   = (*db.DB).GetCodeSession
-	loadSessionThreadForPermission = (*db.DB).GetSessionThread
-	publishControlResponseFn       = (*Service).publishControlResponse
-)
+type toolPermissionDB interface {
+	GetCodeSession(ctx context.Context, externalID string) (db.CodeSession, bool, error)
+	GetSessionThread(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (db.SessionThread, error)
+	GetSessionCore(ctx context.Context, workspaceUUID, externalID string) (db.Session, bool, error)
+}
+
+func (s *Service) permissions() toolPermissionDB {
+	if s.permissionDB != nil {
+		return s.permissionDB
+	}
+	return s.db
+}
 
 func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID string, claudeToolName string, threadID string) (resolvedToolPermission, toolIdentity, error) {
 	if !s.builtinTools().available(claudeToolName) {
 		return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
 	}
-	codeSession, found, err := loadCodeSessionForPermission(s.db, ctx, codeSessionID)
+	store := s.permissions()
+	codeSession, found, err := store.GetCodeSession(ctx, codeSessionID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}
@@ -163,7 +169,7 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), db.ErrNotFound
 	}
 	if threadID != "" {
-		thread, err := loadSessionThreadForPermission(s.db, ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
+		thread, err := store.GetSessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID, threadID)
 		if err != nil {
 			return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), err
 		}
@@ -184,7 +190,7 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 			return permission, identity, nil
 		}
 	}
-	session, found, err := s.db.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	session, found, err := store.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}
@@ -229,8 +235,8 @@ func resolveToolPermissionFromAgentSnapshot(agentSnapshot json.RawMessage, claud
 	case identity.Kind == "agent_toolset":
 		return resolvedToolPermissionEvaluation(resolveAgentToolPermission(snapshot.Tools, identity.ToolName), identity)
 	default:
-		if name, ok := resolveConfiguredCustomToolName(snapshot.Tools, claudeToolName); ok {
-			return resolvedToolPermissionAllow, toolIdentity{Kind: "custom", ToolName: name}
+		if hasConfiguredCustomTool(snapshot.Tools, claudeToolName) {
+			return resolvedToolPermissionAllow, toolIdentity{Kind: "custom", ToolName: claudeToolName}
 		}
 		return resolvedToolPermissionDeny, identity
 	}
@@ -662,7 +668,10 @@ func (s *Service) sendToolDecision(ctx context.Context, codeSessionID string, wo
 		expectedRequest = &request
 	}
 	wake := inputEventID != "" || request.ToolName == "RequestOAuth"
-	return publishControlResponseFn(s, ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
+	if s.controlResponseWriter != nil {
+		return s.controlResponseWriter(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
+	}
+	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, wake, expectedRequest, inputEventID)
 }
 
 // controlResponseUUID preserves the UUIDv5 output previously produced with the

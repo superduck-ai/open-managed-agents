@@ -51,18 +51,11 @@ export function createOmaSession(
     externalMcpFetch: externalMcpFetch(api, assignment.session_id),
     threadMcpContext: async (threadId) => {
       const context = await omaToolContext(api, assignment.session_id, threadId);
-      return {
-        config: context.mcp_config,
-        fetcher: externalMcpFetch(api, assignment.session_id, threadId),
-      };
+      return { config: context.mcp_config, fetcher: externalMcpFetch(api, assignment.session_id, threadId) };
     },
     refreshTools: async (signal) => {
       const context = await omaToolContext(api, assignment.session_id, undefined, signal);
-      return {
-        tools: context.runtime_tools,
-        externalMcpConfig: context.mcp_config,
-        customTools: context.custom_tools ?? [],
-      };
+      return { tools: context.runtime_tools, externalMcpConfig: context.mcp_config, customTools: context.custom_tools ?? [] };
     },
     toolPermissions: { ...assignment.launch.tool_permissions },
     refreshSessionContext: async (signal, threadId) => {

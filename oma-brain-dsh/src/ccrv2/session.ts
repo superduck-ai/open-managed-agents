@@ -29,12 +29,13 @@ import { appendedSystemContext } from "./system-context.ts";
 import { UNSUPPORTED_EFFORT_CODE } from "../llm-ai-sdk/stream.ts";
 import { TRACE_TURNS_METADATA, traceHooks, traceTurnsOf, type TurnTrace } from "../observability/trace-context.ts";
 import { parseAskUserQuestionArgs, resolveQuestionExternalResult } from "../user-questions/index.ts";
-import { isExternalCustomToolName } from "../custom-tools/index.ts";
+import { CUSTOM_TOOL_RECORD, customToolCallIds } from "../custom-tools/index.ts";
 
 declare module "@deepseek-ai/dsh-session/types" {
   interface PluginRecordMap {
     "plugin:oma/tool-oauth": {callId: string; invocation?: string; dispatched?: boolean; server?: string; discovery?: boolean};
     "plugin:oma/subagent-runtime": { version: 1; runtime: "oma" | "dsh" };
+    "plugin:oma/custom-tool": { callId: string };
   }
 }
 
@@ -77,6 +78,7 @@ export class CcrSession {
   private continuingRecovery = false;
   private forceReplicationFlushBeforeModelRequest = false;
   private readonly recoveredQuestionResults = new Map<string, { verified: boolean; interrupted: boolean }>();
+  private readonly externalCustomCallIds = new Set<string>();
   private readonly dispatchWaiters = new Set<() => void>();
   private waitingOnInterruptedChild = false;
   private readonly interruptedApprovals = new Set<string>();
@@ -653,7 +655,8 @@ export class CcrSession {
       (event): event is Extract<SessionEvent, { type: "tool/call" }> =>
         event.type === "tool/call" && event.data.turn === last.data.turn && event.data.step === last.data.step,
     );
-    if (!stepCalls.length || stepCalls.some(call => !isExternalCustomToolName(call.data.name))) return undefined;
+    const customCalls = customToolCallIds(events);
+    if (!stepCalls.length || stepCalls.some(call => call.data.name !== "AskUserQuestion" && !customCalls.has(call.data.callId))) return undefined;
     const resultsByCall = new Map<string, Extract<SessionEvent, { type: "tool/result" }>>();
     for (const event of events) {
       if (event.type === "tool/result" && event.data.turn === last.data.turn && event.data.step === last.data.step && event.surfaceOp === "append") {
@@ -804,7 +807,7 @@ export class CcrSession {
     else if (event.type === "tool/result") {
       const owner = threadId ?? this.id;
       const callId = data.message.toolCallId;
-      if (!threadId && toolName && isExternalCustomToolName(toolName)) {
+      if (!threadId && (toolName === "AskUserQuestion" || this.externalCustomCallIds.has(callId) || (toolName ? this.runtime.hasCustomTool(toolName) : false))) {
         this.forceReplicationFlushBeforeModelRequest = true;
       }
       this.activity.end(owner, "tool_exec", callId);
@@ -832,6 +835,12 @@ export class CcrSession {
       ...(request.input.kind === "mcp_oauth" && {server:request.input.mcp_server_name, discovery:request.input.reason === "missing"}),
       ...(invocation && {invocation})
     });
+    if (!threadId && request.kind === "custom_tool") {
+      signal.throwIfAborted();
+      this.externalCustomCallIds.add(request.callId);
+      appendPluginRecord(this.agent.session, CUSTOM_TOOL_RECORD, { callId: request.callId });
+      await this.checkpoint();
+    }
     const details = { tool_name: request.toolName, action_description: `Use ${request.toolName}`,
       tool_use_id: request.callId, request_id: requestId, input: request.input,
       ...(threadId ? { session_thread_id: threadId } : {}) };

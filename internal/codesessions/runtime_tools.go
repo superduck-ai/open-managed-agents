@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"slices"
+	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
@@ -81,9 +82,7 @@ func isValidCustomToolInputSchema(raw json.RawMessage) bool {
 
 func isValidRuntimeCustomTool(tool toolPermissionToolset) bool {
 	return tool.Type == "custom" &&
-		agents.ValidateCustomToolName(tool.Name) == nil &&
-		len(tool.Description) >= 1 &&
-		len(tool.Description) <= 1024 &&
+		agents.ValidateCustomToolMetadata(tool.Name, tool.Description) == nil &&
 		isValidCustomToolInputSchema(tool.InputSchema)
 }
 
@@ -94,10 +93,11 @@ func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
 		if !isValidRuntimeCustomTool(tool) {
 			continue
 		}
-		if _, exists := seen[tool.Name]; exists {
+		key := strings.ToLower(tool.Name)
+		if _, exists := seen[key]; exists {
 			continue
 		}
-		seen[tool.Name] = struct{}{}
+		seen[key] = struct{}{}
 		custom = append(custom, runtimeCustomTool{
 			Name:        tool.Name,
 			Description: tool.Description,
@@ -107,16 +107,10 @@ func runtimeCustomTools(tools []toolPermissionToolset) []runtimeCustomTool {
 	return custom
 }
 
-func resolveConfiguredCustomToolName(tools []toolPermissionToolset, toolName string) (string, bool) {
-	if agents.ValidateCustomToolName(toolName) != nil {
-		return "", false
-	}
-	for _, tool := range tools {
-		if tool.Name == toolName && isValidRuntimeCustomTool(tool) {
-			return tool.Name, true
-		}
-	}
-	return "", false
+func hasConfiguredCustomTool(tools []toolPermissionToolset, toolName string) bool {
+	return slices.ContainsFunc(tools, func(tool toolPermissionToolset) bool {
+		return tool.Name == toolName && isValidRuntimeCustomTool(tool)
+	})
 }
 
 func (c builtinToolCatalog) toolEnabled(snapshot json.RawMessage, name string) (bool, error) {

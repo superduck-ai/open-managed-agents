@@ -1,5 +1,5 @@
 import type { Context } from "@deepseek-ai/cordis";
-import { defineTool, parameterSchemaSpecToJsonSchema, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
+import { defineTool, validateJsonSchemaValue, valueSchemaSpecToJsonSchema, type InferArgs, type InferValue } from "@deepseek-ai/dsh-tools";
 import { approveToolCall } from "../runtime/tool-approvals.ts";
 import type { ToolExecutionBridge } from "../runtime/contracts.ts";
 import { toolText } from "../runtime/tools.ts";
@@ -33,7 +33,6 @@ const output = {
     },
   } } },
 } as const;
-const parameterSchema = parameterSchemaSpecToJsonSchema(parameters);
 const answerSchema = valueSchemaSpecToJsonSchema(output);
 
 export function apply(ctx: Context, config: Config): void {
@@ -62,17 +61,6 @@ export function validateQuestionArgs(questions: InferArgs<typeof parameters>["qu
     throw new Error("Questions require non-empty ids and text");
   if (new Set(questions.map(question => question.id)).size !== questions.length)
     throw new Error("Question ids must be unique");
-}
-
-export function isValidAskUserQuestionInput(raw: unknown): boolean {
-  try {
-    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (validateJsonSchemaValue(parameterSchema, parsed, "").length > 0) return false;
-    parseAskUserQuestionArgs(parsed);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export function parseAskUserQuestionArgs(raw: unknown): InferArgs<typeof parameters>["questions"] {

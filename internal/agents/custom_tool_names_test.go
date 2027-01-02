@@ -6,10 +6,14 @@ import (
 	"testing"
 )
 
+func customToolJSON(name, description string) json.RawMessage {
+	raw, _ := json.Marshal([]map[string]any{{"type": "custom", "name": name, "description": description, "input_schema": map[string]any{"type": "object"}}})
+	return raw
+}
+
 func TestCustomToolsRejectReservedMCPPrefix(t *testing.T) {
 	for _, name := range []string{"mcp__", "mcp__reserved", "mcp__peer__read", "MCP__upper", "Mcp__mixed"} {
-		tools, _ := json.Marshal([]map[string]any{{"type": "custom", "name": name, "description": "owned validation test", "input_schema": map[string]any{"type": "object"}}})
-		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err == nil || !strings.Contains(err.Error(), "mcp__") {
+		if _, err := normalizeTools(customToolJSON(name, "owned validation test"), json.RawMessage(`[]`)); err == nil || !strings.Contains(err.Error(), "mcp__") {
 			t.Fatalf("reserved custom tool %q error = %v", name, err)
 		}
 	}
@@ -30,12 +34,11 @@ func TestCustomToolsRejectReservedAntPrefixAndCollidingNames(t *testing.T) {
 		"send_message", "interrupt_agent", "list_subagent_models", "todo_write",
 	}
 	for _, name := range reserved {
-		tools, _ := json.Marshal([]map[string]any{{"type": "custom", "name": name, "description": "collision test", "input_schema": map[string]any{"type": "object"}}})
+		tools := customToolJSON(name, "collision test")
 		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err == nil {
 			t.Fatalf("reserved custom tool %q was unexpectedly accepted", name)
 		}
-		snapshot, _ := json.Marshal(map[string]any{"tools": []map[string]any{{"type": "custom", "name": name, "description": "collision test", "input_schema": map[string]any{"type": "object"}}}})
-		if err := ValidateSnapshotCustomTools(snapshot); err == nil {
+		if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tools) + `}`)); err == nil {
 			t.Fatalf("legacy snapshot with reserved custom tool %q was unexpectedly accepted", name)
 		}
 	}
@@ -43,8 +46,7 @@ func TestCustomToolsRejectReservedAntPrefixAndCollidingNames(t *testing.T) {
 
 func TestCustomToolsPermitOrdinaryNamesContainingMCPLetters(t *testing.T) {
 	for _, name := range []string{"mcp_weather", "weather_mcp__", "ant_helper", "get_weather"} {
-		tools, _ := json.Marshal([]map[string]any{{"type": "custom", "name": name, "description": "owned validation test", "input_schema": map[string]any{"type": "object"}}})
-		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err != nil {
+		if _, err := normalizeTools(customToolJSON(name, "owned validation test"), json.RawMessage(`[]`)); err != nil {
 			t.Fatalf("ordinary custom tool %q error = %v", name, err)
 		}
 	}
@@ -52,89 +54,17 @@ func TestCustomToolsPermitOrdinaryNamesContainingMCPLetters(t *testing.T) {
 
 func TestCustomToolsAcceptDuckBotWebhookSchemas(t *testing.T) {
 	tools := json.RawMessage(`[
-		{
-			"type": "custom",
-			"name": "webhook_list",
-			"description": "List webhook automations configured for the current workspace.",
-			"input_schema": {
-				"type": "object",
-				"properties": {},
-				"additionalProperties": false
-			}
-		},
-		{
-			"type": "custom",
-			"name": "webhook_propose",
-			"description": "Create or update a draft webhook automation proposal.",
-			"input_schema": {
-				"type": "object",
-				"properties": {
-					"name": {"type": "string"},
-					"subjectFrom": {"type": ["string", "null"]},
-					"filter": {"type": ["string", "null"]},
-					"template": {"type": "string"}
-				},
-				"required": ["name", "template"],
-				"additionalProperties": false
-			}
-		},
-		{
-			"type": "custom",
-			"name": "webhook_simulate",
-			"description": "Simulate a draft webhook automation against sample payloads.",
-			"input_schema": {
-				"type": "object",
-				"properties": {
-					"proposalId": {"type": "string"},
-					"fixtures": {
-						"type": "array",
-						"minItems": 1,
-						"maxItems": 10,
-						"items": {
-							"type": "object",
-							"properties": {
-								"headers": {"type": "object"},
-								"body": {}
-							},
-							"required": ["body"]
-						}
-					}
-				},
-				"required": ["proposalId", "fixtures"]
-			}
-		},
-		{
-			"type": "custom",
-			"name": "webhook_request_activation",
-			"description": "Request user approval to activate a verified webhook automation.",
-			"input_schema": {
-				"type": "object",
-				"properties": {
-					"proposalId": {"type": "string"},
-					"summary": {"type": "string"}
-				},
-				"required": ["proposalId"]
-			}
-		},
-		{
-			"type": "custom",
-			"name": "webhook_status",
-			"description": "Check activation and recent delivery status of a webhook automation.",
-			"input_schema": {
-				"type": "object",
-				"properties": {
-					"webhookId": {"type": "string"}
-				},
-				"required": ["webhookId"]
-			}
-		}
+		{"type":"custom","name":"webhook_list","description":"List webhook automations configured for the current workspace.","input_schema":{"type":"object","properties":{},"additionalProperties":false}},
+		{"type":"custom","name":"webhook_propose","description":"Create or update a draft webhook automation proposal.","input_schema":{"type":"object","properties":{"name":{"type":"string"},"subjectFrom":{"type":["string","null"]},"filter":{"type":["string","null"]},"template":{"type":"string"}},"required":["name","template"],"additionalProperties":false}},
+		{"type":"custom","name":"webhook_simulate","description":"Simulate a draft webhook automation against sample payloads.","input_schema":{"type":"object","properties":{"proposalId":{"type":"string"},"fixtures":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"headers":{"type":"object"},"body":{}},"required":["body"]}}},"required":["proposalId","fixtures"]}},
+		{"type":"custom","name":"webhook_request_activation","description":"Request user approval to activate a verified webhook automation.","input_schema":{"type":"object","properties":{"proposalId":{"type":"string"},"summary":{"type":"string"}},"required":["proposalId"]}},
+		{"type":"custom","name":"webhook_status","description":"Check activation and recent delivery status of a webhook automation.","input_schema":{"type":"object","properties":{"webhookId":{"type":"string"}},"required":["webhookId"]}}
 	]`)
 	normalized, err := normalizeTools(tools, json.RawMessage(`[]`))
 	if err != nil {
 		t.Fatalf("duck-bot custom tools rejected: %v", err)
 	}
-	snapshot := json.RawMessage(`{"tools":` + string(normalized) + `}`)
-	if err := ValidateSnapshotCustomTools(snapshot); err != nil {
+	if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(normalized) + `}`)); err != nil {
 		t.Fatalf("ValidateSnapshotCustomTools rejected valid duck-bot tools: %v", err)
 	}
 }
@@ -153,10 +83,34 @@ func TestValidateSnapshotCustomToolsRejectsMalformedDuplicatesAndIgnoresEmpty(t 
 		`{"tools":[{"type":"custom","name":"webhook_list"}]}`,
 		`{"tools":[{"type":"custom","name":"webhook_list","description":"d","input_schema":null}]}`,
 		`{"tools":[{"type":"custom","name":"lookup","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"lookup","description":"b","input_schema":{"type":"object"}}]}`,
+		`{"tools":[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]}`,
 	}
 	for _, raw := range malformed {
 		if err := ValidateSnapshotCustomTools(json.RawMessage(raw)); err == nil {
 			t.Fatalf("malformed snapshot %s was unexpectedly accepted", raw)
 		}
+	}
+	caseDup := json.RawMessage(`[{"type":"custom","name":"get_weather","description":"a","input_schema":{"type":"object"}},{"type":"custom","name":"Get_Weather","description":"b","input_schema":{"type":"object"}}]`)
+	if _, err := normalizeTools(caseDup, json.RawMessage(`[]`)); err == nil {
+		t.Fatal("case-insensitive duplicate custom tools were unexpectedly accepted")
+	}
+}
+
+func TestCustomToolsCountDescriptionLengthInUnicodeRunes(t *testing.T) {
+	for _, count := range []int{400, 1024} {
+		tools := customToolJSON("zh_tool", strings.Repeat("中", count))
+		if _, err := normalizeTools(tools, json.RawMessage(`[]`)); err != nil {
+			t.Fatalf("%d-rune description rejected by normalizeTools: %v", count, err)
+		}
+		if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tools) + `}`)); err != nil {
+			t.Fatalf("%d-rune description rejected by ValidateSnapshotCustomTools: %v", count, err)
+		}
+	}
+	tooLong := customToolJSON("zh_tool", strings.Repeat("中", 1025))
+	if _, err := normalizeTools(tooLong, json.RawMessage(`[]`)); err == nil {
+		t.Fatal("1025-rune description was unexpectedly accepted by normalizeTools")
+	}
+	if err := ValidateSnapshotCustomTools(json.RawMessage(`{"tools":` + string(tooLong) + `}`)); err == nil {
+		t.Fatal("1025-rune description was unexpectedly accepted by ValidateSnapshotCustomTools")
 	}
 }

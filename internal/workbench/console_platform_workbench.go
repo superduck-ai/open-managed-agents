@@ -261,7 +261,11 @@ func (h *workbenchHandler) handleListWorkbenchPromptRevisions(w http.ResponseWri
 		appendRevision(revision, revisionID)
 		hasLatest = true
 	}
-	for _, revisionID := range h.evaluationRevisionIDs(r, promptID) {
+	evalRevisionIDs, err := h.evaluationRevisionIDs(r, promptID)
+	if workbenchWritePersistenceError(w, err) {
+		return
+	}
+	for _, revisionID := range evalRevisionIDs {
 		if seenRevisions[revisionID] {
 			continue
 		}
@@ -2401,12 +2405,9 @@ func workbenchEvaluationSliceFromStore(key string) []map[string]any {
 	return out
 }
 
-func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request, promptID string) []string {
+func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request, promptID string) ([]string, error) {
 	if store := h.store; store != nil {
-		revisionIDs, err := store.ListWorkbenchEvaluationRevisionIDs(r.Context(), workbenchOrgUUID(r), workbenchWorkspaceUUID(r), promptID)
-		if err == nil {
-			return revisionIDs
-		}
+		return store.ListWorkbenchEvaluationRevisionIDs(r.Context(), workbenchOrgUUID(r), workbenchWorkspaceUUID(r), promptID)
 	}
 	workbenchLocalEvaluationMu.Lock()
 	defer workbenchLocalEvaluationMu.Unlock()
@@ -2418,10 +2419,11 @@ func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request, promptID strin
 		if !ok || !strings.HasPrefix(keyString, prefix) {
 			return true
 		}
-		revisionID := strings.TrimSpace(strings.TrimPrefix(keyString, prefix))
-		if revisionID != "" {
-			seen[revisionID] = true
+		revisionID := strings.TrimPrefix(keyString, prefix)
+		if revisionID == "" || !workbenchLocalRevisionMatchesPrompt(r, promptID, revisionID) {
+			return true
 		}
+		seen[revisionID] = true
 		return true
 	})
 	revisionIDs := make([]string, 0, len(seen))
@@ -2429,7 +2431,14 @@ func (h *workbenchHandler) evaluationRevisionIDs(r *http.Request, promptID strin
 		revisionIDs = append(revisionIDs, revisionID)
 	}
 	sort.Strings(revisionIDs)
-	return revisionIDs
+	return revisionIDs, nil
+}
+
+func workbenchLocalRevisionMatchesPrompt(r *http.Request, promptID, revisionID string) bool {
+	if _, ok := workbenchLocalRevisions.Load(workbenchRevisionStoreKey(r, promptID, revisionID)); ok {
+		return true
+	}
+	return promptID == workbenchDefaultPromptID && revisionID == workbenchDefaultRevisionID
 }
 
 func workbenchVariableNamesFromEvaluations(evaluations []map[string]any) []any {

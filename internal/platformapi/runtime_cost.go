@@ -22,28 +22,20 @@ type runtimeCostStore interface {
 }
 
 func RegisterOrganizationRuntimeCostRoutes(r chi.Router, database *db.DB) {
-	r.Get("/runtime_cost", handleRuntimeCost(database))
-}
-
-func handleRuntimeCost(database *db.DB) http.HandlerFunc {
 	var store runtimeCostStore
 	if database != nil {
 		store = database
 	}
-	return handleRuntimeCostWithStore(store)
+	r.Get("/runtime_cost", handleRuntimeCost(store))
 }
 
-func handleRuntimeCostWithStore(store runtimeCostStore) http.HandlerFunc {
+func handleRuntimeCost(store runtimeCostStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, ok := visibleOrgUUID(w, r)
 		if !ok {
 			return
 		}
-		principal, allowed := auth.PrincipalFromContext(r.Context())
-		if !allowed {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "workspace not allowed"})
-			return
-		}
+		principal, _ := auth.PrincipalFromContext(r.Context())
 		requestedWorkspaceID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
 		workspaceExternalID, status, errMessage := authorizeRuntimeCostWorkspace(r.Context(), store, principal, orgUUID, requestedWorkspaceID)
 		if status != http.StatusOK {

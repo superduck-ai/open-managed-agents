@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	consoleOAuthNonceCookie  = "oma_oauth_nonce"
-	consoleOAuthCookiePath   = "/oauth/vault"
-	consoleOAuthCookieMaxAge = 900
+	consoleOAuthNonceCookiePrefix = "oma_oauth_nonce_"
+	consoleOAuthCookiePath        = "/oauth/vault"
+	consoleOAuthCookieMaxAge      = 900
 )
 
 func (s *Server) startChannelMCPOAuth(ctx context.Context, target channels.OAuthTarget) (string, error) {
@@ -43,6 +43,11 @@ func (s *Server) startChannelMCPOAuth(ctx context.Context, target channels.OAuth
 
 func channelOAuthBrowserHash(value string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(value)))
+}
+
+func consoleOAuthNonceCookieName(flowID string) string {
+	sum := sha256.Sum256([]byte(flowID))
+	return fmt.Sprintf("%s%x", consoleOAuthNonceCookiePrefix, sum[:8])
 }
 
 func consoleOAuthNonceHash(flowID, nonce string) string {
@@ -68,28 +73,24 @@ func (s *Server) oauthCookieSecure(r *http.Request) bool {
 	return r.TLS != nil || s.cfg.Env == config.EnvironmentProd || strings.HasPrefix(s.cfg.Auth.ConsoleURL, "https://")
 }
 
-func (s *Server) setConsoleOAuthNonceCookie(w http.ResponseWriter, r *http.Request, nonce string) {
+func (s *Server) writeConsoleOAuthNonceCookie(w http.ResponseWriter, r *http.Request, flowID, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     consoleOAuthNonceCookie,
-		Value:    nonce,
+		Name:     consoleOAuthNonceCookieName(flowID),
+		Value:    value,
 		Path:     consoleOAuthCookiePath,
 		Secure:   s.oauthCookieSecure(r),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   consoleOAuthCookieMaxAge,
+		MaxAge:   maxAge,
 	})
 }
 
-func (s *Server) clearConsoleOAuthNonceCookie(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{
-		Name:     consoleOAuthNonceCookie,
-		Value:    "",
-		Path:     consoleOAuthCookiePath,
-		Secure:   s.oauthCookieSecure(r),
-		HttpOnly: true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
+func (s *Server) setConsoleOAuthNonceCookie(w http.ResponseWriter, r *http.Request, flowID, nonce string) {
+	s.writeConsoleOAuthNonceCookie(w, r, flowID, nonce, consoleOAuthCookieMaxAge)
+}
+
+func (s *Server) clearConsoleOAuthNonceCookie(w http.ResponseWriter, r *http.Request, flowID string) {
+	s.writeConsoleOAuthNonceCookie(w, r, flowID, "", -1)
 }
 
 func validChannelOAuthBrowser(r *http.Request, continuation *db.OAuthContinuation) bool {
@@ -129,7 +130,7 @@ func (s *Server) authorizeConsoleOAuthCallback(
 	if !validConsoleOAuthBinding(r, flowID, organizationUUID, workspaceUUID, binding) {
 		return http.StatusForbidden, false
 	}
-	principal, scopeErr := s.resolveConsoleOAuthCallbackPrincipal(r, session, organizationUUID, workspaceUUID)
+	principal, scopeErr := s.resolveConsoleOAuthCallbackPrincipal(r, session, organizationUUID, workspaceUUID, binding)
 	if scopeErr != nil {
 		if scopeErr.Status >= http.StatusInternalServerError {
 			return scopeErr.Status, false
@@ -149,7 +150,7 @@ func validConsoleOAuthBinding(r *http.Request, flowID, organizationUUID, workspa
 	if binding.OrganizationUUID != organizationUUID || binding.WorkspaceUUID != workspaceUUID {
 		return false
 	}
-	cookie, err := r.Cookie(consoleOAuthNonceCookie)
+	cookie, err := r.Cookie(consoleOAuthNonceCookieName(flowID))
 	if err != nil || cookie.Value == "" {
 		return false
 	}
@@ -161,11 +162,12 @@ func (s *Server) resolveConsoleOAuthCallbackPrincipal(
 	r *http.Request,
 	session platformsession.Session,
 	organizationUUID, workspaceUUID string,
+	binding *db.OAuthConsoleBinding,
 ) (auth.Principal, *httpapi.Error) {
 	if s.db == nil {
 		return auth.Principal{}, platformIdentityUnavailable()
 	}
-	checkPlatformAdmin := session.VerifiedLogin() && s.platformAuth != nil && s.platformAuth.VerifiedLoginEnabled()
+	checkPlatformAdmin := binding.UserUUID == "" && session.VerifiedLogin() && s.platformAuth != nil && s.platformAuth.VerifiedLoginEnabled()
 	resolved, err := s.db.ResolvePlatformRequestAuth(r.Context(), db.PlatformRequestAuthParams{
 		OrganizationUUID:   organizationUUID,
 		AccountUUID:        session.UserUUID,
@@ -273,7 +275,7 @@ func (s *Server) resumeChannelOAuth(ctx context.Context, workspaceUUID string, c
 
 func (s *Server) completeChannelEnvOAuth(w http.ResponseWriter, r *http.Request, flow db.EnvOAuthFlow, credentialID string) {
 	if !flow.Continuation.IsChannel() {
-		s.clearConsoleOAuthNonceCookie(w, r)
+		s.clearConsoleOAuthNonceCookie(w, r, flow.ExternalID)
 	}
 	payload := envOAuthCallbackPayload{
 		Type: "vault_oauth_complete", Status: "ok", FlowID: flow.ExternalID,
@@ -288,7 +290,7 @@ func (s *Server) completeChannelEnvOAuth(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) completeChannelMCPOAuth(w http.ResponseWriter, r *http.Request, flow db.MCPOAuthFlow, credentialID string) {
 	if !flow.Continuation.IsChannel() {
-		s.clearConsoleOAuthNonceCookie(w, r)
+		s.clearConsoleOAuthNonceCookie(w, r, flow.ExternalID)
 	}
 	payload := platformMCPVaultAuthCallbackPayload{
 		Type: "vault_oauth_complete", FlowID: flow.ExternalID,

@@ -98,13 +98,6 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	return agent, snapshot, nil
 }
 
-func allowedPersonalVaultID(binding *db.InsertSessionIdentityParams) string {
-	if binding == nil {
-		return ""
-	}
-	return binding.PersonalVaultID
-}
-
 func (h *Handler) normalizeVaultIDs(r *http.Request, principal auth.Principal, raw json.RawMessage, allowedPersonalVaultID string) ([]string, error) {
 	ids, err := parseSessionVaultIDs(raw)
 	if err != nil {

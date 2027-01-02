@@ -173,13 +173,6 @@ func TestWorkbenchMapperStatements(t *testing.T) {
 			fragments: []string{"SELECT DISTINCT e.revision_uuid", "JOIN workbench_prompt_revisions", "JOIN workbench_prompts", "p.workspace_uuid = $3", "p.prompt_uuid = $4"},
 		},
 		{
-			name: "list evaluation revisions without prompt filter", statement: workbenchEvaluationMapperListRevisionIDsStatement,
-			bound: buildWorkbenchEvaluationMapperListRevisionIDs(yourbatis.DialectPostgres, organizationUUID, workspaceUUID, ""),
-			id:    "WorkbenchEvaluationMapper.ListRevisionIDs", kind: yourbatis.StatementSelect,
-			values:    []any{organizationUUID, organizationUUID, workspaceUUID},
-			fragments: []string{"SELECT DISTINCT e.revision_uuid", "JOIN workbench_prompt_revisions", "JOIN workbench_prompts", "p.workspace_uuid = $3"},
-		},
-		{
 			name: "list evaluations", statement: workbenchEvaluationMapperListByRevisionStatement,
 			bound: buildWorkbenchEvaluationMapperListByRevision(yourbatis.DialectPostgres, organizationUUID, workspaceUUID, revisionUUID),
 			id:    "WorkbenchEvaluationMapper.ListByRevision", kind: yourbatis.StatementSelect,

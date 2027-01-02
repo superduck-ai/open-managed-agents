@@ -59,7 +59,10 @@ func (h *Handler) CreateChannelSession(ctx context.Context, principal auth.Princ
 	if err != nil {
 		return "", err
 	}
-	body.identityBinding = &binding
+	body.allowedPersonalVaultID = binding.PersonalVaultID
+	if binding.IdentityUUID != "" {
+		body.identityBinding = &binding
+	}
 	created, err := h.createFromBody(request, principal, body)
 	return created.ExternalID, err
 }
@@ -107,7 +110,7 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 	if err != nil {
 		return db.Session{}, invalidRequest(err)
 	}
-	vaultIDs, err := h.normalizeVaultIDs(r, principal, rawOrDefault(body.VaultIDs, `[]`), allowedPersonalVaultID(body.identityBinding))
+	vaultIDs, err := h.normalizeVaultIDs(r, principal, rawOrDefault(body.VaultIDs, `[]`), body.allowedPersonalVaultID)
 	if err != nil {
 		return db.Session{}, mapVaultBindingError(err)
 	}

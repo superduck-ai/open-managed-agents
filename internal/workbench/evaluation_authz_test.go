@@ -3,6 +3,7 @@ package workbench
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,27 +15,32 @@ import (
 )
 
 type authzWorkbenchTestStore struct {
-	orgUUID     string
-	users       map[string]db.AdminUser
-	workspaces  map[string]db.AdminWorkspace
-	members     map[string]db.AdminWorkspaceMember
-	prompts     map[string]WorkbenchPromptRecord
-	revisions   map[string]WorkbenchRevisionRecord
-	evaluations map[string]WorkbenchEvaluationRecord
-	evalWS      map[string]string
+	*fakeWorkbenchPersistenceStore
+	orgUUID            string
+	users              map[string]db.AdminUser
+	workspaces         map[string]db.AdminWorkspace
+	members            map[string]db.AdminWorkspaceMember
+	revisions          map[string]WorkbenchRevisionRecord
+	evaluations        map[string]WorkbenchEvaluationRecord
+	evalWS             map[string]string
+	listRevisionIDsErr error
 }
 
 func newAuthzWorkbenchTestStore(orgUUID string) *authzWorkbenchTestStore {
 	return &authzWorkbenchTestStore{
-		orgUUID:     orgUUID,
-		users:       map[string]db.AdminUser{},
-		workspaces:  map[string]db.AdminWorkspace{},
-		members:     map[string]db.AdminWorkspaceMember{},
-		prompts:     map[string]WorkbenchPromptRecord{},
-		revisions:   map[string]WorkbenchRevisionRecord{},
-		evaluations: map[string]WorkbenchEvaluationRecord{},
-		evalWS:      map[string]string{},
+		fakeWorkbenchPersistenceStore: &fakeWorkbenchPersistenceStore{prompts: map[string]WorkbenchPromptRecord{}},
+		orgUUID:                       orgUUID,
+		users:                         map[string]db.AdminUser{},
+		workspaces:                    map[string]db.AdminWorkspace{},
+		members:                       map[string]db.AdminWorkspaceMember{},
+		revisions:                     map[string]WorkbenchRevisionRecord{},
+		evaluations:                   map[string]WorkbenchEvaluationRecord{},
+		evalWS:                        map[string]string{},
 	}
+}
+
+func (s *authzWorkbenchTestStore) seedPrompt(record WorkbenchPromptRecord) {
+	s.prompts[fakeWorkbenchPersistenceKey(record.OrgUUID, record.PromptUUID)] = record
 }
 
 func (s *authzWorkbenchTestStore) GetAdminUser(_ context.Context, orgUUID, userID string) (db.AdminUser, error) {
@@ -82,39 +88,6 @@ func (s *authzWorkbenchTestStore) ListConsoleWorkspaces(_ context.Context, orgUU
 	return out, nil
 }
 
-func (s *authzWorkbenchTestStore) GetWorkbenchPrompt(_ context.Context, orgUUID, promptUUID string) (*WorkbenchPromptRecord, error) {
-	if orgUUID != s.orgUUID {
-		return nil, ErrNotFound
-	}
-	rec, ok := s.prompts[promptUUID]
-	if !ok {
-		return nil, ErrNotFound
-	}
-	return &rec, nil
-}
-
-func (s *authzWorkbenchTestStore) ListWorkbenchPrompts(_ context.Context, orgUUID, workspaceUUID string) ([]WorkbenchPromptRecord, error) {
-	if orgUUID != s.orgUUID {
-		return nil, nil
-	}
-	var out []WorkbenchPromptRecord
-	for _, rec := range s.prompts {
-		if rec.WorkspaceUUID == workspaceUUID && rec.DeletedAt == nil {
-			out = append(out, rec)
-		}
-	}
-	return out, nil
-}
-
-func (s *authzWorkbenchTestStore) UpsertWorkbenchPrompt(_ context.Context, record WorkbenchPromptRecord) (WorkbenchPromptRecord, error) {
-	s.prompts[record.PromptUUID] = record
-	return record, nil
-}
-
-func (s *authzWorkbenchTestStore) DeleteWorkbenchPromptState(context.Context, string, string, string, string) error {
-	return nil
-}
-
 func (s *authzWorkbenchTestStore) GetWorkbenchRevision(_ context.Context, orgUUID, promptUUID, revisionUUID string) (*WorkbenchRevisionRecord, error) {
 	if orgUUID != s.orgUUID {
 		return nil, ErrNotFound
@@ -134,20 +107,18 @@ func (s *authzWorkbenchTestStore) GetWorkbenchRevisionWorkspaceUUID(_ context.Co
 	if !ok {
 		return "", ErrNotFound
 	}
-	prompt, ok := s.prompts[rev.PromptUUID]
+	prompt, ok := s.prompts[fakeWorkbenchPersistenceKey(orgUUID, rev.PromptUUID)]
 	if !ok {
 		return "", ErrNotFound
 	}
 	return prompt.WorkspaceUUID, nil
 }
 
-func (s *authzWorkbenchTestStore) UpsertWorkbenchRevision(_ context.Context, record WorkbenchRevisionRecord) error {
-	s.revisions[record.RevisionUUID] = record
-	return nil
-}
-
 func (s *authzWorkbenchTestStore) ListWorkbenchEvaluationRevisionIDs(_ context.Context, orgUUID, workspaceUUID, promptUUID string) ([]string, error) {
-	if orgUUID != s.orgUUID {
+	if s.listRevisionIDsErr != nil {
+		return nil, s.listRevisionIDsErr
+	}
+	if orgUUID != s.orgUUID || promptUUID == "" {
 		return nil, nil
 	}
 	seen := map[string]bool{}
@@ -157,11 +128,8 @@ func (s *authzWorkbenchTestStore) ListWorkbenchEvaluationRevisionIDs(_ context.C
 		if !ok {
 			continue
 		}
-		prompt, ok := s.prompts[rev.PromptUUID]
-		if !ok || prompt.WorkspaceUUID != workspaceUUID {
-			continue
-		}
-		if promptUUID != "" && prompt.PromptUUID != promptUUID {
+		prompt, ok := s.prompts[fakeWorkbenchPersistenceKey(orgUUID, rev.PromptUUID)]
+		if !ok || prompt.WorkspaceUUID != workspaceUUID || prompt.PromptUUID != promptUUID {
 			continue
 		}
 		if !seen[eval.RevisionUUID] {
@@ -170,18 +138,6 @@ func (s *authzWorkbenchTestStore) ListWorkbenchEvaluationRevisionIDs(_ context.C
 		}
 	}
 	return ids, nil
-}
-
-func (s *authzWorkbenchTestStore) GetWorkbenchKV(context.Context, string, string, string) (*WorkbenchKVRecord, error) {
-	return nil, ErrNotFound
-}
-
-func (s *authzWorkbenchTestStore) UpsertWorkbenchKV(context.Context, WorkbenchKVRecord) error {
-	return nil
-}
-
-func (s *authzWorkbenchTestStore) DeleteWorkbenchKV(context.Context, string, string, string) error {
-	return nil
 }
 
 func (s *authzWorkbenchTestStore) GetWorkbenchEvaluationWorkspaceUUID(_ context.Context, orgUUID, evaluationUUID string) (string, error) {
@@ -245,14 +201,6 @@ func (s *authzWorkbenchTestStore) DeleteWorkbenchEvaluation(_ context.Context, o
 	return &eval, nil
 }
 
-func (s *authzWorkbenchTestStore) AppendWorkbenchGeneratedTestCase(context.Context, string, map[string]any) error {
-	return nil
-}
-
-func (s *authzWorkbenchTestStore) TakeWorkbenchGeneratedTestCase(context.Context, string, map[string]any) (map[string]any, bool, error) {
-	return nil, false, nil
-}
-
 func TestWorkbenchEvaluationRoutesEnforceWorkspaceAuthorization(t *testing.T) {
 	const (
 		orgUUID      = "11111111-1111-4111-8111-111111111111"
@@ -274,8 +222,8 @@ func TestWorkbenchEvaluationRoutesEnforceWorkspaceAuthorization(t *testing.T) {
 	store.users["user_admin"] = db.AdminUser{UUID: adminUUID, ExternalID: "user_admin", OrganizationUUID: orgUUID, Role: "admin"}
 	store.workspaces[wsAUUID] = db.AdminWorkspace{UUID: wsAUUID, ExternalID: "wrkspc_a", OrganizationUUID: orgUUID, Name: "Workspace A", IsDefault: true}
 	store.workspaces[wsBUUID] = db.AdminWorkspace{UUID: wsBUUID, ExternalID: "wrkspc_b", OrganizationUUID: orgUUID, Name: "Restricted B", IsDefault: false}
-	store.prompts[promptA] = WorkbenchPromptRecord{OrgUUID: orgUUID, PromptUUID: promptA, WorkspaceUUID: wsAUUID, WorkspaceDisplayID: "wrkspc_a", Name: "Prompt A"}
-	store.prompts[promptB] = WorkbenchPromptRecord{OrgUUID: orgUUID, PromptUUID: promptB, WorkspaceUUID: wsBUUID, WorkspaceDisplayID: "wrkspc_b", Name: "Prompt B"}
+	store.seedPrompt(WorkbenchPromptRecord{OrgUUID: orgUUID, PromptUUID: promptA, WorkspaceUUID: wsAUUID, WorkspaceDisplayID: "wrkspc_a", Name: "Prompt A"})
+	store.seedPrompt(WorkbenchPromptRecord{OrgUUID: orgUUID, PromptUUID: promptB, WorkspaceUUID: wsBUUID, WorkspaceDisplayID: "wrkspc_b", Name: "Prompt B"})
 	store.revisions[revA] = WorkbenchRevisionRecord{OrgUUID: orgUUID, PromptUUID: promptA, RevisionUUID: revA, Payload: map[string]any{"id": revA}}
 	store.revisions[revB] = WorkbenchRevisionRecord{OrgUUID: orgUUID, PromptUUID: promptB, RevisionUUID: revB, Payload: map[string]any{"id": revB}}
 	store.evaluations[evalA] = WorkbenchEvaluationRecord{
@@ -361,6 +309,15 @@ func TestWorkbenchEvaluationRoutesEnforceWorkspaceAuthorization(t *testing.T) {
 		}
 	})
 
+	t.Run("prompt revisions endpoint returns store error instead of local fallback", func(t *testing.T) {
+		store.listRevisionIDsErr = errors.New("db unavailable")
+		defer func() { store.listRevisionIDsErr = nil }()
+		rec := send(memberPrincipal, http.MethodGet, "/workbench/prompts/"+promptA+"/revisions", "")
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("failing store status = %d, want 500: %s", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("prompt revisions endpoint does not leak restricted workspace revision IDs", func(t *testing.T) {
 		rec := send(memberPrincipal, http.MethodGet, "/workbench/prompts/"+promptA+"/revisions", "")
 		if rec.Code != http.StatusOK {
@@ -404,4 +361,60 @@ func TestWorkbenchEvaluationRoutesEnforceWorkspaceAuthorization(t *testing.T) {
 			t.Fatalf("admin list restricted = %d: %s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+func TestWorkbenchLocalRevisionFallbackFiltersByPrompt(t *testing.T) {
+	const (
+		orgUUID = "44444444-4444-4444-8444-444444444444"
+		wsUUID  = "55555555-5555-4555-8555-555555555555"
+		prompt1 = "local-prompt-1"
+		prompt2 = "local-prompt-2"
+	)
+	router := chi.NewRouter()
+	router.Route("/api/organizations/{orgUuid}", func(r chi.Router) {
+		newWorkbenchHandler(nil, nil, nil).registerRoutes(r)
+	})
+	principal := auth.Principal{
+		OrganizationUUID: orgUUID, WorkspaceUUID: wsUUID, WorkspaceExternalID: "wrkspc_local",
+		WorkspaceAccess: auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user"},
+	}
+	send := func(method, suffix, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/organizations/"+orgUUID+suffix, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(auth.WithPrincipal(req.Context(), principal))
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	createRevAndEval := func(promptID, label string) string {
+		revRec := send(http.MethodPost, "/workbench/prompts/"+promptID+"/revisions", `{"system":"`+label+`"}`)
+		if revRec.Code != http.StatusOK {
+			t.Fatalf("create revision %s = %d: %s", promptID, revRec.Code, revRec.Body.String())
+		}
+		var rev map[string]any
+		if err := json.Unmarshal(revRec.Body.Bytes(), &rev); err != nil {
+			t.Fatal(err)
+		}
+		revID, _ := rev["id"].(string)
+		evalRec := send(http.MethodPost, "/workbench/revisions/"+revID+"/evaluations/create", `{"golden_answer":"`+label+`"}`)
+		if evalRec.Code != http.StatusOK {
+			t.Fatalf("create eval %s = %d: %s", promptID, evalRec.Code, evalRec.Body.String())
+		}
+		return revID
+	}
+
+	rev1 := createRevAndEval(prompt1, "p1")
+	rev2 := createRevAndEval(prompt2, "p2")
+
+	list1 := send(http.MethodGet, "/workbench/prompts/"+prompt1+"/revisions", "")
+	if list1.Code != http.StatusOK {
+		t.Fatalf("list prompt1 revisions = %d: %s", list1.Code, list1.Body.String())
+	}
+	if !strings.Contains(list1.Body.String(), rev1) {
+		t.Fatalf("prompt1 revisions missing %q: %s", rev1, list1.Body.String())
+	}
+	if strings.Contains(list1.Body.String(), rev2) {
+		t.Fatalf("prompt1 local fallback leaked prompt2 revision %q: %s", rev2, list1.Body.String())
+	}
 }

@@ -72,7 +72,7 @@ func (h *workbenchHandler) resolvePromptWorkspaceID(r *http.Request, principal a
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return "", err
 	}
-	if record != nil && strings.TrimSpace(record.WorkspaceUUID) != "" {
+	if record != nil && record.WorkspaceUUID != "" {
 		return record.WorkspaceUUID, nil
 	}
 	return fallback, nil
@@ -83,7 +83,7 @@ func (h *workbenchHandler) resolveRevisionWorkspaceID(r *http.Request, principal
 		return "", workspaceaccess.ErrDenied
 	}
 	workspaceUUID, err := h.store.GetWorkbenchRevisionWorkspaceUUID(r.Context(), workbenchOrgUUID(r), revisionID)
-	if err == nil && strings.TrimSpace(workspaceUUID) != "" {
+	if err == nil && workspaceUUID != "" {
 		return workspaceUUID, nil
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -100,7 +100,7 @@ func (h *workbenchHandler) resolveEvaluationWorkspaceID(r *http.Request, evaluat
 		return "", workspaceaccess.ErrDenied
 	}
 	workspaceUUID, err := h.store.GetWorkbenchEvaluationWorkspaceUUID(r.Context(), workbenchOrgUUID(r), evaluationID)
-	if err == nil && strings.TrimSpace(workspaceUUID) != "" {
+	if err == nil && workspaceUUID != "" {
 		return workspaceUUID, nil
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -123,7 +123,7 @@ func workbenchWorkspaceUUID(r *http.Request) string {
 	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(principal.WorkspaceUUID)
+	return principal.WorkspaceUUID
 }
 
 func (h *workbenchHandler) promptInCurrentWorkspace(r *http.Request, promptID string) bool {

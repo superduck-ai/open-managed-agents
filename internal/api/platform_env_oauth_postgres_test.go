@@ -149,8 +149,9 @@ func (f envOAuthFixture) recordFlowNonce(flowID, nonce string) {
 }
 
 func (f envOAuthFixture) recordStartCookies(flowID string, recorder *httptest.ResponseRecorder) {
+	cookieName := consoleOAuthNonceCookieName(flowID)
 	for _, cookie := range recorder.Result().Cookies() {
-		if cookie.Name == consoleOAuthNonceCookie {
+		if cookie.Name == cookieName {
 			f.recordFlowNonce(flowID, cookie.Value)
 		}
 	}
@@ -211,7 +212,7 @@ func (f envOAuthFixture) callback(t *testing.T, state, code string) *httptest.Re
 		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: f.sessionKey})
 	}
 	if nonce := f.flowNonce(state); nonce != "" {
-		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: nonce})
+		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookieName(state), Value: nonce})
 	}
 	f.server.handleEnvOAuthVaultAuthCallback(recorder, req)
 	return recorder

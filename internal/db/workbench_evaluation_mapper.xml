@@ -9,6 +9,15 @@
         e.updated_at
     </sql>
 
+    <sql id="scopedFrom">
+        FROM workbench_evaluations e
+        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
+        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
+        WHERE e.organization_uuid = #{organizationUUID}
+        AND p.organization_uuid = #{organizationUUID}
+        AND p.workspace_uuid = #{workspaceUUID}
+    </sql>
+
     <select id="FindWorkspaceUUIDByEvaluation" result="scalar">
         SELECT p.workspace_uuid
         FROM workbench_evaluations e
@@ -22,25 +31,15 @@
 
     <select id="ListRevisionIDs" resultType="workbenchEvaluationRevisionRow">
         SELECT DISTINCT e.revision_uuid
-        FROM workbench_evaluations e
-        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
-        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
-        WHERE e.organization_uuid = #{organizationUUID}
-        AND p.organization_uuid = #{organizationUUID}
-        AND p.workspace_uuid = #{workspaceUUID}
-        <if test="promptUUID != ''">AND p.prompt_uuid = #{promptUUID}</if>
+        <include refid="scopedFrom"/>
+        AND p.prompt_uuid = #{promptUUID}
         ORDER BY e.revision_uuid ASC
     </select>
 
     <select id="ListByRevision" resultType="workbenchEvaluationRow">
         SELECT
         <include refid="columns"/>
-        FROM workbench_evaluations e
-        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
-        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
-        WHERE e.organization_uuid = #{organizationUUID}
-        AND p.organization_uuid = #{organizationUUID}
-        AND p.workspace_uuid = #{workspaceUUID}
+        <include refid="scopedFrom"/>
         AND r.revision_uuid = #{revisionUUID}
         ORDER BY e.created_at ASC, e.uuid ASC
     </select>
@@ -48,12 +47,7 @@
     <select id="Find" resultType="workbenchEvaluationRow">
         SELECT
         <include refid="columns"/>
-        FROM workbench_evaluations e
-        JOIN workbench_prompt_revisions r ON r.uuid = e.revision_ref_uuid
-        JOIN workbench_prompts p ON p.uuid = r.prompt_ref_uuid
-        WHERE e.organization_uuid = #{organizationUUID}
-        AND p.organization_uuid = #{organizationUUID}
-        AND p.workspace_uuid = #{workspaceUUID}
+        <include refid="scopedFrom"/>
         AND e.evaluation_uuid = #{evaluationUUID}
         LIMIT 1
     </select>

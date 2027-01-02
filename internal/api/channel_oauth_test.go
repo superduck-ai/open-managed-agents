@@ -76,64 +76,37 @@ func TestConsoleOAuthCallbackBindingAndAuthRejection(t *testing.T) {
 		t.Fatal("console binding was misclassified as channel continuation")
 	}
 
-	t.Run("unauthenticated callback fails 401", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+flowID+"&code=victim", nil)
-		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: nonce})
-		status, ok := server.authorizeVaultOAuthCallback(req, flowID, orgUUID, wsUUID, continuation)
-		if ok || status != http.StatusUnauthorized {
-			t.Fatalf("status=%d ok=%t, want 401 false", status, ok)
-		}
-	})
-
-	t.Run("invalid session cookie fails 401", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+flowID+"&code=victim", nil)
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: "unknown-session"})
-		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: nonce})
-		status, ok := server.authorizeVaultOAuthCallback(req, flowID, orgUUID, wsUUID, continuation)
-		if ok || status != http.StatusUnauthorized {
-			t.Fatalf("status=%d ok=%t, want 401 false", status, ok)
-		}
-	})
-
-	t.Run("nil continuation fails closed 403", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+flowID+"&code=victim", nil)
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: "valid-session"})
-		req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: nonce})
-		status, ok := server.authorizeVaultOAuthCallback(req, flowID, orgUUID, wsUUID, nil)
-		if ok || status != http.StatusForbidden {
-			t.Fatalf("status=%d ok=%t, want 403 false", status, ok)
-		}
-	})
-
-	t.Run("missing nonce cookie fails 403", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+flowID+"&code=victim", nil)
-		req.AddCookie(&http.Cookie{Name: "sessionKey", Value: "valid-session"})
-		status, ok := server.authorizeVaultOAuthCallback(req, flowID, orgUUID, wsUUID, continuation)
-		if ok || status != http.StatusForbidden {
-			t.Fatalf("status=%d ok=%t, want 403 false", status, ok)
-		}
-	})
-
-	t.Run("wrong nonce or wrong flow state fails 403", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			cookieValue string
-			checkFlowID string
-		}{
-			{name: "wrong nonce", cookieValue: "wrong-nonce", checkFlowID: flowID},
-			{name: "replayed nonce across flow state", cookieValue: nonce, checkFlowID: "eof_other_flow"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+tc.checkFlowID+"&code=victim", nil)
-				req.AddCookie(&http.Cookie{Name: "sessionKey", Value: "valid-session"})
-				req.AddCookie(&http.Cookie{Name: consoleOAuthNonceCookie, Value: tc.cookieValue})
-				status, ok := server.authorizeVaultOAuthCallback(req, tc.checkFlowID, orgUUID, wsUUID, continuation)
-				if ok || status != http.StatusForbidden {
-					t.Fatalf("status=%d ok=%t, want 403 false", status, ok)
-				}
-			})
-		}
-	})
+	cookieName := consoleOAuthNonceCookieName(flowID)
+	for _, tc := range []struct {
+		name         string
+		sessionKey   string
+		cookieName   string
+		cookieValue  string
+		checkFlowID  string
+		continuation *db.OAuthContinuation
+		wantStatus   int
+	}{
+		{name: "unauthenticated callback fails 401", cookieName: cookieName, cookieValue: nonce, checkFlowID: flowID, continuation: continuation, wantStatus: http.StatusUnauthorized},
+		{name: "invalid session cookie fails 401", sessionKey: "unknown-session", cookieName: cookieName, cookieValue: nonce, checkFlowID: flowID, continuation: continuation, wantStatus: http.StatusUnauthorized},
+		{name: "nil continuation fails closed 403", sessionKey: "valid-session", cookieName: cookieName, cookieValue: nonce, checkFlowID: flowID, wantStatus: http.StatusForbidden},
+		{name: "missing nonce cookie fails 403", sessionKey: "valid-session", checkFlowID: flowID, continuation: continuation, wantStatus: http.StatusForbidden},
+		{name: "wrong nonce fails 403", sessionKey: "valid-session", cookieName: cookieName, cookieValue: "wrong-nonce", checkFlowID: flowID, continuation: continuation, wantStatus: http.StatusForbidden},
+		{name: "replayed nonce across flow state fails 403", sessionKey: "valid-session", cookieName: cookieName, cookieValue: nonce, checkFlowID: "eof_other_flow", continuation: continuation, wantStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/oauth/vault/env-success?state="+tc.checkFlowID+"&code=victim", nil)
+			if tc.sessionKey != "" {
+				req.AddCookie(&http.Cookie{Name: "sessionKey", Value: tc.sessionKey})
+			}
+			if tc.cookieName != "" {
+				req.AddCookie(&http.Cookie{Name: tc.cookieName, Value: tc.cookieValue})
+			}
+			status, ok := server.authorizeVaultOAuthCallback(req, tc.checkFlowID, orgUUID, wsUUID, tc.continuation)
+			if ok || status != tc.wantStatus {
+				t.Fatalf("status=%d ok=%t, want %d false", status, ok, tc.wantStatus)
+			}
+		})
+	}
 
 	t.Run("wrong user, org, or workspace fails principal match", func(t *testing.T) {
 		binding := continuation.ConsoleBinding()
@@ -185,23 +158,24 @@ func TestConsoleOAuthCallbackBindingAndAuthRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("cookie attributes set and cleared cleanly", func(t *testing.T) {
+	t.Run("per-flow cookie attributes set and cleared independently", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPost, "/api/organizations/"+orgUUID+"/env-oauth/vault-auth/start", nil)
-		server.setConsoleOAuthNonceCookie(rec, req, nonce)
+		server.setConsoleOAuthNonceCookie(rec, req, flowID, nonce)
+		server.setConsoleOAuthNonceCookie(rec, req, "eof_console_flow_2", "second-nonce")
 		cookies := rec.Result().Cookies()
-		if len(cookies) != 1 {
-			t.Fatalf("cookies = %d, want 1", len(cookies))
+		if len(cookies) != 2 || cookies[0].Name == cookies[1].Name {
+			t.Fatalf("expected two distinct per-flow cookies, got %+v", cookies)
 		}
 		c := cookies[0]
-		if c.Name != consoleOAuthNonceCookie || c.Value != nonce || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != consoleOAuthCookiePath || c.MaxAge != consoleOAuthCookieMaxAge {
+		if c.Name != cookieName || c.Value != nonce || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != consoleOAuthCookiePath || c.MaxAge != consoleOAuthCookieMaxAge {
 			t.Fatalf("unexpected cookie attributes: %+v", c)
 		}
 
 		clearRec := httptest.NewRecorder()
-		server.clearConsoleOAuthNonceCookie(clearRec, req)
+		server.clearConsoleOAuthNonceCookie(clearRec, req, flowID)
 		cleared := clearRec.Result().Cookies()
-		if len(cleared) != 1 || cleared[0].Name != consoleOAuthNonceCookie || cleared[0].MaxAge != -1 || cleared[0].Path != consoleOAuthCookiePath {
+		if len(cleared) != 1 || cleared[0].Name != cookieName || cleared[0].MaxAge != -1 || cleared[0].Path != consoleOAuthCookiePath {
 			t.Fatalf("unexpected cleared cookie: %+v", cleared)
 		}
 	})

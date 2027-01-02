@@ -139,7 +139,7 @@ func TestRuntimeCostEnforcesWorkspaceMembershipOnHeaderQuerySplit(t *testing.T) 
 		ctx := context.WithValue(req.Context(), chi.RouteCtxKey, route)
 		ctx = auth.WithPrincipal(ctx, principal)
 		rec := httptest.NewRecorder()
-		handleRuntimeCostWithStore(store).ServeHTTP(rec, req.WithContext(ctx))
+		handleRuntimeCost(store).ServeHTTP(rec, req.WithContext(ctx))
 		return rec
 	}
 
@@ -174,12 +174,18 @@ func TestRuntimeCostEnforcesWorkspaceMembershipOnHeaderQuerySplit(t *testing.T) 
 		}
 	})
 
-	t.Run("failure non-admin querying unknown or archived workspace returns 403", func(t *testing.T) {
-		for _, ws := range []string{"wrkspc_missing", "wrkspc_archived"} {
+	t.Run("failure non-admin querying empty, unknown, or archived workspace returns 403", func(t *testing.T) {
+		for _, suffix := range []string{"", "&workspace_id=", "&workspace_id=%20%20", "&workspace_id=wrkspc_missing", "&workspace_id=wrkspc_archived"} {
 			store := newStore()
-			rec := call(store, member, "wrkspc_a", ws)
+			req := httptest.NewRequest(http.MethodGet, "/runtime_cost?starting_on=2026-10-01&ending_before=2026-10-02"+suffix, nil)
+			req.Header.Set("X-Workspace-ID", "wrkspc_a")
+			route := chi.NewRouteContext()
+			route.URLParams.Add("orgUuid", orgUUID)
+			ctx := auth.WithPrincipal(context.WithValue(req.Context(), chi.RouteCtxKey, route), member)
+			rec := httptest.NewRecorder()
+			handleRuntimeCost(store).ServeHTTP(rec, req.WithContext(ctx))
 			if rec.Code != http.StatusForbidden || len(store.queries) != 0 {
-				t.Fatalf("workspace %s: status=%d queries=%d", ws, rec.Code, len(store.queries))
+				t.Fatalf("suffix %q: status=%d queries=%d", suffix, rec.Code, len(store.queries))
 			}
 		}
 	})
